@@ -684,6 +684,10 @@ struct GateOk {
     /// The po2s its bundle's guest halted at (`halted_po2s`): a risc0 lock proves at one of them on
     /// each card (`witness_prove_sizes`), which the card check before the claim reads it at.
     executed_po2s: Vec<u32>,
+    /// What its host-memory check judged it by, judged again as its card is taken
+    /// ([`WitnessRuntime::take_card`]); `None` where host memory was not checked (no worker pool, or
+    /// its figures unreadable).
+    host_room: Option<HostRoomTerms>,
 }
 
 /// What a witness claim's host-memory check ([`host_room_refusal`]) judges its proof by.
@@ -1893,7 +1897,19 @@ impl WitnessRuntime {
 
     /// [`take_card`] on this runtime's tasks and the brain's latest view of the cards, for a job
     /// with `gate`'s terms. A job it turns away waits for a card to free ([`Self::wake_card_waits`]).
-    fn take_card(&self, jid: B256, gate: &GateOk, fits: &[(String, u64)]) -> bool {
+    ///
+    /// `uncredited`: for a job whose claim gate credited the warm worker of its backend (nothing else
+    /// of it was outstanding), that backend and, if its proof does not fit host memory without the
+    /// credit, why. `Err(why)` when another witness claim of the backend took a card since: the
+    /// credit is that claim's, which the gate could not see, as the two gates ran side by side. Judged
+    /// under the tasks' lock, as the card is taken, so of two such claims one alone keeps the credit.
+    fn take_card(
+        &self,
+        jid: B256,
+        gate: &GateOk,
+        fits: &[(String, u64)],
+        uncredited: Option<(&str, Option<String>)>,
+    ) -> Result<bool, String> {
         let cards = *lock(&self.cards);
         let busy = self.busy_cards_now();
         let queue = QueueTerms {
@@ -1905,6 +1921,13 @@ impl WitnessRuntime {
         let took = {
             let mut tasks = lock(&self.tasks);
             let had = tasks.get(&jid).is_some_and(|t| t.phase.holds_card());
+            if let Some((backend, Some(why))) = uncredited.filter(|_| !had) {
+                if warm_credit_taken(&tasks, jid, |j| self.job_backend(j) == backend) {
+                    drop(tasks);
+                    lock(&self.card_waits).insert(jid);
+                    return Err(why);
+                }
+            }
             let took = take_card(&mut tasks, cards, &busy, jid, fits, Some(queue));
             if let Some(t) = tasks.get(&jid).filter(|t| took && !had && t.queued) {
                 tracing::info!(
@@ -1924,7 +1947,7 @@ impl WitnessRuntime {
         } else {
             waits.insert(jid);
         }
-        took
+        Ok(took)
     }
 
     /// [`give_back_card`] on this runtime's tasks.
@@ -3968,6 +3991,7 @@ impl WitnessRuntime {
             if let Some(dir) = self.retention.as_ref().map(|r| r.segment_dir.clone()).filter(|_| !sp1) {
                 run::segment_disk::try_reserve(jid, need, &dir).map_err(|e| (SkipReason::ProveResources, e))?;
             }
+            let mut host_room = None;
             if let (Some(pool), Some(_), Some(_)) = (
                 zkminer_prover::engine::worker_pool(),
                 zkminer_prover::memory::mem_available_bytes(),
@@ -4030,6 +4054,7 @@ impl WitnessRuntime {
                 if let Some(why) = host_room_refusal(pool, &terms, self.max_concurrent()) {
                     return Err((SkipReason::ProveResources, why));
                 }
+                host_room = Some(terms);
             }
             tracing::info!(
                 "witness job {}: claim gate passed — fulfil {} estimated DA bytes, {fulfil_gas} gas, ~{prove_secs} s to prove \
@@ -4062,6 +4087,7 @@ impl WitnessRuntime {
                 prove_secs,
                 post_proof_secs: after_proof,
                 executed_po2s: halted_po2s(&c.record),
+                host_room,
             }))
         })
         .await
@@ -4284,15 +4310,32 @@ impl WitnessRuntime {
                 return Some(why);
             }
         }
+        // The gate's warm-worker credit, should another claim of its backend take it meanwhile: the
+        // host-memory check again without it, read now (the card is taken below with nothing
+        // awaited in between).
+        let uncredited = gate.host_room.filter(|t| t.same_backend == 0).map(|t| {
+            let without = HostRoomTerms {
+                outstanding: t.outstanding + 1,
+                same_backend: 1,
+                ..t
+            };
+            let why = zkminer_prover::engine::worker_pool()
+                .and_then(|pool| host_room_refusal(pool, &without, self.max_concurrent()));
+            (t.backend, why)
+        });
         // Last, with nothing awaited after it: the card, checked and taken at once.
-        if !self.take_card(jid, gate, &fits) {
-            return Some(
+        match self.take_card(jid, gate, &fits, uncredited) {
+            Ok(true) => None,
+            Ok(false) => Some(
                 "no card it fits is free for its proof, nor would its deadline cover waiting for one \
                  (looked at again as a card frees)"
                     .into(),
-            );
+            ),
+            Err(why) => Some(format!(
+                "{why}: another witness claim of its backend has taken the warm worker its claim \
+                 gate counted on (looked at again as a card frees)"
+            )),
         }
-        None
     }
 
     /// How many proofs run here at once, from the brain's latest view of the cards (1 before it).
@@ -7575,6 +7618,19 @@ fn outstanding_on(
     (unfinished.len() + witness_holding.len(), inline + witness)
 }
 
+/// Whether a witness claim other than `jid` of the backend (`of_backend`) holds a card: the claim
+/// that took it first keeps the warm-worker credit both claim gates gave
+/// ([`WitnessRuntime::take_card`]).
+fn warm_credit_taken(
+    tasks: &HashMap<B256, Task>,
+    jid: B256,
+    of_backend: impl Fn(B256) -> bool,
+) -> bool {
+    tasks
+        .iter()
+        .any(|(j, t)| *j != jid && t.phase.holds_card() && of_backend(*j))
+}
+
 /// Clears a witness claim's note (`JobNoteKind::Claim`) when its claim attempt ends, whichever way.
 struct ClaimNote {
     state: SharedState,
@@ -8455,6 +8511,66 @@ mod tests {
                 || false
             ),
             None
+        );
+    }
+
+    /// Of two witness claims of one backend whose gates both credited its warm worker, the first to
+    /// take a card keeps the credit; the second is judged without it, and turned away when it does
+    /// not fit so. A claim of the other backend, or one that fits without the credit, is not.
+    #[tokio::test]
+    async fn two_witness_claims_of_a_backend_do_not_both_take_its_warm_worker_credit() {
+        let (rt, _) = test_runtime(false).await;
+        rt.note_cards(0, 4, vec![], vec![]);
+        let sp1_ps = zkminer_chain::auction::ProofSystem::Sp1Groth16.id();
+        let (a, b, c, d) = (
+            B256::repeat_byte(0xa1),
+            B256::repeat_byte(0xb2),
+            B256::repeat_byte(0xc3),
+            B256::repeat_byte(0xd4),
+        );
+        for j in [a, b, c, d] {
+            lock(&rt.tasks).insert(j, task(Phase::Simulating));
+        }
+        for j in [a, b, d] {
+            rt.note_job_system(j, sp1_ps);
+        }
+        let gate = |ps| GateOk {
+            proof_system_id: ps,
+            reservation: 0,
+            window: 3_600,
+            fulfil_gas: 0,
+            exposure: run::collateral::Exposure {
+                program: B256::ZERO,
+                submitter: Address::ZERO,
+                collateral: 0,
+            },
+            fits: vec![],
+            prove_secs: 60,
+            post_proof_secs: 0,
+            executed_po2s: vec![],
+            host_room: None,
+        };
+        let short = || Some(("sp1", Some("host RAM: short".to_string())));
+        assert_eq!(rt.take_card(a, &gate(sp1_ps), &[], short()), Ok(true));
+        assert_eq!(
+            rt.take_card(b, &gate(sp1_ps), &[], short()),
+            Err("host RAM: short".to_string())
+        );
+        assert!(!lock(&rt.tasks)[&b].phase.holds_card());
+        // Fits without the credit: takes its card.
+        assert_eq!(
+            rt.take_card(d, &gate(sp1_ps), &[], Some(("sp1", None))),
+            Ok(true)
+        );
+        // A risc0 claim beside them keeps its own backend's credit.
+        assert_eq!(
+            rt.take_card(
+                c,
+                &gate(B256::ZERO),
+                &[],
+                Some(("risc0", Some("host RAM: short".to_string())))
+            ),
+            Ok(true)
         );
     }
 
