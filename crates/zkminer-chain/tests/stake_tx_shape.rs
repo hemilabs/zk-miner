@@ -50,6 +50,9 @@ struct Captured {
     /// When true the stub takes the stake's raw transaction and then closes the connection
     /// without answering: the node has it, the miner sees a transport error.
     drop_stake_send_answer: bool,
+    /// The MINED transaction count (`latest`), when below [`PENDING_NONCE`]: transactions of the
+    /// account still in the mempool. `None`: the pending count.
+    mined_nonce: Option<u64>,
 }
 
 impl Captured {
@@ -112,7 +115,14 @@ fn handle(req: &Value, cap: &Arc<Mutex<Captured>>) -> Value {
     let result: Value = match method {
         "eth_chainId" => json!(format!("0x{:x}", CHAIN_ID)),
         "eth_blockNumber" => json!("0x100"),
-        "eth_getTransactionCount" => json!(format!("0x{:x}", PENDING_NONCE)),
+        "eth_getTransactionCount" => {
+            let mined = cap.lock().unwrap().mined_nonce;
+            let n = match (params.get(1).and_then(Value::as_str), mined) {
+                (Some("pending"), _) | (_, None) => PENDING_NONCE,
+                (_, Some(m)) => m,
+            };
+            json!(format!("0x{n:x}"))
+        }
         "eth_gasPrice" => json!("0x3b9aca00"),
         "eth_maxPriorityFeePerGas" => json!("0x3b9aca00"),
         "eth_getBalance" => json!(word(cap.lock().unwrap().eth)),
@@ -705,4 +715,26 @@ async fn a_replica_long_behind_the_approve_still_does_not_refuse_the_stake() {
         stake.gas_limit(),
         zkminer_chain::staking::FALLBACK_STAKE_GAS
     );
+}
+
+/// A transaction of the account sent before this run still unmined (a stake whose receipt wait a
+/// restart cut off, perhaps): the stake refuses, broadcasting nothing, not even the approve.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_left_pending_by_an_earlier_run_shuts_staking() {
+    let mut captured = Captured::new(
+        U256::ZERO,
+        U256::from(1_000u64) * U256::from(10u64).pow(U256::from(18)),
+    );
+    captured.mined_nonce = Some(PENDING_NONCE - 1);
+    let (txs, res) = run_stake_with(10 * 10u128.pow(18), captured).await;
+    let e = format!(
+        "{:#}",
+        res.expect_err("a stake beside a pending transaction")
+    );
+    assert!(
+        e.contains("not mined yet") && e.contains("Nothing was sent"),
+        "{e}"
+    );
+    assert!(e.contains(&format!("nonce {}", PENDING_NONCE - 1)), "{e}");
+    assert!(txs.is_empty(), "nothing may be broadcast: {txs:?}");
 }

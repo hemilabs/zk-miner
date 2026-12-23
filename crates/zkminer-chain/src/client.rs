@@ -625,6 +625,29 @@ impl ChainClient {
         }
     }
 
+    /// The nonces (`[from, to)`) of this account's transactions still unmined that this process
+    /// did not send: below its first anchor ([`crate::nonce::NonceManager::first_anchor`]), or,
+    /// before it has sent anything, every one the pending count shows. A previous run's (or another
+    /// process's) transaction still in the mempool, a stake whose receipt a restart cut off among
+    /// them. `None`: none. A lagging replica's low mined count reads as one more: fails closed.
+    pub async fn foreign_pending(&self) -> Result<Option<(u64, u64)>> {
+        let mined = self
+            .provider
+            .get_transaction_count(self.address)
+            .await
+            .context("Failed to read the mined nonce")?;
+        let top = match self.nonce_mgr.first_anchor() {
+            Some(anchor) => anchor,
+            None => self
+                .provider
+                .get_transaction_count(self.address)
+                .pending()
+                .await
+                .context("Failed to read the pending nonce")?,
+        };
+        Ok((top > mined).then_some((mined, top)))
+    }
+
     /// Whether `nonce` is currently a recycled gap. Exposed for tests that must assert an
     /// accepted-but-unconfirmed send did NOT recycle its nonce.
     pub fn nonce_is_freed(&self, nonce: u64) -> bool {

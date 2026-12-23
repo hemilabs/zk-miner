@@ -8,6 +8,9 @@
 //! and a stake sent then would sit at the nonce just below a re-published fulfil, or take the ETH a
 //! fee bump needs. One stake at a time, none while the miner stops; a stake sent whose receipt was
 //! not seen stays pending (no other starts) until it is seen to land or fail, or the miner restarts.
+//! After a restart no stake is sent while a transaction of the account the earlier run sent is
+//! still unmined (`approve_and_stake`'s pre-flight, `ChainClient::foreign_pending`): that may be
+//! the stake, its receipt wait cut off by the restart.
 
 use std::future::Future;
 use std::sync::Mutex;

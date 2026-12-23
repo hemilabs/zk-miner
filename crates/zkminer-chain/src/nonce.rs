@@ -78,6 +78,10 @@ struct Inner {
     next: u64,
     /// Whether `next` is anchored to the on-chain account nonce.
     synced: bool,
+    /// The chain nonce of this process's first anchor (never changed after, a re-anchor after
+    /// [`NonceManager::invalidate`] included): every nonce below it that is still unmined holds a
+    /// transaction this process did not send (a previous run's). `None` before the first.
+    first_anchor: Option<u64>,
     /// Aborted-reservation gaps to REISSUE before any fresh `next`. A gap left unfilled
     /// wedges every higher nonce, so these are always reused first.
     freed: BTreeSet<u64>,
@@ -163,6 +167,7 @@ impl NonceManager {
         }
         g.next = g.next.max(chain_nonce);
         g.synced = true;
+        g.first_anchor.get_or_insert(chain_nonce);
         Some(reserve_locked(&mut g))
     }
 
@@ -561,6 +566,12 @@ impl NonceManager {
         }
     }
 
+    /// The chain nonce the first anchor of this process was taken at (`None` before it): nonces
+    /// from it on are this process's, those below it a previous run's.
+    pub fn first_anchor(&self) -> Option<u64> {
+        self.lock().first_anchor
+    }
+
     /// Force a full re-anchor to chain on the next reservation (last resort for an
     /// unrecoverable local state). Prefer [`resync`](NonceManager::resync), which keeps
     /// concurrent in-flight reservations valid.
@@ -600,6 +611,18 @@ mod tests {
     /// landed) resurrected a consumed nonce into `freed`, and `reserve_locked` hands the
     /// lowest freed out FIRST — so the next reserver got a nonce guaranteed to be rejected
     /// "nonce too low".
+    /// The first anchor is kept: a re-anchor after `invalidate` (at a pending count that holds
+    /// this process's own transactions) does not move it.
+    #[test]
+    fn the_first_anchor_is_kept() {
+        let m = NonceManager::new();
+        assert_eq!(m.first_anchor(), None);
+        m.anchor_if_unsynced(100);
+        m.invalidate();
+        m.anchor_if_unsynced(105);
+        assert_eq!(m.first_anchor(), Some(100));
+    }
+
     #[test]
     fn a_committed_nonce_can_never_be_resurrected_by_a_late_abort() {
         let m = NonceManager::new();

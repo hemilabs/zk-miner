@@ -538,6 +538,31 @@ impl ChainClient {
             held_locks,
         )?;
 
+        // Pre-flight: no transaction of this account that this process did not send is still
+        // unmined. One may be a stake whose receipt wait a restart (or a closed console) cut off:
+        // staking shut while a stake is pending lives in the miner's memory only, and a stake sent
+        // now would take the next nonce and land beside it, the same HEMI staked twice. Shut until
+        // it is mined or dropped; a fresh look each time.
+        if let Some((from, to)) = self
+            .foreign_pending()
+            .await
+            .context("Failed to check for transactions still pending before staking")?
+        {
+            anyhow::bail!(
+                "{} transaction(s) of {} sent before this run (nonce {from}{}) are not mined yet: \
+                 one may be a stake whose receipt was not seen, which may still land. Nothing was \
+                 sent: check `zkminer status` (the staked total) and stake again once they are \
+                 mined or dropped",
+                to - from,
+                self.address,
+                if to - from > 1 {
+                    format!(" to {}", to - 1)
+                } else {
+                    String::new()
+                }
+            );
+        }
+
         let current_allowance = self
             .get_hemi_allowance(self.address, self.hemi_prove_staking)
             .await?;
