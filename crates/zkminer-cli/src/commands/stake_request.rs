@@ -556,7 +556,11 @@ fn send_and_wait(
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    println!("The miner took the request; waiting for its answer...");
+    // The stake is the miner's to send now: ending this command does not withdraw it.
+    println!(
+        "The miner took the request; waiting for its answer (Ctrl+C stops waiting; it does not \
+         cancel the stake)..."
+    );
     let response = response_path_in(home, &req.id);
     let taken = Instant::now();
     let mut last_note = Instant::now();
