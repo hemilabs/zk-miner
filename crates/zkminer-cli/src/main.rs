@@ -750,9 +750,11 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// What [`main`] prints for an error: its chain (`{:?}`), URLs redacted.
+/// What [`main`] prints for an error: its chain (`{:?}`), control characters (but line breaks) and
+/// bidi controls stripped and URLs redacted (`clean_error_lines`): an RPC's error message reaches
+/// the operator's terminal through it.
 fn main_error_text(e: &anyhow::Error) -> String {
-    commands::simulate::redact_urls(&format!("{e:?}"))
+    zkminer_chain::programs::clean_error_lines(&format!("{e:?}"))
 }
 
 fn run_cli() -> Result<()> {
@@ -1494,6 +1496,25 @@ mod tests {
         assert!(!text.contains("pw"), "{text}");
         assert!(text.contains("https://rpc.example.com/…"), "{text}");
         assert!(text.contains("reading the chain ID"), "{text}");
+    }
+
+    /// An RPC's error message cannot write to the operator's clipboard (OSC 52) or clear the
+    /// screen: its control characters are stripped before the URL redaction, its lines kept.
+    #[test]
+    fn a_command_error_prints_no_terminal_escapes() {
+        let e = anyhow::anyhow!(
+            "server error: \u{1b}]52;c;cGF5bG9hZA==\u{7}\u{1b}[2J\u{1b}[H\u{202e}x at https\u{1b}://rpc.example.com/v2/SECRETKEY"
+        )
+        .context("sending the stake");
+        let text = main_error_text(&e);
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("https://rpc.example.com/…"), "{text}");
+        assert!(text.contains("sending the stake\n"), "{text}");
     }
 
     #[test]

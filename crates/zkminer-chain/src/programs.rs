@@ -43,6 +43,17 @@ pub fn clean_error_text(text: &str) -> String {
     redact_urls(&sanitize_log(text))
 }
 
+/// [`clean_error_text`] for a multi-line error (an error chain printed with its causes), not
+/// bounded: control characters but `\n`, bidi controls and line separators stripped, then every URL
+/// cut to its scheme and host.
+pub fn clean_error_lines(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .filter(|&c| c == '\n' || (!c.is_control() && !is_log_unsafe_format(c)))
+        .collect();
+    redact_urls(&kept)
+}
+
 /// `text` with every URL cut to its scheme and host. An RPC client's error embeds the request URL,
 /// and an operator's RPC URL carries its API key in the path, the query or the userinfo: a report is
 /// stored and served by its reader, so no reason may carry one.
@@ -101,7 +112,7 @@ pub fn redact_urls(text: &str) -> String {
 
 /// Bidi controls / explicit directional format chars and the line/paragraph separators that
 /// `char::is_control()` (Cc-only) does not catch but that can still reorder or forge log lines.
-fn is_log_unsafe_format(c: char) -> bool {
+pub fn is_log_unsafe_format(c: char) -> bool {
     matches!(
         c,
         '\u{2028}' | '\u{2029}'               // line / paragraph separator (Zl, Zp)
@@ -1356,6 +1367,17 @@ mod security_tests {
             "at http://[::1]:8545/… down"
         );
         assert_eq!(redact_urls("no url here :// odd"), "no url here :// odd");
+    }
+
+    #[test]
+    fn clean_error_lines_keeps_lines_and_strips_escapes() {
+        let e = "top\nCaused by:\n    rpc \u{1b}]52;c;QUJD\u{7}\u{1b}[2J\r\u{2066}x\u{2029} at https\u{1b}://h/KEY";
+        let out = clean_error_lines(e);
+        assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+        assert!(!out.chars().any(is_log_unsafe_format), "{out:?}");
+        assert!(!out.contains("KEY"), "{out}");
+        assert_eq!(out.lines().count(), 3, "{out}");
+        assert!(out.contains("https://h/…"), "{out}");
     }
 
     #[test]
