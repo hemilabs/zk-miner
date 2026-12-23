@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use crossterm::{
-    event::{DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyModifiers},
+    event::{KeyCode, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -87,11 +87,11 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
         // terminal from selecting and copying text (a job id, an address).
         EnterAlternateScreen,
     )?;
-    // Bracketed paste: a terminal that supports it delivers pasted text as one paste event, not as
-    // key presses that could offer and confirm a stake (`s`, `y`). Not every terminal (nor
-    // crossterm on the legacy Windows console API) has it: there a paste still comes as keys, and
-    // the confirmation's minimum delay (`stake::confirm_too_soon`) stops it.
-    let _ = execute!(stdout, EnableBracketedPaste);
+    // Bracketed paste (not on Windows, `set_bracketed_paste`): a terminal that supports it delivers
+    // pasted text as one paste event, not as key presses that could offer and confirm a stake
+    // (`s`, `y`). Where it does not, a paste still comes as keys, and the confirmation's minimum
+    // delay (`stake::confirm_too_soon`) stops it.
+    set_bracketed_paste(&mut stdout, true);
     enable_raw_mode()?;
     // Restore on EVERY exit path, not just the `q` break below. `run()` in zkminer-cli
     // deliberately falls THROUGH a `run_tui` error into its shutdown ladder (drain → abandon →
@@ -110,7 +110,7 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
             // would move the cursor over what was printed since.
             if !*TERMINAL.lock().unwrap_or_else(|p| p.into_inner()) {
                 let _ = disable_raw_mode();
-                let _ = execute!(io::stdout(), DisableBracketedPaste);
+                set_bracketed_paste(&mut io::stdout(), false);
                 let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
             }
         }
@@ -250,7 +250,7 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
         return Ok(());
     }
     disable_raw_mode()?;
-    let _ = execute!(terminal.backend_mut(), DisableBracketedPaste);
+    set_bracketed_paste(terminal.backend_mut(), false);
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
@@ -283,8 +283,27 @@ pub fn restore_terminal() {
     *taken = true;
     ENDED.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    set_bracketed_paste(&mut io::stdout(), false);
     let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+}
+
+/// Turn bracketed paste on or off, on every platform but Windows. There crossterm reads input with
+/// `ReadConsoleInputW`, key records only, and never parses a paste (no `Event::Paste`); the mode
+/// sequence would still reach a VT terminal (Windows Terminal, through ConPTY), whose paste markers
+/// (`ESC[200~`, `ESC[201~`) could then come back as key presses: an Esc, a `[`, digits, a `~`, each
+/// switching tabs or cancelling something.
+fn set_bracketed_paste(out: &mut impl io::Write, on: bool) {
+    #[cfg(not(windows))]
+    {
+        use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+        let _ = if on {
+            execute!(out, EnableBracketedPaste)
+        } else {
+            execute!(out, DisableBracketedPaste)
+        };
+    }
+    #[cfg(windows)]
+    let _ = (out, on);
 }
 
 /// Pasted text (bracketed paste): typed into the Logs filter while it is being typed (control
