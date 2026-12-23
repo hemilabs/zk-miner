@@ -4044,9 +4044,10 @@ impl WitnessRuntime {
             ) {
                 let measured = c.per_po2.iter().map(|p| p.3).max().unwrap_or(0);
                 // An SP1 execute that measured nothing is charged its sandbox's cap: 0 would skip
-                // the check beside the warm server.
+                // the check beside the warm server. A figure is not clamped to today's cap again: it
+                // was clamped to its own simulation's when measured (`sp1_bundle_peak`).
                 let measured = if sp1 {
-                    zkminer_witness_host::pipeline::sp1_execute_peak(measured, self.witness.sp1_execute_memory_bytes)
+                    sp1_bundle_peak(Some(measured), self.witness.sp1_execute_memory_bytes)
                 } else {
                     measured
                 };
@@ -7704,8 +7705,16 @@ impl Drop for ClaimNote {
 /// device's tally counts.
 /// The execute peak a retained or recovered SP1 bundle is charged by: the one it recorded, else the
 /// SP1 sandbox's cap `memory_cap` (the most its execute could have used). Never 0.
+///
+/// Not clamped to `memory_cap`: the recorded peak was clamped to the cap its simulation ran under
+/// when it was measured (`pipeline::sp1_execute_peak`), and the proof's execute runs in a prove
+/// worker, under no sandbox cap. Clamped to today's, a bundle simulated before the operator lowered
+/// `[witness] sp1_execute_memory_bytes` was under-charged for its proof.
 fn sp1_bundle_peak(recorded: Option<u64>, memory_cap: u64) -> u64 {
-    zkminer_witness_host::pipeline::sp1_execute_peak(recorded.unwrap_or(0), memory_cap)
+    match recorded {
+        Some(peak) if peak > 0 => peak,
+        _ => memory_cap,
+    }
 }
 
 /// The failure a held lock's last proof attempt leaves: [`failure_class`]'s on the card it ran on,
@@ -7922,12 +7931,15 @@ async fn broker_self_test(
 #[cfg(test)]
 mod tests {
     /// A retained or recovered SP1 bundle is charged the execute peak it recorded, or its sandbox's
-    /// cap when it recorded none or 0: never 0, which skips the check beside the warm server.
+    /// cap when it recorded none or 0: never 0, which skips the check beside the warm server. A
+    /// peak recorded under a larger cap than today's is charged in full: its proof does not run
+    /// under the sandbox's cap.
     #[test]
     fn a_retained_sp1_bundle_is_charged_its_recorded_peak_or_the_cap() {
         assert_eq!(super::sp1_bundle_peak(Some(5 << 30), 16 << 30), 5 << 30);
         assert_eq!(super::sp1_bundle_peak(None, 16 << 30), 16 << 30);
         assert_eq!(super::sp1_bundle_peak(Some(0), 16 << 30), 16 << 30);
+        assert_eq!(super::sp1_bundle_peak(Some(14 << 30), 8 << 30), 14 << 30);
     }
 
     use super::*;
