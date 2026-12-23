@@ -233,8 +233,8 @@ pub(crate) struct Pages {
 /// How many of the pages shown at most.
 const PAGES_SHOWN: usize = 10;
 
-/// [`Pages`] from the logs directory `dir` at `now` (unix seconds); `ack` acknowledges them first.
-pub(crate) fn pages_report(dir: &Path, ack: bool, now: i64) -> Pages {
+/// [`Pages`] from the logs directory `dir`; `ack` acknowledges them first.
+pub(crate) fn pages_report(dir: &Path, ack: bool) -> Pages {
     use crate::logging;
     // Cleaned as the miner writes them (`clean_line`): the file is the operator's, a line in it
     // may not have come from the miner.
@@ -244,9 +244,14 @@ pub(crate) fn pages_report(dir: &Path, ack: bool, now: i64) -> Pages {
         .collect();
     let mut acked = logging::read_ack(dir);
     let mut lines = Vec::new();
-    if ack {
-        match logging::write_ack(dir, now) {
-            Ok(()) => acked = now,
+    // Up to the latest page read (and shown), as the dashboard's `[A]` does, not to now: a page
+    // logged after the read is not acknowledged unseen (unless stamped the very second of the
+    // latest shown: page times are whole seconds). Never back: the dashboard may have acknowledged
+    // later ones.
+    let latest = pages.iter().map(|(at, _)| *at).max().unwrap_or(0);
+    if ack && latest > acked {
+        match logging::write_ack(dir, latest) {
+            Ok(()) => acked = latest,
             Err(e) => lines.push(format!("Pages:          could not acknowledge them: {e}")),
         }
     }
@@ -332,11 +337,7 @@ pub async fn run(
     }
     let saved = saved_benchmark_timestamp();
     say(&benchmark_age_line(saved.as_deref(), chrono::Utc::now()));
-    let pages = pages_report(
-        &crate::logging::logs_dir(),
-        ack,
-        chrono::Utc::now().timestamp(),
-    );
+    let pages = pages_report(&crate::logging::logs_dir(), ack);
     for line in &pages.lines {
         say(line);
     }
@@ -961,7 +962,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zkminer-status-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let quiet = local_with(false);
-        let none = pages_report(&dir, false, 1_900_000_000);
+        let none = pages_report(&dir, false);
         assert_eq!(none.lines, ["Pages:          none"]);
         assert_eq!(exit_code(&quiet, &none), 0);
         std::fs::create_dir_all(&dir).unwrap();
@@ -971,8 +972,8 @@ mod tests {
                 "2026-11-21T10:{n:02}:00Z PAGE: LOCK-LATE — job {n}\n"
             ));
         }
-        std::fs::write(dir.join("pages.log"), log).unwrap();
-        let fresh = pages_report(&dir, false, 1_900_000_000);
+        std::fs::write(dir.join("pages.log"), &log).unwrap();
+        let fresh = pages_report(&dir, false);
         assert_eq!(fresh.unacked, 12);
         // A header and the last ten.
         assert_eq!(fresh.lines.len(), 1 + PAGES_SHOWN);
@@ -983,10 +984,25 @@ mod tests {
         );
         assert!(fresh.lines[1].contains("[new]") && fresh.lines[1].contains("job 2"));
         assert_eq!(exit_code(&quiet, &fresh), 2);
-        let acked = pages_report(&dir, true, 1_900_000_000);
+        let acked = pages_report(&dir, true);
         assert_eq!(acked.unacked, 0);
         assert_eq!(exit_code(&quiet, &acked), 0);
-        assert_eq!(pages_report(&dir, false, 1_900_000_001).unacked, 0);
+        assert_eq!(pages_report(&dir, false).unacked, 0);
+        // Acknowledged up to the latest page shown, not to now: one logged after the read is
+        // still unacknowledged (one stamped the same second as the latest shown is covered: page
+        // times are whole seconds).
+        let last = chrono::DateTime::parse_from_rfc3339("2026-11-21T10:11:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(crate::logging::read_ack(&dir), last);
+        log.push_str("2026-11-21T10:11:00Z PAGE: LOCK-LATE — same second\n");
+        log.push_str("2026-11-21T10:11:01Z PAGE: LOCK-LATE — after\n");
+        std::fs::write(dir.join("pages.log"), &log).unwrap();
+        assert_eq!(pages_report(&dir, false).unacked, 1);
+        // Never back: an acknowledgement past every page stays.
+        crate::logging::write_ack(&dir, last + 100).unwrap();
+        pages_report(&dir, true);
+        assert_eq!(crate::logging::read_ack(&dir), last + 100);
         // Locks held with nothing to drive them: 2 even with every page acknowledged.
         let stranded = local_with(true);
         assert_eq!(exit_code(&stranded, &acked), 2);
@@ -1006,7 +1022,7 @@ mod tests {
              https://rpc.example.org/v2/KEY\n",
         )
         .unwrap();
-        let pages = pages_report(&dir, false, 1_900_000_000);
+        let pages = pages_report(&dir, false);
         let shown = pages.lines.join("\n") + &pages.shown[0].1;
         assert!(
             !shown.chars().any(|c| (c.is_control() && c != '\n')
@@ -1107,7 +1123,7 @@ mod tests {
     #[test]
     fn the_json_shape() {
         let dir = std::env::temp_dir().join(format!("zkminer-status-json-{}", std::process::id()));
-        let pages = pages_report(&dir, false, 1_900_000_000);
+        let pages = pages_report(&dir, false);
         let chain: Result<ChainReport> = Ok(chain_fixture());
         let v = status_json(
             &local_with(false),
