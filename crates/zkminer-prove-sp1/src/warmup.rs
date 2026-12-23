@@ -130,17 +130,58 @@ pub(crate) fn warm_up(
 }
 
 /// `~/.sp1/bin/sp1-gpu-server` (`.exe` on Windows), where the SDK runs it from. The home directory
-/// is found as the SDK finds it: `HOME`, or on Windows, which does not set it, `USERPROFILE`.
+/// is found as the SDK finds it ([`sdk_home`]).
 pub(crate) fn server_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()))
-        .ok_or_else(|| anyhow!("$HOME is not set"))?;
-    Ok(PathBuf::from(home).join(".sp1/bin").join(format!(
+    let home = sdk_home(
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        cfg!(windows),
+    )?;
+    Ok(home.join(".sp1/bin").join(format!(
         "{}{}",
         server_name(),
         std::env::consts::EXE_SUFFIX
     )))
+}
+
+/// The home directory the SDK runs the server from, given `HOME` and `USERPROFILE`: `HOME`, or on
+/// Windows, which does not set it, `USERPROFILE`. On Windows (`windows`) a `HOME` that is not
+/// `USERPROFILE` (compared as Windows does, ignoring case) is refused: the miner's home is the
+/// profile, and `%USERPROFILE%\.sp1\bin` is what it installs the server into and `zkminer doctor`
+/// checks (and what it sets every worker's `HOME` to). A `HOME` set elsewhere would have the SDK
+/// run a server from a directory nothing checks.
+fn sdk_home(
+    home: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+    windows: bool,
+) -> Result<PathBuf> {
+    let home = home.filter(|home| !home.is_empty());
+    let profile = profile.filter(|profile| !profile.is_empty());
+    if windows {
+        if let (Some(home), Some(profile)) = (&home, &profile) {
+            let key = |p: &std::ffi::OsString| {
+                p.to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .replace('/', "\\")
+                    .to_lowercase()
+            };
+            if key(home) != key(profile) {
+                return Err(anyhow!(
+                    "HOME ({}) is not this user's profile ({}): the SP1 SDK would run \
+                     sp1-gpu-server from below HOME, where the miner neither installs nor checks \
+                     it. Unset HOME",
+                    PathBuf::from(home).display(),
+                    PathBuf::from(profile).display()
+                ));
+            }
+        }
+    }
+    home.or(profile).map(PathBuf::from).ok_or_else(|| {
+        anyhow!(
+            "$HOME is not set, and the SP1 SDK requires it to locate ~/.sp1/bin/sp1-gpu-server \
+             (it panics without it)"
+        )
+    })
 }
 
 /// The build of `sp1-gpu-server` this worker's SDK runs: `SP1_GPU_SERVER_NAME` (set by the dispatcher
@@ -515,6 +556,41 @@ impl Drop for TestDir {
 
 #[cfg(test)]
 mod tests {
+    /// The SDK's home: `HOME`, else `USERPROFILE`; on Windows a `HOME` that is not the profile is
+    /// refused (case and a trailing separator aside), elsewhere taken.
+    #[test]
+    fn the_sdk_home_is_the_profile_on_windows() {
+        use super::sdk_home;
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        let profile = os(r"C:\Users\miner");
+        assert_eq!(
+            sdk_home(None, profile.clone(), true).unwrap(),
+            std::path::PathBuf::from(r"C:\Users\miner")
+        );
+        assert_eq!(
+            sdk_home(os(""), profile.clone(), true).unwrap(),
+            std::path::PathBuf::from(r"C:\Users\miner")
+        );
+        assert_eq!(
+            sdk_home(os(r"c:/users/MINER/"), profile.clone(), true).unwrap(),
+            std::path::PathBuf::from(r"c:/users/MINER/")
+        );
+        let err = sdk_home(os(r"D:\elsewhere"), profile.clone(), true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not this user's profile"), "{err}");
+        assert_eq!(
+            sdk_home(os("/home/miner"), os("/other"), false).unwrap(),
+            std::path::PathBuf::from("/home/miner")
+        );
+        assert_eq!(
+            sdk_home(os(r"D:\elsewhere"), None, true).unwrap(),
+            std::path::PathBuf::from(r"D:\elsewhere")
+        );
+        let err = sdk_home(None, None, false).unwrap_err().to_string();
+        assert!(err.contains("HOME"), "{err}");
+    }
+
     /// The server a worker runs: the variable's, else the platform's (SP1 Metal port ZS1: the Metal
     /// build on a Mac, the CUDA build elsewhere), and the build behind the confining shim's name.
     #[test]

@@ -11,10 +11,11 @@
 //!   (`zkminer_witness_sandbox::confine::ETC_DENIED`).
 //! - **Who can replace the miner.** The Linux counterpart of the Windows check
 //!   (`windows_account::writers_of`) covers the miner's program, its configuration, its workers
-//!   (those configured and those in the directories searched for them), `~/.sp1/bin`, and the
-//!   unit's `ExecStart` and environment files. Each of these, and every directory above it, must
-//!   be owned by root or this user and writable by no one else; a sticky directory above them is
-//!   fine. Whoever else can write one can run code as the miner's account, key included.
+//!   (those configured and those in the directories searched for them), the witness jobs'
+//!   binaries (`doctor::witness_binaries`), `~/.sp1/bin`, and the unit's `ExecStart` and
+//!   environment files. Each of these, and every directory above it, must be owned by root or this
+//!   user and writable by no one else; a sticky directory above them is fine. Whoever else can
+//!   write one can run code as the miner's account, key included.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
@@ -309,6 +310,11 @@ pub(crate) fn replace_targets(
         }
         targets.push((dir.clone(), true));
     }
+    targets.extend(
+        crate::commands::doctor::witness_binaries(config)
+            .into_iter()
+            .map(|p| (p, false)),
+    );
     if let Some(home) = dirs::home_dir() {
         let sp1_bin = home.join(".sp1").join("bin");
         if let Ok(entries) = std::fs::read_dir(&sp1_bin) {

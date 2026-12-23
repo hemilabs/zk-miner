@@ -697,7 +697,7 @@ fn replaceable_findings(
                 Level::Pass,
                 format!(
                     "only SYSTEM, Administrators, TrustedInstaller and this account can write the \
-                     miner, its workers and configuration{}",
+                     miner, its workers, its configuration and ~/.sp1/bin{}",
                     if services.is_empty() {
                         String::new()
                     } else {
@@ -717,9 +717,27 @@ fn replaceable_findings(
     findings
 }
 
+/// The binaries a witness job runs, which the miner trusts for the cycles and build ids they report:
+/// `[witness] builder_binary`, `execute_binary` and `sp1_execute_binary`, each beside the miner
+/// unless configured.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn witness_binaries(config: &ZkMinerConfig) -> Vec<PathBuf> {
+    use zkminer_witness_host::paths;
+    let w = &config.witness;
+    [
+        (w.builder_binary.as_deref(), paths::BUILDER_BINARY),
+        (w.execute_binary.as_deref(), paths::EXECUTE_BINARY),
+        (w.sp1_execute_binary.as_deref(), paths::SP1_EXECUTE_BINARY),
+    ]
+    .into_iter()
+    .filter_map(|(configured, name)| paths::binary(configured, name).ok())
+    .collect()
+}
+
 /// Windows: who can replace what the miner runs ([`replaceable_findings`]): this program, the
 /// configuration file `config_file`, the worker binaries configured, those in the directories
-/// searched for them and those on PATH, the wrapper of any service that runs this program, and each one's directory.
+/// searched for them and those on PATH, the witness jobs' binaries ([`witness_binaries`]),
+/// `~/.sp1/bin` and what is in it, the wrapper of any service that runs this program, and each one's directory.
 #[cfg(windows)]
 fn replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_file: &Path) {
     use zkminer_prover::windows_account as account;
@@ -761,6 +779,16 @@ fn replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_file: 
     }
     // Those on PATH, where discovery looks last (it skips one another user can write).
     paths.extend(zkminer_prover::discovery::workers_on_path());
+    paths.extend(witness_binaries(config));
+    // The SP1 server the workers run (its `-lib` and DLLs beside it), which `--install-artifacts`
+    // runs at Medium (its `--prepare`), and the directory it is installed in.
+    if let Some(home) = dirs::home_dir() {
+        let sp1_bin = home.join(".sp1").join("bin");
+        if let Ok(entries) = std::fs::read_dir(&sp1_bin) {
+            paths.extend(entries.flatten().map(|e| e.path()));
+        }
+        paths.push(sp1_bin);
+    }
     let mut all: Vec<PathBuf> = Vec::new();
     for path in paths {
         let parent = path.parent().map(Path::to_path_buf);
@@ -2001,6 +2029,34 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, Level::Pass);
         assert!(found[0].1.contains("service wrapper"), "{}", found[0].1);
+    }
+
+    /// The witness jobs' binaries the replace checks cover: each one configured, else the default
+    /// beside the miner.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn the_witness_binaries_are_checked_where_configured_or_beside_the_miner() {
+        let mut config = ZkMinerConfig::default();
+        let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let exe = |n: &str| beside.join(format!("{n}{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(
+            witness_binaries(&config),
+            [
+                exe("zkminer-witness-builder"),
+                exe("zkminer-prove-risc0-cpu"),
+                exe("zkminer-prove-sp1")
+            ]
+        );
+        config.witness.builder_binary = Some(PathBuf::from("/opt/zk/builder"));
+        config.witness.sp1_execute_binary = Some(PathBuf::from("/opt/zk/sp1"));
+        assert_eq!(
+            witness_binaries(&config),
+            [
+                PathBuf::from("/opt/zk/builder"),
+                exe("zkminer-prove-risc0-cpu"),
+                PathBuf::from("/opt/zk/sp1")
+            ]
+        );
     }
 
     /// Windows, live: this test binary and its directory are read, no service runs it, and the

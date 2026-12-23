@@ -116,7 +116,8 @@ const REMOTE_PROVER_AND_DEV_ENV: &[&str] = &[
 
 /// The environment a worker for `backend` starts with: `inherited` minus secret-named variables and
 /// [`GUEST_VISIBLE_ENV`], then the dispatcher's `overrides`, all without
-/// [`REMOTE_PROVER_AND_DEV_ENV`]; then `RISC0_PROVER=local`, and for a risc0 worker the witness
+/// [`REMOTE_PROVER_AND_DEV_ENV`]; then on Windows `HOME` and `USERPROFILE` set to the miner's home,
+/// `RISC0_PROVER=local`, and for a risc0 worker the witness
 /// directories (see [`set_risc0_witness_dirs`]). Later entries win.
 fn worker_env(
     backend: &str,
@@ -136,6 +137,14 @@ fn worker_env(
                 .is_some_and(|n| REMOTE_PROVER_AND_DEV_ENV.contains(&n))
         })
         .collect();
+    // Windows: a worker's home is the miner's (`dirs::home_dir`, the profile), whatever `HOME` the
+    // miner was started with. The SP1 SDK runs `~/.sp1/bin`'s server from below `HOME` first; the
+    // miner installs it below the profile, and that is what `zkminer doctor` checks.
+    #[cfg(windows)]
+    if let Some(home) = dirs::home_dir() {
+        env.push(("HOME".into(), home.clone().into()));
+        env.push(("USERPROFILE".into(), home.into()));
+    }
     // risc0's own default anyway (the workers call the local prover and executor directly); set so
     // anything that asks `default_prover` gets it too.
     env.push(("RISC0_PROVER".into(), "local".into()));
@@ -2710,6 +2719,32 @@ mod exit_classification_tests {
 
 // Unix-only, as the `/proc` helpers it tests are.
 /// Review 7 LD-2: what a worker prints is counted, not shown, by default.
+/// Windows: a worker's home is the miner's, whatever `HOME` it inherits.
+#[cfg(all(test, windows))]
+mod home_tests {
+    #[test]
+    fn a_worker_gets_the_miners_home() {
+        let home = dirs::home_dir().unwrap();
+        let inherited = [
+            ("HOME", r"D:\elsewhere"),
+            ("UserProfile", r"D:\elsewhere"),
+            ("PATH", r"C:\Windows"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()));
+        for backend in ["risc0", "sp1"] {
+            let env = super::worker_env(backend, inherited.clone(), &Default::default());
+            for var in ["HOME", "USERPROFILE"] {
+                let last = env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(var))
+                    .map(|(_, v)| std::path::PathBuf::from(v));
+                assert_eq!(last.as_ref(), Some(&home), "{backend}: {var}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod output_tests {
     use super::*;

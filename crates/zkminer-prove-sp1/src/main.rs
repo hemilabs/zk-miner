@@ -2678,14 +2678,10 @@ fn sp1_usability() -> Result<(), String> {
     // The SDK does `env::var("HOME").expect(...)` to locate the server (hemilabs/sp1 falls back to
     // USERPROFILE, which is all Windows sets), so an unset HOME is a panic rather than an error.
     // Systemd units routinely have no HOME.
+    // On Windows a HOME that is not the profile is refused there too (`warmup::sdk_home`).
     let server = match warmup::server_path() {
         Ok(server) => server,
-        Err(_) => {
-            return Err(
-                "$HOME is not set, and the SP1 SDK requires it to locate ~/.sp1/bin/sp1-gpu-server (it panics without it)"
-                    .to_string(),
-            )
-        }
+        Err(e) => return Err(e.to_string()),
     };
 
     // The server this release ships beside the worker could not be installed: what runs instead is
