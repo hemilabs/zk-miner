@@ -77,9 +77,11 @@ const GUEST_VISIBLE_ENV: &[&str] = &["DUMP_ELF_OUTPUT"];
 static RISC0_WITNESS_DIRS: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
 
 /// Set the directories passed to risc0 workers spawned from now on (see `RISC0_WITNESS_DIRS`). Once
-/// per process.
+/// per process. Made absolute: a worker's current directory is not the miner's (on Windows, its own
+/// directory: `windows_sandbox::spawn_worker`).
 pub fn set_risc0_witness_dirs(retention: PathBuf, segments: PathBuf) {
-    let _ = RISC0_WITNESS_DIRS.set((retention, segments));
+    let absolute = |dir: PathBuf| std::path::absolute(&dir).unwrap_or(dir);
+    let _ = RISC0_WITNESS_DIRS.set((absolute(retention), absolute(segments)));
 }
 
 /// Settings of the pinned risc0 and SP1 SDKs that hand proving or execution to someone else (a

@@ -1849,7 +1849,22 @@ fn set_inheritable(handle: &OwnedHandle, inheritable: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// [`spawn_worker`] for any program: `args` after it, exactly `env`, at Low integrity if `low`.
+/// The current directory a worker starts in: the directory of `program`, made absolute. A DLL a
+/// program imports is looked for in the current directory after System32 and before PATH, and the
+/// miner's current one is wherever it was started from (a downloads folder, another vendor's
+/// release): a library of any name there would be loaded into the worker before the one PATH holds
+/// for it (the HIP or oneAPI runtime), before `main` runs. Its own directory is searched first
+/// anyway. `None` (the miner's) if `program` has none.
+fn worker_directory(program: &Path) -> Option<PathBuf> {
+    std::path::absolute(program)
+        .ok()?
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// [`spawn_worker`] for any program: `args` after it, exactly `env`, at Low integrity if `low`, in
+/// its own directory ([`worker_directory`]).
 fn spawn(
     program: &Path,
     args: &[&OsStr],
@@ -1866,6 +1881,9 @@ fn spawn(
     let application = wide(program.as_os_str());
     let mut line = command_line(program, args)?;
     let block = environment_block(env)?;
+    // In its own directory (`worker_directory`), not the miner's current one.
+    let directory = worker_directory(program).map(|dir| wide(dir.as_os_str()));
+    let directory_ptr = directory.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
     // A Low worker's process and first thread get a descriptor of their own (its token's default
     // grants this user, and so every other Low worker, everything): see `LowWorkerDescriptors`.
     let descriptors = if low {
@@ -1955,7 +1973,7 @@ fn spawn(
                 1,
                 flags,
                 block.as_ptr().cast(),
-                std::ptr::null(),
+                directory_ptr,
                 &startup,
                 &mut info,
             ),
@@ -1967,7 +1985,7 @@ fn spawn(
                 1,
                 flags,
                 block.as_ptr().cast(),
-                std::ptr::null(),
+                directory_ptr,
                 &startup,
                 &mut info,
             ),
@@ -3211,6 +3229,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(miner & ENABLED, 0, "{miner:#x}");
+    }
+
+    /// A worker, at Medium or Low, runs in its own directory, never the miner's current one, where a
+    /// DLL of any name would be loaded before the one on PATH.
+    #[test]
+    fn a_worker_runs_in_its_own_directory() {
+        use std::io::Read;
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let cmd = system.join("cmd.exe");
+        let env = vec![(
+            OsString::from("SystemRoot"),
+            std::env::var_os("SystemRoot").unwrap(),
+        )];
+        assert_ne!(
+            std::env::current_dir().unwrap(),
+            system,
+            "the test proves nothing"
+        );
+        for low in [false, true] {
+            let mut child = spawn(&cmd, &["/c", "cd"].map(OsStr::new), &env, low).unwrap();
+            let mut out = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut out)
+                .unwrap();
+            let _ = child.wait();
+            assert!(
+                out.trim().eq_ignore_ascii_case(&system.to_string_lossy()),
+                "low {low}: {out}"
+            );
+        }
+        assert_eq!(
+            worker_directory(Path::new("zkminer-prove-sp1.exe")),
+            Some(std::env::current_dir().unwrap())
+        );
     }
 
     /// X-B: workers run at Low unless the operator opts out with exactly `0`; nothing else (unset,
