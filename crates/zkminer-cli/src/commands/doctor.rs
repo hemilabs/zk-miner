@@ -2138,7 +2138,11 @@ mod tests {
     #[test]
     fn the_witness_binaries_are_checked_where_configured_or_beside_the_miner() {
         let mut config = ZkMinerConfig::default();
-        let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let beside = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
         let exe = |n: &str| beside.join(format!("{n}{}", std::env::consts::EXE_SUFFIX));
         assert_eq!(
             witness_binaries(&config),

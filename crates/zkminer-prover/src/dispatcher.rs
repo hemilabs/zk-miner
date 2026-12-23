@@ -13940,7 +13940,10 @@ impl WorkerPool {
         if plan.is_empty() {
             // The ledger's room is there: the refusal was the free commit the RAM to come needs,
             // which stopping this work does not plan for. Ask again; no stop.
-            return self.reserve_commit(key, po2, abort_at, ram_want).ok().flatten();
+            return self
+                .reserve_commit(key, po2, abort_at, ram_want)
+                .ok()
+                .flatten();
         }
         let mut stopped = Vec::new();
         for k in &plan {
@@ -13967,7 +13970,9 @@ impl WorkerPool {
             drop(live);
             std::thread::sleep(Duration::from_millis(50));
         }
-        self.reserve_commit(key, po2, abort_at, ram_want).ok().flatten()
+        self.reserve_commit(key, po2, abort_at, ram_want)
+            .ok()
+            .flatten()
     }
 
     /// Has the operator switched off every device this backend could run on?
@@ -25852,7 +25857,9 @@ mod preemption_tests {
             .lock()
             .unwrap()
             .insert("sp1:measure:0".to_string(), m);
-        assert!(pool.preempt_charges_for_commit(key, None, None, 0).is_none());
+        assert!(pool
+            .preempt_charges_for_commit(key, None, None, 0)
+            .is_none());
         assert!(!measure_flag.load(Ordering::SeqCst));
         // The sandboxed execute's charge, given back by its launcher once stopped.
         let held = Arc::new(Mutex::new(pool.commit_ledger.try_reserve_tracked(
@@ -25902,7 +25909,10 @@ mod preemption_tests {
         });
         let admitted = pool.preempt_charges_for_commit(key, None, None, 0);
         launcher.join().unwrap();
-        assert!(gone.load(Ordering::SeqCst), "the sandboxed execute was stopped");
+        assert!(
+            gone.load(Ordering::SeqCst),
+            "the sandboxed execute was stopped"
+        );
         assert!(!measure_flag.load(Ordering::SeqCst));
         let admitted = admitted.expect("admitted once the charge was given back");
         assert_eq!(admitted.bytes(), want);

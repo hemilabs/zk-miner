@@ -660,7 +660,11 @@ impl ChainClient {
             .pending()
             .await
             .context("Failed to read the pending nonce")?;
-        Ok(foreign_pending_range(mined, pending, self.nonce_mgr.first_anchor()))
+        Ok(foreign_pending_range(
+            mined,
+            pending,
+            self.nonce_mgr.first_anchor(),
+        ))
     }
 
     /// Whether `nonce` is currently a recycled gap. Exposed for tests that must assert an

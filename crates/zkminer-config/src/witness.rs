@@ -579,7 +579,10 @@ mod tests {
         std::fs::create_dir_all(tmp.join("other")).unwrap();
         let other = tmp.join("other").join("..").join("store");
         assert!(!store.starts_with(&other) && !other.starts_with(&store));
-        let found = (dirs_overlap(&store, &other), dirs_overlap(&store, &tmp.join("other")));
+        let found = (
+            dirs_overlap(&store, &other),
+            dirs_overlap(&store, &tmp.join("other")),
+        );
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(found, (true, false));
     }

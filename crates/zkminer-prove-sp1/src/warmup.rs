@@ -137,11 +137,9 @@ pub(crate) fn server_path() -> Result<PathBuf> {
         std::env::var_os("USERPROFILE"),
         cfg!(windows),
     )?;
-    Ok(home.join(".sp1/bin").join(format!(
-        "{}{}",
-        server_name(),
-        std::env::consts::EXE_SUFFIX
-    )))
+    Ok(home
+        .join(".sp1/bin")
+        .join(format!("{}{}", server_name(), std::env::consts::EXE_SUFFIX)))
 }
 
 /// The home directory the SDK runs the server from, given `HOME` and `USERPROFILE`: `HOME`, or on
