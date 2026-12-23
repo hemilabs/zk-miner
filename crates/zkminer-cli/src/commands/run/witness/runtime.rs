@@ -686,6 +686,89 @@ struct GateOk {
     executed_po2s: Vec<u32>,
 }
 
+/// What a witness claim's host-memory check ([`host_room_refusal`]) judges its proof by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostRoomTerms {
+    backend: &'static str,
+    /// What its proof is charged in host RAM.
+    peak: u64,
+    /// The size its commit is charged at (`claim_short_of_commit`): the largest a risc0 bundle
+    /// halted at; `None` for SP1.
+    po2: Option<u8>,
+    /// The jobs outstanding here besides it, all of them and those of its backend
+    /// ([`outstanding_on`]). None of its backend: the warm worker it lands on is credited.
+    outstanding: usize,
+    same_backend: usize,
+}
+
+/// Why a witness proof with `t`'s terms does not fit host memory now, as the inline gate and the
+/// proof's dispatch judge one ([`host_room_verdict`]); `None` when it fits, or its figures cannot
+/// be read (fail open, as the dispatcher does).
+fn host_room_refusal(
+    pool: &zkminer_prover::dispatcher::WorkerPool,
+    t: &HostRoomTerms,
+    max_concurrent: usize,
+) -> Option<String> {
+    let (Some(available), Some(total)) = (
+        pool.admission_available(),
+        zkminer_prover::memory::mem_total_bytes(),
+    ) else {
+        return None;
+    };
+    let resident = if t.same_backend == 0 {
+        pool.warm_host_bytes_for_backend(t.backend)
+    } else {
+        0
+    };
+    host_room_verdict(
+        cfg!(windows),
+        t.peak,
+        (resident, pool.reserved_host_memory(), available, total),
+        || {
+            pool.claim_short_of_commit(
+                t.peak,
+                t.backend,
+                t.outstanding,
+                t.same_backend,
+                max_concurrent,
+                t.po2,
+                None,
+            )
+        },
+    )
+}
+
+/// [`host_room_refusal`] on figures read: a `peak`-byte proof against host RAM (`memory::can_admit`
+/// of what the warm worker it lands on holds, what is reserved, what is free less what admitted
+/// proofs have still to take, and the RAM), then, on Windows, against what can be committed
+/// (`commit_short`, the dispatcher's `claim_short_of_commit`). Without the commit half an SP1 proof
+/// that commits 63 GB with far less of it in RAM passed here, and its dispatch's commit reservation
+/// then refused it: it waited for memory and was released at the host's expense.
+fn host_room_verdict(
+    windows: bool,
+    peak: u64,
+    (resident, reserved, available, total): (u64, u64, u64, u64),
+    commit_short: impl FnOnce() -> bool,
+) -> Option<String> {
+    if !zkminer_prover::memory::can_admit(
+        peak,
+        resident,
+        reserved,
+        available,
+        total,
+        zkminer_prover::memory::DEFAULT_HOST_RESERVE_BYTES,
+    ) {
+        return Some(format!("host RAM: a {peak}-byte proof does not fit now"));
+    }
+    if windows && commit_short() {
+        return Some(format!(
+            "host commit: a {peak}-byte proof does not fit what Windows can commit now (RAM plus \
+             page file; a larger page file would let it)"
+        ));
+    }
+    None
+}
+
 /// The po2s a bundle's guest halted with 0 at: the sizes a witness lock of it may be proven at.
 fn halted_po2s(record: &BundleV1) -> Vec<u32> {
     record
@@ -1699,27 +1782,32 @@ impl WitnessRuntime {
         self.inline_sp1_waiting.store(waiting, Ordering::Relaxed);
     }
 
-    /// Whether no job of `backend` but `jid` is outstanding here: no inline job unfinished on it (or
-    /// on a backend not known yet), and no other witness lock of it holding a card. Then a proof of
-    /// `jid` lands on a warm worker of `backend` that nothing else is using.
-    async fn backend_has_nothing_outstanding(&self, backend: &str, jid: B256) -> bool {
+    /// The jobs outstanding here besides `jid`, all of them and those of `backend`
+    /// ([`outstanding_on`]): unfinished inline jobs and other witness locks holding a card. With
+    /// none of `backend`'s, a proof of `jid` lands on a warm worker of `backend` that nothing else
+    /// is using.
+    async fn outstanding_besides(&self, backend: &str, jid: B256) -> (usize, usize) {
+        let holding: Vec<B256> = lock(&self.tasks)
+            .iter()
+            .filter(|(j, t)| **j != jid && t.phase.holds_card())
+            .map(|(j, _)| *j)
+            .collect();
+        // A witness lock is in the brain's jobs too, with no backend until its proof starts: counted
+        // once, as the witness lock it is.
         let unfinished: Vec<String> = {
             let st = self.state.read().await;
             st.active_jobs
                 .iter()
-                .filter(|j| j.info.job_id != jid && !proof_finished(&j.status))
+                .filter(|j| {
+                    j.info.job_id != jid
+                        && !holding.contains(&j.info.job_id)
+                        && !proof_finished(&j.status)
+                })
                 .map(|j| j.prover_backend.clone())
                 .collect()
         };
-        let witness = lock(&self.tasks)
-            .iter()
-            .filter(|(j, t)| **j != jid && t.phase.holds_card())
-            .map(|(j, _)| *j)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .filter(|j| self.job_backend(*j) == backend)
-            .count();
-        nothing_outstanding_on(backend, &unfinished, witness)
+        let witness: Vec<&str> = holding.iter().map(|j| self.job_backend(*j)).collect();
+        outstanding_on(backend, &unfinished, &witness)
     }
 
     /// Why one more SP1 witness claim (`jid`'s) must wait, as the inline SP1 gate decides one: the
@@ -3880,7 +3968,7 @@ impl WitnessRuntime {
             if let Some(dir) = self.retention.as_ref().map(|r| r.segment_dir.clone()).filter(|_| !sp1) {
                 run::segment_disk::try_reserve(jid, need, &dir).map_err(|e| (SkipReason::ProveResources, e))?;
             }
-            if let (Some(pool), Some(available), Some(total)) = (
+            if let (Some(pool), Some(_), Some(_)) = (
                 zkminer_prover::engine::worker_pool(),
                 zkminer_prover::memory::mem_available_bytes(),
                 zkminer_prover::memory::mem_total_bytes(),
@@ -3925,20 +4013,22 @@ impl WitnessRuntime {
                 } else {
                     zkminer_prover_protocol::BACKEND_RISC0
                 };
-                let resident = if self.backend_has_nothing_outstanding(backend, jid).await {
-                    pool.warm_host_bytes_for_backend(backend)
-                } else {
-                    0
-                };
-                if !zkminer_prover::memory::can_admit(
+                let (outstanding, same_backend) = self.outstanding_besides(backend, jid).await;
+                // RAM net of what admitted proofs have still to take, and on Windows commit, as the
+                // inline gate and the proof's dispatch test them (`host_room_refusal`).
+                let terms = HostRoomTerms {
+                    backend,
                     peak,
-                    resident,
-                    pool.reserved_host_memory(),
-                    available,
-                    total,
-                    zkminer_prover::memory::DEFAULT_HOST_RESERVE_BYTES,
-                ) {
-                    return Err((SkipReason::ProveResources, format!("host RAM: a {peak}-byte proof does not fit now")));
+                    po2: if sp1 {
+                        None
+                    } else {
+                        halted_po2s(&c.record).into_iter().max().and_then(|p| u8::try_from(p).ok())
+                    },
+                    outstanding,
+                    same_backend,
+                };
+                if let Some(why) = host_room_refusal(pool, &terms, self.max_concurrent()) {
+                    return Err((SkipReason::ProveResources, why));
                 }
             }
             tracing::info!(
@@ -4203,6 +4293,11 @@ impl WitnessRuntime {
             );
         }
         None
+    }
+
+    /// How many proofs run here at once, from the brain's latest view of the cards (1 before it).
+    fn max_concurrent(&self) -> usize {
+        lock(&self.cards).map_or(1, |(_, max)| max)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7463,14 +7558,21 @@ fn host_abort(r: GovAbort) -> AbortReason {
     }
 }
 
-/// [`WitnessRuntime::backend_has_nothing_outstanding`] on what it read: the prover backends of the
-/// unfinished inline jobs (a slot key such as `sp1:cuda:0`, empty before a proof starts: unknown,
-/// so counted) and how many other witness locks of `backend` hold a card.
-fn nothing_outstanding_on(backend: &str, unfinished: &[String], witness_holding: usize) -> bool {
-    witness_holding == 0
-        && unfinished
-            .iter()
-            .all(|b| !b.is_empty() && b.split(':').next() != Some(backend))
+/// [`WitnessRuntime::outstanding_besides`] on what it read: the prover backends of the unfinished
+/// inline jobs (a slot key such as `sp1:cuda:0`, empty before a proof starts: unknown, so counted as
+/// `backend`'s) and those of the other witness locks holding a card. How many jobs are outstanding,
+/// and how many of them are `backend`'s.
+fn outstanding_on(
+    backend: &str,
+    unfinished: &[String],
+    witness_holding: &[&str],
+) -> (usize, usize) {
+    let inline = unfinished
+        .iter()
+        .filter(|b| b.is_empty() || b.split(':').next() == Some(backend))
+        .count();
+    let witness = witness_holding.iter().filter(|b| **b == backend).count();
+    (unfinished.len() + witness_holding.len(), inline + witness)
 }
 
 /// Clears a witness claim's note (`JobNoteKind::Claim`) when its claim attempt ends, whichever way.
@@ -8311,14 +8413,49 @@ mod tests {
     #[test]
     fn a_warm_worker_is_credited_only_when_nothing_else_of_its_backend_is_outstanding() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert!(nothing_outstanding_on("sp1", &[], 0));
-        assert!(nothing_outstanding_on("sp1", &s(&["risc0:cuda:0"]), 0));
-        assert!(!nothing_outstanding_on("sp1", &s(&["sp1:intel:0"]), 0));
-        assert!(
-            !nothing_outstanding_on("sp1", &s(&[""]), 0),
+        assert_eq!(outstanding_on("sp1", &[], &[]), (0, 0));
+        assert_eq!(outstanding_on("sp1", &s(&["risc0:cuda:0"]), &[]), (1, 0));
+        assert_eq!(outstanding_on("sp1", &s(&["sp1:intel:0"]), &[]), (1, 1));
+        assert_eq!(
+            outstanding_on("sp1", &s(&[""]), &[]),
+            (1, 1),
             "not known yet: counted"
         );
-        assert!(!nothing_outstanding_on("sp1", &[], 1));
+        assert_eq!(outstanding_on("sp1", &[], &["sp1"]), (1, 1));
+        assert_eq!(outstanding_on("sp1", &[], &["risc0"]), (1, 0));
+    }
+
+    /// A witness proof's host-memory verdict: RAM first, then, on Windows only, commit. A proof that
+    /// fits RAM but not what can be committed (an SP1 proof commits far more than it holds in RAM)
+    /// is refused there, and elsewhere commit is never asked.
+    #[test]
+    fn a_witness_claim_is_held_to_commit_on_windows_as_its_dispatch_is() {
+        const GIB: u64 = 1 << 30;
+        let reserve = zkminer_prover::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let roomy = (0, 0, 40 * GIB + reserve, 64 * GIB);
+        assert_eq!(host_room_verdict(true, 40 * GIB, roomy, || false), None);
+        let short = host_room_verdict(true, 40 * GIB, roomy, || true).expect("short of commit");
+        assert!(short.starts_with("host commit:"), "{short}");
+        assert_eq!(
+            host_room_verdict(false, 40 * GIB, roomy, || panic!(
+                "commit is Windows' alone"
+            )),
+            None
+        );
+        // RAM short: refused for RAM, commit not asked.
+        let ram = host_room_verdict(true, 41 * GIB, roomy, || panic!("RAM decided it"))
+            .expect("short of RAM");
+        assert!(ram.starts_with("host RAM:"), "{ram}");
+        // The warm worker's holding is credited against free RAM.
+        assert_eq!(
+            host_room_verdict(
+                true,
+                41 * GIB,
+                (GIB, 0, 40 * GIB + reserve, 64 * GIB),
+                || false
+            ),
+            None
+        );
     }
 
     fn gpu_failure(slot: &str) -> LockFailure {

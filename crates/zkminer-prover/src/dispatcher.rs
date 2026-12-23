@@ -13298,7 +13298,7 @@ impl WorkerPool {
     /// Live headroom for an admission decision: `mem_available_bytes`, less (Windows) what proofs
     /// admitted already have still to allocate (`MemoryLedger::pending_growth`), as
     /// `reserve_host_memory` takes it.
-    fn admission_available(&self) -> Option<u64> {
+    pub fn admission_available(&self) -> Option<u64> {
         let available = crate::memory::mem_available_bytes()?;
         if !cfg!(windows) {
             return Some(available);
