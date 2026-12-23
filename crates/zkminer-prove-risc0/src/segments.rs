@@ -25,8 +25,9 @@
 //!
 //! On Windows the directory is writable by every Low-integrity worker, so one of them may have put
 //! a junction or a symbolic link there, named like a dead worker's directory or inside one. Neither
-//! is ever followed: a link is not a directory to [`remove_stale`], and `remove_dir_all` removes a
-//! link inside a directory, not what it points at.
+//! is ever followed: a link is not a directory to [`remove_stale`], `remove_dir_all` removes a
+//! link inside a directory, not what it points at, and emptying a directory removes a link in it
+//! as itself ([`remove_entry`]: a junction with `remove_dir`, which `remove_file` would refuse).
 //!
 //! Without a directory (no home directory, or a directory on the way that is not this user's
 //! alone), segments go where risc0 puts them by default; [`log_fallback`] says so once logging is up.
@@ -265,14 +266,43 @@ impl Drop for Emptied {
 /// Removes everything in `dir`, never following a link.
 fn empty(dir: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
-        }
+        remove_entry(&entry?)?;
     }
     Ok(())
+}
+
+/// Removes `entry`, of a directory being emptied, never following a link: a directory with all it
+/// holds, a file, and a link as itself. `file_type` does not follow a link, so a link is never
+/// taken for a directory to recurse into. On Windows a junction or a symbolic link to a directory
+/// (a Low worker may plant either in a directory it can write) is a directory to the system, which
+/// `remove_file` refuses: it is removed with `remove_dir`, which takes away the link and leaves
+/// what it points at alone.
+pub(crate) fn remove_entry(entry: &std::fs::DirEntry) -> std::io::Result<()> {
+    let path = entry.path();
+    if entry.file_type()?.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else if is_directory_link(&path)? {
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Whether `path` (not followed) is a link the system treats as a directory: a junction or a
+/// directory symbolic link.
+#[cfg(windows)]
+fn is_directory_link(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const BOTH: u32 = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+    Ok(std::fs::symlink_metadata(path)?.file_attributes() & BOTH == BOTH)
+}
+
+/// Elsewhere a link to a directory is removed like any other link.
+#[cfg(not(windows))]
+fn is_directory_link(_path: &Path) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Makes `base/<name>`, and every directory from `top` down to it, a directory of this user's alone
@@ -527,6 +557,32 @@ mod windows_tests {
         junction(&dead.join("0.bincode"));
         remove_stale(&base, "1-1");
         assert!(!dead.exists(), "the dead worker's directory is kept");
+        assert_eq!(std::fs::read(precious.join("key")).unwrap(), b"keep me");
+    }
+
+    /// A junction a Low worker planted in a directory being emptied is removed as itself, not
+    /// followed and not left there to fail the empty (`remove_file` refuses a junction).
+    #[test]
+    fn emptying_removes_a_planted_junction_without_following_it() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("segments");
+        let precious = home.path().join("precious");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&precious).unwrap();
+        std::fs::write(precious.join("key"), b"keep me").unwrap();
+        std::fs::write(dir.join("0.bincode"), b"stale").unwrap();
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.join("link"))
+            .arg(&precious)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(is_directory_link(&dir.join("link")).unwrap());
+        assert!(!is_directory_link(&dir.join("0.bincode")).unwrap());
+        assert!(!is_directory_link(&precious).unwrap());
+        empty(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "emptied");
         assert_eq!(std::fs::read(precious.join("key")).unwrap(), b"keep me");
     }
 

@@ -269,15 +269,11 @@ fn prepare_segment_dir(dir: &Path) -> Result<(), WitnessRefusal> {
     wipe_dir_contents(dir).map_err(|e| err("empty", e))
 }
 
+/// Removes everything in `dir`, never following a link: a link (a junction on Windows included) is
+/// removed as itself (`segments::remove_entry`).
 fn wipe_dir_contents(dir: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        // `file_type` does not follow a symlink, so a link is removed as a file.
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
-        }
+        crate::segments::remove_entry(&entry?)?;
     }
     Ok(())
 }
@@ -1314,6 +1310,46 @@ mod tests {
             read_witness_input(&witness),
             Err(WitnessRefusal::InputMismatch(_))
         ));
+    }
+
+    /// Windows: a junction planted in the segment directory (which every Low worker can write) is
+    /// removed as itself, never followed, and does not make the proof's preparation fail; a
+    /// junction in the directory's place is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_the_segment_dir_is_removed_without_following_it() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"x").unwrap();
+        let junction = |link: &Path| {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let dir = root.path().join("slot").join("segments");
+        prepare_segment_dir(&dir).unwrap();
+        std::fs::write(dir.join("0.bincode"), b"stale").unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        junction(&dir.join("sub").join("inner"));
+        junction(&dir.join("link"));
+        prepare_segment_dir(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "emptied");
+        assert!(
+            outside.join("keep").exists(),
+            "a junction is never followed"
+        );
+        let link = root.path().join("link-dir");
+        junction(&link);
+        assert!(matches!(
+            prepare_segment_dir(&link),
+            Err(WitnessRefusal::SegmentDir(_))
+        ));
+        assert!(outside.join("keep").exists());
     }
 
     // Unix symlinks (`std::os::unix::fs::symlink`).

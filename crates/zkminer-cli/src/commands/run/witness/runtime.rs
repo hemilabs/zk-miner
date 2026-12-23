@@ -5300,6 +5300,9 @@ impl WitnessRuntime {
         )
     }
 
+    /// The segment directory of the witness proof of `jid`: `<root>\<first 16 hex digits>`. On
+    /// Windows the root is writable by every Low worker (`windows_sandbox::label_env_dirs`), so
+    /// this directory is not one worker's alone: an accepted limit, see there.
     fn segment_dir(&self, jid: B256) -> PathBuf {
         let root = self
             .retention

@@ -724,7 +724,11 @@ escape its executor:
   unless they are kept elsewhere or labelled). Open, read and end the processes another Low
   worker starts (SP1's `sp1-gpu-server`) and their threads, which keep the token's default DACL,
   and tamper with the temporary and cache directories every Low worker shares (a poisoned kernel
-  cache, or a full disk), which can fail other jobs' proofs. Reach the GPU driver's kernel
+  cache, or a full disk), which can fail other jobs' proofs, and with the witness proofs' segment
+  directory (`[retention] segment_dir`), labelled Low-writable as a whole: it can read another
+  witness proof's segments (the guest's memory) or spoil them, failing that proof. No DACL tells
+  one Low worker from another (they are all the user at Low), so a directory per job cannot be
+  kept from the others. A link planted there is removed as itself when the directory is emptied. Reach the GPU driver's kernel
   interface. It cannot read the key, the miner's memory or the journal, nor write a file a
   Medium worker or the miner later runs. With the network it can also cut the miner off its RPC
   without ending it (the host's ephemeral ports held open, or the uplink flooded), so nothing

@@ -1140,7 +1140,9 @@ Worth knowing:
   in your profile (the SP1 server in `~/.sp1/bin`, the Groth16 artifacts in `~/.risc0` and
   `~/.sp1/circuits`) the miner installs itself, at Medium, before it. What they still can do: use
   the network, see and end the processes a sibling starts (SP1's `sp1-gpu-server`) and use the
-  temporary and cache directories every Low worker shares. It fails closed: a worker that cannot
+  temporary and cache directories every Low worker shares, and the witness proofs' segment
+  directory (`[retention] segment_dir`, every job's below it), where one can read or spoil another
+  job's segments. It fails closed: a worker that cannot
   start at Low is never started at Medium instead; its slot proves nothing, with `PAGE:
   LOW-IL-WORKER-FAILED` naming the worker binary and its last words (`PAGE: LOW-IL-WARMUP-FAILED`
   for one whose warm-up fails), and the miner tries it again at Low with back-off. A job whose

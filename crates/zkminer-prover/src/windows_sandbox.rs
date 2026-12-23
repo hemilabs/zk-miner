@@ -1362,6 +1362,13 @@ pub fn low_dirs_tampered() -> Vec<String> {
 /// Directories a worker is pointed at by its environment that it writes (the witness proofs'
 /// segment directory, an operator's SP1 queue directory): made and labelled before every Low
 /// worker, as [`low_dirs`] are (one a Low worker deleted is made again; a link there is refused).
+///
+/// The segment directory is labelled as a whole, so every Low worker may write in every job's
+/// directory below it (`<segment_dir>\<job>`), as in the temporary and cache directories they
+/// share: one that a guest took over can read or spoil another proof's segments, or plant a link
+/// there (removed as itself, never followed, when the directory is emptied). An accepted limit: the
+/// workers are all this user at Low, and no DACL tells one from another (no SID is a single
+/// worker's, and the job a worker proves next is not known when it is started).
 /// One that may not be Low-writable ([`low_writable_dir_refusal`]) is refused: no Low worker
 /// starts.
 fn label_env_dirs(env: &[(OsString, OsString)], home: Option<&Path>) -> Result<(), String> {
