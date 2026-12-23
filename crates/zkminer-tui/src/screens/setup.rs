@@ -430,9 +430,9 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
                 );
                 return SetupAction::None;
             }
-            // Too soon after the offer (pasted text typed through): the offer stands.
-            if crate::stake::confirm_too_soon(at, now) {
-                state.setup_status.stake_armed = Some(at);
+            // Too soon after the offer or the key before it (pasted text typed through): the
+            // offer is cancelled, so a long paste's later `y`s find none.
+            if crate::stake::confirm_too_soon(at, state.key_before, now) {
                 state.setup_status.last_error = Some(crate::stake::CONFIRM_TOO_SOON.into());
                 return SetupAction::None;
             }
@@ -563,17 +563,28 @@ mod tests {
             .as_deref()
             .is_some_and(|m| m.contains("stake 400.00 HEMI")));
         assert_eq!(state.setup_status.stake_offered, Some(400 * H));
-        // A `y` right after the offer (pasted text typed through): nothing sent, still armed.
+        // A `y` right after the offer (pasted text typed through): nothing sent, and the offer is
+        // cancelled; so is one right after another key, however old the offer.
         assert!(matches!(
             handle_setup_key(&mut state, KeyCode::Char('y')),
             SetupAction::None
         ));
-        assert!(state.setup_status.stake_armed.is_some());
+        assert!(state.setup_status.stake_armed.is_none());
         assert!(state
             .setup_status
             .last_error
             .as_deref()
-            .is_some_and(|m| m.contains("too soon")));
+            .is_some_and(|m| m.contains("too soon") && m.contains("Press s")));
+        handle_setup_key(&mut state, KeyCode::Char('s'));
+        backdate(&mut state, crate::stake::CONFIRM_MIN_DELAY);
+        state.key_before = Some(std::time::Instant::now());
+        assert!(matches!(
+            handle_setup_key(&mut state, KeyCode::Char('y')),
+            SetupAction::None
+        ));
+        assert!(state.setup_status.stake_armed.is_none());
+        state.key_before = None;
+        handle_setup_key(&mut state, KeyCode::Char('s'));
         // A held `s` (its auto-repeats, the first after the OS repeat delay): nothing sent, still
         // armed, at any gap.
         for gap in [0, 600, 30, 1_000] {

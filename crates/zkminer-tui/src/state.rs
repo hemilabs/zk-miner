@@ -828,6 +828,10 @@ pub struct MinerState {
     pub wallet_stake_armed: Option<(u128, std::time::Instant)>,
     /// The Wallet tab's line about staking: the confirmation asked for, or how the last stake ended.
     pub wallet_stake_note: Option<String>,
+    /// When the last key event (or paste) came, and the one before the key being handled: a stake's
+    /// `y` right after another key is typed-ahead or pasted text (`crate::stake::confirm_too_soon`).
+    pub last_key_at: Option<std::time::Instant>,
+    pub key_before: Option<std::time::Instant>,
     /// What this session's finished jobs earned and cost (`record_finished`).
     pub session_money: SessionMoney,
     /// Wei of gas this key's transactions spent this session, as far as their receipts were seen
@@ -1486,6 +1490,8 @@ impl Default for MinerState {
             stake_action: None,
             wallet_stake_armed: None,
             wallet_stake_note: None,
+            last_key_at: None,
+            key_before: None,
             session_money: SessionMoney::default(),
             gas_spent: 0,
         }

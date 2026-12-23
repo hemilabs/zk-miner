@@ -291,6 +291,8 @@ pub fn restore_terminal() {
 /// characters dropped), else ignored. Never a command, a stake's offer or its confirmation: a
 /// stake's arm is left as it was.
 fn handle_paste(state: &mut MinerState, text: &str) {
+    // Input all the same: a `y` right after it is no answer to a stake's offer.
+    state.last_key_at = Some(std::time::Instant::now());
     let stopping = state.shutdown.is_some() || state.stop_prompt.is_some();
     if !state.log_filter_editing || stopping {
         return;
@@ -307,6 +309,8 @@ fn handle_paste(state: &mut MinerState, text: &str) {
 const STAKE_CANCELLED: &str = "Stake cancelled; nothing was sent.";
 
 fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKeyAction {
+    // The key event before this one, for a stake's confirmation (`stake::confirm_too_soon`).
+    state.key_before = state.last_key_at.replace(std::time::Instant::now());
     // A two-press stake (Wallet `[s]`, the wizard's `s`, both confirmed with `y`) is disarmed by
     // every key but its own `s` and `y`: each key takes the arm here, before any key handler can return early, and only
     // the stake's own handler gives it back (or sends). A key handled anywhere else (`?`, a help
@@ -689,8 +693,8 @@ fn wallet_stake_key(
 }
 
 /// `y` on the Wallet tab while `[s]`'s offer of `amount` (made at `at`) is armed: stake it, unless
-/// the offer has lapsed, or it came too soon after the offer (`stake::confirm_too_soon`: then the
-/// offer stands).
+/// the offer has lapsed, or it came too soon after the offer or the key before it
+/// (`stake::confirm_too_soon`: then the offer is cancelled).
 fn wallet_confirm_key(
     state: &mut MinerState,
     amount: u128,
@@ -703,8 +707,7 @@ fn wallet_confirm_key(
             Some("The stake offer lapsed; nothing was sent. Press s to be asked again.".into());
         return PostKeyAction::None;
     }
-    if crate::stake::confirm_too_soon(at, now) {
-        state.wallet_stake_armed = Some((amount, at));
+    if crate::stake::confirm_too_soon(at, state.key_before, now) {
         state.wallet_stake_note = Some(crate::stake::CONFIRM_TOO_SOON.into());
         return PostKeyAction::None;
     }
@@ -2031,13 +2034,36 @@ mod batch5_tests {
         handle_key(&mut s, key(KeyCode::Char('s')));
         assert!(s.wallet_stake_note.as_deref().unwrap().contains("Press y"));
         // A `y` right after the offer (pasted "sy", typed through the console as keys) sends
-        // nothing, and the offer stands.
+        // nothing and cancels the offer, so the rest of a pasted "syyyy…" finds none, however
+        // long the paste takes.
         assert!(matches!(
             handle_key(&mut s, key(KeyCode::Char('y'))),
             PostKeyAction::None
         ));
-        assert!(s.wallet_stake_armed.is_some());
+        assert_eq!(s.wallet_stake_armed, None);
         assert!(s.wallet_stake_note.as_deref().unwrap().contains("too soon"));
+        assert!(s.wallet_stake_note.as_deref().unwrap().contains("Press s"));
+        // An old offer, but the `y` right after the key before it (here the `s`): too soon.
+        handle_key(&mut s, key(KeyCode::Char('s')));
+        let (_, at) = s.wallet_stake_armed.as_mut().unwrap();
+        *at = at.checked_sub(crate::stake::CONFIRM_MIN_DELAY).unwrap();
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::None
+        ));
+        assert_eq!(s.wallet_stake_armed, None, "the y came right after the s");
+        // Long after the offer, but right after another key (a held `s`'s repeat): too soon.
+        handle_key(&mut s, key(KeyCode::Char('s')));
+        backdate_wallet_arm(&mut s, crate::stake::CONFIRM_MIN_DELAY);
+        handle_key(&mut s, key(KeyCode::Char('s')));
+        assert!(s.wallet_stake_armed.is_some());
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::None
+        ));
+        assert_eq!(s.wallet_stake_armed, None);
+        // After a pause in the typing as well as after the offer: sent.
+        handle_key(&mut s, key(KeyCode::Char('s')));
         backdate_wallet_arm(&mut s, crate::stake::CONFIRM_MIN_DELAY);
         assert!(matches!(
             handle_key(&mut s, key(KeyCode::Char('y'))),
@@ -2060,10 +2086,12 @@ mod batch5_tests {
             .contains("send HEMI to"));
     }
 
-    /// Move the Wallet tab's stake arm `by` into the past, as if its first press came that long ago.
+    /// Move the Wallet tab's stake arm `by` into the past, as if its first press came that long ago,
+    /// and with it the last key (no key since).
     fn backdate_wallet_arm(s: &mut MinerState, by: Duration) {
         let (_, at) = s.wallet_stake_armed.as_mut().unwrap();
         *at = at.checked_sub(by).unwrap();
+        s.last_key_at = Some(*at);
     }
 
     /// The Wallet tab's `[s]` arm is disarmed by keys handled before the Wallet tab's own (`?`, the
@@ -2104,6 +2132,10 @@ mod batch5_tests {
             ));
             assert!(s.wallet_stake_armed.is_some());
         }
+        // Released, a pause, then `y`.
+        s.last_key_at = s
+            .last_key_at
+            .and_then(|t| t.checked_sub(crate::stake::CONFIRM_MIN_DELAY));
         assert!(matches!(
             handle_key(&mut s, key(KeyCode::Char('y'))),
             PostKeyAction::WalletStake { .. }
@@ -2193,13 +2225,16 @@ mod batch5_tests {
             s.setup_status.stake_armed.is_some(),
             "a fresh first press asks again"
         );
-        // Too soon after the offer: nothing sent, still armed.
+        // Too soon after the offer: nothing sent, and the offer is cancelled.
         assert!(matches!(
             handle_key(&mut s, key(KeyCode::Char('y'))),
             PostKeyAction::None
         ));
-        let at = s.setup_status.stake_armed.as_mut().expect("still armed");
+        assert!(s.setup_status.stake_armed.is_none());
+        handle_key(&mut s, key(KeyCode::Char('s')));
+        let at = s.setup_status.stake_armed.as_mut().expect("asked again");
         *at = at.checked_sub(crate::stake::CONFIRM_MIN_DELAY).unwrap();
+        s.last_key_at = Some(*at);
         assert!(matches!(
             handle_key(&mut s, key(KeyCode::Char('y'))),
             PostKeyAction::SetupStake
