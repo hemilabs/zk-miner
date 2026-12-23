@@ -1792,10 +1792,20 @@ impl MinerState {
     /// banner instead, and nothing is acknowledged until `[A]` is pressed again with it shown. The
     /// log line counts the pages of the log acknowledged, as `zkminer status` counts them.
     pub fn acknowledge_pages_in(&mut self, log: Option<&[(i64, String)]>) {
+        self.acknowledge_pages_at(log, chrono::Utc::now().timestamp());
+    }
+
+    /// [`Self::acknowledge_pages_in`] at `now` (unix seconds). Never past `now`: a page stamped in
+    /// the future (a clock set ahead when it was logged) would otherwise move the acknowledgement
+    /// ahead with it and hide every real page logged until then. Such a page stays on the banner,
+    /// unacknowledged, and the log line says why.
+    pub fn acknowledge_pages_at(&mut self, log: Option<&[(i64, String)]>, now: i64) {
         let Some(latest) = self.active_pages.values().map(|p| p.at).max() else {
             return;
         };
-        let mut n = self.active_pages.len();
+        let latest = latest.min(now);
+        let ahead = self.active_pages.values().filter(|p| p.at > now).count();
+        let mut n = self.active_pages.len() - ahead;
         if let Some(ack) = self.page_ack {
             let acked = (ack.read)();
             // Never back: `zkminer status --ack` may have acknowledged later ones.
@@ -1843,9 +1853,19 @@ impl MinerState {
             }
         }
         self.drop_acked_pages(latest);
+        let ahead = if ahead > 0 {
+            format!(
+                "; {ahead} stamped after now (the clock was ahead when it was logged) stay \
+                 up until then"
+            )
+        } else {
+            String::new()
+        };
         self.add_log(
             LogLevel::Info,
-            format!("{n} page(s) acknowledged (`zkminer status` counts them acknowledged too)"),
+            format!(
+                "{n} page(s) acknowledged (`zkminer status` counts them acknowledged too){ahead}"
+            ),
         );
     }
 }
@@ -2903,6 +2923,48 @@ mod mining_state_tests {
             .activity_log
             .back()
             .is_some_and(|e| e.message.contains("Could not acknowledge")));
+    }
+
+    /// `[A]` acknowledges up to now at most: a page stamped in the future (a clock set ahead) does
+    /// not move the acknowledgement past now, where it would hide the real pages logged before its
+    /// time; it stays on the banner.
+    #[test]
+    fn a_page_stamped_in_the_future_is_not_acknowledged_ahead() {
+        fn ack() -> &'static std::sync::Mutex<i64> {
+            static ACK: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
+            &ACK
+        }
+        let mut s = MinerState {
+            page_ack: Some(PageAck {
+                read: || *ack().lock().unwrap(),
+                write: |at| {
+                    *ack().lock().unwrap() = at;
+                    Ok(())
+                },
+            }),
+            ..MinerState::default()
+        };
+        s.note_active_page(100, "PAGE: DISK-LOW — 1 GB");
+        s.note_active_page(5_000, "PAGE: SLASHED — job 0x1");
+        s.acknowledge_pages_at(None, 200);
+        assert_eq!(
+            *ack().lock().unwrap(),
+            200,
+            "up to now, not to the page ahead"
+        );
+        assert_eq!(
+            s.active_pages.keys().collect::<Vec<_>>(),
+            [&"SLASHED".to_string()]
+        );
+        let line = &s.activity_log.back().unwrap().message;
+        assert!(
+            line.starts_with("1 page(s) acknowledged") && line.contains("1 stamped after now"),
+            "{line}"
+        );
+        // Once its time has come, it is acknowledged like any other.
+        s.acknowledge_pages_at(None, 6_000);
+        assert_eq!(*ack().lock().unwrap(), 5_000);
+        assert!(s.active_pages.is_empty());
     }
 
     /// Proofs in flight count claims being made and claimed jobs queued or proving, once each; the

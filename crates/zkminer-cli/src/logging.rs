@@ -177,10 +177,27 @@ pub fn read_ack(dir: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-/// Acknowledge every page up to `now` (unix seconds).
+/// Acknowledge every page up to `now` (unix seconds). Written to a temporary file and renamed over
+/// `pages.ack`, so a crash or a full disk mid-write never leaves an empty or partial one (read as
+/// 0: every page unacknowledged again).
 pub fn write_ack(dir: &Path, now: i64) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(ack_path(dir), now.to_string())
+    let path = ack_path(dir);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(now.to_string().as_bytes())?;
+        f.sync_all()
+    });
+    // A rename over an existing file is atomic on both platforms (MoveFileEx with replace).
+    match written.and_then(|()| std::fs::rename(&tmp, &path)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 /// A `tracing` layer that sends each WARN or ERROR event whose message starts with `PAGE` (and
@@ -566,6 +583,16 @@ mod tests {
         assert_eq!(read_ack(&dir), 0);
         write_ack(&dir, 42).unwrap();
         assert_eq!(read_ack(&dir), 42);
+        // Replaced whole, through a temporary file that does not stay behind.
+        write_ack(&dir, 7).unwrap();
+        assert_eq!(read_ack(&dir), 7);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("pages.ack"))
+            .collect();
+        assert_eq!(left, ["pages.ack"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

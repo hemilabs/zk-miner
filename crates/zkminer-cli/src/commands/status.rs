@@ -233,8 +233,19 @@ pub(crate) struct Pages {
 /// How many of the pages shown at most.
 const PAGES_SHOWN: usize = 10;
 
+/// How far `zkminer status --ack` acknowledges `pages` at `now` (unix seconds): to the latest of
+/// them, but never past `now`.
+fn ack_upto(pages: &[(i64, String)], now: i64) -> i64 {
+    pages.iter().map(|(at, _)| *at).max().unwrap_or(0).min(now)
+}
+
 /// [`Pages`] from the logs directory `dir`; `ack` acknowledges them first.
 pub(crate) fn pages_report(dir: &Path, ack: bool) -> Pages {
+    pages_report_at(dir, ack, chrono::Utc::now().timestamp())
+}
+
+/// [`pages_report`] at `now` (unix seconds).
+fn pages_report_at(dir: &Path, ack: bool, now: i64) -> Pages {
     use crate::logging;
     // Cleaned as the miner writes them (`clean_line`): the file is the operator's, a line in it
     // may not have come from the miner.
@@ -246,9 +257,11 @@ pub(crate) fn pages_report(dir: &Path, ack: bool) -> Pages {
     let mut lines = Vec::new();
     // Up to the latest page read (and shown), as the dashboard's `[A]` does, not to now: a page
     // logged after the read is not acknowledged unseen (unless stamped the very second of the
-    // latest shown: page times are whole seconds). Never back: the dashboard may have acknowledged
-    // later ones.
-    let latest = pages.iter().map(|(at, _)| *at).max().unwrap_or(0);
+    // latest shown: page times are whole seconds). Never past now either: a page stamped in the
+    // future (a clock set ahead when it was logged) would take the acknowledgement with it and
+    // hide every real page logged before its time; it stays unacknowledged until then. Never
+    // back: the dashboard may have acknowledged later ones.
+    let latest = ack_upto(&pages, now);
     if ack && latest > acked {
         match logging::write_ack(dir, latest) {
             Ok(()) => acked = latest,
@@ -953,6 +966,33 @@ mod tests {
         );
         // Unreadable: no verdict.
         assert!(!gas_lines(None, need, per_lock, address)[0].contains("short"));
+    }
+
+    /// `--ack` never acknowledges past now: a page stamped in the future (a clock set ahead) stays
+    /// unacknowledged, and so does a real page logged after the acknowledgement, before its time.
+    #[test]
+    fn a_page_stamped_in_the_future_does_not_move_the_ack_ahead() {
+        let dir = std::env::temp_dir().join(format!("zkminer-status-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let now = at("2026-11-21T10:30:00Z");
+        let mut log = String::from(
+            "2026-11-21T10:00:00Z PAGE: LOCK-LATE — job 1\n\
+             2027-03-01T00:00:00Z PAGE: LOCK-LATE — stamped ahead\n",
+        );
+        std::fs::write(dir.join("pages.log"), &log).unwrap();
+        let acked = pages_report_at(&dir, true, now);
+        assert_eq!(crate::logging::read_ack(&dir), now);
+        assert_eq!(acked.unacked, 1, "the page ahead stays unacknowledged");
+        // A real page logged after the acknowledgement is not hidden by the one ahead.
+        log.push_str("2026-11-21T10:31:00Z PAGE: SLASHED — job 2\n");
+        std::fs::write(dir.join("pages.log"), &log).unwrap();
+        assert_eq!(pages_report_at(&dir, false, now + 120).unacked, 2);
+        assert_eq!(ack_upto(&[(5, String::new()), (9, String::new())], 7), 7);
+        assert_eq!(ack_upto(&[(5, String::new())], 7), 5);
+        assert_eq!(ack_upto(&[], 7), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Review 6 D1: the pages section from a fixture `pages.log`, acknowledgement, and the exit
