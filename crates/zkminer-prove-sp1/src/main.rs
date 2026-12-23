@@ -7861,6 +7861,32 @@ mod pk_cache_tests {
             .unwrap();
     }
 
+    /// Every embedded guest, with the inputs the benchmarks and integration tests give it, is
+    /// measured as provable: the executor's notes of what no proof can carry (an address below
+    /// 2^16, a precompile input out of its field, a hint over memory in use, ...) never refuse an
+    /// ordinary guest, precompile-heavy ones (sha256, secp256k1, bigint, keccak) included.
+    #[test]
+    fn the_embedded_guests_are_measured_as_provable() {
+        if super::FIBONACCI_SP1_GUEST_ELF.is_empty() {
+            eprintln!("skipping: the guest ELFs are stubbed (SP1_SKIP_PROGRAM_BUILD)");
+            return;
+        }
+        let cpu = test_cpu_prover();
+        for (name, elf, input) in [
+            ("fibonacci", super::FIBONACCI_SP1_GUEST_ELF, 1000u32),
+            ("sha256-chain", super::SHA256_CHAIN_SP1_GUEST_ELF, 1000),
+            ("chacha-mix", super::CHACHA_MIX_SP1_GUEST_ELF, 1000),
+            ("bigint-mul", super::BIGINT_MUL_SP1_GUEST_ELF, 64),
+            ("ecdsa-verify", super::ECDSA_VERIFY_SP1_GUEST_ELF, 8),
+            ("memory-merkle", super::MEMORY_MERKLE_SP1_GUEST_ELF, 64),
+            ("zkop-mix", super::ZKOP_MIX_SP1_GUEST_ELF, 20),
+        ] {
+            if let Err(e) = super::run_execute_sp1(cpu, elf, &input.to_le_bytes()) {
+                panic!("{name}({input}) was refused: {e:#}");
+            }
+        }
+    }
+
     /// A job is sized by what it costs to prove: a guest that loops precompiles (a sha256, a keccak
     /// and a bigint call per round) measures well above its instruction count (1.94 times, measured),
     /// where the instruction count made it look as cheap as plain code, which measures about its
