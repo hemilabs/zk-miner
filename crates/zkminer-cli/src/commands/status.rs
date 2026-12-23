@@ -236,7 +236,12 @@ const PAGES_SHOWN: usize = 10;
 /// [`Pages`] from the logs directory `dir` at `now` (unix seconds); `ack` acknowledges them first.
 pub(crate) fn pages_report(dir: &Path, ack: bool, now: i64) -> Pages {
     use crate::logging;
-    let pages = logging::read_pages(dir);
+    // Cleaned as the miner writes them (`clean_line`): the file is the operator's, a line in it
+    // may not have come from the miner.
+    let pages: Vec<(i64, String)> = logging::read_pages(dir)
+        .into_iter()
+        .map(|(at, line)| (at, logging::clean_line(&line)))
+        .collect();
     let mut acked = logging::read_ack(dir);
     let mut lines = Vec::new();
     if ack {
@@ -985,6 +990,30 @@ mod tests {
         // Locks held with nothing to drive them: 2 even with every page acknowledged.
         let stranded = local_with(true);
         assert_eq!(exit_code(&stranded, &acked), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A line put into `pages.log` by anything but the miner is shown cleaned as the miner writes
+    /// its own: no escape sequence, no bidi override, no URL path.
+    #[test]
+    fn page_lines_are_shown_cleaned() {
+        let dir = std::env::temp_dir().join(format!("zkminer-status-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("pages.log"),
+            "2026-11-21T10:00:00Z PAGE: X \u{1b}]52;c;QUJD\u{7}\u{1b}[2J\u{202e}gnp \
+             https://rpc.example.org/v2/KEY\n",
+        )
+        .unwrap();
+        let pages = pages_report(&dir, false, 1_900_000_000);
+        let shown = pages.lines.join("\n") + &pages.shown[0].1;
+        assert!(
+            !shown.chars().any(|c| (c.is_control() && c != '\n')
+                || zkminer_chain::programs::is_log_unsafe_format(c)),
+            "{shown:?}"
+        );
+        assert!(!shown.contains("KEY"), "{shown}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

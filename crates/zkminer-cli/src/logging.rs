@@ -42,13 +42,14 @@ pub fn pages_path(dir: &Path) -> PathBuf {
     dir.join("pages.log")
 }
 
-/// One line of text as a log file keeps it: control and line-separator characters as spaces (no
-/// forged lines), at most [`PAGE_MAX_CHARS`], and every URL cut to its scheme and host.
+/// One line of text as a log file keeps it: control, bidi-control and line-separator characters as
+/// spaces (no forged or visually reordered lines), at most [`PAGE_MAX_CHARS`], and every URL cut to
+/// its scheme and host.
 pub fn clean_line(text: &str) -> String {
     let flat: String = text
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            if c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c) {
                 ' '
             } else {
                 c
@@ -516,6 +517,14 @@ mod tests {
         );
         assert!(!line.contains("SECRETKEY") && !line.contains('\n') && !line.contains('\u{1b}'));
         assert!(line.contains("https://rpc.example.org"), "{line}");
+        // Bidi overrides and isolates (which reorder what the line shows) go too.
+        let bidi = clean_line("PAGE: X \u{202e}gnp.exe\u{202c} \u{2066}a\u{2069}\u{200f}");
+        assert!(
+            !bidi
+                .chars()
+                .any(zkminer_chain::programs::is_log_unsafe_format),
+            "{bidi:?}"
+        );
         let mut out = Redacting(Vec::new());
         out.write_all(b"error sending request for url (https://u:p@rpc.example.org/key/abc)\n")
             .unwrap();
