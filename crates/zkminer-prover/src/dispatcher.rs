@@ -13959,15 +13959,18 @@ impl WorkerPool {
     /// What the measurements in flight are charged on the ledger (their caps), and what they hold
     /// now, which a claimed proof gets back by preempting them: a measurement on a worker by that
     /// worker's reading; work outside the pool (`cancel` set: a sandboxed SP1 witness execute, whose
-    /// tree no pid here names) by its charge, as the preemption planner credits it
-    /// (`preempt_measures_for_host`).
+    /// tree no pid here names) by nothing. Its charge still comes off what is reserved, but free RAM
+    /// is already net of what its sandbox touched, and crediting the whole cap there as well counted
+    /// the part it never touched twice: a claim passed on a simulation holding 2 GiB of a 16 GiB cap,
+    /// and its proof then found only the 2 GiB the preemption freed. The preemption planner may
+    /// credit more (`preempt_measures_for_host`): it re-tests the live figure after it.
     fn measures_charged_and_holding(&self) -> (u64, u64) {
         let measures = self.inflight_measures_snapshot();
         measures
             .iter()
             .fold((0u64, 0u64), |(charged, holding), (key, m)| {
                 let held = if m.cancel.is_some() {
-                    m.host_bytes
+                    0
                 } else {
                     self.measuring_host_bytes(key).unwrap_or(0)
                 };
@@ -26198,11 +26201,11 @@ mod spill_and_cap_tests {
     }
 
     /// Work outside the pool (a sandboxed SP1 witness execute, `cancel` set) counts on the claim
-    /// side as holding its whole charge, as the preemption planner credits it: a claimed proof would
-    /// stop it and get that memory back. A measurement on a worker counts what its worker holds
-    /// (none here: no worker to read).
+    /// side as holding nothing: free RAM is already net of what its sandbox touched, and its cap is
+    /// no memory it holds. Its charge still comes off what is reserved. A measurement on a worker
+    /// counts what its worker holds (none here: no worker to read).
     #[test]
-    fn a_sandboxed_executes_charge_counts_as_coming_back_to_a_claim() {
+    fn a_sandboxed_executes_charge_is_not_credited_as_memory_it_holds() {
         let pool = pool(&["sp1:cuda:0"]);
         let measure = |cancel: Option<Arc<dyn Fn() + Send + Sync>>| InflightMeasure {
             pid: Arc::new(AtomicU32::new(0)),
@@ -26218,15 +26221,61 @@ mod spill_and_cap_tests {
             "witness-execute:sp1:ab".to_string(),
             measure(Some(Arc::new(|| {}))),
         );
-        assert_eq!(pool.measures_charged_and_holding(), (16 << 30, 16 << 30));
+        assert_eq!(pool.measures_charged_and_holding(), (16 << 30, 0));
         pool.inflight_measures
             .lock()
             .unwrap()
             .insert("sp1:measure:0".to_string(), measure(None));
-        assert_eq!(pool.measures_charged_and_holding(), (32 << 30, 16 << 30));
-        // The claim side's figure gives the charge back with it: reserved 32 GiB, all of it the
-        // two charges, and the sandbox's 16 GiB returns.
-        assert_eq!(pool.returning_host_memory(32 << 30, 0, 0), 16 << 30);
+        assert_eq!(pool.measures_charged_and_holding(), (32 << 30, 0));
+        // Reserved 34 GiB: the two charges and a proof's 2 GiB. Only the proof's comes back: the
+        // charges leave the reserved term, and nothing of theirs is added to the free one.
+        assert_eq!(pool.returning_host_memory(34 << 30, 0, 0), 2 << 30);
+    }
+
+    /// The case the credit was wrong for: 64 GiB of RAM, 20 GiB free, a sandboxed simulation charged
+    /// its 16 GiB cap (2 GiB of it touched, which free RAM is already net of), and a proof of 30 GiB.
+    /// Preempting the simulation frees 2 GiB, so the claim must not pass; crediting the cap said
+    /// 20 + 16 >= 30.
+    #[test]
+    fn a_claim_beside_a_sandboxed_execute_counts_only_the_free_ram() {
+        const GIB: u64 = 1 << 30;
+        let total = 64 * GIB;
+        let (available, charged, peak) = (20 * GIB, 16 * GIB, 30 * GIB);
+        let (_, holding) = {
+            let pool = pool(&["sp1:cuda:0"]);
+            pool.inflight_measures.lock().unwrap().insert(
+                "witness-execute:sp1:cd".to_string(),
+                InflightMeasure {
+                    pid: Arc::new(AtomicU32::new(0)),
+                    pid_starttime: Arc::new(AtomicU64::new(0)),
+                    expected_pid: 0,
+                    expected_starttime: 0,
+                    generation: INFLIGHT_MEASURE_GENERATION.fetch_add(1, Ordering::Relaxed),
+                    preempt: Arc::new(AtomicBool::new(false)),
+                    host_bytes: charged,
+                    cancel: Some(Arc::new(|| {})),
+                },
+            );
+            pool.measures_charged_and_holding()
+        };
+        assert!(!fits_with_measures_preempted(
+            peak, 0, charged, available, total, 0, charged, holding
+        ));
+        // What the old credit said.
+        assert!(fits_with_measures_preempted(
+            peak, 0, charged, available, total, 0, charged, charged
+        ));
+        // A proof that fits the free RAM alone still passes beside it.
+        assert!(fits_with_measures_preempted(
+            18 * GIB,
+            0,
+            charged,
+            available,
+            total,
+            0,
+            charged,
+            holding
+        ));
     }
 
     /// Whether `key`'s card carries a short mark of any size.
