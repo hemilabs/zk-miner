@@ -3171,10 +3171,117 @@ fn search_in_dirs(bin_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 
 fn search_in_path(bin_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    for dir in path_search_dirs(&path_var) {
         let candidate = dir.join(worker_file_name(bin_name));
-        if candidate.is_file() && is_executable(&candidate) {
+        if candidate.is_file() && is_executable(&candidate) && trusted_path_hit(&candidate) {
             return Some(candidate);
+        }
+    }
+    None
+}
+
+/// The directories of `PATH` (`path_var`) searched for a worker. On Windows only the absolute ones:
+/// an empty or relative entry names a directory below the miner's current one, wherever it was
+/// started from (a downloads folder), and what is found there runs at the miner's integrity, key
+/// access included.
+fn path_search_dirs(path_var: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path_var)
+        .filter(|dir| !cfg!(windows) || dir.is_absolute())
+        .collect()
+}
+
+/// Windows: the worker binaries on `PATH` (`zkminer-prove*.exe` in [`path_search_dirs`]), for
+/// `zkminer doctor`'s check of who can replace what the miner runs. Every one, trusted or not
+/// ([`trusted_path_hit`]).
+#[cfg(windows)]
+pub fn workers_on_path() -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for dir in path_search_dirs(&path_var) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        found.extend(entries.flatten().map(|e| e.path()).filter(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    let n = n.to_ascii_lowercase();
+                    n.starts_with("zkminer-prove") && n.ends_with(".exe")
+                })
+        }));
+    }
+    found
+}
+
+/// Whether the worker binary `candidate`, found on `PATH`, may be run. Not on Windows when another
+/// user could have put it there: a `PATH` directory can be writable by more than its owner (a
+/// `C:\tools` made at the root of the drive inherits Modify for Authenticated Users), and what
+/// discovery runs from there runs at the miner's integrity, with access to its key. So one that a
+/// principal other than this account, SYSTEM, Administrators or TrustedInstaller can write, or in a
+/// directory one can write (`windows_account::writers_of`), or whose access cannot be read, is
+/// skipped, with a warning (once per path) naming who. Elsewhere always.
+fn trusted_path_hit(candidate: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let refusal = path_hit_refusal(candidate, |p| {
+            let own = zkminer_config::wallet::current_user_sid()?;
+            crate::windows_account::writers_of(p, &own)
+        });
+        if let Some(why) = refusal {
+            static WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+                std::sync::Mutex::new(std::collections::BTreeSet::new());
+            if WARNED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(candidate.to_path_buf())
+            {
+                tracing::warn!(
+                    "not running {} from PATH: {why}. Install the workers beside the miner or in \
+                     a directory only administrators can write, or name them in [prover] \
+                     worker_binaries",
+                    candidate.display()
+                );
+            }
+            return false;
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = candidate;
+        true
+    }
+}
+
+/// Why the worker binary `candidate`, found on `PATH`, is not to be run ([`trusted_path_hit`]):
+/// whom `writers` (`windows_account::writers_of`) says can write it or its directory, or that
+/// either one's access could not be read. `None` if no one else can.
+#[cfg(windows)]
+fn path_hit_refusal(
+    candidate: &Path,
+    writers: impl Fn(&Path) -> std::io::Result<Vec<String>>,
+) -> Option<String> {
+    let dir = candidate.parent().filter(|d| !d.as_os_str().is_empty());
+    for path in std::iter::once(candidate).chain(dir) {
+        match writers(path) {
+            Ok(w) if w.is_empty() => {}
+            Ok(w) => {
+                return Some(format!(
+                    "{} can be written by {}",
+                    path.display(),
+                    w.iter()
+                        .map(|s| crate::windows_account::principal_name(s))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            }
+            Err(e) => {
+                return Some(format!(
+                    "who can write {} could not be read ({e})",
+                    path.display()
+                ))
+            }
         }
     }
     None
@@ -4540,5 +4647,68 @@ mod tests {
         assert!(is_discrete_intel_device_id(0x0bd5));
         assert!(!is_discrete_intel_device_id(0x7d55));
         assert!(!is_discrete_intel_device_id(0xa7a0));
+    }
+
+    /// Windows: `PATH`'s empty and relative entries (below the miner's current directory) are not
+    /// searched for a worker; its absolute ones are, in order. Elsewhere every entry is.
+    #[test]
+    fn path_search_skips_relative_entries_on_windows() {
+        #[cfg(windows)]
+        {
+            let path = std::ffi::OsString::from(r"C:\a;;bin;.\here;\no-drive;D:rel;C:\b");
+            assert_eq!(
+                path_search_dirs(&path),
+                [PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let path = std::ffi::OsString::from("/a::bin:./here:/b");
+            assert_eq!(
+                path_search_dirs(&path),
+                ["/a", "", "bin", "./here", "/b"].map(PathBuf::from)
+            );
+        }
+    }
+
+    /// Windows: a worker on `PATH` is refused when another principal can write it or its directory,
+    /// or when who can is unknown, naming them; run when only the trusted ones can.
+    #[cfg(windows)]
+    #[test]
+    fn a_path_worker_others_can_write_is_refused() {
+        let exe = Path::new(r"C:\tools\zkminer-prove-risc0-rocm.exe");
+        assert_eq!(path_hit_refusal(exe, |_| Ok(Vec::new())), None);
+        let dir_open = |p: &Path| {
+            Ok(if p == Path::new(r"C:\tools") {
+                vec!["S-1-5-11".to_string()]
+            } else {
+                Vec::new()
+            })
+        };
+        let why = path_hit_refusal(exe, dir_open).unwrap();
+        assert!(
+            why.contains(r"C:\tools can be written by Authenticated Users (S-1-5-11)"),
+            "{why}"
+        );
+        let file_open = |p: &Path| {
+            Ok(if p == exe {
+                vec!["S-1-5-21-1-2-3-1001".to_string()]
+            } else {
+                Vec::new()
+            })
+        };
+        let why = path_hit_refusal(exe, file_open).unwrap();
+        assert!(why.contains("S-1-5-21-1-2-3-1001"), "{why}");
+        let unreadable = |_: &Path| Err(std::io::Error::other("denied"));
+        let why = path_hit_refusal(exe, unreadable).unwrap();
+        assert!(why.contains("could not be read (denied)"), "{why}");
+        // The real check: a file in a directory only its owner and the trusted principals can
+        // write is run.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("zkminer-prove-risc0-rocm.exe");
+        std::fs::write(&file, b"").unwrap();
+        let own = zkminer_config::wallet::current_user_sid().unwrap();
+        let writers = crate::windows_account::writers_of(dir.path(), &own).unwrap();
+        assert_eq!(trusted_path_hit(&file), writers.is_empty(), "{writers:?}");
     }
 }

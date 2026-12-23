@@ -718,8 +718,8 @@ fn replaceable_findings(
 }
 
 /// Windows: who can replace what the miner runs ([`replaceable_findings`]): this program, the
-/// configuration file `config_file`, the worker binaries configured and those in the directories
-/// searched for them, the wrapper of any service that runs this program, and each one's directory.
+/// configuration file `config_file`, the worker binaries configured, those in the directories
+/// searched for them and those on PATH, the wrapper of any service that runs this program, and each one's directory.
 #[cfg(windows)]
 fn replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_file: &Path) {
     use zkminer_prover::windows_account as account;
@@ -759,6 +759,8 @@ fn replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_file: 
             }));
         }
     }
+    // Those on PATH, where discovery looks last (it skips one another user can write).
+    paths.extend(zkminer_prover::discovery::workers_on_path());
     let mut all: Vec<PathBuf> = Vec::new();
     for path in paths {
         let parent = path.parent().map(Path::to_path_buf);
