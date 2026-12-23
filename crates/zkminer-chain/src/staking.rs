@@ -226,14 +226,14 @@ impl ChainClient {
         Ok(receipt.block_number)
     }
 
-    /// Stake HEMI tokens for a prover. The stake transaction's hash once it is confirmed.
-    pub async fn stake(&self, amount: u128) -> Result<alloy::primitives::TxHash> {
-        self.stake_after(amount, None).await
-    }
-
-    /// [`Self::stake`], with its gas estimate pinned to `approved_at` (the block an approve made
-    /// just before was mined in) when given: a load-balanced RPC's replica that has not reached
-    /// that block would refuse the stake for an allowance it does not see yet.
+    /// Stake HEMI tokens for a prover. The stake transaction's hash once it is confirmed. Its gas
+    /// estimate is pinned to `approved_at` (the block an approve made just before was mined in) when
+    /// given: a load-balanced RPC's replica that has not reached that block would refuse the stake
+    /// for an allowance it does not see yet.
+    ///
+    /// Private: only [`Self::approve_and_stake`] sends a stake, after its pre-flights (among them
+    /// that no transaction an earlier run sent is still unmined, `foreign_pending`). A public stake
+    /// beside it skipped them.
     async fn stake_after(
         &self,
         amount: u128,
@@ -805,7 +805,7 @@ fn send_error_is_refusal(e: &alloy::transports::TransportError) -> bool {
     .any(|r| m.contains(r))
 }
 
-/// What [`ChainClient::approve_hemi_token`] and [`ChainClient::stake`] say of a mined revert whose
+/// What [`ChainClient::approve_hemi_token`] and the stake say of a mined revert whose
 /// call succeeds when it is run again.
 const MINED_REVERT_GONE: &str = "the same call succeeds now, so what refused it has changed \
      since (another transaction of this account, or the contract's state): check `zkminer status` \

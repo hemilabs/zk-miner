@@ -315,6 +315,19 @@ pub fn hemi_fees(base_fee: u128, suggested_tip: u128) -> (u128, u128) {
     (tip, max_fee)
 }
 
+/// `ChainClient::foreign_pending` from the counts read: the account's `mined` and `pending`
+/// transaction counts, and this process's first anchor (`None` before it has sent anything). What
+/// is unmined below the lower of the anchor and the pending count; a transaction the mempool
+/// dropped is in neither count, and stops counting.
+pub fn foreign_pending_range(
+    mined: u64,
+    pending: u64,
+    first_anchor: Option<u64>,
+) -> Option<(u64, u64)> {
+    let top = first_anchor.map_or(pending, |anchor| anchor.min(pending));
+    (top > mined).then_some((mined, top))
+}
+
 impl ChainClient {
     /// Create a new ChainClient from config + signer.
     pub async fn new(config: &ZkMinerConfig, signer: PrivateKeySigner) -> Result<Self> {
@@ -629,23 +642,25 @@ impl ChainClient {
     /// did not send: below its first anchor ([`crate::nonce::NonceManager::first_anchor`]), or,
     /// before it has sent anything, every one the pending count shows. A previous run's (or another
     /// process's) transaction still in the mempool, a stake whose receipt a restart cut off among
-    /// them. `None`: none. A lagging replica's low mined count reads as one more: fails closed.
+    /// them. `None`: none. A lagging replica's low mined count reads as one more: fails closed, as
+    /// does a count that cannot be read.
+    ///
+    /// Bounded by the pending count read now, not by the anchor alone: a transaction below the
+    /// anchor that the mempool DROPPED is in neither count, and with the anchor as the bound the
+    /// check stayed shut for the rest of the run, unless something was mined at that nonce.
     pub async fn foreign_pending(&self) -> Result<Option<(u64, u64)>> {
         let mined = self
             .provider
             .get_transaction_count(self.address)
             .await
             .context("Failed to read the mined nonce")?;
-        let top = match self.nonce_mgr.first_anchor() {
-            Some(anchor) => anchor,
-            None => self
-                .provider
-                .get_transaction_count(self.address)
-                .pending()
-                .await
-                .context("Failed to read the pending nonce")?,
-        };
-        Ok((top > mined).then_some((mined, top)))
+        let pending = self
+            .provider
+            .get_transaction_count(self.address)
+            .pending()
+            .await
+            .context("Failed to read the pending nonce")?;
+        Ok(foreign_pending_range(mined, pending, self.nonce_mgr.first_anchor()))
     }
 
     /// Whether `nonce` is currently a recycled gap. Exposed for tests that must assert an
@@ -1827,6 +1842,32 @@ mod fee_rule_tests {
         // Saturates instead of overflowing on absurd inputs.
         let (t, m) = hemi_fees(u128::MAX, u128::MAX);
         assert_eq!((t, m), (u128::MAX, u128::MAX));
+    }
+}
+
+#[cfg(test)]
+mod foreign_pending_tests {
+    use super::foreign_pending_range;
+
+    /// Unmined transactions this process did not send: below its first anchor, as far as the
+    /// pending count still shows them. One the mempool dropped stops counting; before this process
+    /// has sent anything, everything pending counts.
+    #[test]
+    fn a_dropped_transaction_below_the_anchor_stops_counting() {
+        // Nothing sent yet: what is pending.
+        assert_eq!(foreign_pending_range(10, 12, None), Some((10, 12)));
+        assert_eq!(foreign_pending_range(10, 10, None), None);
+        // Anchored at 12 with two of ours sent since (pending 14): 10 and 11 are not ours.
+        assert_eq!(foreign_pending_range(10, 14, Some(12)), Some((10, 12)));
+        // 11 mined.
+        assert_eq!(foreign_pending_range(11, 14, Some(12)), Some((11, 12)));
+        // 10 and 11 dropped: ours at 12 and 13 cannot be pending past the gap, and the count reads
+        // the mined one.
+        assert_eq!(foreign_pending_range(10, 10, Some(12)), None);
+        // All mined, ours too.
+        assert_eq!(foreign_pending_range(14, 14, Some(12)), None);
+        // A lagging replica's mined count: still shut.
+        assert_eq!(foreign_pending_range(9, 14, Some(12)), Some((9, 12)));
     }
 }
 
