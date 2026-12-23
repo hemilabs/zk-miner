@@ -1131,15 +1131,19 @@ Worth knowing:
   pages each.
 
   On Windows the workers run at Low integrity. They read neither the key file, `.env`, the job
-  journal nor PowerShell's command histories (which the miner labels too: a key typed at a
-  prompt stays in them); an `env` key's variable kept in your registry environment (`setx`),
+  journal, the config file (whose RPC URLs may carry a provider's key) nor PowerShell's command
+  histories (which the miner labels too: a key typed at a prompt stays in them), nor the witness
+  broker's config and key files (given a DACL that grants them to the miner and the broker's
+  AppContainer only: the broker runs at Low too, so a label would keep it out); an `env` key's variable kept in your registry environment (`setx`),
   which they could read, keeps them from starting (`PAGE: SECRETS-UNLABELLED`, with the command
   that deletes it). They cannot open or end the miner, nor open each other or the threads each starts; and
   they write only where Low processes may (their temporary, cache and segment directories, which
   the miner repairs before each Low worker it starts). What their first warm-up downloads or builds
   in your profile (the SP1 server in `~/.sp1/bin`, the Groth16 artifacts in `~/.risc0` and
   `~/.sp1/circuits`) the miner installs itself, at Medium, before it. What they still can do: use
-  the network, see and end the processes a sibling starts (SP1's `sp1-gpu-server`) and use the
+  the network, read your other profile files that carry no such label or DACL (keep secrets out
+  of them, or label them), see and end the processes a sibling starts (SP1's `sp1-gpu-server`)
+  and use the
   temporary and cache directories every Low worker shares, and the witness proofs' segment
   directory (`[retention] segment_dir`, every job's below it), where one can read or spoil another
   job's segments. It fails closed: a worker that cannot

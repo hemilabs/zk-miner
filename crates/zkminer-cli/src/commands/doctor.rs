@@ -195,6 +195,39 @@ fn secret_label_findings(unlabelled: &[(PathBuf, bool)]) -> Vec<(Level, String)>
         .collect()
 }
 
+/// Windows, Low-integrity workers on: what to say of the witness broker's config and key files a
+/// Low worker could read (`windows_sandbox::broker_files_exposed`), given as (file, whether this
+/// account can change its DACL).
+#[cfg(any(windows, test))]
+fn broker_file_findings(exposed: &[(PathBuf, bool)]) -> Vec<(Level, String)> {
+    exposed
+        .iter()
+        .map(|(file, fixable)| {
+            if *fixable {
+                (
+                    Level::Info,
+                    format!(
+                        "{} is readable to Low-integrity workers yet: the miner gives it a DACL \
+                         that grants it to itself and the broker only when it starts",
+                        file.display()
+                    ),
+                )
+            } else {
+                (
+                    Level::Fail,
+                    format!(
+                        "{} is readable to Low-integrity workers, and this account cannot change \
+                         its DACL, so the miner starts no worker (PAGE: SECRETS-UNLABELLED). As \
+                         an administrator, run `icacls \"{}\" /setowner <account>`",
+                        file.display(),
+                        file.display()
+                    ),
+                )
+            }
+        })
+        .collect()
+}
+
 /// Windows, an `env` key source: what to say of each copy of the key's variable `var` kept in the
 /// registry (`zkminer_config::wallet_win`), given as (where, readable by every user of this PC).
 /// Both fail: a machine-wide copy is readable by every user, and with a copy in the user's own
@@ -295,9 +328,16 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
             key_file,
             &home,
             &crate::journal::JobJournal::default_path(),
+            config.source.as_deref(),
         );
         for (level, finding) in secret_label_findings(&unlabelled) {
             report.say(level, "key", finding);
+        }
+        let exposed = zkminer_prover::windows_sandbox::broker_files_exposed(
+            &super::run::broker_files(config),
+        );
+        for (level, finding) in broker_file_findings(&exposed) {
+            report.say(level, "broker keys", finding);
         }
         // Old unlabelled copies in Volume Shadow Copies: the miner refuses Low workers on an
         // exposure (SECRETS-IN-SNAPSHOT), and only warns of what it could not check.
@@ -1900,6 +1940,28 @@ mod tests {
         );
         assert_eq!(found[1].0, Level::Info);
         assert!(found[1].1.contains("labels it"), "{}", found[1].1);
+    }
+
+    /// Windows, Low-integrity workers: a broker file a Low worker could read is only noted when the
+    /// miner can close it at start; one it cannot fails, with the remedy naming the file.
+    #[test]
+    fn doctor_fails_a_broker_file_the_miner_cannot_close() {
+        assert!(broker_file_findings(&[]).is_empty());
+        let found = broker_file_findings(&[
+            (PathBuf::from(r"C:\broker\rpc.key"), false),
+            (PathBuf::from(r"C:\Users\z\.zkminer\broker.toml"), true),
+        ]);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].0, Level::Fail);
+        assert!(
+            found[0]
+                .1
+                .contains(r#"icacls "C:\broker\rpc.key" /setowner <account>"#),
+            "{}",
+            found[0].1
+        );
+        assert_eq!(found[1].0, Level::Info);
+        assert!(found[1].1.contains("when it starts"), "{}", found[1].1);
     }
 
     /// Windows, an `env` key: a copy in the machine's or a service's environment fails (every user

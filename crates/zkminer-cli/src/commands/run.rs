@@ -4370,9 +4370,10 @@ mod refused_account_tests {
     }
 }
 
-/// Windows, with Low-integrity workers: the key file (if `config` names one), `.env` and the journal
-/// labelled unreadable to them before any worker starts (`windows_sandbox::protect_secrets`). Every
-/// command that starts workers calls it first.
+/// Windows, with Low-integrity workers: the key file (if `config` names one), `.env`, the journal
+/// and the config file labelled unreadable to them, and the witness broker's config and key files
+/// given a DACL that keeps them out ([`broker_files`]), before any worker starts
+/// (`windows_sandbox::protect_secrets`). Every command that starts workers calls it first.
 #[cfg(windows)]
 pub(crate) fn protect_secrets(config: &ZkMinerConfig) {
     zkminer_prover::windows_sandbox::protect_secrets(
@@ -4381,7 +4382,24 @@ pub(crate) fn protect_secrets(config: &ZkMinerConfig) {
             .flatten(),
         (config.wallet.key_source == "env").then_some(config.wallet.key_env_var.as_str()),
         &JobJournal::default_path(),
+        config.source.as_deref(),
+        &broker_files(config),
     );
+}
+
+/// Windows: the witness broker's config file (`[broker] config`) and every key file it names
+/// (`broker_proc::broker_key_files`), where `config` has a `[broker]` section. A config the miner
+/// cannot read or parse yields itself only: the broker then does not start either.
+#[cfg(windows)]
+pub(crate) fn broker_files(config: &ZkMinerConfig) -> Vec<PathBuf> {
+    let Some(broker) = &config.broker else {
+        return Vec::new();
+    };
+    let mut files = vec![broker.config.clone()];
+    if let Ok(keys) = zkminer_witness_host::broker_proc::broker_key_files(&broker.config) {
+        files.extend(keys);
+    }
+    files
 }
 
 /// Windows: page the crashes recorded since the last start (`windows_crash`), each once.

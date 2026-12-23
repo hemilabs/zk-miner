@@ -1363,6 +1363,27 @@ impl ZkMinerConfig {
             })?;
         }
 
+        // Windows: written private and labelled unreadable to Low-integrity processes from its
+        // creation (`wallet::create_private`, as the key file is): its RPC URLs may carry a
+        // provider's key, and the miner's workers run at Low. A new file renamed over the old one,
+        // so a write that fails leaves the old config as it was.
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            let mut tmp = path.as_os_str().to_owned();
+            tmp.push(format!(".{}.tmp", std::process::id()));
+            let tmp = PathBuf::from(tmp);
+            let _ = std::fs::remove_file(&tmp);
+            let written = crate::wallet::create_private(&tmp)
+                .and_then(|mut f| f.write_all(content.as_bytes()).and_then(|()| f.sync_all()))
+                .and_then(|()| std::fs::rename(&tmp, &path));
+            if let Err(e) = written {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e)
+                    .with_context(|| format!("Failed to write config to {}", path.display()));
+            }
+        }
+        #[cfg(not(windows))]
         std::fs::write(&path, content)
             .with_context(|| format!("Failed to write config to {}", path.display()))?;
 

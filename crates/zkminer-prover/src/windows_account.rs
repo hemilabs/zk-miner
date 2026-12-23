@@ -690,7 +690,7 @@ pub fn tree_access(path: &Path, own: &str) -> io::Result<(Vec<String>, Vec<Strin
 }
 
 /// The DACL of `path`, as a self-relative security descriptor.
-fn file_dacl(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn file_dacl(path: &Path) -> io::Result<Vec<u8>> {
     const DACL_SECURITY_INFORMATION: u32 = 0x4;
     let name = wide(path.as_os_str());
     let mut needed = 0u32;

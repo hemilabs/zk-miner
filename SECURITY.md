@@ -699,10 +699,18 @@ escape its executor:
   local logon holds the marker groups, other accounts' included, so the grant is conditional on
   this user's SID as well (`Member_of`): another account of the PC holds the marker but not the
   user, and gets nothing either.
-- **The key.** The key file, `~/.zkminer/.env` and the job journal carry a Medium no-read-up
-  label, read back after it is set. A file the account can neither label nor, as its owner, open
-  to labelling (one another account owns and made private to it without `WO`) is paged
-  (`PAGE: SECRETS-UNLABELLED`), and no Low worker starts until it is fixed.
+- **The key.** The key file, `~/.zkminer/.env`, the job journal and the config file (its
+  `[chain]` and `[artifacts]` RPC URLs may carry a provider's key; `zkminer init` writes it
+  labelled) carry a Medium no-read-up label, read back after it is set. A file the account can
+  neither label nor, as its owner, open to labelling (one another account owns and made private to
+  it without `WO`) is paged (`PAGE: SECRETS-UNLABELLED`), and no Low worker starts until it is
+  fixed. The witness broker's config and the key files it names cannot be labelled: the broker
+  reads them in its AppContainer, at Low like the workers. They get a protected DACL instead,
+  read back after it is set: every right to SYSTEM and to the marker (conditional on the user,
+  as above: the miner, the user's own programs and the broker's process), reading to the
+  broker's role, and nothing to the owner beyond waiting (`OWNER RIGHTS`, so the owner's implicit
+  rights give a Low worker nothing). One that cannot be given it refuses Low workers the same
+  way. With `ZKMINER_WORKER_KEEP_MARKER=1` the workers hold the marker and can read them.
 - **The miner.** Its process and threads grant the user only seeing, waiting for and ending them,
   and carry a Medium no-write, no-read, no-execute-up label: a Low worker can neither read nor
   end the miner. A job whose proof the miner died in the middle of in three runs in a row (counted
@@ -720,8 +728,8 @@ escape its executor:
   there.
 - **What an escaped guest in a Low worker can still do.** Use the network: a Low process has it,
   and no firewall rule is installed. Read what the user's files grant Everyone or Users and the
-  user's files without a label (the operator's documents, `config.toml` with a keyed RPC URL,
-  unless they are kept elsewhere or labelled). Open, read and end the processes another Low
+  user's files without a label or the DACL above (the operator's documents, any other file in the
+  profile that holds a keyed URL, unless they are kept elsewhere or labelled). Open, read and end the processes another Low
   worker starts (SP1's `sp1-gpu-server`) and their threads, which keep the token's default DACL,
   and tamper with the temporary and cache directories every Low worker shares (a poisoned kernel
   cache, or a full disk), which can fail other jobs' proofs, and with the witness proofs' segment

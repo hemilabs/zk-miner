@@ -351,7 +351,9 @@ impl BrokerProcess {
 impl BrokerProcess {
     /// As on Linux (see the Linux `start`), with the broker in its AppContainer: its binary (the
     /// program file only: it links the C runtime statically and loads no DLL from beside it), its
-    /// config file and every key file the config names are granted to its role's capability for reading, and its `spool_dir` (created if missing) for reading and writing.
+    /// config file and every key file the config names are granted to its role's capability for
+    /// reading (with Low workers, in a DACL that keeps them out), and its `spool_dir` (created if
+    /// missing) for reading and writing.
     /// `cgroup_root` is unused; `spawner` too (the job object, not the spawning thread, ties the
     /// broker's life to the miner's).
     pub fn start(
@@ -395,15 +397,21 @@ impl BrokerProcess {
         let sid = ws::container_sid(ws::Role::Broker).context("the broker's AppContainer")?;
         crate::winio::granted(&binary, ws::Role::Broker)
             .context("granting the broker binary to its AppContainer")?;
-        ws::grant(&config, &sid, ws::Access::Read)
-            .context("granting the broker config to its AppContainer")?;
-        for key in broker_key_files(&config)? {
-            ws::grant(&key, &sid, ws::Access::Read).with_context(|| {
-                format!(
-                    "granting the key file {} to the broker's AppContainer",
-                    key.display()
-                )
+        let mut files = vec![config.clone()];
+        files.extend(broker_key_files(&config)?);
+        for file in &files {
+            ws::grant(file, &sid, ws::Access::Read).with_context(|| {
+                format!("granting {} to the broker's AppContainer", file.display())
             })?;
+        }
+        // With Low workers, then given the DACL that grants them to the miner and the broker's role
+        // and to no Low worker (`windows_sandbox::protect_broker_files`, as at the miner's start: a
+        // label would keep the broker out too, at Low in its AppContainer), whatever the grant made
+        // of the file's ACL. One that cannot be given it has refused Low workers at the start.
+        if zkminer_prover::windows_sandbox::low_il_workers() {
+            if let Err(why) = zkminer_prover::windows_sandbox::protect_broker_files(&files) {
+                tracing::warn!("{why}");
+            }
         }
         std::fs::create_dir_all(&spool_dir)
             .with_context(|| format!("creating the broker's spool {}", spool_dir.display()))?;

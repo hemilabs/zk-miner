@@ -15,9 +15,11 @@
 //! - Every worker runs at Low integrity ([`low_il_workers`]): it cannot open the miner at all
 //!   (another process of the user's at Medium, only to see and end it), nor write a file or
 //!   registry key at Medium. Its temporary, cache and segment directories are made writable at Low
-//!   before each Low worker starts ([`low_dirs`]), and the key file, `~/.zkminer/.env` and the lock
-//!   journal get a label Low processes cannot read through ([`protect_secrets`],
-//!   [`write_secret_file`]); a Low worker is never started beside one that could not be labelled.
+//!   before each Low worker starts ([`low_dirs`]), and the key file, `~/.zkminer/.env`, the lock
+//!   journal and the config file get a label Low processes cannot read through
+//!   ([`protect_secrets`], [`write_secret_file`]), the witness broker's config and key files a DACL
+//!   no Low worker matches ([`protect_broker_files`]); a Low worker is never started beside one
+//!   that could not be closed to it. Other files of the user's it can still read.
 //!   What its warm-up downloads or builds in the profile (`~/.risc0`, `~/.sp1`) its binary installs
 //!   first, at Medium (`worker::install_artifacts_at_medium`, and [`install_sp1_server`]). No other
 //!   Low worker can open its process or first thread at all ([`low_worker_descriptors`]), nor a
@@ -997,18 +999,22 @@ fn label_secret(path: &Path) -> Result<(), String> {
     }
 }
 
-/// [`label_secret`] on each of the key file (if the key comes from one), `<home>/.zkminer/.env` and
-/// the journal that exists: those that could not be labelled, in one message with the remedy.
+/// [`label_secret`] on each of the key file (if the key comes from one), `<home>/.zkminer/.env`, the
+/// journal and the miner's config file (`config`: its `[chain]` and `[artifacts]` RPC URLs may
+/// carry a provider's key) that exists: those that could not be labelled, in one message with the
+/// remedy. No Low process reads the config: the workers are told what they need by the miner.
 fn label_secrets(
     key_file: Option<&Path>,
     home: Option<&Path>,
     journal: &Path,
+    config: Option<&Path>,
 ) -> Result<(), String> {
     let env_file = home.map(|h| h.join(".zkminer").join(".env"));
     let failed: Vec<String> = key_file
         .into_iter()
         .chain(env_file.as_deref())
         .chain([journal])
+        .chain(config)
         .filter(|path| path.exists())
         .filter_map(|path| {
             label_secret(path)
@@ -1132,13 +1138,28 @@ static SECRETS: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 /// `key_env_var`) a copy of the variable in this user's registry environment refuses Low workers
 /// the same way ([`other_key_copies`]), and so does an unlabelled copy of the key kept in a Volume
 /// Shadow Copy (`SECRETS-IN-SNAPSHOT`, [`crate::windows_snapshots`]).
-pub fn protect_secrets(key_file: Option<&Path>, key_env_var: Option<&str>, journal: &Path) {
+///
+/// The miner's config file (`config`) is labelled like the key file. The witness broker's config
+/// and key files (`broker_files`) cannot be: the broker reads them in its AppContainer, which runs
+/// at Low like the workers, so a no-read-up label would keep it out too. They get a DACL that
+/// grants them to the miner and the broker and to no Low worker instead
+/// ([`protect_broker_files`]); one that cannot be given it refuses Low workers the same way.
+pub fn protect_secrets(
+    key_file: Option<&Path>,
+    key_env_var: Option<&str>,
+    journal: &Path,
+    config: Option<&Path>,
+    broker_files: &[PathBuf],
+) {
     if !low_il_workers() {
         page_medium_workers();
         return;
     }
     let labelled = both(
-        label_secrets(key_file, dirs::home_dir().as_deref(), journal),
+        both(
+            label_secrets(key_file, dirs::home_dir().as_deref(), journal, config),
+            protect_broker_files(broker_files),
+        ),
         other_key_copies(
             key_env_var,
             dirs::config_dir().as_deref(),
@@ -1156,8 +1177,8 @@ pub fn protect_secrets(key_file: Option<&Path>, key_env_var: Option<&str>, journ
     *SECRETS.lock().unwrap_or_else(|p| p.into_inner()) = Some(labelled);
 }
 
-/// Before a Low worker: whether the secrets are labelled ([`protect_secrets`]), labelling `.env`
-/// and the default journal first if nothing did.
+/// Before a Low worker: whether the secrets are labelled ([`protect_secrets`]), labelling `.env`,
+/// the default journal and the default config first if nothing did.
 fn secrets_labelled() -> Result<(), String> {
     let mut state = SECRETS.lock().unwrap_or_else(|p| p.into_inner());
     if state.is_none() {
@@ -1168,8 +1189,12 @@ fn secrets_labelled() -> Result<(), String> {
             .unwrap_or(Path::new("."))
             .join(".zkminer")
             .join("job_journal.json");
+        // `ZkMinerConfig::default_path`.
+        let config = home
+            .as_deref()
+            .map(|h| h.join(".zkminer").join("config.toml"));
         let labelled = both(
-            label_secrets(None, home.as_deref(), &journal),
+            label_secrets(None, home.as_deref(), &journal, config.as_deref()),
             other_key_copies(None, dirs::config_dir().as_deref(), |_| Vec::new()),
         );
         if let Err(why) = &labelled {
@@ -1181,20 +1206,22 @@ fn secrets_labelled() -> Result<(), String> {
     state.clone().unwrap_or(Ok(()))
 }
 
-/// For `zkminer doctor`, read only: those of the key file, `<home>/.zkminer/.env` and the journal
-/// that exist and have no label that keeps Low processes from reading them, each with whether this
-/// account could label it ([`protect_secrets`] does at the miner's start): it may change the
-/// file's label, or, as its owner, its DACL. Nothing is changed.
+/// For `zkminer doctor`, read only: those of the key file, `<home>/.zkminer/.env`, the journal and
+/// the config file that exist and have no label that keeps Low processes from reading them, each
+/// with whether this account could label it ([`protect_secrets`] does at the miner's start): it
+/// may change the file's label, or, as its owner, its DACL. Nothing is changed.
 pub fn secrets_unlabelled(
     key_file: Option<&Path>,
     home: &Path,
     journal: &Path,
+    config: Option<&Path>,
 ) -> Vec<(PathBuf, bool)> {
     const READ_CONTROL: u32 = 0x0002_0000;
     let env_file = home.join(".zkminer").join(".env");
     key_file
         .into_iter()
         .chain([env_file.as_path(), journal])
+        .chain(config)
         .filter(|path| path.exists() && !has_no_read_up_label(path).unwrap_or(false))
         .map(|path| {
             let labellable = open_for(path, WRITE_OWNER).is_ok()
@@ -1252,6 +1279,169 @@ fn write_labelled_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
     file.write_all(contents)
 }
+
+/// The DACL of the witness broker's config and key files: protected (nothing inherited), every
+/// right to SYSTEM and to this user's processes that hold the marker group (`marker_ace`, an entry
+/// for the marker SID conditional on this user's: the miner, the operator's own programs, and the
+/// broker's AppContainer process, which the miner starts), reading to the broker's role
+/// (`broker`, its capability SID, which an AppContainer process needs besides), and to the owner
+/// only `SYNCHRONIZE` (`OWNER RIGHTS`, so that the owner's implicit `READ_CONTROL` and `WRITE_DAC`
+/// cannot give a Low worker of the same user the rest). A Low worker holds the marker deny-only
+/// (`zkminer_prover_protocol::logon`) and is not the broker: it gets nothing. A label cannot do
+/// this: the broker runs at Low too.
+fn broker_file_sddl(marker_ace: &str, broker: &str) -> String {
+    format!("D:P(A;;FA;;;SY){marker_ace}(A;;FR;;;{broker})(A;;0x100000;;;OW)")
+}
+
+/// Whether a token that holds none of `grantees` but this user's ordinary SIDs (a Low worker:
+/// the marker deny-only, no AppContainer) is kept from reading a file whose DACL grants reading
+/// to `grantees` (`windows_account::dacl_grantees`): every one is SYSTEM, the marker (`marker`)
+/// or an AppContainer or capability SID (`S-1-15-...`).
+pub(crate) fn kept_from_low_workers(grantees: &[String], marker: &str) -> bool {
+    grantees.iter().all(|sid| {
+        sid == "S-1-5-18" || sid.eq_ignore_ascii_case(marker) || sid.starts_with("S-1-15-")
+    })
+}
+
+/// Whether the DACL of `path` keeps Low workers from reading it ([`kept_from_low_workers`]).
+fn broker_file_kept(path: &Path, marker: &str) -> io::Result<bool> {
+    use crate::windows_account::{dacl_grantees, file_dacl, READ_RIGHTS};
+    let descriptor = file_dacl(path)?;
+    let grantees = dacl_grantees(&descriptor, READ_RIGHTS, false).map_err(io::Error::other)?;
+    Ok(kept_from_low_workers(&grantees, marker))
+}
+
+/// [`broker_file_sddl`] for this process (its marker) and the broker's role.
+fn own_broker_file_sddl() -> io::Result<(String, String)> {
+    let marker = zkminer_prover_protocol::logon::marker_sid()?;
+    let ace = zkminer_prover_protocol::logon::own_marker_ace("FA")?;
+    let broker =
+        zkminer_witness_winsandbox::container_sid(zkminer_witness_winsandbox::Role::Broker)
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .to_string_sid();
+    Ok((broker_file_sddl(&ace, &broker), marker))
+}
+
+/// Give each of `files` that exists (the witness broker's config and the key files it names)
+/// [`broker_file_sddl`]'s DACL, through a handle opened for `WRITE_DAC` (this user's own file, or
+/// one it owns), and check that it keeps Low workers out: those it does not, in one message with
+/// the remedy. Nothing is read. With the workers keeping the marker
+/// (`ZKMINER_WORKER_KEEP_MARKER=1`) no DACL can tell them from the miner: said, not refused.
+pub fn protect_broker_files(files: &[PathBuf]) -> Result<(), String> {
+    let files: Vec<&PathBuf> = files.iter().filter(|p| p.exists()).collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    let (sddl, marker) = match own_broker_file_sddl() {
+        Ok(v) => v,
+        Err(e) => return Err(format!("the witness broker's files: their DACL ({e})")),
+    };
+    let failed: Vec<String> = files
+        .iter()
+        .filter_map(|path| {
+            let set = Descriptor::from_sddl(&sddl).and_then(|d| {
+                let file = open_for(path, READ_CONTROL_RIGHT | WRITE_DAC)?;
+                set_dacl(file.as_raw_handle(), d.0)
+            });
+            match (broker_file_kept(path, &marker), set) {
+                (Ok(true), _) => None,
+                (Ok(false), Err(e)) => Some(format!("{} ({e})", path.display())),
+                (Ok(false), Ok(())) => Some(format!("{} (the DACL did not take)", path.display())),
+                (Err(e), _) => Some(format!("{} ({e})", path.display())),
+            }
+        })
+        .collect();
+    if std::env::var_os("ZKMINER_WORKER_KEEP_MARKER").is_some_and(|v| v == "1") {
+        tracing::warn!(
+            "ZKMINER_WORKER_KEEP_MARKER=1: the workers hold the marker group, so the witness \
+             broker's config and key files are readable to a Low worker"
+        );
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let one = failed.len() == 1;
+    Err(format!(
+        "the witness broker's {} {} could not be made unreadable to Low-integrity workers (a \
+         label cannot do it: the broker reads {} at Low in its AppContainer): no worker is \
+         started until {} fixed. Setting the DACL needs the right to change it, which this account \
+         has on its own files: as an administrator, make the account the owner (`icacls \"<file>\" \
+         /setowner <account>`), then start the miner again",
+        if one { "file" } else { "files" },
+        failed.join(", "),
+        if one { "it" } else { "them" },
+        if one { "it is" } else { "they are" },
+    ))
+}
+
+/// For `zkminer doctor`, read only: those of `files` (the broker's config and key files) that
+/// exist and that a Low worker could read, each with whether this account could fix it
+/// ([`protect_broker_files`] does at the miner's start): it may change the file's DACL.
+pub fn broker_files_exposed(files: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+    let Ok(marker) = zkminer_prover_protocol::logon::marker_sid() else {
+        return files
+            .iter()
+            .filter(|p| p.exists())
+            .map(|p| (p.clone(), false))
+            .collect();
+    };
+    files
+        .iter()
+        .filter(|p| p.exists() && !broker_file_kept(p, &marker).unwrap_or(false))
+        .map(|p| {
+            (
+                p.clone(),
+                open_for(p, READ_CONTROL_RIGHT | WRITE_DAC).is_ok(),
+            )
+        })
+        .collect()
+}
+
+/// Write `contents` to a new `path` (an existing one is replaced) with [`broker_file_sddl`]'s DACL
+/// from its creation when workers run at Low: a broker config the miner writes (a simulation's
+/// copy). A plain write otherwise.
+pub fn write_broker_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const CREATE_NEW: u32 = 1;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    if !low_il_workers() {
+        return std::fs::write(path, contents);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let descriptor = Descriptor::from_sddl(&own_broker_file_sddl()?.0)?;
+    let attributes = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: descriptor.0,
+        inherit_handle: 0,
+    };
+    let name = wide(path.as_os_str());
+    // SAFETY: a NUL-terminated path and a SECURITY_ATTRIBUTES that outlives the call.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle as isize == -1 || handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a valid file handle this function owns, handed to `File` to close.
+    let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
+    file.write_all(contents)
+}
+
+/// `READ_CONTROL`, which reading a DACL back through a handle needs.
+const READ_CONTROL_RIGHT: u32 = 0x0002_0000;
 
 /// The directories a Low worker is pointed at by its environment: (variable, directory name below
 /// `%LOCALAPPDATA%\zkminer\worker`).
@@ -2691,6 +2881,103 @@ mod tests {
             .unwrap()
     }
 
+    /// The witness broker's files are kept from Low workers by their DACL alone: SYSTEM, the marker
+    /// and AppContainer or capability SIDs may be granted reading; this user, its groups or anyone
+    /// else may not.
+    #[test]
+    fn a_broker_file_is_kept_only_by_grants_a_low_worker_lacks() {
+        let marker = "S-1-5-15";
+        let ok = |sids: &[&str]| {
+            kept_from_low_workers(
+                &sids.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                marker,
+            )
+        };
+        assert!(ok(&[]));
+        assert!(ok(&["S-1-5-18", "S-1-5-15", "S-1-15-3-1024-1-2-3"]));
+        assert!(!ok(&["S-1-5-18", "S-1-5-21-1-2-3-1001"]));
+        assert!(!ok(&["S-1-5-32-544"]));
+        assert!(!ok(&["S-1-3-4"]));
+        assert!(!ok(&["S-1-1-0"]));
+        assert!(broker_file_sddl(
+            "(XA;;FA;;;S-1-5-15;(Member_of {SID(S-1-5-21-1)}))",
+            "S-1-15-3-9"
+        )
+        .starts_with("D:P(A;;FA;;;SY)(XA;;FA;;;S-1-5-15;"));
+    }
+
+    /// The broker's config and key files get a DACL a Low worker cannot read through, the miner
+    /// still can, and doctor finds nothing left; a copy the miner writes has it from its creation.
+    #[test]
+    fn the_broker_files_are_kept_from_low_workers() {
+        if skipped_when_elevated("the broker files' DACL") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("zkminer-broker-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("broker.toml");
+        let key = dir.join("rpc.key");
+        std::fs::write(&config, b"[broker]").unwrap();
+        std::fs::write(&key, b"not a key").unwrap();
+        let files = vec![config.clone(), key.clone(), dir.join("missing.key")];
+        let before = broker_files_exposed(&files);
+        let protected = protect_broker_files(&files);
+        let after = broker_files_exposed(&files);
+        let readable = std::fs::read(&key).map(|b| b == b"not a key");
+        // Again, over the DACL it set: still this user's to change.
+        let again = protect_broker_files(&files);
+        let copy = dir.join("copy.toml");
+        let written = write_broker_file(&copy, b"[copy]");
+        let copy_exposed = broker_files_exposed(std::slice::from_ref(&copy));
+        let mut child = low_helper_child(
+            "windows_sandbox::tests::low_helper",
+            &[
+                (HELPER, "low".into()),
+                ("ZKMINER_TEST_PARENT", std::process::id().to_string()),
+                ("ZKMINER_TEST_SECRET", key.display().to_string()),
+                ("ZKMINER_TEST_JOURNAL", copy.display().to_string()),
+                ("ZKMINER_TEST_LOW_DIR", dir.display().to_string()),
+                ("ZKMINER_TEST_MEDIUM_DIR", dir.display().to_string()),
+            ],
+        );
+        let out = read_all(&mut child);
+        let status = child.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(before, vec![(config, true), (key, true)]);
+        assert_eq!(protected, Ok(()));
+        assert!(after.is_empty(), "{after:?}");
+        assert_eq!(readable.map_err(|e| e.raw_os_error()), Ok(true));
+        assert_eq!(again, Ok(()));
+        assert_eq!(written.map_err(|e| e.raw_os_error()), Ok(()));
+        assert!(copy_exposed.is_empty(), "{copy_exposed:?}");
+        assert!(status.success(), "{status:?}\n{out}");
+        assert!(out.contains("READ_SECRET Err(Some(5))"), "{out}");
+        assert!(out.contains("READ_JOURNAL Err(Some(5))"), "{out}");
+    }
+
+    /// The miner's config (its RPC URLs may carry a provider's key) is written labelled unreadable
+    /// to Low processes from its creation, and stays so when written again over the old one.
+    #[test]
+    fn the_config_is_written_labelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = zkminer_config::ZkMinerConfig::default();
+        config.save(Some(&path)).unwrap();
+        assert!(has_no_read_up_label(&path).unwrap());
+        config.save_template(Some(&path)).unwrap();
+        assert!(has_no_read_up_label(&path).unwrap());
+        assert!(zkminer_config::ZkMinerConfig::load(Some(&path)).is_ok());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        assert!(
+            secrets_unlabelled(None, dir.path(), &dir.path().join("j"), Some(&path)).is_empty()
+        );
+    }
+
     /// KL1: a key file made private as the README said (`/inheritance:r /grant:r <account>:R`) no
     /// longer lets its user set the label directly, but its owner still labels it, leaves its DACL
     /// as it was, and a Low worker then cannot read it.
@@ -2708,12 +2995,12 @@ mod tests {
         icacls(&key, &["/inheritance:r", "/grant:r", &format!("*{user}:R")]);
         let private = dacl_of(&key);
         let journal = dir.join("journal.json");
-        let before = secrets_unlabelled(Some(&key), &dir, &journal);
+        let before = secrets_unlabelled(Some(&key), &dir, &journal, None);
         let direct = label_no_read_up(&key).map_err(|e| e.raw_os_error());
         let labelled = label_secret(&key);
         let label_held = has_no_read_up_label(&key).unwrap();
         let after = dacl_of(&key);
-        let unlabelled_after = secrets_unlabelled(Some(&key), &dir, &journal);
+        let unlabelled_after = secrets_unlabelled(Some(&key), &dir, &journal, None);
         let mut child = low_helper_child(
             "windows_sandbox::tests::low_helper",
             &[
@@ -2766,8 +3053,8 @@ mod tests {
             ],
         );
         let journal = dir.join("job_journal.json");
-        let refused = label_secrets(Some(&key), None, &journal);
-        let unlabelled = secrets_unlabelled(Some(&key), &dir, &journal);
+        let refused = label_secrets(Some(&key), None, &journal, None);
+        let unlabelled = secrets_unlabelled(Some(&key), &dir, &journal, None);
         let _ = std::fs::remove_dir_all(&dir);
         let why = refused.unwrap_err();
         assert!(

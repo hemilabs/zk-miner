@@ -1262,10 +1262,20 @@ fn halve_endpoint_rates(v: &mut toml::Value) {
 /// Writes `text` to a new file only this user can read (a broker configuration may carry endpoint
 /// keys).
 ///
-/// Windows: the file inherits its directory's ACL, which under the user's profile (simulate's work
-/// directory, `~/.zkminer/simulate`) grants only the user, SYSTEM and Administrators.
+/// Windows: with Low workers, with the DACL that keeps them out of the broker's files from its
+/// creation (`windows_sandbox::write_broker_file`); otherwise the file inherits its directory's
+/// ACL, which under the user's profile (simulate's work directory, `~/.zkminer/simulate`) grants
+/// only the user, SYSTEM and Administrators.
 fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
+    #[cfg(windows)]
+    if zkminer_prover::windows_sandbox::low_il_workers() {
+        if path.exists() {
+            anyhow::bail!("creating {}: it exists", path.display());
+        }
+        return zkminer_prover::windows_sandbox::write_broker_file(path, text.as_bytes())
+            .with_context(|| format!("writing {}", path.display()));
+    }
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = std::fs::OpenOptions::new();
