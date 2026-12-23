@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use crossterm::{
-    event::{KeyCode, KeyModifiers},
+    event::{DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -87,6 +87,11 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
         // terminal from selecting and copying text (a job id, an address).
         EnterAlternateScreen,
     )?;
+    // Bracketed paste: a terminal that supports it delivers pasted text as one paste event, not as
+    // key presses that could offer and confirm a stake (`s`, `y`). Not every terminal (nor
+    // crossterm on the legacy Windows console API) has it: there a paste still comes as keys, and
+    // the confirmation's minimum delay (`stake::confirm_too_soon`) stops it.
+    let _ = execute!(stdout, EnableBracketedPaste);
     enable_raw_mode()?;
     // Restore on EVERY exit path, not just the `q` break below. `run()` in zkminer-cli
     // deliberately falls THROUGH a `run_tui` error into its shutdown ladder (drain → abandon →
@@ -105,6 +110,7 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
             // would move the cursor over what was printed since.
             if !*TERMINAL.lock().unwrap_or_else(|p| p.into_inner()) {
                 let _ = disable_raw_mode();
+                let _ = execute!(io::stdout(), DisableBracketedPaste);
                 let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
             }
         }
@@ -178,6 +184,10 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
                     benchmark_when_free(&mut s)
                 }
                 AppEvent::Resize(_, _) => PostKeyAction::None,
+                AppEvent::Paste(text) => {
+                    handle_paste(&mut *state.write().await, &text);
+                    PostKeyAction::None
+                }
             };
 
             // A signal asked us to shut down: leave the TUI so `run()` continues into its
@@ -240,6 +250,7 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
         return Ok(());
     }
     disable_raw_mode()?;
+    let _ = execute!(terminal.backend_mut(), DisableBracketedPaste);
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
@@ -272,7 +283,24 @@ pub fn restore_terminal() {
     *taken = true;
     ENDED.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
     let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+}
+
+/// Pasted text (bracketed paste): typed into the Logs filter while it is being typed (control
+/// characters dropped), else ignored. Never a command, a stake's offer or its confirmation: a
+/// stake's arm is left as it was.
+fn handle_paste(state: &mut MinerState, text: &str) {
+    let stopping = state.shutdown.is_some() || state.stop_prompt.is_some();
+    if !state.log_filter_editing || stopping {
+        return;
+    }
+    let f = state.log_filter.get_or_insert_with(String::new);
+    f.extend(text.chars().filter(|c| !c.is_control()));
+    if f.is_empty() {
+        state.log_filter = None;
+    }
+    state.log_scroll = 0;
 }
 
 /// What a stake cancelled by another key says (the Wallet tab's note, the wizard's message line).
@@ -661,16 +689,23 @@ fn wallet_stake_key(
 }
 
 /// `y` on the Wallet tab while `[s]`'s offer of `amount` (made at `at`) is armed: stake it, unless
-/// the offer has lapsed.
+/// the offer has lapsed, or it came too soon after the offer (`stake::confirm_too_soon`: then the
+/// offer stands).
 fn wallet_confirm_key(
     state: &mut MinerState,
     amount: u128,
     at: std::time::Instant,
 ) -> PostKeyAction {
     use zkminer_chain::staking::fmt_hemi_ceil;
-    if !crate::stake::offer_stands(at, std::time::Instant::now()) {
+    let now = std::time::Instant::now();
+    if !crate::stake::offer_stands(at, now) {
         state.wallet_stake_note =
             Some("The stake offer lapsed; nothing was sent. Press s to be asked again.".into());
+        return PostKeyAction::None;
+    }
+    if crate::stake::confirm_too_soon(at, now) {
+        state.wallet_stake_armed = Some((amount, at));
+        state.wallet_stake_note = Some(crate::stake::CONFIRM_TOO_SOON.into());
         return PostKeyAction::None;
     }
     state.wallet_stake_note = Some(format!("Staking {} HEMI...", fmt_hemi_ceil(amount)));
@@ -1995,6 +2030,15 @@ mod batch5_tests {
             .contains("cancelled"));
         handle_key(&mut s, key(KeyCode::Char('s')));
         assert!(s.wallet_stake_note.as_deref().unwrap().contains("Press y"));
+        // A `y` right after the offer (pasted "sy", typed through the console as keys) sends
+        // nothing, and the offer stands.
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::None
+        ));
+        assert!(s.wallet_stake_armed.is_some());
+        assert!(s.wallet_stake_note.as_deref().unwrap().contains("too soon"));
+        backdate_wallet_arm(&mut s, crate::stake::CONFIRM_MIN_DELAY);
         assert!(matches!(
             handle_key(&mut s, key(KeyCode::Char('y'))),
             PostKeyAction::WalletStake { amount } if amount == 300 * H
@@ -2101,6 +2145,24 @@ mod batch5_tests {
         assert_eq!(s.wallet_stake_armed, None);
     }
 
+    /// Pasted text (bracketed paste) never offers nor confirms a stake, nor disarms one; it goes
+    /// into the Logs filter while that is being typed, control characters dropped.
+    #[test]
+    fn a_paste_is_no_key() {
+        let mut s = wallet(100 * H);
+        handle_paste(&mut s, "sy");
+        assert_eq!(s.wallet_stake_armed, None);
+        handle_key(&mut s, key(KeyCode::Char('s')));
+        backdate_wallet_arm(&mut s, crate::stake::CONFIRM_MIN_DELAY);
+        let armed = s.wallet_stake_armed;
+        handle_paste(&mut s, "y");
+        assert_eq!(s.wallet_stake_armed, armed);
+        assert_eq!(s.log_filter, None);
+        s.log_filter_editing = true;
+        handle_paste(&mut s, "ga\u{1b}[2Js\n");
+        assert_eq!(s.log_filter.as_deref(), Some("ga[2Js"));
+    }
+
     /// The setup wizard's `s` arm is disarmed by keys handled before the wizard's own (`?`).
     #[test]
     fn the_setup_stake_arm_survives_no_other_key() {
@@ -2131,6 +2193,13 @@ mod batch5_tests {
             s.setup_status.stake_armed.is_some(),
             "a fresh first press asks again"
         );
+        // Too soon after the offer: nothing sent, still armed.
+        assert!(matches!(
+            handle_key(&mut s, key(KeyCode::Char('y'))),
+            PostKeyAction::None
+        ));
+        let at = s.setup_status.stake_armed.as_mut().expect("still armed");
+        *at = at.checked_sub(crate::stake::CONFIRM_MIN_DELAY).unwrap();
         assert!(matches!(
             handle_key(&mut s, key(KeyCode::Char('y'))),
             PostKeyAction::SetupStake

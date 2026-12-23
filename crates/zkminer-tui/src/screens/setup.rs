@@ -423,10 +423,17 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
             {
                 return SetupAction::None;
             }
-            if !crate::stake::offer_stands(at, std::time::Instant::now()) {
+            let now = std::time::Instant::now();
+            if !crate::stake::offer_stands(at, now) {
                 state.setup_status.last_error = Some(
                     "The stake offer lapsed; nothing was sent. Press s to be asked again.".into(),
                 );
+                return SetupAction::None;
+            }
+            // Too soon after the offer (pasted text typed through): the offer stands.
+            if crate::stake::confirm_too_soon(at, now) {
+                state.setup_status.stake_armed = Some(at);
+                state.setup_status.last_error = Some(crate::stake::CONFIRM_TOO_SOON.into());
                 return SetupAction::None;
             }
             state.setup_status.pending_action = Some("Approving + staking HEMI...".to_string());
@@ -556,6 +563,17 @@ mod tests {
             .as_deref()
             .is_some_and(|m| m.contains("stake 400.00 HEMI")));
         assert_eq!(state.setup_status.stake_offered, Some(400 * H));
+        // A `y` right after the offer (pasted text typed through): nothing sent, still armed.
+        assert!(matches!(
+            handle_setup_key(&mut state, KeyCode::Char('y')),
+            SetupAction::None
+        ));
+        assert!(state.setup_status.stake_armed.is_some());
+        assert!(state
+            .setup_status
+            .last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("too soon")));
         // A held `s` (its auto-repeats, the first after the OS repeat delay): nothing sent, still
         // armed, at any gap.
         for gap in [0, 600, 30, 1_000] {

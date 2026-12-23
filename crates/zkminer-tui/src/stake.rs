@@ -407,6 +407,23 @@ pub fn offer_stands(armed_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(armed_at) <= CONFIRM_TIMEOUT
 }
 
+/// A confirmation this soon after its offer was made is no answer to it: text pasted into a
+/// console without bracketed paste (the Windows console's, and any terminal's that lacks it)
+/// arrives as ordinary key presses, so "…sy…" would offer a stake and confirm it at once. Such a `y`
+/// sends nothing and the offer stands; one pressed after reading the offer is far slower.
+pub const CONFIRM_MIN_DELAY: Duration = Duration::from_millis(400);
+
+/// Whether a confirmation at `now` came too soon after the offer made at `armed_at` (see
+/// [`CONFIRM_MIN_DELAY`]).
+pub fn confirm_too_soon(armed_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(armed_at) < CONFIRM_MIN_DELAY
+}
+
+/// What a confirmation that came too soon says: nothing sent, and the offer stands.
+pub const CONFIRM_TOO_SOON: &str =
+    "That y came too soon after the offer to have read it (pasted or typed-ahead text?); nothing was \
+     sent. The offer stands: press y to stake.";
+
 /// How a stake whose receipt was not seen is looked at again. Staking stays shut until it is seen
 /// to land or fail (or the miner restarts): opening it on a timeout could stake the same HEMI twice.
 #[derive(Debug, Clone, Copy)]
@@ -969,6 +986,23 @@ mod tests {
         ));
         assert!(is_confirm_key('y') && is_confirm_key('Y'));
         assert!(!is_confirm_key('s') && !is_confirm_key('S'));
+    }
+
+    /// A confirmation sooner than the minimum delay after the offer is too soon (a paste typing
+    /// "sy" through the console); one at or after it is not.
+    #[test]
+    fn a_confirmation_right_after_the_offer_is_too_soon() {
+        let t0 = Instant::now();
+        assert!(confirm_too_soon(t0, t0));
+        assert!(confirm_too_soon(t0, t0 + Duration::from_millis(5)));
+        assert!(confirm_too_soon(
+            t0,
+            t0 + CONFIRM_MIN_DELAY - Duration::from_millis(1)
+        ));
+        assert!(!confirm_too_soon(t0, t0 + CONFIRM_MIN_DELAY));
+        assert!(!confirm_too_soon(t0, t0 + Duration::from_secs(2)));
+        // A clock that reads earlier than the offer (never, for an `Instant`) is too soon too.
+        assert!(confirm_too_soon(t0 + Duration::from_secs(1), t0));
     }
 
     /// A nonce found taken fails the pending stake only when a later look, some blocks on, still

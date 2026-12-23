@@ -13,6 +13,9 @@ pub enum AppEvent {
     Tick,
     /// Resize event.
     Resize(u16, u16),
+    /// Text pasted into a terminal with bracketed paste on: one event, never key presses, so a
+    /// pasted `s`/`y` cannot offer or confirm a stake.
+    Paste(String),
 }
 
 /// Spawn a background task that reads terminal events and sends them to a channel.
@@ -37,6 +40,11 @@ pub fn spawn_event_reader(tick_rate: Duration) -> mpsc::Receiver<AppEvent> {
                     }
                     Ok(Event::Resize(w, h)) => {
                         if tx.blocking_send(AppEvent::Resize(w, h)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Event::Paste(text)) => {
+                        if tx.blocking_send(AppEvent::Paste(text)).is_err() {
                             return;
                         }
                     }
