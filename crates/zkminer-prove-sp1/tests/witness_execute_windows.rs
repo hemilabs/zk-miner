@@ -154,7 +154,7 @@ fn executes_in_the_sandbox_as_the_measure_path_measures() {
     let started = Instant::now();
     let resp = ok(run("fib", &f, &req));
     eprintln!(
-        "fib({n}) in {:.2}s: {} cycles, peak working set {} MiB",
+        "fib({n}) in {:.2}s: {} cycles, job peak commit {} MiB",
         started.elapsed().as_secs_f64(),
         resp.cycles,
         resp.peak_host_bytes >> 20

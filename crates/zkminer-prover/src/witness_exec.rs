@@ -311,15 +311,18 @@ fn run_execute_frame<T>(
     }
 }
 
-/// An SP1 response with its peak no lower than the launcher's: the cgroup's `memory.peak` (Windows:
-/// the job's peak commit), which the process that ran the requester's guest cannot lower. The
-/// worker's own figure (its peak resident set, or working set) can only add to it: the claim gate
-/// charges the prove's execution beside the warm sp1-gpu-server by this.
+/// An SP1 response with the launcher's peak: the cgroup's `memory.peak` (Windows: the job's peak
+/// commit), which the process that ran the requester's guest can neither lower nor raise. The claim
+/// gate charges the prove's execution beside the warm sp1-gpu-server by this, so the worker's own
+/// figure (its peak resident set, or working set) is not taken: a guest that took the worker over
+/// could report a peak near the host's memory and keep every other job off it. Without a launcher
+/// figure (0 or none) it is 0, which the pipeline charges as the sandbox's whole cap
+/// (`sp1_execute_peak`).
 fn with_launcher_peak(
     mut resp: Sp1WitnessExecuteResponse,
     launcher_peak: Option<u64>,
 ) -> Sp1WitnessExecuteResponse {
-    resp.peak_host_bytes = resp.peak_host_bytes.max(launcher_peak.unwrap_or(0));
+    resp.peak_host_bytes = launcher_peak.unwrap_or(0);
     resp
 }
 
@@ -806,7 +809,8 @@ mod tests {
         let mut frame = Vec::new();
         write_message(&mut frame, &resp).unwrap();
         assert_eq!(parse_sp1_response(&frame, false).unwrap(), resp);
-        // The launcher's peak stands whatever the worker reports below it; a higher report adds.
+        // The launcher's peak stands whatever the worker reports, below it or above; without one
+        // the peak is unknown (0), never the worker's report.
         let low = Sp1WitnessExecuteResponse {
             peak_host_bytes: 0,
             ..resp.clone()
@@ -816,10 +820,10 @@ mod tests {
             9 << 30
         );
         assert_eq!(with_launcher_peak(low, None).peak_host_bytes, 0);
-        assert_eq!(
-            with_launcher_peak(resp.clone(), Some(1)).peak_host_bytes,
-            resp.peak_host_bytes.max(1)
-        );
+        assert!(resp.peak_host_bytes > 1);
+        assert_eq!(with_launcher_peak(resp.clone(), Some(1)).peak_host_bytes, 1);
+        assert_eq!(with_launcher_peak(resp.clone(), None).peak_host_bytes, 0);
+        assert_eq!(with_launcher_peak(resp.clone(), Some(0)).peak_host_bytes, 0);
         assert!(parse_sp1_response(&frame, true).is_err(), "overflowed");
         let mut extra = frame.clone();
         extra.push(0);

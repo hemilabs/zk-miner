@@ -317,15 +317,17 @@ pub fn sp1_simulation_guest_limit(memory_max: u64, prove_limit: u64) -> u64 {
 /// execution, which every SP1 card proves (a bundle's results are keyed by po2).
 pub const SP1_PO2: u8 = 0;
 
-/// The host peak an SP1 execute is charged by: the launcher's figure, or the worker's if higher
-/// (`with_launcher_peak`), and the sandbox's cap when neither measured anything. Never 0, which the
-/// claim gate would read as 'unknown, do not gate' and so skip the check that the prove's execution
-/// fits beside the warm sp1-gpu-server.
+/// The host peak an SP1 execute is charged by: the launcher's figure (`with_launcher_peak`: never
+/// the worker's own, which a guest that took it over could set), at most the sandbox's cap, which
+/// the launcher enforces, and the cap when the launcher measured nothing. Never 0, which the claim
+/// gate would read as 'unknown, do not gate' and so skip the check that the prove's execution fits
+/// beside the warm sp1-gpu-server.
 pub fn sp1_execute_peak(measured: u64, memory_cap: u64) -> u64 {
-    if measured == 0 {
-        memory_cap
-    } else {
-        measured
+    match (measured, memory_cap) {
+        (0, cap) => cap,
+        // No cap configured: nothing to bound it by.
+        (measured, 0) => measured,
+        (measured, cap) => measured.min(cap),
     }
 }
 
@@ -2485,6 +2487,8 @@ mod tests {
     fn an_sp1_execute_that_measured_nothing_is_charged_its_cap() {
         assert_eq!(sp1_execute_peak(3 << 30, 16 << 30), 3 << 30);
         assert_eq!(sp1_execute_peak(0, 16 << 30), 16 << 30);
+        // Nor more than the cap it ran under, whatever reached here.
+        assert_eq!(sp1_execute_peak(60 << 30, 16 << 30), 16 << 30);
     }
 
     fn descriptor(expected: B256, fields: B256, assigned: Address) -> JobDescriptor {
