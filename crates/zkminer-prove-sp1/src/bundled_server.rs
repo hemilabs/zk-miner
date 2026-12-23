@@ -108,7 +108,10 @@ pub(crate) fn install_bundled_server() {
     // What the server loads from beside itself, shipped beside it in turn.
     if let (Some(from_dir), Some(to_dir)) = (bundled.parent(), target.parent()) {
         #[cfg(windows)]
-        place_gnark(from_dir, server_lib_dir().as_deref(), to_dir);
+        if let Err(failure) = place_gnark(from_dir, server_lib_dir().as_deref(), to_dir) {
+            tracing::warn!("{failure}");
+            let _ = INSTALL_FAILURE.set(failure);
+        }
         for name in COMPANIONS {
             let from = from_dir.join(name);
             if !from.is_file() {
@@ -127,27 +130,29 @@ pub(crate) fn install_bundled_server() {
 /// Where the server's gnark DLL ([`GNARK_DLL`]) comes from: from its own `lib` directory when that
 /// has one (none is installed beside the server in `sp1_bin`, and one left there is removed, since
 /// it would be found first), else (an older layout, or a release without `<name>-lib/`) the one
-/// shipped in `worker_dir`, installed beside the server as before.
+/// shipped in `worker_dir`, installed beside the server as before. An error when one left beside
+/// the server can be neither removed nor moved aside: the server would load it, not its own build's.
 #[cfg(windows)]
-fn place_gnark(worker_dir: &Path, lib: Option<&Path>, sp1_bin: &Path) {
+fn place_gnark(worker_dir: &Path, lib: Option<&Path>, sp1_bin: &Path) -> Result<(), String> {
     let beside = sp1_bin.join(GNARK_DLL);
     if lib.is_some_and(|lib| lib.join(GNARK_DLL).is_file()) {
-        match fs::remove_file(&beside) {
-            Ok(()) => tracing::info!(
-                "removed {}: the server loads its own from {}",
-                beside.display(),
-                lib.map(Path::display)
-                    .map(|d| d.to_string())
-                    .unwrap_or_default()
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(
-                "cannot remove {} ({e}); while it is there a server loads it before its own \
-                 build's: stop the miner's SP1 servers and start it again",
-                beside.display()
-            ),
-        }
-        return;
+        remove_stale_gnark(sp1_bin);
+        return match remove_or_set_aside(&beside, |path| fs::remove_file(path)) {
+            Ok(None) => Ok(()),
+            Ok(Some(gone)) => {
+                tracing::info!(
+                    "{gone}: the server loads its own from {}",
+                    lib.map(Path::display)
+                        .map(|d| d.to_string())
+                        .unwrap_or_default()
+                );
+                Ok(())
+            }
+            Err(e) => Err(format!(
+                "{e}; while it is there a server loads it before its own build's: stop the \
+                 miner's SP1 servers and start it again"
+            )),
+        };
     }
     let shipped = worker_dir.join(GNARK_DLL);
     if shipped.is_file() {
@@ -156,6 +161,59 @@ fn place_gnark(worker_dir: &Path, lib: Option<&Path>, sp1_bin: &Path) {
                 "could not install {} beside the server ({e:#})",
                 shipped.display()
             );
+        }
+    }
+    Ok(())
+}
+
+/// Takes `path` out of the way with `remove`, else (a server running from it holds it open, which
+/// Windows refuses to delete but lets be renamed) by renaming it to `<name>.stale-<pid>` beside it,
+/// which a later worker removes ([`remove_stale_gnark`]). What became of it (`None`: it was not
+/// there), or why it is still there.
+#[cfg(windows)]
+fn remove_or_set_aside(
+    path: &Path,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<Option<String>, String> {
+    let removed = match remove(path) {
+        Ok(()) => return Ok(Some(format!("removed {}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => e,
+    };
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".stale-{}", std::process::id()));
+    let aside = PathBuf::from(aside);
+    match fs::rename(path, &aside) {
+        Ok(()) => Ok(Some(format!(
+            "could not remove {} ({removed}): moved it to {}",
+            path.display(),
+            aside.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.exists() => Ok(None),
+        Err(e) => Err(format!(
+            "cannot remove {} ({removed}) nor move it to {} ({e})",
+            path.display(),
+            aside.display()
+        )),
+    }
+}
+
+/// Removes what [`remove_or_set_aside`] left in `sp1_bin` once nothing holds it; one still held
+/// stays for a later worker.
+#[cfg(windows)]
+fn remove_stale_gnark(sp1_bin: &Path) {
+    let prefix = format!("{GNARK_DLL}.stale-");
+    let Ok(entries) = fs::read_dir(sp1_bin) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix))
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            tracing::debug!("removed {}", entry.path().display());
         }
     }
 }
@@ -340,22 +398,69 @@ mod tests {
         fs::write(worker.join(GNARK_DLL), b"gnark built with the CUDA server").unwrap();
 
         // An older layout: no lib directory of its own; installed beside the server.
-        place_gnark(&worker, None, &sp1_bin);
+        place_gnark(&worker, None, &sp1_bin).unwrap();
         assert_eq!(
             fs::read(sp1_bin.join(GNARK_DLL)).unwrap(),
             b"gnark built with the CUDA server"
         );
         // Its own in its lib directory: the one beside the server goes, and none is installed.
         fs::write(lib.join(GNARK_DLL), b"gnark built with the SYCL server").unwrap();
-        place_gnark(&worker, Some(&lib), &sp1_bin);
+        place_gnark(&worker, Some(&lib), &sp1_bin).unwrap();
         assert!(!sp1_bin.join(GNARK_DLL).exists());
-        place_gnark(&worker, Some(&lib), &sp1_bin);
+        place_gnark(&worker, Some(&lib), &sp1_bin).unwrap();
         assert!(!sp1_bin.join(GNARK_DLL).exists());
         // A lib directory without one is an older layout too.
         let empty = worker.join("sp1-gpu-server-lib");
         fs::create_dir_all(&empty).unwrap();
-        place_gnark(&worker, Some(&empty), &sp1_bin);
+        place_gnark(&worker, Some(&empty), &sp1_bin).unwrap();
         assert!(sp1_bin.join(GNARK_DLL).is_file());
+    }
+
+    /// A gnark DLL beside the server that cannot be removed (a running server holds it) is moved
+    /// aside, and what is moved aside is removed by a later worker; one that can be neither removed
+    /// nor moved is an error, which declines SP1, rather than the DLL a server would load.
+    #[cfg(windows)]
+    #[test]
+    fn a_gnark_dll_that_cannot_be_removed_is_moved_aside_or_refused() {
+        let root = TestDir::new();
+        let sp1_bin = root.path().join(".sp1/bin");
+        fs::create_dir_all(&sp1_bin).unwrap();
+        let beside = sp1_bin.join(GNARK_DLL);
+        let held = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let aside = sp1_bin.join(format!("{GNARK_DLL}.stale-{}", std::process::id()));
+
+        assert_eq!(remove_or_set_aside(&beside, held), Ok(None), "not there");
+        fs::write(&beside, b"an older release's").unwrap();
+        let moved = remove_or_set_aside(&beside, held).unwrap().unwrap();
+        assert!(moved.contains("moved it to"), "{moved}");
+        assert!(!beside.exists());
+        assert_eq!(fs::read(&aside).unwrap(), b"an older release's");
+        remove_stale_gnark(&sp1_bin);
+        assert!(!aside.exists());
+
+        // Nowhere to move it: a directory of that name, not empty, is in the way.
+        fs::write(&beside, b"an older release's").unwrap();
+        fs::create_dir_all(aside.join("in the way")).unwrap();
+        let refused = remove_or_set_aside(&beside, held).unwrap_err();
+        assert!(refused.contains("nor move it"), "{refused}");
+        assert!(beside.is_file());
+        // And `place_gnark` reports it, for `install_bundled_server` to decline SP1 on.
+        let worker = root.path().join("release");
+        let lib = worker.join("sp1-gpu-server-lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join(GNARK_DLL), b"its own").unwrap();
+        // A plain remove succeeds here, so hold the file open without delete sharing.
+        let _open = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ
+                .open(&beside)
+                .unwrap()
+        };
+        let failure = place_gnark(&worker, Some(&lib), &sp1_bin).unwrap_err();
+        assert!(failure.contains("loads it before its own"), "{failure}");
+        assert!(beside.is_file());
     }
 
     /// The server's current directory is its own `lib` directory, else the installed server's,
