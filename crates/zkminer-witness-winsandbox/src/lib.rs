@@ -74,14 +74,15 @@ use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, JobObjectAssociateCompletionPortInformation, JobObjectBasicUIRestrictions,
-    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    CreateJobObjectW, IsProcessInJob, JobObjectAssociateCompletionPortInformation,
+    JobObjectBasicUIRestrictions, JobObjectCpuRateControlInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_UI_RESTRICTIONS,
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED,
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
     JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY,
 };
 use windows_sys::Win32::System::SystemServices::{
     JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT,
@@ -1741,6 +1742,60 @@ pub fn in_app_container() -> bool {
     selftest::token_is_app_container()
 }
 
+/// Whether this process is in a job that confines it as [`spawn`]'s does (with a memory cap, its
+/// [`Limits::memory_bytes`]): a memory limit and no other process beside it. Why not, if not. For
+/// a sandboxed binary to check its own state, with [`in_app_container`]: an AppContainer process
+/// started some other way would run a guest with neither cap.
+pub fn in_confining_job() -> Result<(), String> {
+    let mut in_job = 0;
+    // SAFETY: plain FFI; a null job asks about any job, and the pseudo-handle needs no closing.
+    if unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) } == 0 {
+        return Err(format!("IsProcessInJob: {}", io::Error::last_os_error()));
+    }
+    if in_job == 0 {
+        return Err("not in a job".into());
+    }
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: plain FFI with a correctly sized buffer; a null job is this process's own (the
+    // innermost, where jobs nest).
+    let ok = unsafe {
+        QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            &mut info as *mut _ as *mut _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "querying its job's limits: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    confining_limits(&info)
+}
+
+/// [`in_confining_job`] for a job with the limits `info`.
+fn confining_limits(info: &JOBOBJECT_EXTENDED_LIMIT_INFORMATION) -> Result<(), String> {
+    let basic = &info.BasicLimitInformation;
+    let flags = basic.LimitFlags;
+    let memory = (flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0 && info.JobMemoryLimit > 0)
+        || (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0 && info.ProcessMemoryLimit > 0);
+    if !memory {
+        return Err(format!(
+            "its job has no memory limit (limit flags {flags:#x})"
+        ));
+    }
+    if flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS == 0 || basic.ActiveProcessLimit != 1 {
+        return Err(format!(
+            "its job does not hold it alone (limit flags {flags:#x}, active processes {})",
+            basic.ActiveProcessLimit
+        ));
+    }
+    Ok(())
+}
+
 /// Waits for `child` to exit within `timeout`, killing it otherwise; its exit code, or `None` if it
 /// had to be killed.
 pub fn wait_or_kill(child: &SandboxedChild, timeout: Duration) -> io::Result<Option<u32>> {
@@ -1770,6 +1825,66 @@ pub fn exe_dir() -> io::Result<PathBuf> {
 pub fn last_error() -> u32 {
     // SAFETY: plain FFI.
     unsafe { GetLastError() }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+
+    fn limits(
+        flags: u32,
+        active: u32,
+        job: usize,
+        process: usize,
+    ) -> JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        // SAFETY: plain data, all zeros valid.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = flags;
+        info.BasicLimitInformation.ActiveProcessLimit = active;
+        info.JobMemoryLimit = job;
+        info.ProcessMemoryLimit = process;
+        info
+    }
+
+    /// What `spawn` sets for a capped run is confining; a job without a memory limit, or one that
+    /// lets the process start another, is not.
+    #[test]
+    fn only_a_job_as_spawn_sets_it_confines() {
+        let one = JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        let spawned = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_JOB_MEMORY;
+        assert_eq!(confining_limits(&limits(spawned, 1, 1 << 30, 0)), Ok(()));
+        assert_eq!(
+            confining_limits(&limits(
+                one | JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+                1,
+                0,
+                1 << 30
+            )),
+            Ok(())
+        );
+        for (flags, active, job, process) in [
+            (one, 1, 0, 0),
+            (one, 1, 1 << 30, 1 << 30),
+            (one | JOB_OBJECT_LIMIT_JOB_MEMORY, 1, 0, 0),
+            (spawned, 2, 1 << 30, 0),
+            (spawned, 0, 1 << 30, 0),
+            (spawned & !one, 1, 1 << 30, 0),
+        ] {
+            assert!(
+                confining_limits(&limits(flags, active, job, process)).is_err(),
+                "{flags:#x} {active} {job} {process}"
+            );
+        }
+    }
+
+    /// This test process is in no such job (a test runner's job, if any, caps neither).
+    #[test]
+    fn a_test_process_is_not_confined() {
+        assert!(in_confining_job().is_err());
+    }
 }
 
 #[cfg(test)]

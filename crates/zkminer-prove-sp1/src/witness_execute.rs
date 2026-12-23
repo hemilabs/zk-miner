@@ -200,6 +200,14 @@ mod execute {
             );
             std::process::exit(Failure::Sandbox.code());
         }
+        // And in the job the launcher made for it: a memory cap, and no process beside it.
+        if let Err(why) = zkminer_witness_winsandbox::in_confining_job() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "witness execute: not confined by the execute worker's job ({why}); refusing to run"
+            );
+            std::process::exit(Failure::Sandbox.code());
+        }
         // 2. The channels: `[--build] --handles LIST` after the mode argument.
         let args: Vec<String> = std::env::args_os()
             .skip(2)
