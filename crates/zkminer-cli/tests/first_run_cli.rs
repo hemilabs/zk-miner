@@ -188,12 +188,26 @@ fn a_missing_or_misspelt_config_stops_chain_commands() {
     let mut text_cfg = std::fs::read_to_string(&config).unwrap();
     text_cfg = text_cfg.replacen("[chain]\n", "[chain]\nchainid = 5\n", 1);
     std::fs::write(&config, text_cfg).unwrap();
-    for args in [&["status"][..], publish] {
+    // `artifact publish` runs on Linux and Windows only: elsewhere it refuses before any config.
+    let misspelt: &[&[&str]] = if cfg!(any(target_os = "linux", windows)) {
+        &[&["status"], publish]
+    } else {
+        &[&["status"]]
+    };
+    for args in misspelt {
         let out = zkminer(&home, args);
         let (_, stderr) = text(&out);
         assert!(
             stderr.contains("unknown key [chain] chainid (did you mean chain_id?)"),
             "{args:?}: {stderr}"
+        );
+    }
+    if !cfg!(any(target_os = "linux", windows)) {
+        let out = zkminer(&home, publish);
+        let (_, stderr) = text(&out);
+        assert!(
+            !out.status.success() && stderr.contains("runs on Linux and Windows only"),
+            "{stderr}"
         );
     }
     let _ = std::fs::remove_dir_all(&home);

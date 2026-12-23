@@ -14,7 +14,7 @@
 //! stop exits keeping what is held, an abandon releases everything now, and
 //! `zkminer run --release-held` releases everything at once from the start.
 //!
-//! Like the main run, it keeps Windows awake while it holds locks (`keep_awake`, review 7 DI-1): a
+//! Like the main run, it keeps the machine awake (Windows, macOS) while it holds locks (`keep_awake`, review 7 DI-1): a
 //! PC that idles into sleep turns each horizon release (5%) into a full slash. And it keeps the
 //! slash latch (review 7 LD-1): its own releases are noted, and the stake baseline stays current,
 //! so the next correct start does not read them as an unexplained fall.
@@ -132,7 +132,7 @@ impl Schedule {
     }
 }
 
-/// Whether the hold loop keeps Windows awake: while it holds a lock, or a release is in flight.
+/// Whether the hold loop keeps the machine awake (Windows, macOS): while it holds a lock, or a release is in flight.
 pub(super) fn awake_wanted(held: &[Held], in_flight: bool) -> bool {
     !held.is_empty() || in_flight
 }

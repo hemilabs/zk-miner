@@ -651,6 +651,7 @@ const PHASE_FINISHING: u8 = 4;
 const PHASE_KEPT: u8 = 5;
 
 /// Whether a stop has reached the abandon step (every held lock is being released).
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn abandoning() -> bool {
     ladder_phase() == PHASE_ABANDONING
 }
@@ -2199,7 +2200,7 @@ fn insert_measured_value(
                 .filter(|(k, v)| !same_pair(k) && journal_bytes(v) > 0)
                 .map(|(k, v)| (journal_bytes(v), *k))
                 .collect();
-            candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            candidates.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
             let mut freed = 0;
             for (bytes, k) in candidates {
                 if freed >= excess {
@@ -3305,11 +3306,18 @@ async fn record_lock_ends(
     }
 }
 
-/// Windows: keep the machine from sleeping while this miner holds collateral (`holding`: a claim in
-/// flight or a lock on record). Asleep it proves nothing, and its locks run past their deadlines to a
-/// slash. The request belongs to the thread that makes it (`SetThreadExecutionState`), so a thread
-/// of its own makes it and keeps it. The display may still turn off, and a sleep asked for (the power
-/// button, the Start menu) still happens. Nothing elsewhere.
+/// Keep the machine from sleeping while this miner holds collateral (`holding`: a claim in flight or a
+/// lock on record). Asleep it proves nothing, and its locks run past their deadlines to a slash.
+///
+/// - Windows: the request belongs to the thread that makes it (`SetThreadExecutionState`), so a
+///   thread of its own makes it and keeps it. The display may still turn off, and a sleep asked for
+///   (the power button, the Start menu) still happens.
+/// - macOS: `/usr/bin/caffeinate -i -w <this pid>` runs while it holds (an idle-sleep assertion, as
+///   `pmset -g assertions` lists it), and is ended when it holds nothing. `-w` ends it with this
+///   process however this one ends (a crash, SIGKILL), so the assertion never outlives the miner.
+///   The display may still sleep, and a sleep asked for (the Apple menu, closing a laptop's lid
+///   without an external display) still happens.
+/// - Nothing elsewhere.
 fn keep_awake(holding: bool) {
     #[cfg(windows)]
     {
@@ -3355,8 +3363,77 @@ fn keep_awake(holding: bool) {
             }
         });
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static HOLDING: AtomicBool = AtomicBool::new(false);
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        HOLDING.store(holding, Ordering::Relaxed);
+        STARTED.call_once(|| {
+            let spawned = std::thread::Builder::new()
+                .name("keep-awake".into())
+                .spawn(|| {
+                    let mut child: Option<std::process::Child> = None;
+                    let mut warned = false;
+                    loop {
+                        let want = HOLDING.load(Ordering::Relaxed);
+                        // Ended by itself (killed by hand, say): asked for again below.
+                        if let Some(c) = child.as_mut() {
+                            if !matches!(c.try_wait(), Ok(None)) {
+                                child = None;
+                            }
+                        }
+                        if want && child.is_none() {
+                            match caffeinate() {
+                                Ok(c) => {
+                                    tracing::debug!(
+                                        "holding collateral: keeping this Mac from idle sleep \
+                                         (caffeinate, PID {})",
+                                        c.id()
+                                    );
+                                    child = Some(c);
+                                    warned = false;
+                                }
+                                Err(e) if !warned => {
+                                    tracing::warn!(
+                                        "could not keep this Mac awake while holding collateral \
+                                         (/usr/bin/caffeinate: {e}): if it sleeps, its locks can run \
+                                         past their deadlines and be slashed"
+                                    );
+                                    warned = true;
+                                }
+                                Err(_) => {}
+                            }
+                        } else if !want {
+                            if let Some(mut c) = child.take() {
+                                let _ = c.kill();
+                                let _ = c.wait();
+                                tracing::debug!("no collateral held: this Mac may sleep again");
+                            }
+                        }
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
+                });
+            if let Err(e) = spawned {
+                tracing::warn!("could not keep this Mac awake while holding collateral: {e}");
+            }
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = holding;
+}
+
+/// macOS: `caffeinate -i -w <this pid>`, its output discarded, as a child of this process.
+#[cfg(target_os = "macos")]
+fn caffeinate() -> std::io::Result<std::process::Child> {
+    std::process::Command::new("/usr/bin/caffeinate")
+        .arg("-i")
+        .arg("-w")
+        .arg(std::process::id().to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
 }
 
 /// Why a lock this miner holds is not being worked on, recorded where its lifecycle let it go (kept
@@ -3686,6 +3763,7 @@ fn release_set_aside_for(why: &'static str) -> usize {
 fn witness_route_skips(job_id: B256, route: witness::Route) -> bool {
     match route {
         witness::Route::Inline => false,
+        #[cfg(any(target_os = "linux", windows, test))]
         witness::Route::Witness => true,
         witness::Route::WitnessUnserved { wait, why } => {
             set_job_aside(job_id, wait, why);
@@ -8931,13 +9009,24 @@ fn risc0_job_device(backend: &str, cards: &[Risc0Card], device: &str) -> bool {
 /// risc0 installs its `risc0-groth16` component where it is missing (a host with only its GPU driver
 /// has no rzup to install it with). A failure (a network error, the host short of memory just then)
 /// is retried, more patiently each time.
+///
+/// Called again whenever a backend is found not warmed before a claim (`backend_warmed` drops SP1's
+/// flag on a Mac once its circuit is gone): one warm-up thread per backend at a time.
 fn spawn_sp1_warmup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use zkminer_prover_protocol::{BACKEND_RISC0, BACKEND_SP1};
+    static RUNNING: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
     let Some(pool) = zkminer_prover::engine::worker_pool() else {
         return;
     };
-    for (backend, name) in [(BACKEND_SP1, "SP1"), (BACKEND_RISC0, "risc0")] {
+    for (i, (backend, name)) in [(BACKEND_SP1, "SP1"), (BACKEND_RISC0, "risc0")]
+        .into_iter()
+        .enumerate()
+    {
         if !pool.has_slots(backend) || pool.backend_warmed(backend) {
+            continue;
+        }
+        if RUNNING[i].swap(true, Ordering::AcqRel) {
             continue;
         }
         let spawned = std::thread::Builder::new()
@@ -8948,6 +9037,7 @@ fn spawn_sp1_warmup() {
                     match pool.warm_up(backend, zkminer_prover::dispatcher::WARMUP_TIMEOUT) {
                         Ok(summary) => {
                             tracing::info!("{name} is ready: {summary}");
+                            RUNNING[i].store(false, Ordering::Release);
                             return;
                         }
                         Err(e) => {
@@ -8962,6 +9052,7 @@ fn spawn_sp1_warmup() {
                 }
             });
         if let Err(e) = spawned {
+            RUNNING[i].store(false, Ordering::Release);
             tracing::error!(
                 "could not start {name}'s warm-up ({e}); {name} jobs will not be claimed"
             );
@@ -9296,11 +9387,8 @@ async fn miner_brain(
     // concurrent burst of the SAME input under many distinct tags is many distinct descriptor hashes,
     // which would all pass `measuring`, all see an empty cache, and all execute the identical heavy
     // input at once. This set collapses that to one execution per (backend, program, input).
-    let measuring_inputs: std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashSet<(u8, alloy::primitives::B256, alloy::primitives::B256)>,
-        >,
-    > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let measuring_inputs: MeasuringInputs =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     // consecutive wall-clock measure-timeout strikes per (backend, program, input), so a
     // single transient timeout does not permanently blacklist a feasible job (see `measure_cycles`).
     let measure_strikes: MeasureStrikes =
@@ -11421,6 +11509,9 @@ async fn miner_brain(
                                         "Not claiming {backend} jobs until its one-time setup is \
                                          done"
                                     );
+                                    // Its setup may have to run again (SP1's circuit removed on a
+                                    // Mac): a no-op while one runs.
+                                    spawn_sp1_warmup();
                                 }
                                 declines.note(jid, "prover setup still running");
                                 continue;
@@ -12702,8 +12793,7 @@ async fn miner_brain(
                     Some(pool) => pool.min(MAX_INFLIGHT_MEASUREMENTS),
                     None => max_concurrent
                         .saturating_sub(in_flight.len())
-                        .max(1)
-                        .min(MAX_INFLIGHT_MEASUREMENTS),
+                        .clamp(1, MAX_INFLIGHT_MEASUREMENTS),
                 };
                 // The executes it will run: one per size not measured yet (every size, while its
                 // input is unknown).
@@ -13505,7 +13595,6 @@ async fn miner_brain(
 /// Snapshot of the fields we read from getJobStatusView at decision time.
 #[derive(Debug, Clone)]
 struct JobStatusSnapshot {
-    status: u8,
     /// `reopenCount`: at `MAX_REOPEN_COUNT` the router refuses every further claim.
     reopen_count: u8,
     current_price: u128,
@@ -13582,7 +13671,6 @@ impl JobStatusSnapshot {
         // real deadline which is what we want for the evaluator.
         let time_remaining = v.timeRemaining.to::<u64>();
         Self {
-            status: v.status,
             reopen_count: v.reopenCount,
             current_price: v.currentAuctionPrice.to::<u128>(),
             bonus_amount: v.bonusAmount.to::<u128>(),
@@ -14345,6 +14433,7 @@ fn spawn_lifecycle_task(
 }
 
 /// Full lifecycle: claim → fetch descriptor → fetch ELF → prove → fulfill.
+#[allow(clippy::too_many_arguments)]
 async fn process_job_lifecycle(
     client: &ChainClient,
     state: &zkminer_tui::state::SharedState,
@@ -15470,7 +15559,7 @@ async fn process_job_lifecycle(
 
     // Which worker slot actually produced the proof — captured on success so
     // the miner log ties a job to the physical GPU that proved it.
-    let mut proved_on: Option<String> = None;
+    let proved_on: Option<String>;
     let proof = {
         // Free host-RAM waits used by this job. Bounded separately from `attempt`, because a wait
         // deliberately refunds the attempt it would otherwise have spent.
@@ -15647,7 +15736,7 @@ async fn process_job_lifecycle(
             // their system. OpenVM ignores it (and is declined anyway). Never enforce against a
             // zero/unknown id (mock mode) — that would reject every legitimate job.
             let program_id_bytes: Option<[u8; 32]> =
-                (program_id != alloy::primitives::B256::ZERO).then(|| program_id.0);
+                (program_id != alloy::primitives::B256::ZERO).then_some(program_id.0);
             let mv = min_vram;
             let excl = excluded.clone();
             // A risc0 job proves only on a card at a size it measured clean at, at that card's size:
@@ -16866,7 +16955,8 @@ async fn process_job_lifecycle(
                 budget.as_secs()
             ));
         }
-        let stage_deadline = std::time::Instant::now() + (budget - reserve);
+        // A sleep of the Mac (a closed lid) counts against it: `Instant` alone stops meanwhile.
+        let stage_deadline = zkminer_prover::slept::Deadline::after(budget - reserve);
         {
             let mut s = state.write().await;
             s.set_job_note(
@@ -17724,6 +17814,14 @@ impl MeasureStarvationByBackend {
 static MEASURE_STARVATION: std::sync::Mutex<MeasureStarvationByBackend> =
     std::sync::Mutex::new(MeasureStarvationByBackend::new());
 
+/// The (backend, program, input) executions under way: a measurement of an input another one is
+/// executing returns instead of executing it again.
+type MeasuringInputs = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashSet<(u8, alloy::primitives::B256, alloy::primitives::B256)>,
+    >,
+>;
+
 /// Measure a job's TRUE cycle count by running its guest through the RISC-V executor.
 ///
 /// No proof is produced and no GPU is used — this is the simulator, so it costs execution time
@@ -17736,7 +17834,6 @@ static MEASURE_STARVATION: std::sync::Mutex<MeasureStarvationByBackend> =
 /// at roughly 1 HEMI per 9M cycles). An empty field is therefore the rational default for a
 /// submitter and will stay that way, leaving a hardcoded 34e6 constant that is ~8x below the
 /// measured median. Executing the guest ourselves is the only reliable source.
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 async fn measure_cycles(
     client: &ChainClient,
@@ -17752,11 +17849,7 @@ async fn measure_cycles(
     program_id: alloy::primitives::B256,
     measured: &MeasuredCache,
     desc_input: &DescInputCache,
-    measuring_inputs: &std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashSet<(u8, alloy::primitives::B256, alloy::primitives::B256)>,
-        >,
-    >,
+    measuring_inputs: &MeasuringInputs,
     measure_strikes: &MeasureStrikes,
     measured_journal: &JournalLenCache,
     desc_payload: &DescPayloadCache,
@@ -18309,7 +18402,7 @@ async fn measure_cycles(
     // this `program_id_bytes` is advisory and the load-bearing guarantee is the host-side `elf_hash`
     // gate above.
     let program_id_bytes: Option<[u8; 32]> =
-        (program_id != alloy::primitives::B256::ZERO).then(|| program_id.0);
+        (program_id != alloy::primitives::B256::ZERO).then_some(program_id.0);
 
     // Captured before `input` is shared with the blocking closures; the journal-size screen below
     // needs it.
@@ -26435,8 +26528,10 @@ mod r2_sizing_tests {
         assert!(is_synthetic_suite(&synthetic_conservative_benchmark(
             &cards
         )));
-        let mut measured = zkminer_prover::benchmark::BenchmarkSuite::default();
-        measured.cpu_info = "AMD Ryzen Threadripper 3970X 32-Core Processor".to_string();
+        let measured = zkminer_prover::benchmark::BenchmarkSuite {
+            cpu_info: "AMD Ryzen Threadripper 3970X 32-Core Processor".to_string(),
+            ..Default::default()
+        };
         assert!(!is_synthetic_suite(&measured));
     }
 

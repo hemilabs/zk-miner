@@ -621,7 +621,7 @@ impl PowerState {
     }
 
     /// The protocol's form of this reading (`BenchmarkEntry::power_state`, v12).
-    pub fn to_bench(&self) -> zkminer_prover_protocol::BenchPowerState {
+    pub fn to_bench(self) -> zkminer_prover_protocol::BenchPowerState {
         zkminer_prover_protocol::BenchPowerState {
             low_power_mode: self.low_power_mode,
             on_battery: self.on_battery,

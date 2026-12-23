@@ -53,6 +53,7 @@ pub(super) enum Route {
     Inline,
     /// A witness job the witness path serves (being classified, simulated or locked, or waiting
     /// for a card): not the inline path's.
+    #[cfg(any(target_os = "linux", windows, test))]
     Witness,
     /// A witness job this host does not serve now (no runtime, serving off, its caller not admitted,
     /// journal-bound jobs off, a verdict that holds): the brain sets it aside for `wait`, as the
@@ -67,20 +68,28 @@ pub(super) enum Route {
 
 /// Why a witness job is set aside ([`Route::WitnessUnserved`]), as the status line counts it.
 pub(super) const UNSERVED_SERVING_OFF: &str = "a witness job (witness serving is off)";
+#[cfg(any(target_os = "linux", windows, test))]
 pub(super) const UNSERVED_CALLER: &str = "a witness job from a caller not on [witness] callers";
+#[cfg(any(target_os = "linux", windows))]
 pub(super) const UNSERVED_HELD: &str = "a witness job (new witness work is held back)";
+#[cfg(any(target_os = "linux", windows))]
 pub(super) const UNSERVED_NO_SP1_EXECUTE: &str = "an SP1 witness job (no SP1 execute worker)";
+#[cfg(any(target_os = "linux", windows))]
 pub(super) const UNSERVED_PREDICATE: &str =
     "a witness job (claim_predicate_jobs is off: witness jobs are journal-bound)";
+#[cfg(any(target_os = "linux", windows))]
 pub(super) const UNSERVED_RETRY: &str = "a witness job waiting to be looked at again";
+#[cfg(any(target_os = "linux", windows))]
 pub(super) const UNSERVED_DECLINED: &str = "a witness job its verdict declines";
 pub(super) const UNSERVED_WATCH_ONLY: &str = "a witness job (watch-only simulates none)";
+#[cfg(any(target_os = "linux", windows))]
 pub(super) const UNSERVED_POST_LOCK: &str =
     "a witness job from a caller with too many post-lock failures";
 
 /// What a job's `inputData` says it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Class {
+    #[cfg(any(target_os = "linux", windows, test))]
     Inline,
     Witness,
 }

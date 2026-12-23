@@ -101,6 +101,15 @@ install() { # <version> <url> <sums>
   # With the lock held nothing else installs: what is here is debris (as the worker sees it).
   if [ -e "$dir" ]; then say "$dir is an incomplete install: replacing it"; rm -rf "$dir"; fi
   find "$b" -maxdepth 1 -name ".$version.staging.*" -exec rm -rf {} + 2>/dev/null || true
+  # And the SDK's own download directories a proof killed mid-download left (6-14 GB each), once
+  # nothing has written to them for an hour (as the worker does; one being written is a download
+  # in progress).
+  for d in "$b/$version".incomplete.*; do
+    [ -d "$d" ] || continue
+    if [ -z "$(find "$d" -maxdepth 1 -mmin -60 2>/dev/null | head -1)" ]; then
+      say "removing $d, a download a killed proof left"; rm -rf "$d"
+    fi
+  done
   part=$b/.$version-groth16.tar.gz.part
   size=$(archive_bytes "$sums"); size=${size:-0}
   unpacked=$(unpacked_bytes "$sums"); unpacked=${unpacked:-0}

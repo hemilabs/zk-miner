@@ -111,6 +111,7 @@ fn start() -> Result<Helper> {
 
 /// Starts the helper if this build needs it and it is not running. Before the confinement: once
 /// confined, the worker can start nothing that reaches the daemon.
+#[cfg(target_os = "linux")]
 pub fn start_helper_if_needed() -> Result<(), String> {
     if !needed() {
         return Ok(());

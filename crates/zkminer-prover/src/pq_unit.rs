@@ -391,17 +391,20 @@ impl Watchdog {
                 .name("pq-unit-watchdog".into())
                 .spawn(move || {
                     let (lock, cv) = &*done;
-                    let deadline = Instant::now() + timeout;
+                    // A sleep of the machine counts against it (`crate::slept`): the Rewrap's timeout
+                    // is the Keccak stage's time left, which a closed lid spends too. Woken at least
+                    // every second, so the wake is noticed.
+                    let deadline = crate::slept::Deadline::after(timeout);
                     let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*finished {
-                        let now = Instant::now();
-                        if now >= deadline {
+                        let left = deadline.remaining();
+                        if left.is_zero() {
                             fired.store(true, Ordering::SeqCst);
                             kill_unit(pid, starttime);
                             return;
                         }
                         finished = cv
-                            .wait_timeout(finished, deadline - now)
+                            .wait_timeout(finished, left.min(Duration::from_secs(1)))
                             .unwrap_or_else(|e| e.into_inner())
                             .0;
                     }

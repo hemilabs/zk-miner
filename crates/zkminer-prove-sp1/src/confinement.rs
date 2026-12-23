@@ -574,9 +574,6 @@ pub(crate) fn is_confined() -> bool {
     false
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn prepare() {}
-
 /// First thing in `main`: if this binary was started as the shim (under a [`SHIM_PREFIX`] name),
 /// do the shim's work and exit. Otherwise returns.
 #[cfg(target_os = "linux")]

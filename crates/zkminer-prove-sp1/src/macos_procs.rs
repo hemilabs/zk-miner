@@ -573,7 +573,10 @@ pub(crate) fn end_worker(ending: Ending) -> ! {
         tracing::error!("{}", ending.message(killed, socket.as_deref()))
     }));
     match ending.exit_code() {
-        Some(code) => std::process::exit(code),
+        // `_exit`: everything to clean up was done above, and `exit` would run atexit handlers and
+        // destructors under the threads still running.
+        // SAFETY: ends the process at once; nothing after it runs.
+        Some(code) => unsafe { libc::_exit(code) },
         None => {
             // SAFETY: back to the default action, then the signal itself, so the dispatcher sees
             // the status a SIGTERM always gave.

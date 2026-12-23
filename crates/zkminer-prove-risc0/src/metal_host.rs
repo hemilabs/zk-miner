@@ -268,6 +268,7 @@ pub fn default_job_po2() -> u8 {
 /// Peak GPU memory of the largest STARK phase at `po2` with no budget enforced (the recursion phase,
 /// beside the segment prover's cached pool): the shared `metal_sizing::stark_peak_bytes`. Used for the
 /// Groth16 keep decision and the refusal text; not what sizes the job.
+#[cfg(test)]
 pub fn stark_peak_bytes(po2: u8) -> u64 {
     crate::metal_sizing::stark_peak_bytes(po2)
 }
@@ -1169,7 +1170,7 @@ mod tests {
         const MIB: u64 = 1 << 20;
         // risc0 3.2's v0.3.0 plans, rounded up: smallest (split_h + tw_lent) and whole.
         assert_eq!(GROTH16_PLAN_FALLBACK, 4200 * MIB);
-        assert!(GROTH16_PLAN_FALLBACK >= 4_403_950_736);
+        const { assert!(GROTH16_PLAN_FALLBACK >= 4_403_950_736) };
         assert_eq!(GROTH16_PLAN_FALLBACK_FORCED, 4417 * MIB);
         let (forced, between) = (GROTH16_PLAN_FALLBACK_FORCED, 4400 * MIB);
         assert!(keccak_prewarm_refusal(None, Some(between), 62 * MIB, Some(forced), 0).is_some());

@@ -104,7 +104,7 @@ fn self_test() -> Result<()> {
             (12, ((P - 1) << 32) | (P - 100)),
         ];
         for (i, (bits, start)) in cases.into_iter().enumerate() {
-            let state: [u8; 32] = risc0_zkp::core::hash::keccak::keccak256(&[i as u8; 7]).into();
+            let state: [u8; 32] = risc0_zkp::core::hash::keccak::keccak256(&[i as u8; 7]);
             let want = risc0_zkp::prove::pow::grind_cpu(&state, bits, start);
             let got = kernel_search(&state, bits, start, 1 << 24).map_err(|e| format!("{e:#}"))?;
             if got.nonce != Some(want) {

@@ -627,7 +627,13 @@ pub fn key_env_delete_step(var: &str, location: &str) -> String {
 /// a key file there is uploaded, kept in the service's version history and recycle bin, and
 /// reachable from any device of whoever holds the account. Paths only: nothing is opened.
 pub fn cloud_synced_folder(path: &std::path::Path) -> Option<String> {
-    cloud_synced_root(path, &cloud_sync_roots(), cfg!(windows))
+    // Without case on Windows and macOS, whose default volumes are case-insensitive: there
+    // `~/dropbox/key` is the same file as `~/Dropbox/key`.
+    cloud_synced_root(
+        path,
+        &cloud_sync_roots(),
+        cfg!(any(windows, target_os = "macos")),
+    )
 }
 
 /// The roots of folders a sync client uploads: OneDrive's (`%OneDrive%`, `%OneDriveConsumer%`,
@@ -650,6 +656,33 @@ fn cloud_sync_roots() -> Vec<(String, std::path::PathBuf)> {
             ("Nextcloud", "Nextcloud"),
         ] {
             roots.push((name.to_string(), home.join(dir)));
+        }
+        #[cfg(target_os = "macos")]
+        roots.extend(macos_cloud_sync_roots(&home));
+    }
+    roots
+}
+
+/// macOS: iCloud Drive (`~/Library/Mobile Documents/com~apple~CloudDocs`) and every File Provider
+/// folder in `~/Library/CloudStorage` (Dropbox, Google Drive, OneDrive and Box put theirs there, as
+/// `GoogleDrive-<account>` and so on). Not `~/Desktop` and `~/Documents`, which iCloud may sync:
+/// their folders stay in iCloud Drive after the sync is turned off, so they cannot tell.
+#[cfg(target_os = "macos")]
+fn macos_cloud_sync_roots(home: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut roots = Vec::new();
+    roots.push((
+        "iCloud Drive".to_string(),
+        home.join("Library/Mobile Documents/com~apple~CloudDocs"),
+    ));
+    if let Ok(entries) = std::fs::read_dir(home.join("Library/CloudStorage")) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let service = name.split('-').next().unwrap_or(&name).to_string();
+            roots.push((service, entry.path()));
         }
     }
     roots
@@ -1191,6 +1224,36 @@ mod tests {
         // A variable set to a bare root names no folder: ignored.
         let bare = vec![("OneDrive".to_string(), std::path::PathBuf::from("/"))];
         assert!(cloud_synced_root(&base.join("key"), &bare, false).is_none());
+    }
+
+    /// macOS: iCloud Drive and the File Provider folders in ~/Library/CloudStorage are sync roots,
+    /// matched without case; ~/Desktop is not one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sync_folders_are_found() {
+        let home = std::env::temp_dir().join(format!("zkminer-macos-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let icloud = home.join("Library/Mobile Documents/com~apple~CloudDocs");
+        std::fs::create_dir_all(icloud.join("Desktop")).unwrap();
+        std::fs::create_dir_all(home.join("Library/CloudStorage/GoogleDrive-me@example.com"))
+            .unwrap();
+        std::fs::create_dir_all(home.join("Library/CloudStorage/.hidden")).unwrap();
+        let roots = macos_cloud_sync_roots(&home);
+        let found = |p: &std::path::Path| cloud_synced_root(p, &roots, true);
+        assert!(found(&icloud.join("key"))
+            .unwrap()
+            .starts_with("iCloud Drive"));
+        // Matched without case (APFS); Desktop is never taken for synced.
+        assert!(found(&home.join("Library/mobile documents/com~apple~clouddocs/k")).is_some());
+        assert!(found(&home.join("Desktop").join("key")).is_none());
+        assert!(
+            found(&home.join("Library/CloudStorage/GoogleDrive-me@example.com/My Drive/key"))
+                .unwrap()
+                .starts_with("GoogleDrive (")
+        );
+        assert!(roots.iter().all(|(_, r)| !r.ends_with(".hidden")));
+        assert!(found(&home.join(".zkminer").join("key")).is_none());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// KE-1 (7a): a key file is labelled no-read-up from its creation, so no restore point holds

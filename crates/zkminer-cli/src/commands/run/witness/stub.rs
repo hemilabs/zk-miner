@@ -29,6 +29,11 @@ pub(crate) enum ReleaseClaim {
 
 pub(crate) struct WitnessRelease;
 
+/// As the runtime's: a guard whose drop ends the release (here there is nothing to end).
+impl Drop for WitnessRelease {
+    fn drop(&mut self) {}
+}
+
 impl WitnessRelease {
     pub(crate) async fn record_verdict(&self, _why: &str) {}
 }

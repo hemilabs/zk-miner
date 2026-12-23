@@ -191,6 +191,31 @@ fn sp1_measure_charge_for(cap: u64, mac: bool, set_up: bool) -> u64 {
     }
 }
 
+/// macOS: the footprint ceiling of an SP1 measure worker (`ZKMINER_WORKER_MAX_FOOTPRINT_BYTES`,
+/// which its group guard enforces), for a host with `total` bytes of RAM: what a measurement can
+/// legitimately hold (the worker, its CPU prover, the guest's pages up to the enforced cap:
+/// [`sp1_measure_charge_bytes`] of a cold worker) plus [`SP1_MEASURE_CEILING_SLACK_BYTES`], and never
+/// above the generic per-worker ceiling.
+///
+/// The executor's in-band cap counts only the guest's page table: a guest `write` to the public
+/// values or hint stream builds a host buffer of any size it names, for a fixed 256 cycles, which
+/// that cap never sees (review G-2). With the generic ceiling (RAM less 3 GiB) such a guest grew the
+/// measure worker some 20 GiB past what the ledger reserved for it, beside the warm SP1 server. With
+/// this one the guard ends it close to what was reserved, and the job is not claimed.
+pub fn sp1_metal_measure_ceiling_bytes(total: u64) -> u64 {
+    let need = crate::sp1_metal_sizing::WORKER_BYTES
+        .saturating_add(sp1_measure_charge_bytes(total, false))
+        .saturating_add(SP1_MEASURE_CEILING_SLACK_BYTES);
+    match total.checked_sub(DEFAULT_HOST_RESERVE_BYTES) {
+        Some(generic) if generic > 0 => need.min(generic),
+        _ => need,
+    }
+}
+
+/// Room over a measurement's legitimate peak before the SP1 measure worker's guard ends it: the
+/// runtime, the guest's public values and hints, and what the 50 ms guard polls let through.
+pub const SP1_MEASURE_CEILING_SLACK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// SP1 Metal port ZS13b (owner option (c), DECISIONS.md amendment 1b): the guest memory an SP1
 /// proof on a Mac is charged ON TOP of ZS3's table figure, at the claim and when the proof starts.
 /// `measured`: the job's claim-time measurement (`ExecuteMeasurement::peak_host_bytes`: on a Mac
@@ -570,7 +595,7 @@ pub fn physical_total_bytes() -> Option<u64> {
 /// on Windows, where it is the smaller of free RAM and what proofs may still commit
 /// (`CommitFigures::available`), each counting what IDLE workers hold of it as free (`idle_ram`,
 /// `idle_commit`): a proof that needs it stops them (`WorkerPool::idle_reclaimable_host_bytes`), so
-/// braking on it would stop the dispatch that gives it back.
+/// braking on it would stop the dispatch that gives it back. macOS counts `idle_ram` the same way.
 pub fn pressure_available_bytes(idle_ram: u64, idle_commit: u64) -> Option<u64> {
     #[cfg(windows)]
     {
@@ -578,7 +603,16 @@ pub fn pressure_available_bytes(idle_ram: u64, idle_commit: u64) -> Option<u64> 
         let commit = commit_figures_of(&s).available.saturating_add(idle_commit);
         Some(s.avail_phys.saturating_add(idle_ram).min(commit))
     }
-    #[cfg(not(windows))]
+    // macOS: what idle workers (and running proofs) hold is unified memory that free + reclaimable
+    // pages leave out, and that a dispatch gives back or proves on: counted as available, never
+    // above the RAM there is (review A-2). No commit limit here.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = idle_commit;
+        let available = mem_available_bytes()?.saturating_add(idle_ram);
+        Some(mem_total_bytes().map_or(available, |total| available.min(total)))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (idle_ram, idle_commit);
         mem_available_bytes()
@@ -908,9 +942,7 @@ pub fn peak_memory_of_pid(pid: u32, expected_unit: Option<&str>) -> Option<u64> 
     // either case a worker whose cap failed sits in a cgroup whose leaf matches the prefix, and a
     // prefix guard would wave through exactly the lifetime figure it is meant to reject. An exact
     // match against the unit `cap_process_memory` reported cannot be satisfied by an ancestor.
-    let Some(unit) = expected_unit else {
-        return None;
-    };
+    let unit = expected_unit?;
     if rel.rsplit('/').next() != Some(unit) {
         return None;
     }
@@ -2475,9 +2507,7 @@ impl MemoryLedger {
             // Never let the add CLAMP. A clamped add paired with the release's subtraction would
             // leave the counter permanently wrong, so refuse instead — and a host with u64::MAX
             // bytes of outstanding claims has no business admitting another proof anyway.
-            let Some(next) = current.checked_add(bytes) else {
-                return None;
-            };
+            let next = current.checked_add(bytes)?;
             match self.reserved.compare_exchange_weak(
                 current,
                 next,
@@ -2887,6 +2917,39 @@ mod tests {
         }
     }
 
+    /// macOS (A-2): what idle workers and running proofs hold counts as available to the pressure
+    /// check, up to the RAM there is.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn idle_worker_memory_counts_as_available_on_a_mac() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let base = pressure_available_bytes(0, 0).unwrap();
+        let with_idle = pressure_available_bytes(6 * GIB, 0).unwrap();
+        let total = mem_total_bytes().unwrap();
+        // Two readings of free memory: allow for it moving in between.
+        let want = (base + 6 * GIB).min(total);
+        assert!(with_idle.abs_diff(want) < GIB / 2, "{with_idle} vs {want}");
+        assert_eq!(pressure_available_bytes(u64::MAX / 2, 0).unwrap(), total);
+    }
+
+    /// macOS (G-2): an SP1 measure worker's ceiling is what a cold measurement holds plus the slack,
+    /// far under the generic RAM-less-3-GiB one, and never above it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sp1_measure_worker_ceiling_is_its_charge_plus_slack() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let total = 36 * GIB;
+        let ceiling = sp1_metal_measure_ceiling_bytes(total);
+        let need = crate::sp1_metal_sizing::WORKER_BYTES + sp1_measure_charge_bytes(total, false);
+        assert_eq!(ceiling, need + SP1_MEASURE_CEILING_SLACK_BYTES);
+        assert!(ceiling < total - DEFAULT_HOST_RESERVE_BYTES, "{ceiling}");
+        // A host too small for the charge keeps the generic ceiling.
+        assert_eq!(
+            sp1_metal_measure_ceiling_bytes(8 * GIB),
+            8 * GIB - DEFAULT_HOST_RESERVE_BYTES
+        );
+    }
+
     /// ZS13 (F1): on a Mac the cap is 4 GiB on every Mac the SP1 port runs on (24 GB and up),
     /// whatever the RAM, and never above the budget's figure on a smaller one.
     #[test]
@@ -3206,7 +3269,7 @@ mod tests {
 
         // Four in flight: live headroom is gone, so refuse even though the committed total still
         // looks survivable. Either test failing is enough to refuse.
-        assert!(!can_admit(6 * gib, 0, 24 * gib, 1 * gib, total, reserve));
+        assert!(!can_admit(6 * gib, 0, 24 * gib, gib, total, reserve));
 
         // And the committed test bites on its own: plenty free right now, but the outstanding
         // claims plus this one exceed the machine, so the proofs in flight would collide as they
@@ -3460,6 +3523,7 @@ mod tests {
 /// Lives here, rather than inline in `worker::spawn_on_this_thread`, so the test that checks the
 /// value actually reaches the kernel exercises THIS code instead of a copy of it.
 #[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn volunteer_as_oom_victim() {
     const PATH: &[u8] = b"/proc/self/oom_score_adj\0";
     const VALUE: &[u8] = b"800\n";
@@ -3474,8 +3538,6 @@ pub(crate) fn volunteer_as_oom_victim() {
         }
     }
 }
-
-/// Does the protection actually reach the kernel? These spawn real processes and read `/proc`.
 
 /// The macOS figures the host-memory ledger runs on (`sysctl`, since there is no `/proc`).
 #[cfg(all(test, target_os = "macos"))]
@@ -3559,6 +3621,7 @@ mod macos_tests {
     }
 }
 
+/// Does the protection actually reach the kernel? These spawn real processes and read `/proc`.
 #[cfg(all(test, unix))]
 mod live_tests {
     use super::*;

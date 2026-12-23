@@ -91,6 +91,7 @@ pub(crate) fn try_reserve_inline(jid: B256, cycles: u64) -> Result<(), String> {
 }
 
 /// Reserves `need` bytes for `jid` without a check (a lock held already: its proof runs anyway).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn reserve(jid: B256, need: u64) {
     with_reserved(|reserved| {
         reserved.insert(jid, need);

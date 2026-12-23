@@ -975,6 +975,7 @@ fn detect_intel_gpus() -> Vec<DetectedGpu> {
 /// the adapter's `HardwareInformation.qwMemorySize` from its driver key (bytes; empty if absent).
 /// (WMI's `AdapterRAM` is a 32-bit field, capped at 4 GiB.)
 #[cfg(any(windows, test))]
+#[cfg(windows)]
 const WINDOWS_DISPLAY_DEVICES_PS: &str = r#"Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" | ForEach-Object { $loc = (Get-PnpDeviceProperty -InstanceId $_.PNPDeviceID -KeyName DEVPKEY_Device_LocationInfo -ErrorAction SilentlyContinue).Data; $drv = (Get-PnpDeviceProperty -InstanceId $_.PNPDeviceID -KeyName DEVPKEY_Device_Driver -ErrorAction SilentlyContinue).Data; $mem = ''; if ($drv) { $mem = (Get-ItemProperty ('HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $drv) -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize' }; '{0}|{1}|{2}|{3}' -f $_.Name, $_.PNPDeviceID, $loc, $mem }"#;
 
 /// Detect Intel discrete GPUs on Windows, which has no sysfs: list the PnP display devices
@@ -1376,6 +1377,7 @@ pub fn intel_vram(_pci_bus_id: &str) -> Option<(u64, u64)> {
 /// `(total, used)` over the VRAM regions of a `struct drm_xe_query_mem_regions`: a `u32` count and a
 /// `u32` pad, then that many 88-byte `struct drm_xe_mem_region` (`u16 mem_class`, `u16 instance`,
 /// `u32 min_page_size`, `u64 total_size`, `u64 used`, ...). `None` when it is cut short or has no VRAM.
+#[cfg(any(target_os = "linux", test))]
 fn parse_xe_mem_regions(b: &[u8]) -> Option<(u64, u64)> {
     const REGION: usize = 88;
     const DRM_XE_MEM_REGION_CLASS_VRAM: u16 = 1;
@@ -1396,6 +1398,7 @@ fn parse_xe_mem_regions(b: &[u8]) -> Option<(u64, u64)> {
 /// (`u16 memory_class`, `u16 memory_instance`, `u32` reserved, `u64 probed_size`,
 /// `u64 unallocated_size`, ...); used is probed less unallocated. `None` when it is cut short or has no
 /// device memory.
+#[cfg(any(target_os = "linux", test))]
 fn parse_i915_mem_regions(b: &[u8]) -> Option<(u64, u64)> {
     const HEADER: usize = 16;
     const REGION: usize = 88;

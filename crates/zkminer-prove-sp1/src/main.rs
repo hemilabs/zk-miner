@@ -666,6 +666,16 @@ fn main() {
     // and the server's install: a declined run starts and touches nothing.
     #[cfg(target_os = "macos")]
     if args.iter().any(|a| a == "--benchmark") {
+        // Never beside a running miner: its server listens on the same socket path, so this run's
+        // client would prove on the miner's server (within the miner worker's memory ceiling), and
+        // the server this run starts would then take the path from the miner's.
+        if miner_lock_is_held() {
+            eprintln!(
+                "BENCHMARK DECLINED: a zkminer (miner or benchmark) holds ~/.zkminer/miner.lock: \
+                 stop it first (`zkminer stop`); this run would share its SP1 server"
+            );
+            std::process::exit(10);
+        }
         match metal_device::benchmark_switch_here() {
             Ok(note) => eprintln!("{note}"),
             Err(why) => {
@@ -804,6 +814,21 @@ fn main() {
         } else {
             1
         });
+    }
+}
+
+/// macOS: whether a zkminer of this user holds `~/.zkminer/miner.lock` (`zkminer run`, or
+/// `zkminer benchmark`, for their whole lives). Probed by trying the lock and letting it go at once,
+/// as `zkminer doctor` does; a lock that cannot be opened is not taken for a running miner.
+#[cfg(target_os = "macos")]
+fn miner_lock_is_held() -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let path = std::path::Path::new(&home).join(".zkminer/miner.lock");
+    match std::fs::OpenOptions::new().write(true).open(&path) {
+        Ok(f) => matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        Err(_) => false,
     }
 }
 
@@ -1382,7 +1407,8 @@ fn prewarm_server(
             );
             let servers = server_lifecycle::server_processes(macos_procs::SERVER_NAME_PREFIX);
             drop_on_runtime(prover);
-            server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
+            let left = server_lifecycle::end_processes(&servers, server_lifecycle::RETIRE_WAIT);
+            unlink_socket_of_dying_server(&left);
             metal_tier::server_ended();
             None
         }
@@ -1591,6 +1617,23 @@ fn release_cpu_prover_in_the_way(
     }
 }
 
+/// After ending this worker's servers: when one is still exiting (`left` not empty), take its socket
+/// away, so the next server binds a fresh one and no client connects to the dying server, which
+/// accepts until it has finished exiting (macOS). `remove_own_socket_if_ours` leaves a socket a
+/// server of another worker holds.
+#[cfg(target_os = "macos")]
+fn unlink_socket_of_dying_server(left: &[macos_procs::Proc]) {
+    if left.is_empty() {
+        return;
+    }
+    if let Some(path) = macos_procs::remove_own_socket_if_ours() {
+        tracing::info!(
+            "removed {} so the next server does not share it with the one still exiting",
+            path.display()
+        );
+    }
+}
+
 /// End every server process of this worker (and its Groth16 helper) and wait until they are gone:
 /// how an abandoned prewarm's server is ended (macOS, ZS9). Only called while no client in `held`
 /// exists (a prewarm is started only then, and taken before one is built).
@@ -1606,6 +1649,7 @@ fn end_server_processes() {
                 "prewarmed sp1-gpu-server {pids:?} still exiting (stuck in the kernel?)"
             );
         }
+        unlink_socket_of_dying_server(&left);
     }
 }
 
@@ -1639,6 +1683,7 @@ fn retire_server(held: &mut ServerHolders, why: &str) {
             server_lifecycle::RETIRE_WAIT
         );
     }
+    unlink_socket_of_dying_server(&left);
 }
 
 /// How often an idle worker loop looks at the runtime adaptation's level (macOS, ZS3d).
@@ -4636,6 +4681,7 @@ fn benchmark_cycles(program: &str, report: &sp1_sdk::ExecutionReport) -> u64 {
 /// crate (→ `sp1-core-execut`). Match BOTH — matching only `sp1-core` (as an earlier version did)
 /// silently never fired for the shipped embedded runner. The measure worker is server-less, so its
 /// only `sp1-*` child is this runner; no gpu-server to confuse it.
+#[cfg(any(target_os = "linux", test))]
 fn is_sp1_executor_runner_comm(comm: &str) -> bool {
     let c = comm.trim_end();
     c.starts_with("sp1-native") || c.starts_with("sp1-core")
@@ -6097,15 +6143,32 @@ mod macos_zs9_tests {
         assert!(failed.contains("\n            None\n"));
     }
 
-    /// The vkey binding is unchanged: checked against the job's programId before the proof.
+    /// The vkey binding is unchanged: checked against the job's programId before the proof. The
+    /// check is `bound_proving_key`'s (protocol 22), which both prove paths take their key from
+    /// before they prove.
     #[test]
     fn the_vkey_is_still_bound_to_the_program_id_before_proving() {
-        let run = body_of(include_str!("main.rs"), "run_proof");
+        let source = include_str!("main.rs");
+        let bound = source
+            .split_once("\nfn bound_proving_key<")
+            .expect("no fn bound_proving_key")
+            .1;
+        let bound = &bound[..bound.find("\n}\n").unwrap()];
         assert!(before(
-            run,
+            bound,
             "vkey_matches_program_id(&vk_hash, &pid)",
-            ".prove(pk, stdin)"
+            "Ok(pk)"
         ));
+        for path in ["run_proof", "run_witness_proof"] {
+            assert!(
+                before(
+                    body_of(source, path),
+                    "bound_proving_key(prover, pk_cache, elf, program_id)?",
+                    ".prove(pk, stdin)"
+                ),
+                "{path} proves without the bound key"
+            );
+        }
     }
 }
 

@@ -24,22 +24,13 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use zkminer_prover_protocol::proc::{self, Outcome};
 
-/// The files a complete Groth16 artifact directory has, all non-empty.
-const REQUIRED_FILES: &[&str] = &[
-    "groth16_circuit.bin",
-    "groth16_pk.bin",
-    "groth16_vk.bin",
-    "constraints.json",
-];
-/// What the SDK's installer downloads into the directory before extracting it, and removes after:
-/// a directory that still has it was interrupted.
-const DOWNLOAD_LEFTOVER: &str = "artifacts.tar.gz";
-/// The marker the SDK's installer writes once an install is complete
-/// (`sp1_prover::build::CIRCUIT_ARTIFACTS_COMPLETE_FILE`, private), and the only thing its
-/// `try_install_circuit_artifacts` checks before it downloads the artifacts again. `sp1-gpu-server`
-/// runs that check at every Groth16 proof, with no network (see `confine_worker` in main.rs), so a
-/// directory the warm-up calls complete must have it too.
-const SDK_COMPLETE_MARKER: &str = ".complete";
+// The directory's completeness rule is shared with the miner, which claims no SP1 job while it
+// does not hold (`sp1_circuit`). `sp1-gpu-server` runs the SDK's own check at every Groth16 proof,
+// so a directory the warm-up calls complete must pass it too.
+#[cfg(test)]
+use zkminer_prover_protocol::sp1_circuit::{
+    DOWNLOAD_LEFTOVER, REQUIRED_FILES, SDK_COMPLETE_MARKER,
+};
 
 /// The argument that makes a hemilabs `sp1-gpu-server` act as its Groth16 CPU helper.
 const CPU_HELPER_ARG: &str = "--sp1-groth16-cpu-helper";
@@ -60,12 +51,13 @@ pub(crate) struct WarmupReport {
     pub groth16_helper: bool,
 }
 
+/// Told a long step's name, and its bytes done and in all when known: `report(step, done, total)`.
+pub(crate) type Progress<'a> = dyn FnMut(&str, Option<u64>, Option<u64>) + 'a;
+
 /// Installs the Groth16 circuit artifacts if they are not installed, and builds the stripped
 /// circuit where the server supports it. `report(step, done bytes, total bytes)` is told before
 /// each long step, and every second during a download or an unpack.
-pub(crate) fn warm_up(
-    report: &mut dyn FnMut(&str, Option<u64>, Option<u64>),
-) -> Result<WarmupReport> {
+pub(crate) fn warm_up(report: &mut Progress<'_>) -> Result<WarmupReport> {
     let dir = sp1_prover::build::groth16_circuit_artifacts_dir()
         .context("cannot locate the Groth16 circuit artifacts directory")?;
     // A Low-integrity worker (Windows) cannot write `~/.sp1`: the miner installs the artifacts at its
@@ -203,14 +195,14 @@ impl Installed {
 }
 
 /// Whether `dir` holds a complete set of Groth16 circuit artifacts: one the SDK too takes as
-/// installed (its [`SDK_COMPLETE_MARKER`]), and so never downloads again in a proof.
+/// installed (its `.complete` marker), and so never downloads again in a proof.
 pub(crate) fn is_complete(dir: &Path) -> bool {
-    !dir.join(DOWNLOAD_LEFTOVER).exists()
-        && dir.join(SDK_COMPLETE_MARKER).is_file()
-        && REQUIRED_FILES.iter().all(|name| {
-            fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
-        })
+    zkminer_prover_protocol::sp1_circuit::is_complete(dir)
 }
+
+/// How long the SDK's own download directory (`<version>.incomplete.*`) must have been left alone
+/// before an installer takes it for debris: a proof's in-flight download writes to it all along.
+const SDK_DOWNLOAD_STALE: Duration = Duration::from_secs(60 * 60);
 
 /// Makes `dir` a complete artifact directory, running `install` (which fills the empty directory
 /// it is given) if it is not one. One installer at a time per host; see the module docs.
@@ -247,6 +239,10 @@ pub(crate) fn ensure_installed(
     // and keeps the file, so every installer locks one inode. Here that directory is a staging
     // directory named for one process: its lock file is never taken again.
     let sdk_lock_prefix = format!(".{staging_prefix}");
+    // And the SDK's own download directories, which a server killed mid-download (inside a proof)
+    // leaves beside the install, up to 6-14 GB each (review I-1): once nothing has written to one
+    // for an hour.
+    let sdk_download_prefix = zkminer_prover_protocol::sp1_circuit::sdk_download_prefix(&name);
     for entry in fs::read_dir(parent)?.flatten() {
         let entry_name = entry.file_name();
         let entry_name = entry_name.to_string_lossy();
@@ -254,6 +250,14 @@ pub(crate) fn ensure_installed(
             let _ = fs::remove_dir_all(entry.path());
         } else if entry_name.starts_with(&sdk_lock_prefix) {
             let _ = fs::remove_file(entry.path());
+        } else if entry_name.starts_with(&sdk_download_prefix)
+            && is_stale(&entry.path(), SDK_DOWNLOAD_STALE)
+        {
+            tracing::info!(
+                "removing {}, a download a killed proof left",
+                entry.path().display()
+            );
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 
@@ -298,7 +302,7 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// Runs `step` on a thread of its own, passing `report` what `measure` says every second: the step
 /// and its bytes so far. For a download or an unpack whose library reports nothing itself.
 fn with_progress<T: Send>(
-    report: &mut dyn FnMut(&str, Option<u64>, Option<u64>),
+    report: &mut Progress<'_>,
     measure: impl Fn() -> (&'static str, Option<u64>, Option<u64>),
     step: impl FnOnce() -> T + Send,
 ) -> T {
@@ -424,17 +428,43 @@ fn download(staging: &Path) -> Result<()> {
     ))
 }
 
+/// Whether nothing in `dir` (itself or its entries, one level down) was modified in the last `age`.
+fn is_stale(dir: &Path, age: Duration) -> bool {
+    let recent = |p: &Path| {
+        fs::symlink_metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_none_or(|elapsed| elapsed < age)
+    };
+    if recent(dir) {
+        return false;
+    }
+    match fs::read_dir(dir) {
+        Ok(entries) => !entries.flatten().any(|e| recent(&e.path())),
+        Err(_) => false,
+    }
+}
+
 /// An exclusive lock on `path`, held until the file is dropped: `flock` on Unix, `LockFileEx` on
 /// Windows (std's `File::lock`).
 fn lock(path: &Path) -> Result<File> {
     #[cfg(unix)]
     use std::os::unix::io::AsRawFd;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    // Readable by its owner only: `flock` needs no write access, so a lock file another account can
+    // open is one it can hold, stalling every install here (on a Mac every account shares `staff`).
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options
         .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     #[cfg(unix)]
     loop {
         // SAFETY: flock on a descriptor we own.
@@ -553,6 +583,46 @@ mod tests {
 
     use super::*;
     use std::cell::Cell;
+
+    /// The miner's copy of the circuit version is the pinned SDK's.
+    #[test]
+    fn the_shared_circuit_version_is_the_sdks() {
+        assert_eq!(
+            zkminer_prover_protocol::sp1_circuit::SP1_CIRCUIT_VERSION,
+            sp1_prover::SP1_CIRCUIT_VERSION.trim()
+        );
+    }
+
+    /// I-1: an install sweeps the SDK's download directory a killed proof left, once nothing has
+    /// written to it for an hour, and leaves a fresh one (a download in progress) alone.
+    #[test]
+    fn an_install_sweeps_a_stale_sdk_download_only() {
+        let root = std::env::temp_dir().join(format!("zkminer-i1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("v6.1.0");
+        let stale = root.join("v6.1.0.incomplete.AAAA");
+        let fresh = root.join("v6.1.0.incomplete.BBBB");
+        for d in [&stale, &fresh] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("artifacts.tar.gz"), b"partial").unwrap();
+        }
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        for p in [stale.join("artifacts.tar.gz"), stale.clone()] {
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .or_else(|_| fs::File::open(&p))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert!(is_stale(&stale, SDK_DOWNLOAD_STALE));
+        assert!(!is_stale(&fresh, SDK_DOWNLOAD_STALE));
+        assert_eq!(ensure_installed(&dir, fill).unwrap(), Installed::Downloaded);
+        assert!(!stale.exists(), "the stale download is swept");
+        assert!(fresh.exists(), "a download in progress is left alone");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn fill(dir: &Path) -> Result<()> {
         for name in REQUIRED_FILES {
