@@ -3,12 +3,17 @@
 //! estimate and its fits (the watchdog, the deadline), prove resources, which cards may prove a
 //! bundle, pin evidence, and the post-lock failure tallies. No I/O, so each is unit-tested here.
 
+#[cfg(any(target_os = "linux", windows, test))]
 use std::collections::HashMap;
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", windows, test))]
 use alloy::primitives::{keccak256, Address, B256, U256};
+#[cfg(any(target_os = "linux", windows, test))]
 use zkminer_chain::claimability::NotClaimable;
+#[cfg(any(target_os = "linux", windows, test))]
 use zkminer_chain::governance::GateRefusal;
+#[cfg(any(target_os = "linux", windows, test))]
 use zkminer_witness::verdict::{PostLockFailureClass, Retry, SkipReason};
 
 // ── routing ───────────────────────────────────────────────────────────────────
@@ -20,6 +25,7 @@ pub(crate) fn is_witness_input(input_data: &[u8]) -> bool {
 
 /// Phase-1 admission (§17.3): allowlist mode. Only a caller listed in `[witness] callers` is
 /// simulated; open admission is refused by the config's validation in this release.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn caller_admitted(callers: &[Address], caller: Address) -> bool {
     callers.contains(&caller)
 }
@@ -32,6 +38,7 @@ pub(crate) fn caller_admitted(callers: &[Address], caller: Address) -> bool {
 pub(crate) const UNSERVED_SET_ASIDE: Duration = Duration::from_secs(600);
 /// The set-aside while witness serving is off here (its self-tests not passed yet, or failing): an
 /// allowlisted caller's job is looked at again soon after serving comes back.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const SERVING_OFF_SET_ASIDE: Duration = Duration::from_secs(60);
 
 /// Why no new witness work of `backend` (the job's: `risc0` or `sp1`) may start now, though nothing
@@ -39,6 +46,7 @@ pub(crate) const SERVING_OFF_SET_ASIDE: Duration = Duration::from_secs(60);
 /// benchmark holds the cards (`benchmark`: `MinerState::benchmark_hold`, which holds inline claims
 /// too), or the operator switched that backend off (`backend_off`). Routing sets a witness job
 /// aside for as long as serving is off then; a task already running re-checks before each step.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn claims_held_reason(
     held_locks_only: bool,
     paused: bool,
@@ -63,10 +71,12 @@ pub(crate) fn claims_held_reason(
 
 /// The longest single set-aside: a verdict that lasts longer (a post-lock verdict lasts until its
 /// job is terminal) sets its job aside again when this one ends.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const MAX_SET_ASIDE: Duration = Duration::from_secs(24 * 3600);
 
 /// The set-aside for a job whose verdict holds until `until` (unix seconds) at `now`: the rest of
 /// the verdict, at most [`MAX_SET_ASIDE`] (an `Instant` cannot hold "until the job is terminal").
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn verdict_set_aside(until: u64, now: u64) -> Duration {
     Duration::from_secs(until.saturating_sub(now)).min(MAX_SET_ASIDE)
 }
@@ -77,22 +87,30 @@ pub(crate) fn verdict_set_aside(until: u64, now: u64) -> Duration {
 /// permanently bad job is not simulated again while it can still be locked (a job's whole window
 /// is at most 7 days), short enough that the store does not keep it forever. Verdicts of a terminal
 /// job are dropped with its bundles.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const VERDICT_FINAL_TTL_SECS: u64 = 8 * 24 * 3600;
 /// `Retry::OnHostChange`: the outcome cannot change before this host's configuration or build does;
 /// a restart re-reads the configuration, and this bounds how long a change made otherwise waits.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const VERDICT_HOST_CHANGE_TTL_SECS: u64 = 3600;
 /// `Retry::Deferred`: not a judgement of the job, looked at again soon.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const VERDICT_DEFERRED_TTL_SECS: u64 = 60;
 /// `Retry::Backoff`: the first wait, doubled per attempt, capped.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const VERDICT_BACKOFF_BASE_SECS: u64 = 30;
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const VERDICT_BACKOFF_MAX_SECS: u64 = 3600;
 /// `Retry::OnceJittered`: the one retry waits this long plus up to `VERDICT_JITTER_SECS`.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const VERDICT_RETRY_MIN_SECS: u64 = 60;
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const VERDICT_JITTER_SECS: u64 = 120;
 
 /// What to persist for a skip: the attempt count, how long the verdict holds, and whether it is
 /// final (no retry left).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) struct VerdictPlan {
     pub attempts: u8,
     pub ttl_secs: u64,
@@ -101,6 +119,7 @@ pub(crate) struct VerdictPlan {
 
 /// Whether `reason` judges nothing of the job (a deferral, or a refusal that holds until this host
 /// changes): it takes no attempt and carries the count through unchanged.
+#[cfg(any(target_os = "linux", windows, test))]
 fn counts_nothing(reason: SkipReason) -> bool {
     matches!(
         reason.verdict().retry,
@@ -111,6 +130,7 @@ fn counts_nothing(reason: SkipReason) -> bool {
 /// The reason a count is kept under: a guest failure and a binding mismatch are one (both judge the
 /// caller's guest or builder once retried), so a builder taking turns between them is judged under
 /// that budget, not only by the cross-reason limit (which blames no caller).
+#[cfg(any(target_os = "linux", windows, test))]
 fn count_class(reason: SkipReason) -> SkipReason {
     match reason {
         SkipReason::BindingMismatch => SkipReason::GuestFailed,
@@ -119,6 +139,7 @@ fn count_class(reason: SkipReason) -> SkipReason {
 }
 
 /// A failed simulation of the job (a builder or guest run that judged it), whatever its reason.
+#[cfg(any(target_os = "linux", windows, test))]
 fn simulation_failure(reason: SkipReason) -> bool {
     matches!(
         reason,
@@ -133,15 +154,18 @@ fn simulation_failure(reason: SkipReason) -> bool {
 /// builder that alternates two kinds of failure must not be simulated for the job's whole life.
 /// Above every one reason's own budget (`BuilderSourceLagging` retries six times), so it ends only
 /// failures of more than one kind.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const SIMULATION_FAILURE_LIMIT: u8 = 7;
 
 /// After this many backoff verdicts of a job, whatever their reasons, the next is final: two
 /// backoff reasons taking turns each start their own count over.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const BACKOFF_VERDICT_LIMIT: u8 = 12;
 
 /// What a new verdict builds on: the attempts of its own reason, the reason they count, and the
 /// job's failed simulations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) struct Carry {
     pub prior: u8,
     pub count_of: Option<SkipReason>,
@@ -155,6 +179,7 @@ pub(crate) struct Carry {
 /// (an endpoint's timeout then a stale node's guest failure is one failure of each, not two), and a
 /// verdict that counts nothing (a deferral, a host change) is recorded on top without changing what
 /// the count is of. Failed simulations add up whatever their reasons.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn carry(
     stored: Option<&zkminer_witness::verdict::VerdictRecord>,
     reason: SkipReason,
@@ -195,6 +220,7 @@ pub(crate) fn carry(
 
 /// [`verdict_plan`] on a [`Carry`]: also final once the job's failed simulations reach
 /// [`SIMULATION_FAILURE_LIMIT`].
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn plan_with(reason: SkipReason, carry: Carry, jitter: f64) -> VerdictPlan {
     let mut plan = verdict_plan(reason, carry.prior, jitter);
     if plan.final_verdict {
@@ -224,6 +250,7 @@ pub(crate) fn plan_with(reason: SkipReason, carry: Carry, jitter: f64) -> Verdic
 /// The verdict to persist for `reason`, after `prior_attempts` earlier skips of the job recorded in
 /// the store (an expired verdict still carries its count). `jitter` is a uniform draw in `[0, 1)`
 /// for the one jittered retry. While a verdict holds, the job is neither simulated nor claimed.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn verdict_plan(reason: SkipReason, prior_attempts: u8, jitter: f64) -> VerdictPlan {
     // A deferral is no judgement of the job and takes no attempt: the backoff reasons end at a
     // number of attempts (a job waiting minutes for collateral room, looked at every 10 s,
@@ -291,10 +318,12 @@ pub(crate) fn verdict_plan(reason: SkipReason, prior_attempts: u8, jitter: f64) 
 /// An Open job never expires on chain (only a fulfil, a cancel or the reopen limit end it), so a TTL
 /// would lapse while the job can still be locked again. Never dropped by expiry; the store pass drops
 /// it once an authoritative read shows the job terminal (with the job's bundles).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const VERDICT_UNTIL_TERMINAL: u64 = u64::MAX;
 
 /// When a verdict of `reason` recorded at `now` under a plan of `ttl_secs` expires: a post-lock
 /// verdict lasts until its job is terminal, every other one its plan's TTL.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn verdict_expires_at(reason: SkipReason, ttl_secs: u64, now: u64) -> u64 {
     if reason == SkipReason::PostLockFailure {
         VERDICT_UNTIL_TERMINAL
@@ -305,6 +334,7 @@ pub(crate) fn verdict_expires_at(reason: SkipReason, ttl_secs: u64, now: u64) ->
 
 /// Whether a stored verdict record is a job's post-lock verdict, which lasts until the job is
 /// terminal (the post-lock tallies share its reason, never its expiry).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn lasts_until_terminal(reason: SkipReason, expires_at: u64) -> bool {
     reason == SkipReason::PostLockFailure && expires_at == VERDICT_UNTIL_TERMINAL
 }
@@ -314,6 +344,7 @@ pub(crate) fn lasts_until_terminal(reason: SkipReason, expires_at: u64) -> bool 
 /// attempt count is what the job's next skip builds on (a one-retry verdict is final on the second
 /// failure, a back-off counts to its limit); deleting it at expiry restarted that count every time,
 /// and a job that keeps failing was simulated again forever.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn verdict_drop_cutoff(now: u64) -> u64 {
     now.saturating_sub(VERDICT_FINAL_TTL_SECS)
 }
@@ -322,6 +353,7 @@ pub(crate) fn verdict_drop_cutoff(now: u64) -> u64 {
 /// id equals `program_id`, or a verdict. `derivation_unavailable`: the derivation could not run just
 /// now (no measure worker came free in time), which is this host's busy capacity, a deferred
 /// verdict that never becomes final (the job is looked at again soon), never a judgement of the ELF.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn elf_image_id_outcome(
     derived: Option<B256>,
     program_id: B256,
@@ -348,6 +380,7 @@ pub(crate) fn elf_image_id_outcome(
 /// A claimability refusal as a §16 verdict. Every refusal is state that moves on its own (a pause,
 /// a window, a cooldown, stake), so all are `NotClaimable` (retried with back-off); a read that
 /// failed is the operator's endpoint.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn not_claimable_reason(nc: &NotClaimable) -> SkipReason {
     match nc {
         NotClaimable::Unreadable(_) => SkipReason::OperatorEndpoint,
@@ -357,6 +390,7 @@ pub(crate) fn not_claimable_reason(nc: &NotClaimable) -> SkipReason {
 
 /// A governance refusal as a §16 verdict: an unsynced or stale watcher is this host's state; every
 /// other refusal (a pause, a disable, a pending swap or upgrade, a cancel or bid) is the chain's.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn gate_refusal_reason(r: &GateRefusal) -> SkipReason {
     match r {
         GateRefusal::NotSynced | GateRefusal::Stale => SkipReason::HostInternal,
@@ -368,16 +402,20 @@ pub(crate) fn gate_refusal_reason(r: &GateRefusal) -> SkipReason {
 
 /// The per-job budget for a `hemi-code` artifact read (§13.4 step 3), shared with `zkminer
 /// simulate` and the publisher.
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) use zkminer_witness::manifest::ArtifactBudget;
 
 // ── the reservation (§17.2, simplified) ───────────────────────────────────────
 
 /// Gas a `claimJob` transaction is budgeted at in the reservation.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const CLAIM_GAS: u64 = 400_000;
+#[cfg(any(target_os = "linux", windows, test))]
 const WEI_PER_HEMI: f64 = 1e18;
 
 /// The terms of §17.2's reservation this release computes.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) struct ReservationInputs {
     /// The fulfil's gas limit (the formula's, at least the configured floor).
     pub fulfil_gas: u64,
@@ -417,6 +455,7 @@ pub(crate) struct ReservationInputs {
 /// - P̂(win) = 1: allowlist mode (§17.2), so the simulation term is not divided.
 ///
 /// A non-finite or negative input counts as zero; the result saturates.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn reservation_wei(r: &ReservationInputs) -> u128 {
     let nn = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
     let gas = (CLAIM_GAS.saturating_add(r.fulfil_gas)) as f64 * r.max_fee_per_gas as f64;
@@ -437,26 +476,33 @@ pub(crate) fn reservation_wei(r: &ReservationInputs) -> u128 {
 // ── the proving-time estimate (§5.2 step 7: "prove time leaves a margin before D") ──────────
 
 /// Seconds allowed for the lock transaction to be mined after the gate.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const CLAIM_MINE_ALLOWANCE_SECS: u64 = 60;
 /// Seconds of a risc0 proof on a GPU card that do not scale with cycles when its benchmark measured
 /// no Groth16 wrap (or it has no row): a GPU wraps in seconds; this covers a cold proving key and a
 /// slow card.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const RISC0_GROTH16_ALLOWANCE_SECS: u64 = 120;
 /// The same for a CPU slot with no measured wrap: on a CPU the Groth16 path (the succinct lift, the
 /// `identity_p254` recursion and the shrink-wrap) takes minutes, whatever the guest — 337 s of a
 /// 359 s proof of a 32k-cycle guest on an idle 32-core host; the same proof took 859 s beside other
 /// heavy builds (a debug worker, 2026-11-16). A benchmarked CPU slot uses its measured wrap instead.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const RISC0_CPU_PROOF_ALLOWANCE_SECS: u64 = 900;
 /// The cycles-per-second floor of a CPU slot with no benchmark row (the GPU floor is the inline
 /// path's `risc0_conservative_cps`).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const RISC0_CPU_CONSERVATIVE_CPS: f64 = 10_000.0;
 /// A measured wrap is budgeted at this multiple of the measurement...
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const MEASURED_WRAP_FACTOR: f64 = 2.0;
 /// ...and never below this.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const MEASURED_WRAP_FLOOR_SECS: u64 = 30;
 
 /// The seconds of one card's proof that do not scale with cycles: its benchmark's measured Groth16
 /// wrap (`DeviceBenchmark::wrap_secs`) with headroom, else the allowance for its kind.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn fixed_allowance_secs(measured_wrap_secs: Option<f64>, cpu: bool) -> u64 {
     match measured_wrap_secs.filter(|w| w.is_finite() && *w > 0.0) {
         Some(w) => ((w * MEASURED_WRAP_FACTOR).ceil() as u64).max(MEASURED_WRAP_FLOOR_SECS),
@@ -468,6 +514,7 @@ pub(crate) fn fixed_allowance_secs(measured_wrap_secs: Option<f64>, cpu: bool) -
 /// How a witness proof's time is planned: the slowest rate among the cards that may prove it, the
 /// largest fixed allowance among them, and the operator's `deadline_safety_margin`.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) struct ProvePlan {
     /// Cycles per second (each card's benchmarked rate at its size, else the floor for its kind).
     pub cps: f64,
@@ -477,8 +524,10 @@ pub(crate) struct ProvePlan {
     pub margin: f64,
 }
 
+#[cfg(any(target_os = "linux", windows, test))]
 impl ProvePlan {
     /// The plan over cards given as `(cycles/s, fixed seconds)`; `None` without any.
+    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn over(cards: impl IntoIterator<Item = (f64, u64)>, margin: f64) -> Option<Self> {
         let mut plan: Option<ProvePlan> = None;
         let margin = if margin.is_finite() && margin >= 1.0 {
@@ -511,6 +560,7 @@ impl ProvePlan {
 
 /// One card that may prove a witness job, and its proof's plan there.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) struct CardPlan {
     /// Its benchmark device id (`gpu0`, `gpu-rocm1`, `cpu`), as the dispatcher's `JobCards` name it.
     pub device: String,
@@ -520,8 +570,10 @@ pub(crate) struct CardPlan {
     pub fixed_secs: u64,
 }
 
+#[cfg(any(target_os = "linux", windows, test))]
 impl CardPlan {
     /// The plan for a proof on this card alone.
+    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn plan(&self, margin: f64) -> ProvePlan {
         let margin = if margin.is_finite() && margin >= 1.0 {
             margin
@@ -541,6 +593,7 @@ impl CardPlan {
 /// `fits_window` (the job's deadline gate), fastest first. The job is sized on the slowest of these
 /// ([`ProvePlan::over`]) and the dispatcher sends it to no other card, so a slow card neither caps
 /// the jobs a faster one can take nor takes one it cannot finish. Empty when no card can.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn eligible_cards(
     cards: &[CardPlan],
     margin: f64,
@@ -566,6 +619,7 @@ pub(crate) fn eligible_cards(
 /// sizes a job: the fixed part slows down on a loaded host as much as the rest), plus the execute
 /// allowance (three times the measured execute, as `execute_allowance_secs` grants inline jobs: the
 /// prove executes again and replays segments).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn estimate_prove_secs(cycles: u64, plan: &ProvePlan, execute_secs: u64) -> u64 {
     let cps = if plan.cps.is_finite() && plan.cps >= 1.0 {
         plan.cps
@@ -582,6 +636,7 @@ pub(crate) fn estimate_prove_secs(cycles: u64, plan: &ProvePlan, execute_secs: u
 }
 
 /// The plan's safety margin, at least 1.
+#[cfg(any(target_os = "linux", windows, test))]
 fn plan_margin(plan: &ProvePlan) -> f64 {
     if plan.margin.is_finite() && plan.margin >= 1.0 {
         plan.margin
@@ -593,6 +648,7 @@ fn plan_margin(plan: &ProvePlan) -> f64 {
 /// Whether one attempt of `prove_secs` finishes inside the per-attempt watchdog (the witness prove
 /// runs under `[prover] proving_timeout_secs`): a proof the watchdog kills on every attempt is
 /// released at a penalty, however long its window. The inline gate refuses at `>=` too.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn watchdog_admits(prove_secs: u64, proving_timeout_secs: u64) -> bool {
     prove_secs < proving_timeout_secs
 }
@@ -600,6 +656,7 @@ pub(crate) fn watchdog_admits(prove_secs: u64, proving_timeout_secs: u64) -> boo
 /// Whether a lock taken now leaves the margin before `D` (§5.2 step 7): the proof (with the safety
 /// margin, [`estimate_prove_secs`]), the lock's mining, one minimum attempt's slack and the fulfil
 /// margin all fit in the job's `fulfillmentTimeout` window.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn deadline_fits(
     window_secs: u64,
     prove_secs: u64,
@@ -620,6 +677,7 @@ pub(crate) fn deadline_fits(
 /// proving, at most 2^34. Zero when the margined fixed allowance alone fills the watchdog: no witness
 /// job can be proven here, and every one is refused at the static gates rather than simulated. The
 /// claim gate then checks each job's measured cycles and execute.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn host_max_guest_cycles(plan: &ProvePlan, proving_timeout_secs: u64) -> u64 {
     host_max_guest_cycles_at(plan, proving_timeout_secs)
 }
@@ -627,6 +685,7 @@ pub(crate) fn host_max_guest_cycles(plan: &ProvePlan, proving_timeout_secs: u64)
 /// [`host_max_guest_cycles`] over the cards that may prove a witness job: the most any one of them can
 /// prove inside the watchdog, since a job is proven on a card it fits ([`eligible_cards`]), not on the
 /// slowest. Zero without a card.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn host_max_guest_cycles_over(
     cards: &[CardPlan],
     margin: f64,
@@ -639,6 +698,7 @@ pub(crate) fn host_max_guest_cycles_over(
         .unwrap_or(0)
 }
 
+#[cfg(any(target_os = "linux", windows, test))]
 fn host_max_guest_cycles_at(plan: &ProvePlan, proving_timeout_secs: u64) -> u64 {
     const MAX: u64 = 1 << 34; // `zkminer_witness_host::pipeline::MAX_HOST_GUEST_CYCLES` (the host crate is not built on macOS)
     let cps = if plan.cps.is_finite() && plan.cps > 0.0 {
@@ -659,6 +719,7 @@ fn host_max_guest_cycles_at(plan: &ProvePlan, proving_timeout_secs: u64) -> u64 
 
 /// `ZKMINER_RISC0_MAX_SESSION_CYCLES` as the risc0 prove worker reads it (it inherits the miner's
 /// environment): `None` when unset, unparsable or zero.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn parse_session_cap(v: Option<&str>) -> Option<u64> {
     v.and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&n| n > 0)
@@ -666,6 +727,7 @@ pub(crate) fn parse_session_cap(v: Option<&str>) -> Option<u64> {
 
 /// Whether a proof of `cycles` (sized: segments padded to their power of two, at least what the
 /// executor counts against its session limit) stays inside the operator's session cap.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn session_cap_admits(cycles: u64, cap: Option<u64>) -> bool {
     cap.is_none_or(|c| cycles <= c)
 }
@@ -673,6 +735,7 @@ pub(crate) fn session_cap_admits(cycles: u64, cap: Option<u64>) -> bool {
 /// The time a held witness lock must be proven and fulfilled by: its deadline, or a pending
 /// verifier swap's `readyAt` when that comes first (§5.5: a proof for the old verifier can then only
 /// be released, so the miner acts before `readyAt`).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn proving_cutoff(lock_deadline: u64, switch_ready_at: Option<u64>) -> u64 {
     match switch_ready_at {
         Some(r) if r < lock_deadline => r,
@@ -696,6 +759,7 @@ pub(crate) fn segments_fit(needed: u64, reserved: u64, free: u64) -> bool {
 
 /// The segment bytes a proof of a bundle may write: the largest over its executed po2s (one proof
 /// runs at one po2).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn segment_need(per_po2_segment_bytes: impl IntoIterator<Item = u64>) -> u64 {
     per_po2_segment_bytes.into_iter().max().unwrap_or(0)
 }
@@ -703,6 +767,7 @@ pub(crate) fn segment_need(per_po2_segment_bytes: impl IntoIterator<Item = u64>)
 /// Whether the ETH balance funds this claim and the fulfil of every lock held besides it (`held`)
 /// and of this one, at `max_fee` per gas: the inline gate's funding check (`FUNDS-SHORT`), so a
 /// witness lock is never taken on a key whose fulfils the node would refuse.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn funds_cover(balance: U256, fulfil_gas: u64, max_fee: u128, held: usize) -> bool {
     let fulfils = u128::from(fulfil_gas)
         .saturating_mul(max_fee)
@@ -714,6 +779,7 @@ pub(crate) fn funds_cover(balance: U256, fulfil_gas: u64, max_fee: u128, held: u
 /// The locks held besides `jid`'s, from the journal's entries (`held`): `jid`'s own entry (this
 /// claim's intent, or an earlier claim of it still unresolved) is this claim, whose fulfil
 /// [`funds_cover`] counts once.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn fulfils_besides(held: impl IntoIterator<Item = B256>, jid: B256) -> usize {
     held.into_iter().filter(|j| *j != jid).count()
 }
@@ -722,6 +788,7 @@ pub(crate) fn fulfils_besides(held: impl IntoIterator<Item = B256>, jid: B256) -
 /// the witness locks held here leave room under the concurrency cap. Without it a lock may still be
 /// taken queued behind a busy card, when its window covers that wait (`take_card`): its proof goes
 /// first in the card line, so inline work queued after it does not add to the wait.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn card_room(
     inline_needing: usize,
     witness_locks: usize,
@@ -736,6 +803,7 @@ pub(crate) fn card_room(
 /// largest executed po2 that fits it (its own size or below: a smaller segment needs less of the
 /// card). A card no executed po2 fits never proves it: a witness lock proves only at a po2 it
 /// executed (§5.4, §18), with no fallback to an unexecuted size (inline jobs fall back to po2 20).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn witness_prove_sizes(cards: &[(String, u8)], executed: &[u32]) -> HashMap<String, u8> {
     cards
         .iter()
@@ -756,15 +824,19 @@ pub(crate) fn witness_prove_sizes(cards: &[(String, u8)], executed: &[u32]) -> H
 /// counter for Phase 1; the credit ledger of §17.4 replaces it. Post-lock failures are tallied apart
 /// ([`caller_tally_key`]), persisted in the store.
 #[derive(Debug, Default)]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) struct Blame {
     simulation: HashMap<Address, u32>,
 }
 
 /// Callers tracked at most (a flood of fresh addresses evicts the oldest counts, never grows).
+#[cfg(any(target_os = "linux", windows, test))]
 const BLAME_CAP: usize = 4096;
 
+#[cfg(any(target_os = "linux", windows, test))]
 impl Blame {
     /// Records a final verdict; returns the caller's simulation-failure count if it was blamed.
+    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn note_verdict(
         &mut self,
         caller: Address,
@@ -787,17 +859,21 @@ impl Blame {
 
 /// Post-lock witness failures of one caller (within [`POST_LOCK_TALLY_TTL_SECS`] of the latest)
 /// from which its witness jobs are no longer admitted.
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) const POST_LOCK_CALLER_LIMIT: u8 = 3;
 /// Distinct callers with a post-lock witness failure of one class on one device from which the
 /// device takes no new witness lock (§16: "a device with ≥ 2 is quarantined"): one caller whose guest
 /// reliably fails could otherwise quarantine a one-card host by itself, and every other caller's
 /// jobs with it.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const POST_LOCK_DEVICE_LIMIT: u8 = 2;
 /// How long a post-lock tally lasts after its latest failure.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const POST_LOCK_TALLY_TTL_SECS: u64 = 7 * 24 * 3600;
 
 /// The store key a caller's post-lock tally is kept under (a verdict record whose `attempts` is the
 /// count): domain-separated, so never a job id, and fixed-size (no attacker string is stored).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn caller_tally_key(caller: Address) -> B256 {
     keccak256(
         [
@@ -810,6 +886,7 @@ pub(crate) fn caller_tally_key(caller: Address) -> B256 {
 
 /// The store key of one device's tally for one failure class. `device` is this host's own name for
 /// the card (its PCI bus id, or the slot), never anything a job supplies.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn device_tally_key(device: &str, class: PostLockFailureClass) -> B256 {
     keccak256(
         [
@@ -823,6 +900,7 @@ pub(crate) fn device_tally_key(device: &str, class: PostLockFailureClass) -> B25
 
 /// The store key recording that `caller` had a post-lock failure of `class` on `device`: the device
 /// tally counts a caller once ([`device_tally_after`]).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn device_caller_tally_key(
     device: &str,
     class: PostLockFailureClass,
@@ -841,6 +919,7 @@ pub(crate) fn device_caller_tally_key(
 
 /// A device tally (distinct callers with a failure of its class) after one more failure: one more
 /// only for a caller not counted yet (`caller_counted`: its [`device_caller_tally_key`] record lasts).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn device_tally_after(prior: u8, caller_counted: bool) -> u8 {
     if caller_counted {
         prior
@@ -853,6 +932,7 @@ pub(crate) fn device_tally_after(prior: u8, caller_counted: bool) -> u8 {
 /// ([`witness_prove_sizes`]): the cards not `quarantined` when any of them proves it, else every
 /// card. The quarantine applies to new locks only (§16): a lock held when its device was quarantined
 /// keeps proving there rather than wait out its window for a card it will never get.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn held_lock_prove_sizes(
     cards: &[(String, u8)],
     quarantined: &std::collections::HashSet<String>,
@@ -872,6 +952,7 @@ pub(crate) fn held_lock_prove_sizes(
 }
 
 /// Every post-lock failure class, for the quarantine check.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const POST_LOCK_CLASSES: [PostLockFailureClass; 7] = [
     PostLockFailureClass::Gpu,
     PostLockFailureClass::ProverCrash,
@@ -883,6 +964,7 @@ pub(crate) const POST_LOCK_CLASSES: [PostLockFailureClass; 7] = [
 ];
 
 /// A tally's count at `now`: its count while it lasts, else 0 (an expired tally starts again).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn tally_count(attempts: u8, expires_at: u64, now: u64) -> u8 {
     if expires_at > now {
         attempts
@@ -896,6 +978,7 @@ pub(crate) fn tally_count(attempts: u8, expires_at: u64, now: u64) -> u8 {
 /// A read of a pinned job's record: its state, the block it was read at, and that block's timestamp
 /// when known (read only when the rule needs it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) struct PinRead {
     pub status: u8,
     pub prover: Address,
@@ -906,6 +989,7 @@ pub(crate) struct PinRead {
 
 /// What a pin records about the lock it was taken for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) struct PinFacts {
     /// The job's `reopenCount` when the pin was taken.
     pub reopen_count: Option<u8>,
@@ -930,6 +1014,7 @@ pub(crate) struct PinFacts {
 ///   head can be after the pin's block yet before the claim mined, however late the chain is now.
 ///
 /// A read showing the job Locked by us is never evidence that a lock of ours is gone.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn pin_lock_gone(
     pin: &PinFacts,
     read: &PinRead,
@@ -955,6 +1040,7 @@ pub(crate) fn pin_lock_gone(
 
 /// Whether [`pin_lock_gone`] needs the read block's timestamp to decide: only the never-confirmed
 /// rule does, and only when nothing else decided first.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn pin_read_needs_time(pin: &PinFacts, read: &PinRead, us: Address) -> bool {
     const LOCKED: u8 = 1;
     !(read.prover == us && read.status == LOCKED)
@@ -967,6 +1053,7 @@ pub(crate) fn pin_read_needs_time(pin: &PinFacts, read: &PinRead, us: Address) -
 /// The journal-divergence decision (§15.3): a re-executed journal is acceptable for one re-dispatch
 /// when the guest halted with 0, the whole journal came back, and it is within the journal cap; the
 /// binding, DA and gas checks follow (they need the chain).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn divergence_reusable(
     exit_halted_zero: bool,
     journal_len: usize,
@@ -978,35 +1065,44 @@ pub(crate) fn divergence_reusable(
 }
 
 /// The seconds of `[witness] hemi_per_eth_expires` left at `now` (0 once it has passed).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn rate_secs_left(expires_unix: i64, now_unix: i64) -> u64 {
     u64::try_from(expires_unix.saturating_sub(now_unix)).unwrap_or(0)
 }
 
 /// A job's short id for logs.
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn short(id: B256) -> String {
     format!("{id}")[..10].to_string()
 }
 
 /// How many vkeys of SP1 ELFs this host has not derived before one caller may make it derive in
 /// [`SP1_VKEY_WINDOW`]: each costs minutes of an SP1 measure worker and its host-RAM charge.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const SP1_VKEY_DERIVATIONS_PER_CALLER: usize = 3;
 /// The window [`SP1_VKEY_DERIVATIONS_PER_CALLER`] counts over.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const SP1_VKEY_WINDOW: Duration = Duration::from_secs(3600);
 /// Derivations of one ELF that ended without an answer (the wall clock, or its worker died) before
 /// that is judged the ELF's: the derivation is a function of the bytes alone, so a repeat is not
 /// bad luck.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const SP1_VKEY_FAILURES_BEFORE_VERDICT: u8 = 2;
 /// How long a failed ELF is remembered.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const SP1_VKEY_FAILURE_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Bound on the callers and ELFs remembered.
+#[cfg(any(target_os = "linux", windows, test))]
 const SP1_VKEY_MAX_ENTRIES: usize = 4096;
 /// Failed derivations (out of time, or the worker died) of one caller's ELFs, any of them, in
 /// [`SP1_VKEY_WINDOW`] after which its new ELFs are not derived but judged its own: a caller that
 /// sends a fresh slow ELF each time would otherwise hold the one slot for two full bounds per ELF
 /// and never be blamed.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const SP1_VKEY_CALLER_FAILURES: usize = 2;
 /// How long a caller refused the slot because another derivation held it keeps its place in line:
 /// a deferred job asks again about a minute later, so one that stopped asking has gone.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const SP1_VKEY_WAITER_STALE: Duration = Duration::from_secs(150);
 
 /// Program ids derived so far, by backend and keccak of the ELF. Each backend has its own bounded
@@ -1014,12 +1110,14 @@ pub(crate) const SP1_VKEY_WAITER_STALE: Duration = Duration::from_secs(150);
 /// SP1's vkeys (minutes of a measure worker each, under a caller's budget); a full set drops its
 /// least recently used entry, never all at once, so an ELF in use stays.
 #[derive(Debug)]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) struct ProgramIdCache {
     capacity: usize,
     tick: u64,
     sets: HashMap<&'static str, HashMap<B256, (B256, u64)>>,
 }
 
+#[cfg(any(target_os = "linux", windows, test))]
 impl ProgramIdCache {
     pub(crate) fn new(capacity: usize) -> Self {
         ProgramIdCache {
@@ -1053,6 +1151,7 @@ impl ProgramIdCache {
 
 /// How an SP1 vkey derivation the budget admitted ended, for [`Sp1VkeyBudget::finish`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) enum Sp1VkeyEnd {
     /// A vkey, or the worker refused the bytes (a verdict on them either way).
     Answered,
@@ -1074,6 +1173,7 @@ pub(crate) enum Sp1VkeyEnd {
 /// away in the order they were first turned away (while they keep asking), not to whichever
 /// deferred job asks first.
 #[derive(Debug, Default)]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) struct Sp1VkeyBudget {
     in_flight: Option<B256>,
     per_caller: HashMap<Address, Vec<std::time::Instant>>,
@@ -1083,6 +1183,7 @@ pub(crate) struct Sp1VkeyBudget {
     waiting: HashMap<Address, (std::time::Instant, std::time::Instant)>,
 }
 
+#[cfg(any(target_os = "linux", windows, test))]
 impl Sp1VkeyBudget {
     /// Whether `caller`'s ELF `elf_hash` may be derived now (and if so it is counted and in
     /// flight until [`Self::finish`]); otherwise the job's skip: the ELF's own verdict, or a

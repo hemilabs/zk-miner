@@ -4681,6 +4681,7 @@ fn benchmark_cycles(program: &str, report: &sp1_sdk::ExecutionReport) -> u64 {
 /// crate (→ `sp1-core-execut`). Match BOTH — matching only `sp1-core` (as an earlier version did)
 /// silently never fired for the shipped embedded runner. The measure worker is server-less, so its
 /// only `sp1-*` child is this runner; no gpu-server to confuse it.
+#[cfg(any(target_os = "linux", test))]
 fn is_sp1_executor_runner_comm(comm: &str) -> bool {
     let c = comm.trim_end();
     c.starts_with("sp1-native") || c.starts_with("sp1-core")
@@ -6142,15 +6143,32 @@ mod macos_zs9_tests {
         assert!(failed.contains("\n            None\n"));
     }
 
-    /// The vkey binding is unchanged: checked against the job's programId before the proof.
+    /// The vkey binding is unchanged: checked against the job's programId before the proof. The
+    /// check is `bound_proving_key`'s (protocol 22), which both prove paths take their key from
+    /// before they prove.
     #[test]
     fn the_vkey_is_still_bound_to_the_program_id_before_proving() {
-        let run = body_of(include_str!("main.rs"), "run_proof");
+        let source = include_str!("main.rs");
+        let bound = source
+            .split_once("\nfn bound_proving_key<")
+            .expect("no fn bound_proving_key")
+            .1;
+        let bound = &bound[..bound.find("\n}\n").unwrap()];
         assert!(before(
-            run,
+            bound,
             "vkey_matches_program_id(&vk_hash, &pid)",
-            ".prove(pk, stdin)"
+            "Ok(pk)"
         ));
+        for path in ["run_proof", "run_witness_proof"] {
+            assert!(
+                before(
+                    body_of(source, path),
+                    "bound_proving_key(prover, pk_cache, elf, program_id)?",
+                    ".prove(pk, stdin)"
+                ),
+                "{path} proves without the bound key"
+            );
+        }
     }
 }
 

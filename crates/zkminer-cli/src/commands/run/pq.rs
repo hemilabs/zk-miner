@@ -281,6 +281,7 @@ impl std::fmt::Display for ReceiptDefect {
 
 /// Whether a Keccak stage failed on the receipt it was given ([`ReceiptDefect`], or the CPU unit's
 /// `RewrapRefused`): the proving device's failure, as any other defect of a proof it returned.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(super) fn is_receipt_defect(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ReceiptDefect>().is_some()
         || e.downcast_ref::<zkminer_prover::pq_unit::RewrapRefused>()

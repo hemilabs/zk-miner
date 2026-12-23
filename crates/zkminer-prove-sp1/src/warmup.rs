@@ -51,12 +51,13 @@ pub(crate) struct WarmupReport {
     pub groth16_helper: bool,
 }
 
+/// Told a long step's name, and its bytes done and in all when known: `report(step, done, total)`.
+pub(crate) type Progress<'a> = dyn FnMut(&str, Option<u64>, Option<u64>) + 'a;
+
 /// Installs the Groth16 circuit artifacts if they are not installed, and builds the stripped
 /// circuit where the server supports it. `report(step, done bytes, total bytes)` is told before
 /// each long step, and every second during a download or an unpack.
-pub(crate) fn warm_up(
-    report: &mut dyn FnMut(&str, Option<u64>, Option<u64>),
-) -> Result<WarmupReport> {
+pub(crate) fn warm_up(report: &mut Progress<'_>) -> Result<WarmupReport> {
     let dir = sp1_prover::build::groth16_circuit_artifacts_dir()
         .context("cannot locate the Groth16 circuit artifacts directory")?;
     // A Low-integrity worker (Windows) cannot write `~/.sp1`: the miner installs the artifacts at its
@@ -301,7 +302,7 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// Runs `step` on a thread of its own, passing `report` what `measure` says every second: the step
 /// and its bytes so far. For a download or an unpack whose library reports nothing itself.
 fn with_progress<T: Send>(
-    report: &mut dyn FnMut(&str, Option<u64>, Option<u64>),
+    report: &mut Progress<'_>,
     measure: impl Fn() -> (&'static str, Option<u64>, Option<u64>),
     step: impl FnOnce() -> T + Send,
 ) -> T {

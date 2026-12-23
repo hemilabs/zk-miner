@@ -1087,7 +1087,7 @@ mod headroom_tests {
     #[test]
     fn never_divides_by_zero_and_never_exceeds_wanted() {
         assert!(!collateral_headroom(0, 0, 0, 2, true).is_starved());
-        let h = collateral_headroom(10_000 * H, 1 * H, 1, 2, true);
+        let h = collateral_headroom(10_000 * H, H, 1, 2, true);
         assert_eq!(h.fundable, 2, "clamped to wanted");
     }
 

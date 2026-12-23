@@ -795,6 +795,7 @@ impl JobJournal {
 
     /// Record the bundle a witness lock is (about to be) proven from. Only on an existing entry:
     /// written right after the claim intent, and again when a journal divergence re-versions it.
+    #[cfg(any(target_os = "linux", windows, test))]
     pub fn record_witness_bundle(&mut self, job_id: B256, bundle: WitnessBundleRef) {
         if let Some(e) = self.entries.get_mut(&job_id) {
             e.witness = Some(bundle);

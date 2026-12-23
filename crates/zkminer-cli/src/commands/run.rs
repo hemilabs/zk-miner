@@ -651,6 +651,7 @@ const PHASE_FINISHING: u8 = 4;
 const PHASE_KEPT: u8 = 5;
 
 /// Whether a stop has reached the abandon step (every held lock is being released).
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn abandoning() -> bool {
     ladder_phase() == PHASE_ABANDONING
 }
@@ -2199,7 +2200,7 @@ fn insert_measured_value(
                 .filter(|(k, v)| !same_pair(k) && journal_bytes(v) > 0)
                 .map(|(k, v)| (journal_bytes(v), *k))
                 .collect();
-            candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            candidates.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
             let mut freed = 0;
             for (bytes, k) in candidates {
                 if freed >= excess {
@@ -3762,6 +3763,7 @@ fn release_set_aside_for(why: &'static str) -> usize {
 fn witness_route_skips(job_id: B256, route: witness::Route) -> bool {
     match route {
         witness::Route::Inline => false,
+        #[cfg(any(target_os = "linux", windows, test))]
         witness::Route::Witness => true,
         witness::Route::WitnessUnserved { wait, why } => {
             set_job_aside(job_id, wait, why);
@@ -9385,11 +9387,8 @@ async fn miner_brain(
     // concurrent burst of the SAME input under many distinct tags is many distinct descriptor hashes,
     // which would all pass `measuring`, all see an empty cache, and all execute the identical heavy
     // input at once. This set collapses that to one execution per (backend, program, input).
-    let measuring_inputs: std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashSet<(u8, alloy::primitives::B256, alloy::primitives::B256)>,
-        >,
-    > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let measuring_inputs: MeasuringInputs =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     // consecutive wall-clock measure-timeout strikes per (backend, program, input), so a
     // single transient timeout does not permanently blacklist a feasible job (see `measure_cycles`).
     let measure_strikes: MeasureStrikes =
@@ -12794,8 +12793,7 @@ async fn miner_brain(
                     Some(pool) => pool.min(MAX_INFLIGHT_MEASUREMENTS),
                     None => max_concurrent
                         .saturating_sub(in_flight.len())
-                        .max(1)
-                        .min(MAX_INFLIGHT_MEASUREMENTS),
+                        .clamp(1, MAX_INFLIGHT_MEASUREMENTS),
                 };
                 // The executes it will run: one per size not measured yet (every size, while its
                 // input is unknown).
@@ -13597,7 +13595,6 @@ async fn miner_brain(
 /// Snapshot of the fields we read from getJobStatusView at decision time.
 #[derive(Debug, Clone)]
 struct JobStatusSnapshot {
-    status: u8,
     /// `reopenCount`: at `MAX_REOPEN_COUNT` the router refuses every further claim.
     reopen_count: u8,
     current_price: u128,
@@ -13674,7 +13671,6 @@ impl JobStatusSnapshot {
         // real deadline which is what we want for the evaluator.
         let time_remaining = v.timeRemaining.to::<u64>();
         Self {
-            status: v.status,
             reopen_count: v.reopenCount,
             current_price: v.currentAuctionPrice.to::<u128>(),
             bonus_amount: v.bonusAmount.to::<u128>(),
@@ -14437,6 +14433,7 @@ fn spawn_lifecycle_task(
 }
 
 /// Full lifecycle: claim → fetch descriptor → fetch ELF → prove → fulfill.
+#[allow(clippy::too_many_arguments)]
 async fn process_job_lifecycle(
     client: &ChainClient,
     state: &zkminer_tui::state::SharedState,
@@ -15562,7 +15559,7 @@ async fn process_job_lifecycle(
 
     // Which worker slot actually produced the proof — captured on success so
     // the miner log ties a job to the physical GPU that proved it.
-    let mut proved_on: Option<String> = None;
+    let proved_on: Option<String>;
     let proof = {
         // Free host-RAM waits used by this job. Bounded separately from `attempt`, because a wait
         // deliberately refunds the attempt it would otherwise have spent.
@@ -15739,7 +15736,7 @@ async fn process_job_lifecycle(
             // their system. OpenVM ignores it (and is declined anyway). Never enforce against a
             // zero/unknown id (mock mode) — that would reject every legitimate job.
             let program_id_bytes: Option<[u8; 32]> =
-                (program_id != alloy::primitives::B256::ZERO).then(|| program_id.0);
+                (program_id != alloy::primitives::B256::ZERO).then_some(program_id.0);
             let mv = min_vram;
             let excl = excluded.clone();
             // A risc0 job proves only on a card at a size it measured clean at, at that card's size:
@@ -17817,6 +17814,14 @@ impl MeasureStarvationByBackend {
 static MEASURE_STARVATION: std::sync::Mutex<MeasureStarvationByBackend> =
     std::sync::Mutex::new(MeasureStarvationByBackend::new());
 
+/// The (backend, program, input) executions under way: a measurement of an input another one is
+/// executing returns instead of executing it again.
+type MeasuringInputs = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashSet<(u8, alloy::primitives::B256, alloy::primitives::B256)>,
+    >,
+>;
+
 /// Measure a job's TRUE cycle count by running its guest through the RISC-V executor.
 ///
 /// No proof is produced and no GPU is used — this is the simulator, so it costs execution time
@@ -17829,7 +17834,6 @@ static MEASURE_STARVATION: std::sync::Mutex<MeasureStarvationByBackend> =
 /// at roughly 1 HEMI per 9M cycles). An empty field is therefore the rational default for a
 /// submitter and will stay that way, leaving a hardcoded 34e6 constant that is ~8x below the
 /// measured median. Executing the guest ourselves is the only reliable source.
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 async fn measure_cycles(
     client: &ChainClient,
@@ -17845,11 +17849,7 @@ async fn measure_cycles(
     program_id: alloy::primitives::B256,
     measured: &MeasuredCache,
     desc_input: &DescInputCache,
-    measuring_inputs: &std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashSet<(u8, alloy::primitives::B256, alloy::primitives::B256)>,
-        >,
-    >,
+    measuring_inputs: &MeasuringInputs,
     measure_strikes: &MeasureStrikes,
     measured_journal: &JournalLenCache,
     desc_payload: &DescPayloadCache,
@@ -18402,7 +18402,7 @@ async fn measure_cycles(
     // this `program_id_bytes` is advisory and the load-bearing guarantee is the host-side `elf_hash`
     // gate above.
     let program_id_bytes: Option<[u8; 32]> =
-        (program_id != alloy::primitives::B256::ZERO).then(|| program_id.0);
+        (program_id != alloy::primitives::B256::ZERO).then_some(program_id.0);
 
     // Captured before `input` is shared with the blocking closures; the journal-size screen below
     // needs it.
@@ -26528,8 +26528,10 @@ mod r2_sizing_tests {
         assert!(is_synthetic_suite(&synthetic_conservative_benchmark(
             &cards
         )));
-        let mut measured = zkminer_prover::benchmark::BenchmarkSuite::default();
-        measured.cpu_info = "AMD Ryzen Threadripper 3970X 32-Core Processor".to_string();
+        let measured = zkminer_prover::benchmark::BenchmarkSuite {
+            cpu_info: "AMD Ryzen Threadripper 3970X 32-Core Processor".to_string(),
+            ..Default::default()
+        };
         assert!(!is_synthetic_suite(&measured));
     }
 

@@ -48,10 +48,13 @@ const FILES: [&str; 4] = [
     "preprocessed_coeffs.bin",
 ];
 
+/// Told a long step's name, and its bytes done and in all when known: `report(step, done, total)`.
+pub type Progress<'a> = dyn FnMut(&str, Option<u64>, Option<u64>) + 'a;
+
 /// Makes sure the component is where risc0 will look for it, installing it if it is not. What was
 /// done, for the log. `report(step, done bytes, total bytes)` is told before each long step, and every
 /// second during the download and the unpack.
-pub fn ensure_installed(report: &mut dyn FnMut(&str, Option<u64>, Option<u64>)) -> Result<String> {
+pub fn ensure_installed(report: &mut Progress<'_>) -> Result<String> {
     if let Some(dir) = std::env::var_os("RISC0_GROTH16_DIR") {
         let dir = PathBuf::from(dir);
         ensure!(
@@ -284,7 +287,7 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// Runs `step` on a thread of its own, passing `report` what `measure` says every second: the step
 /// and its bytes so far. For a download or an unpack whose library reports nothing itself.
 fn with_progress<T: Send>(
-    report: &mut dyn FnMut(&str, Option<u64>, Option<u64>),
+    report: &mut Progress<'_>,
     measure: impl Fn() -> (&'static str, Option<u64>, Option<u64>),
     step: impl FnOnce() -> T + Send,
 ) -> T {
@@ -325,6 +328,31 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The install lock file, readable by its owner only: `flock` needs no write access, so a lock file
+/// another account can open is one it can hold, and every warm-up here would wait on it (on a Mac,
+/// where every account shares the `staff` group and `~/.risc0` is 0755). An older 0644 one is
+/// narrowed too.
+fn open_lock_file(path: &std::path::Path) -> Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let file = options
+            .open(path)
+            .with_context(|| format!("cannot open {}", path.display()))?;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        options
+            .open(path)
+            .with_context(|| format!("cannot open {}", path.display()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,30 +384,5 @@ mod tests {
     fn the_pinned_url_names_the_pinned_hash() {
         assert!(ARCHIVE_URL.ends_with(ARCHIVE_SHA256));
         assert!(!ARCHIVE_URL.contains(char::is_whitespace));
-    }
-}
-
-/// The install lock file, readable by its owner only: `flock` needs no write access, so a lock file
-/// another account can open is one it can hold, and every warm-up here would wait on it (on a Mac,
-/// where every account shares the `staff` group and `~/.risc0` is 0755). An older 0644 one is
-/// narrowed too.
-fn open_lock_file(path: &std::path::Path) -> Result<File> {
-    let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(0o600);
-        let file = options
-            .open(path)
-            .with_context(|| format!("cannot open {}", path.display()))?;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-        Ok(file)
-    }
-    #[cfg(not(unix))]
-    {
-        options
-            .open(path)
-            .with_context(|| format!("cannot open {}", path.display()))
     }
 }

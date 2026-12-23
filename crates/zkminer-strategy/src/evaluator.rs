@@ -443,7 +443,7 @@ mod tests {
         let cost = CostParams::default();
         let job = JobParams {
             throughput: 10_000_000.0,
-            required_collateral: 1000_000_000_000_000_000_000,
+            required_collateral: 1_000_000_000_000_000_000_000,
             available_collateral: 1_000_000_000_000_000_000,
             ..Default::default()
         };

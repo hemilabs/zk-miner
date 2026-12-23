@@ -8,6 +8,8 @@ pub const DEFAULT_FLIPS: usize = 32;
 pub const MAX_MUTATIONS: usize = 256;
 pub const DEFAULT_ADVERSARIAL_MAX_W_BYTES: u64 = 8 << 20;
 
+// The real options' shape, which `main` fills in on every platform; this stub only refuses.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct AdversarialOptions {
     pub budget: Duration,
@@ -18,6 +20,7 @@ pub struct AdversarialOptions {
     pub max_w_bytes: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct WitnessSimOptions {
     pub descriptor: PathBuf,

@@ -734,7 +734,6 @@ mod tests {
         assert_eq!(m.try_reserve(), Some(61));
     }
 
-    #[test]
     /// Reproduces the recycled-nonce wedge: the claim loop broadcasts at
     /// nonce 7708 up to its top attempt, gives up, aborts (recycling 7708 into `freed`),
     /// and the next invocation gets 7708 back from `reserve_locked` and restarts its ladder

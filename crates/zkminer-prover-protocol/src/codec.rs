@@ -145,7 +145,7 @@ mod tests {
             bincode::deserialize::<crate::types::BenchmarkEntry>(&bytes).is_err(),
             "a v3 entry must NOT silently decode as v4; if it ever does, the version bump is moot"
         );
-        assert!(PROTOCOL_VERSION >= 4);
+        const { assert!(PROTOCOL_VERSION >= 4) };
     }
 
     fn v12_entry(
@@ -645,7 +645,7 @@ mod tests {
             input_data: vec![],
             po2: None,
             program_id: None,
-            witness: Some(w),
+            witness: Some(Box::new(w)),
             measured: None,
             output: Default::default(),
         };
@@ -653,7 +653,7 @@ mod tests {
             let mut buf = Vec::new();
             write_message(&mut buf, &prove(w.clone())).unwrap();
             match read_message::<_, WorkerCommand>(&mut Cursor::new(buf)).unwrap() {
-                WorkerCommand::Prove { witness, .. } => assert_eq!(witness, Some(w)),
+                WorkerCommand::Prove { witness, .. } => assert_eq!(witness.as_deref(), Some(&w)),
                 other => panic!("wrong variant: {other:?}"),
             }
         }
@@ -695,7 +695,7 @@ mod tests {
                 input_data: vec![],
                 po2: Some(19),
                 program_id: Some([3u8; 32]),
-                witness: w.clone(),
+                witness: w.clone().map(Box::new),
                 measured: None,
                 output: Default::default(),
             };
@@ -718,7 +718,7 @@ mod tests {
                         (request_id, po2, program_id),
                         (5, Some(19), Some([3u8; 32]))
                     );
-                    assert_eq!(witness, w);
+                    assert_eq!(witness.as_deref(), w.as_ref());
                 }
                 other => panic!("wrong variant: {other:?}"),
             }
@@ -826,7 +826,7 @@ mod tests {
                 input_data: Vec<u8>,
                 po2: Option<u8>,
                 program_id: Option<[u8; 32]>,
-                witness: Option<crate::types::WitnessProve>,
+                witness: Option<Box<crate::types::WitnessProve>>,
             },
         }
         let v18 = bincode::serialize(&V18Command::Prove {
@@ -905,7 +905,7 @@ mod tests {
                 input_data: Vec<u8>,
                 po2: Option<u8>,
                 program_id: Option<[u8; 32]>,
-                witness: Option<crate::types::WitnessProve>,
+                witness: Option<Box<crate::types::WitnessProve>>,
                 measured: Option<crate::types::MeasuredRun>,
             },
         }

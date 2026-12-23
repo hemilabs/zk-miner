@@ -3355,8 +3355,8 @@ fn simulate_memory_merkle() {
 /// Simulates the ChaCha20 quarter-round operation with no precompile shortcuts.
 fn simulate_chacha_mix() {
     let mut state = [0u32; 16];
-    for i in 0..16 {
-        state[i] = (i as u32).wrapping_mul(0x9E3779B9).wrapping_add(0x6A09E667);
+    for (i, s) in state.iter_mut().enumerate() {
+        *s = (i as u32).wrapping_mul(0x9E3779B9).wrapping_add(0x6A09E667);
     }
 
     for round in 0u64..5000 {

@@ -778,7 +778,7 @@ fn recall(m: &RememberedFailure, registry: B256, vouched: impl Fn(&B256) -> bool
 /// version alone does not move between commits.)
 fn memo_build_identity() -> String {
     let exe = std::env::current_exe()
-        .and_then(|p| std::fs::metadata(p))
+        .and_then(std::fs::metadata)
         .map(|m| {
             let mtime = m
                 .modified()

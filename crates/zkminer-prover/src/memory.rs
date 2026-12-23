@@ -942,9 +942,7 @@ pub fn peak_memory_of_pid(pid: u32, expected_unit: Option<&str>) -> Option<u64> 
     // either case a worker whose cap failed sits in a cgroup whose leaf matches the prefix, and a
     // prefix guard would wave through exactly the lifetime figure it is meant to reject. An exact
     // match against the unit `cap_process_memory` reported cannot be satisfied by an ancestor.
-    let Some(unit) = expected_unit else {
-        return None;
-    };
+    let unit = expected_unit?;
     if rel.rsplit('/').next() != Some(unit) {
         return None;
     }
@@ -2509,9 +2507,7 @@ impl MemoryLedger {
             // Never let the add CLAMP. A clamped add paired with the release's subtraction would
             // leave the counter permanently wrong, so refuse instead — and a host with u64::MAX
             // bytes of outstanding claims has no business admitting another proof anyway.
-            let Some(next) = current.checked_add(bytes) else {
-                return None;
-            };
+            let next = current.checked_add(bytes)?;
             match self.reserved.compare_exchange_weak(
                 current,
                 next,
@@ -3273,7 +3269,7 @@ mod tests {
 
         // Four in flight: live headroom is gone, so refuse even though the committed total still
         // looks survivable. Either test failing is enough to refuse.
-        assert!(!can_admit(6 * gib, 0, 24 * gib, 1 * gib, total, reserve));
+        assert!(!can_admit(6 * gib, 0, 24 * gib, gib, total, reserve));
 
         // And the committed test bites on its own: plenty free right now, but the outstanding
         // claims plus this one exceed the machine, so the proofs in flight would collide as they
@@ -3527,6 +3523,7 @@ mod tests {
 /// Lives here, rather than inline in `worker::spawn_on_this_thread`, so the test that checks the
 /// value actually reaches the kernel exercises THIS code instead of a copy of it.
 #[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn volunteer_as_oom_victim() {
     const PATH: &[u8] = b"/proc/self/oom_score_adj\0";
     const VALUE: &[u8] = b"800\n";
@@ -3541,8 +3538,6 @@ pub(crate) fn volunteer_as_oom_victim() {
         }
     }
 }
-
-/// Does the protection actually reach the kernel? These spawn real processes and read `/proc`.
 
 /// The macOS figures the host-memory ledger runs on (`sysctl`, since there is no `/proc`).
 #[cfg(all(test, target_os = "macos"))]
@@ -3626,6 +3621,7 @@ mod macos_tests {
     }
 }
 
+/// Does the protection actually reach the kernel? These spawn real processes and read `/proc`.
 #[cfg(all(test, unix))]
 mod live_tests {
     use super::*;

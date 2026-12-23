@@ -99,11 +99,7 @@ fn riscv_div(a: u32, b: u32) -> u32 {
     }
 }
 fn riscv_divu(a: u32, b: u32) -> u32 {
-    if b == 0 {
-        0xFFFFFFFF
-    } else {
-        a / b
-    }
+    a.checked_div(b).unwrap_or(0xFFFFFFFF)
 }
 fn riscv_rem(a: u32, b: u32) -> u32 {
     let (a, b) = (a as i32, b as i32);
@@ -210,9 +206,9 @@ fn expected_rv32im_torture_risc0(seed: u32, iterations: u32) -> Vec<u8> {
         for i in 0..256u32 {
             buf[i as usize] = (acc.wrapping_add(i as u64) & 0xFF) as u8;
         }
-        for i in 0..256 {
-            acc = mix(acc, buf[i] as i8 as i32 as u32);
-            acc = mix(acc, buf[i] as u32);
+        for &b in &buf {
+            acc = mix(acc, b as i8 as i32 as u32);
+            acc = mix(acc, b as u32);
         }
         for i in (0..256).step_by(2) {
             let v = u16::from_le_bytes([buf[i], buf[i + 1]]);
@@ -370,9 +366,9 @@ fn expected_rv32im_torture_sp1(seed: u32, iterations: u32) -> Vec<u8> {
         for i in 0..256u32 {
             buf[i as usize] = (acc.wrapping_add(i as u64) & 0xFF) as u8;
         }
-        for i in 0..256 {
-            acc = mix(acc, buf[i] as i8 as i32 as u32);
-            acc = mix(acc, buf[i] as u32);
+        for &b in &buf {
+            acc = mix(acc, b as i8 as i32 as u32);
+            acc = mix(acc, b as u32);
         }
         for i in (0..256).step_by(2) {
             let v = u16::from_le_bytes([buf[i], buf[i + 1]]);
@@ -482,7 +478,7 @@ fn expected_rv32im_torture_sp1(seed: u32, iterations: u32) -> Vec<u8> {
         acc64 = acc64.wrapping_add(a.wrapping_shl((b & 63) as u32));
         acc64 = acc64.wrapping_add(a.wrapping_shr((b & 63) as u32));
         acc64 = acc64.wrapping_add(((a as i64).wrapping_shr((b & 63) as u32)) as u64);
-        let div_r = if b == 0 { u64::MAX } else { a / b };
+        let div_r = a.checked_div(b).unwrap_or(u64::MAX);
         let rem_r = if b == 0 { a } else { a % b };
         acc64 = acc64.wrapping_add(div_r);
         acc64 = acc64.wrapping_add(rem_r);
@@ -550,11 +546,9 @@ fn expected_rv32im_torture_sp1(seed: u32, iterations: u32) -> Vec<u8> {
             (((a as i32) / (b as i32)) as i64) as u64
         };
         acc64 = acc64.wrapping_add(divw);
-        let divuw = if b == 0 {
-            u64::MAX
-        } else {
-            ((a / b) as i32 as i64) as u64
-        };
+        let divuw = a
+            .checked_div(b)
+            .map_or(u64::MAX, |q| (q as i32 as i64) as u64);
         acc64 = acc64.wrapping_add(divuw);
         let remw = if b == 0 {
             (a as i32 as i64) as u64
@@ -627,7 +621,7 @@ fn expected_edge_case_arith(n: u32) -> Vec<u8> {
                 };
                 acc = acc.wrapping_add(rem_r as u64);
                 // DIVU
-                let divu_r = if b == 0 { 0xFFFFFFFFu32 } else { a / b };
+                let divu_r = a.checked_div(b).unwrap_or(0xFFFFFFFFu32);
                 acc = acc.wrapping_add(divu_r as u64);
                 // REMU
                 let remu_r = if b == 0 { a } else { a % b };
@@ -670,12 +664,12 @@ fn expected_edge_case_arith(n: u32) -> Vec<u8> {
 fn expected_memory_stress_seq(size: u32) -> Vec<u8> {
     let len = (size as usize) * 256;
     let mut buf = vec![0u8; len];
-    for i in 0..len {
-        buf[i] = ((i as u64).wrapping_mul(7) & 0xFF) as u8;
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = ((i as u64).wrapping_mul(7) & 0xFF) as u8;
     }
     let mut acc: u64 = 0;
-    for i in 0..len {
-        acc = acc.wrapping_mul(31).wrapping_add(buf[i] as u64);
+    for &b in &buf {
+        acc = acc.wrapping_mul(31).wrapping_add(b as u64);
     }
     acc.to_le_bytes().to_vec()
 }
@@ -703,8 +697,8 @@ fn expected_memory_stress_recurse(size: u32) -> Vec<u8> {
             return seed;
         }
         let mut l = [0u32; 16];
-        for i in 0..16 {
-            l[i] = seed.wrapping_add(i as u32).wrapping_mul(depth as u32);
+        for (i, v) in l.iter_mut().enumerate() {
+            *v = seed.wrapping_add(i as u32).wrapping_mul(depth as u32);
         }
         dr(depth - 1, l[depth % 16]).wrapping_add(l[(depth + 7) % 16])
     }
@@ -723,8 +717,8 @@ fn expected_memory_stress_mixed(size: u32) -> Vec<u8> {
         buf.swap(a, b);
     }
     let mut acc: u64 = 0;
-    for i in 0..len {
-        acc = acc.wrapping_mul(17).wrapping_add(buf[i] as u64);
+    for &b in &buf {
+        acc = acc.wrapping_mul(17).wrapping_add(b as u64);
     }
     acc.to_le_bytes().to_vec()
 }
@@ -732,8 +726,8 @@ fn expected_memory_stress_mixed(size: u32) -> Vec<u8> {
 fn expected_memory_stress_unaligned(size: u32) -> Vec<u8> {
     let len = (size as usize).max(16) * 64;
     let mut buf = vec![0u8; len + 8];
-    for i in 0..buf.len() {
-        buf[i] = ((i as u64).wrapping_mul(13).wrapping_add(7) & 0xFF) as u8;
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = ((i as u64).wrapping_mul(13).wrapping_add(7) & 0xFF) as u8;
     }
     let mut acc: u64 = 0;
     for off in 0..4u32 {
@@ -906,7 +900,7 @@ fn expected_segment_boundary_nop_sled(param: u32) -> Vec<u8> {
 }
 
 fn expected_segment_boundary_rapid_fire(param: u32) -> Vec<u8> {
-    let count = param.max(1).min(10000);
+    let count = param.clamp(1, 10000);
     let mut acc: u64 = 0;
     let mut journal = Vec::new();
     for i in 0..count {
@@ -946,8 +940,8 @@ fn expected_babybear_stress(iterations: u32) -> Vec<u8> {
                 acc = acc.wrapping_add((a & b) as u64);
                 acc = acc.wrapping_add((a | b) as u64);
                 acc = acc.wrapping_add((a ^ b) as u64);
-                if b != 0 {
-                    acc = acc.wrapping_add((a / b) as u64);
+                if let Some(q) = a.checked_div(b) {
+                    acc = acc.wrapping_add(q as u64);
                     acc = acc.wrapping_add((a % b) as u64);
                 } else {
                     acc = acc.wrapping_add(0xFFFFFFFF_u64);

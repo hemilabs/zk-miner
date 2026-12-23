@@ -2964,7 +2964,7 @@ fn run_benchmarks_with(
     if !warmed {
         failed.push(format!("{} (warm-up)", warmup.name));
     }
-    let wanted = |name: &str| only.map_or(true, |o| name.eq_ignore_ascii_case(o));
+    let wanted = |name: &str| only.is_none_or(|o| name.eq_ignore_ascii_case(o));
     let mut results = Vec::new();
     for spec in benchmark_suite(BACKEND_RISC0)
         .iter()
@@ -3302,7 +3302,7 @@ const CALIBRATION_ITERS: u32 = 6_000_000;
 /// full Groth16 pipeline compiles everything once for every later process. It is verified, so a
 /// broken card fails here, not on a job.
 #[cfg(feature = "intel")]
-fn warm_up(report: &mut dyn FnMut(&str, Option<u64>, Option<u64>)) -> Result<String> {
+fn warm_up(report: &mut groth16_component::Progress<'_>) -> Result<String> {
     let component = groth16_component::ensure_installed(report)?;
     // The warm-up proof runs on the GPU and fills the kernel caches a confined worker reads, so it
     // runs confined too (confinement.rs).
@@ -3346,7 +3346,7 @@ fn measure_only_worker() -> bool {
 /// here and not on a job. A dedicated measure worker (it only executes guests on the CPU) installs
 /// the component only.
 #[cfg(feature = "metal")]
-fn warm_up(report: &mut dyn FnMut(&str, Option<u64>, Option<u64>)) -> Result<String> {
+fn warm_up(report: &mut groth16_component::Progress<'_>) -> Result<String> {
     if let Some(refusal) = gpu_refusal() {
         anyhow::bail!("{refusal}");
     }
@@ -3385,7 +3385,7 @@ fn warm_up(report: &mut dyn FnMut(&str, Option<u64>, Option<u64>)) -> Result<Str
 }
 
 #[cfg(not(any(feature = "intel", feature = "metal")))]
-fn warm_up(report: &mut dyn FnMut(&str, Option<u64>, Option<u64>)) -> Result<String> {
+fn warm_up(report: &mut groth16_component::Progress<'_>) -> Result<String> {
     groth16_component::ensure_installed(report)
 }
 
@@ -4097,7 +4097,7 @@ mod mac_footprint {
                             // running, and `exit` would run atexit handlers and library destructors
                             // under them (a crash with another status, or a hang while the
                             // footprint keeps growing). The dispatcher reads this status as the
-                            // memory death it is.
+                            // worker passing its ceiling, a failure of its slot.
                             // SAFETY: ends the process at once; nothing after it runs.
                             unsafe { libc::_exit(v.exit_code()) }
                         }

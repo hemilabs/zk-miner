@@ -616,26 +616,22 @@ fn exit_can_be_a_host_oom(exit: &ExitProbe) -> bool {
     )
 }
 
-/// macOS: whether a worker's exit is a memory death (see `WorkerHandle::died_of_host_oom`). There is
-/// no cgroup counter to ask, so the exit itself says it, confirmed by the system's memory pressure
-/// where it could mean something else:
-/// - exit status 137 is the worker's footprint guard (`FOOTPRINT_EXIT_CODE` in the RISC Zero and
-///   SP1 workers), which ends it when its footprint passes the ceiling the dispatcher gave it:
-///   always a memory death;
-/// - SIGKILL is how jetsam, the kernel's memory-pressure killer, ends a process, and
-///   `WORKER_EXIT_SERVER_LOST` is how the SP1 worker exits when jetsam ended its (larger) server;
-///   but a crash the kernel ends with SIGKILL (a code-signing or guard violation), or `kill -9`,
-///   look the same, so these count only while macOS reports memory pressure (`under_pressure`).
+/// macOS: whether a worker's exit is a host memory death (see `WorkerHandle::died_of_host_oom`).
+/// There is no cgroup counter to ask, so the exit itself says it, confirmed by the system's memory
+/// pressure: SIGKILL is how jetsam, the kernel's memory-pressure killer, ends a process, and
+/// `WORKER_EXIT_SERVER_LOST` is how the SP1 worker exits when jetsam ended its (larger) server; but a
+/// crash the kernel ends with SIGKILL (a code-signing or guard violation), or `kill -9`, look the
+/// same, so these count only while macOS reports memory pressure (`under_pressure`).
+///
+/// Not the worker's footprint guard (exit 137, `FOOTPRINT_EXIT_CODE` in the RISC Zero and SP1
+/// workers): that is the worker passing the ceiling the dispatcher gave it, as a cgroup cap's kill is
+/// on Linux, a bounded failure of its slot and not a shortage of the host's.
 ///
 /// A SIGKILL the dispatcher sent itself (a timeout, a cancel) never reaches this: those are marked
 /// intentional and handled first.
 #[cfg(target_os = "macos")]
 fn exit_is_a_macos_memory_death(exit: &ExitProbe, under_pressure: bool) -> bool {
     match exit {
-        ExitProbe::Exited {
-            signal: None,
-            code: Some(MACOS_FOOTPRINT_EXIT_CODE),
-        } => true,
         ExitProbe::Exited {
             signal: Some(libc::SIGKILL),
             ..
@@ -655,11 +651,6 @@ fn exit_is_a_macos_memory_death(exit: &ExitProbe, under_pressure: bool) -> bool 
 fn macos_memory_under_pressure() -> bool {
     crate::memory::sysctl_u64("kern.memorystatus_vm_pressure_level").is_some_and(|level| level >= 2)
 }
-
-/// The exit status of a Metal worker's footprint guard (`metal_sizing::FOOTPRINT_EXIT_CODE` in
-/// `zkminer-prove-risc0`, `macos_procs::FOOTPRINT_EXIT_CODE` in `zkminer-prove-sp1`).
-#[cfg(target_os = "macos")]
-const MACOS_FOOTPRINT_EXIT_CODE: i32 = 137;
 
 /// Whether a worker's exit is its decline: see `WorkerHandle::exited_declined`.
 #[cfg(unix)]
@@ -1131,14 +1122,14 @@ impl WorkerHandle {
     /// to spawning inline — including the handshake.
     pub fn spawn(
         backend: &str,
-        path: &PathBuf,
+        path: &Path,
         env_overrides: &HashMap<String, String>,
     ) -> Result<Self> {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         spawner()
             .send(SpawnRequest {
                 backend: backend.to_string(),
-                path: path.clone(),
+                path: path.to_path_buf(),
                 env: env_overrides.clone(),
                 reply: reply_tx,
             })
@@ -1350,7 +1341,7 @@ impl WorkerHandle {
         let recent_output = RecentOutput::default();
         let recent_for_drain = recent_output.clone();
         let drain_pid = spawn_guard.get().id();
-        let stderr_task = child_stderr.map(|stderr| {
+        let stderr_task = child_stderr.and_then(|stderr| {
             std::thread::Builder::new()
                 .name(format!("worker-stderr-{backend_name}"))
                 .spawn(move || {
@@ -1482,7 +1473,7 @@ impl WorkerHandle {
                     }
                 })
                 .ok()
-        }).flatten();
+        });
 
         let pid_for_cap = spawn_guard.get().id();
         // macOS: no systemd, so no `busctl` to try (every spawn used to warn that the cap failed and
@@ -2697,16 +2688,17 @@ mod exit_classification_tests {
         assert!(!exit_can_be_a_host_oom(&ExitProbe::Gone));
     }
 
-    /// macOS: a Metal worker's footprint-guard exit (137) is a memory death; a SIGKILL or a lost SP1
-    /// server only under memory pressure; a crash, a decline or a clean exit never.
+    /// macOS: a SIGKILL or a lost SP1 server is a host memory death under memory pressure; the
+    /// footprint guard's exit (137, the worker's own ceiling), a crash, a decline or a clean exit
+    /// never.
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_memory_deaths_are_the_guard_exit_and_sigkill() {
+    fn macos_memory_deaths_are_sigkill_under_pressure() {
         let exited = |signal, code| ExitProbe::Exited { signal, code };
         for pressure in [false, true] {
             let dead = |e: &ExitProbe| exit_is_a_macos_memory_death(e, pressure);
-            // The footprint guard's exit is one whatever the pressure.
-            assert!(dead(&exited(None, Some(137))));
+            // The footprint guard's exit is the slot's failure, whatever the pressure.
+            assert!(!dead(&exited(None, Some(137))));
             // jetsam's SIGKILL, and the SP1 worker's exit after jetsam ended its server: only
             // under memory pressure.
             assert_eq!(dead(&exited(Some(libc::SIGKILL), None)), pressure);

@@ -149,6 +149,7 @@ pub(crate) fn switch(
 }
 
 /// Why SP1 on Metal is off on this host, if it is ([`switch`], in [`describe`]'s words).
+#[cfg(test)]
 pub(crate) fn switch_refusal(
     env: Option<&str>,
     host_ram: Option<u64>,

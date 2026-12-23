@@ -1359,10 +1359,6 @@ impl World {
             .expect("read the prover's stake")
     }
 
-    async fn submit(&mut self, case: Case) {
-        self.submit_job(case, 0, 0).await;
-    }
-
     /// Submit a job of `case` for the world's `program`-th program, the `copy`-th of its kind.
     /// A failure is retried a few times first: the fork reads storage it has not cached from the
     /// upstream RPC, which can refuse (429) or drop a request mid-setup.
@@ -1727,21 +1723,26 @@ async fn register_program(
     );
 }
 
-alloy::sol! {
-    #[sol(rpc)]
-    interface IProgramBuildInfo {
-        function setBuildInfo(
-            bytes32 programId,
-            bytes32 sourceCodeHash,
-            bytes32 elfHash,
-            string sourceUri,
-            string buildCommand,
-            string toolchainVersion,
-            string rustToolchain,
-            string containerImage
-        ) external;
+// The contract's own signature: sol! generates a function per call with one argument per parameter.
+#[allow(clippy::too_many_arguments)]
+mod program_build_info {
+    alloy::sol! {
+        #[sol(rpc)]
+        interface IProgramBuildInfo {
+            function setBuildInfo(
+                bytes32 programId,
+                bytes32 sourceCodeHash,
+                bytes32 elfHash,
+                string sourceUri,
+                string buildCommand,
+                string toolchainVersion,
+                string rustToolchain,
+                string containerImage
+            ) external;
+        }
     }
 }
+use program_build_info::IProgramBuildInfo;
 
 /// Record a program's ELF hash (`ProgramRegistry.setBuildInfo`, as its registrant).
 async fn set_build_info(
@@ -2442,6 +2443,7 @@ alloy::sol! {
 /// Waits until each of `world`'s jobs has a watch verdict containing `want(job)` (and a WOULD CLAIM
 /// one where `would_claim(job)`), the miner exits, or `timeout` passes. Returns what is missing; a
 /// WOULD CLAIM where `would_claim` is false fails at once.
+#[cfg(target_os = "linux")]
 async fn wait_for_verdicts(
     world: &World,
     miner: &mut Miner,

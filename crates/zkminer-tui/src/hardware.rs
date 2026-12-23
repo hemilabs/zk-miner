@@ -2108,9 +2108,10 @@ pub(crate) mod gpu_identity_tests {
     }
 
     pub(crate) fn suite(rows: Vec<DeviceBenchmark>) -> BenchmarkSuite {
-        let mut s = BenchmarkSuite::default();
-        s.device_benchmarks = rows;
-        s
+        BenchmarkSuite {
+            device_benchmarks: rows,
+            ..Default::default()
+        }
     }
 
     /// The exact reported bug: a non-proving AMD card first in DRM order shifted
