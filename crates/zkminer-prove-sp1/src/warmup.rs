@@ -682,8 +682,12 @@ mod tests {
         }
         let old = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
         for p in [stale.join("artifacts.tar.gz"), stale.clone()] {
-            fs::File::options()
-                .write(true)
+            let mut options = fs::File::options();
+            options.write(true);
+            // Windows opens a directory only with backup semantics (FILE_FLAG_BACKUP_SEMANTICS).
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0200_0000);
+            options
                 .open(&p)
                 .or_else(|_| fs::File::open(&p))
                 .unwrap()
