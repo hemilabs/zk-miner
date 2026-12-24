@@ -1007,9 +1007,12 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             #[cfg(windows)]
             commands::windows_service::prune_rotated_service_logs();
         } else {
+            // Every other command too: `stake` and `unstake` log a send's transport error, which
+            // quotes the RPC URL (its key), and what an RPC answered. Each event is one bounded
+            // line with URLs cut to their host, as a run's.
             tracing_subscriber::fmt()
                 .with_env_filter(EnvFilter::new(&filter))
-                .with_writer(std::io::stderr)
+                .with_writer(logging::RedactingMake(std::io::stderr))
                 .with_target(false)
                 // Colour codes only for a terminal: journald and `docker logs` show them as text.
                 .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))

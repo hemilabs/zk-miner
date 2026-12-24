@@ -41,11 +41,19 @@ pub(crate) async fn verify_deployment(client: &ChainClient) -> Result<()> {
 /// of (an abandoned stack an old config still names, or one whose code changed).
 pub(crate) async fn warn_unless_deployment_verified(client: &ChainClient) {
     if let Err(e) = client.verify_deployment().await {
-        eprintln!(
-            "WARNING: the configured deployment did not pass the check `zkminer run` makes: {e:#}\n\
-             Continuing, as this only takes stake or payouts out of the contracts the config names."
-        );
+        eprintln!("{}", deployment_warning(&e));
     }
+}
+
+/// What [`warn_unless_deployment_verified`] prints for the check's error `e`, right before the
+/// command's confirmation prompt. The error may be the RPC's own text (and quote the request URL,
+/// with the provider's key): shown without control characters, bounded, URLs cut to their host.
+fn deployment_warning(e: &anyhow::Error) -> String {
+    format!(
+        "WARNING: the configured deployment did not pass the check `zkminer run` makes: {}\n\
+         Continuing, as this only takes stake or payouts out of the contracts the config names.",
+        zkminer_chain::programs::clean_error_text(&format!("{e:#}"))
+    )
 }
 
 /// Does this process share our signing key?
@@ -283,6 +291,33 @@ pub(crate) async fn recheck_after_prompt(client: &ChainClient, check: &KeyCheck)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `unstake` and `withdraw` print the deployment check's error right before they ask to
+    /// confirm: an RPC's error text in it reaches the terminal with no escape sequence (which
+    /// could rewrite the prompt's lines), and the request URL without its key.
+    #[test]
+    fn the_deployment_warning_prints_no_terminal_escapes_or_rpc_key() {
+        let e =
+            anyhow::anyhow!("error code 1: \u{1b}[2J\u{1b}]52;c;QUJD\u{7}\r\nWithdraw to 0xbad?")
+                .context(
+                    "error sending request for url (https://u:pw@rpc.example.org/v2/SECRETKEY)",
+                )
+                .context("reading the router's code");
+        let text = deployment_warning(&e);
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        // Its own two lines, and nothing the error added.
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(
+            text.contains("reading the router's code")
+                && text.contains("(https://rpc.example.org/…)")
+                && !text.contains("SECRETKEY")
+                && !text.contains("u:pw"),
+            "{text}"
+        );
+    }
 
     /// The scan must never see the process doing the scanning; `pgrep -f zkminer` would,
     /// and that self-match killed this operator's shell twice.

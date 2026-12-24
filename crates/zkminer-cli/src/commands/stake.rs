@@ -330,7 +330,11 @@ pub async fn run(
                 }
             }
         }
-        Err(e) => println!("(staked, but could not re-read stake info: {e:#})"),
+        // The RPC's error text: no control character reaches the terminal, and no URL's key.
+        Err(e) => println!(
+            "(staked, but could not re-read stake info: {})",
+            zkminer_chain::programs::clean_error_text(&format!("{e:#}"))
+        ),
     }
     // Staked, but a miner on this key would hold every claim for gas: say so now, not at `run`.
     if let Some(warning) = client.eth_short_of_a_claim().await {

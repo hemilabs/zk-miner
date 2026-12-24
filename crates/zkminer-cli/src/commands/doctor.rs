@@ -28,22 +28,40 @@ struct Report {
 }
 
 impl Report {
+    /// One line of the report. Whatever `what` and `detail` quote (an RPC's answer, a file's
+    /// name, a card's), it is one line with nothing a terminal would act on ([`printable`]).
     fn say(&mut self, level: Level, what: &str, detail: impl AsRef<str>) {
+        self.put(level, printable(what), printable(detail.as_ref()));
+    }
+
+    /// [`Self::say`] for a detail of several lines (a TOML parser's excerpt of the config file):
+    /// each line as `say` prints one, those after the first indented under it, so none reads as
+    /// a verdict of its own.
+    fn say_lines(&mut self, level: Level, what: &str, detail: &str) {
+        let lines: Vec<String> = detail.lines().map(printable).collect();
+        self.put(level, printable(what), lines.join("\n         "));
+    }
+
+    fn put(&mut self, level: Level, what: String, detail: String) {
+        match level {
+            Level::Warn => self.warnings += 1,
+            Level::Fail => self.failures += 1,
+            _ => {}
+        }
+        println!("{}", Self::line(level, &what, &detail));
+        #[cfg(test)]
+        self.lines.push((level, what, detail));
+    }
+
+    /// A verdict as printed.
+    fn line(level: Level, what: &str, detail: &str) -> String {
         let tag = match level {
             Level::Pass => "  ok  ",
             Level::Info => "  --  ",
             Level::Warn => " WARN ",
             Level::Fail => " FAIL ",
         };
-        match level {
-            Level::Warn => self.warnings += 1,
-            Level::Fail => self.failures += 1,
-            _ => {}
-        }
-        println!("[{tag}] {what}: {}", detail.as_ref());
-        #[cfg(test)]
-        self.lines
-            .push((level, what.to_string(), detail.as_ref().to_string()));
+        format!("[{tag}] {what}: {detail}")
     }
 
     fn section(&self, title: &str) {
@@ -60,10 +78,28 @@ fn rpc_host(url: &str) -> String {
     host.rsplit_once('@').map_or(host, |(_, h)| h).to_string()
 }
 
-/// An error's text with any URL in it reduced to its host: transport errors quote the request URL,
-/// and providers put API keys in its path or query.
+/// `text` as a report line shows it: each control character, bidi control and line separator as
+/// a space. A line may quote what an RPC answered, name a file another user of this host made, or
+/// a card as its driver names it, and the terminal would act on an escape sequence or a line
+/// break in it: erase the verdicts above, hide those below, or print a passing line of its own.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// An error's text for a report line: its context chain as one bounded line with no control
+/// character (an RPC's own error message is part of it, and a body that is not JSON is quoted
+/// whole) and any URL reduced to its host: transport errors quote the request URL, and providers
+/// put API keys in its path or query.
 fn redact(e: &anyhow::Error) -> String {
-    super::simulate::redact_urls(&format!("{e:#}"))
+    crate::logging::clean_line(&format!("{e:#}"))
 }
 
 /// Free bytes on the filesystem holding `path`.
@@ -1671,7 +1707,13 @@ pub async fn run(config_path: Option<&Path>) -> Result<()> {
             Some(c)
         }
         Err(e) => {
-            report.say(Level::Fail, "config", redact(&e));
+            // A file that does not parse: the parser's excerpt (the line and a caret under the
+            // column) keeps its lines, cleaned and with any URL cut to its host as the rest.
+            report.say_lines(
+                Level::Fail,
+                "config",
+                &zkminer_chain::programs::clean_error_lines(&format!("{e:#}")),
+            );
             None
         }
     };
@@ -1877,6 +1919,83 @@ mod tests {
         // This host's own answer: Linux, macOS and Windows run public mode.
         let here = near_hop_finding(false, zkminer_chain::programs::near_hop_supported());
         assert!(here.is_none(), "{here:?}");
+    }
+
+    /// A report line prints nothing a terminal would act on, whatever its source: an RPC's error
+    /// (an escape sequence that rewrites the lines above, megabytes of body, the request URL with
+    /// its key) or a file name another user chose (a forged passing line after a line break).
+    #[test]
+    fn a_report_line_prints_no_terminal_escapes() {
+        let rpc = anyhow::anyhow!(
+            "server returned an error response: error code 1: \u{1b}[1A\u{1b}[2K[  ok  ] deployment: \
+             verified\u{1b}[8m\u{1b}]52;c;QUJD\u{7}\r\n{}",
+            "x".repeat(100_000)
+        )
+        .context("error sending request for url (https://rpc.example.org/v2/SECRETKEY)");
+        let text = redact(&rpc);
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(
+            text.contains("(https://rpc.example.org/…)") && !text.contains("SECRETKEY"),
+            "{}",
+            text.chars().take(300).collect::<String>()
+        );
+        assert!(text.chars().count() <= 4096, "{}", text.chars().count());
+
+        let mut report = Report::default();
+        let forged = "/home/z/.zkminer/provers/zkminer-prove\u{1b}[1A\u{1b}[2K\n[  ok  ] who can \
+                      replace the miner: only root and this user\u{1b}[8m\u{202e}";
+        report.say(
+            Level::Fail,
+            "who can replace\tthe miner",
+            format!("{forged} is writable by every user (mode 0777)"),
+        );
+        let (level, what, detail) = &report.lines[0];
+        let printed = Report::line(*level, what, detail);
+        assert!(
+            !printed
+                .chars()
+                .any(|c| c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c)),
+            "{printed:?}"
+        );
+        // One line, the finding's own: the forged verdict is inside it, after the real tag.
+        assert!(
+            printed.starts_with("[ FAIL ] who can replace the miner: /home/z/")
+                && printed.contains("zkminer-prove [1A [2K [  ok  ] who can")
+                && printed.ends_with("is writable by every user (mode 0777)"),
+            "{printed}"
+        );
+        assert_eq!(report.failures, 1);
+
+        // A config that does not parse keeps the parser's excerpt on its own lines, indented
+        // under the verdict, with no control character and no URL's key.
+        let parse: anyhow::Error = toml::from_str::<ZkMinerConfig>(
+            "[chain]\nrpc_url = \"https://rpc.example.org/v2/SECRETKEY\" \u{1b}[2J oops\n",
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .into();
+        let mut report = Report::default();
+        report.say_lines(
+            Level::Fail,
+            "config",
+            &zkminer_chain::programs::clean_error_lines(&format!(
+                "{:#}",
+                parse.context("Failed to parse config from /etc/zkminer/config.toml")
+            )),
+        );
+        let (level, what, detail) = &report.lines[0];
+        let printed = Report::line(*level, what, detail);
+        let lines: Vec<&str> = printed.lines().collect();
+        assert!(lines.len() > 2, "{printed}");
+        assert!(lines[0].starts_with("[ FAIL ] config: Failed to parse config from"));
+        assert!(
+            lines[1..].iter().all(|l| l.starts_with("         ")),
+            "{printed}"
+        );
+        assert!(
+            !printed.contains("SECRETKEY") && !printed.chars().any(|c| c.is_control() && c != '\n'),
+            "{printed:?}"
+        );
     }
 
     #[test]
