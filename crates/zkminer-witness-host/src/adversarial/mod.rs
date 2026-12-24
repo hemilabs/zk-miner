@@ -48,7 +48,7 @@ use alloy_primitives::{Address, B256};
 use hemiprove_eth_prelude::scheme1::{judge_with, Verdict};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use zkminer_chain::binding::check_journal_binding;
+use zkminer_chain::binding::check_statement_binding;
 use zkminer_contracts::bindings::JobDescriptor;
 use zkminer_prover_protocol::{WitnessExecuteFailure, WitnessExecuteResponse, GUEST_EXIT_HALTED};
 use zkminer_witness::binding::PREFIX_BYTES;
@@ -829,9 +829,14 @@ pub fn classify(
             )
         }
     };
-    // The reference prelude's judgement, under the job's real binding as the router checks it.
+    // The reference prelude's judgement, under the job's real binding as the router checks it: the
+    // journal's part (`check_statement_binding`). Under the SP1 proof-nonce marker the router also
+    // holds the seal's nonce word to the job and its prover; a prover that proves a changed `W`
+    // makes that seal itself, so the nonce refuses none of its journals. `check_journal_binding`
+    // never reports such a job satisfied: with it every changed journal would count as refused,
+    // and no attack on such a job could fail.
     let verdict = judge_with(judge.baseline_journal, Some(&journal), |j| {
-        check_journal_binding(judge.descriptor, j, judge.job_id, judge.prover).is_ok()
+        check_statement_binding(judge.descriptor, j, judge.job_id, judge.prover).is_ok()
     });
     let outcome = match verdict {
         Verdict::Identical => MutationOutcome::IdenticalJournal,
@@ -1631,6 +1636,85 @@ mod tests {
                 matches!(worker(f), MutationOutcome::Inconclusive { .. }),
                 "{f:?}"
             );
+        }
+    }
+
+    /// Under the SP1 proof-nonce marker the router holds the seal's nonce word to the job and its
+    /// prover, and still checks FULL or FIELDS over the whole journal (there is no prefix). The
+    /// prover makes that seal itself, so the journal's part alone decides what it could settle: a
+    /// changed journal is judged as under any other binding, never refused for the marker.
+    #[test]
+    fn a_proof_nonce_job_is_judged_on_the_journal_as_the_router_checks_it() {
+        use zkminer_chain::auction::sp1_groth16_v1_id;
+        use zkminer_chain::binding::{full_hash, PROOF_NONCE_MARKER};
+        let header = [7u8; 64];
+        let (job, prover) = (B256::repeat_byte(1), Address::repeat_byte(2));
+        let pid = B256::repeat_byte(3);
+        let descriptor = |expected: B256, fields: B256| JobDescriptor {
+            programId: pid,
+            proofSystemId: sp1_groth16_v1_id(),
+            callbackContract: Address::ZERO,
+            assignedProver: Address::ZERO,
+            tag: B256::ZERO,
+            inputData: Default::default(),
+            callbackExtraData: Default::default(),
+            extraVerifierData: Default::default(),
+            expectedJournalHash: expected,
+            journalFields: fields,
+        };
+        // The marker alone in slot 0; with the header's range after it, in slot 1 (FIELDS).
+        let mut marker_only = B256::ZERO;
+        marker_only.0[..4].copy_from_slice(&PROOF_NONCE_MARKER.to_be_bytes());
+        let mut header_pinned = journal_fields_for_header(64, true).unwrap();
+        header_pinned.0[..4].copy_from_slice(&PROOF_NONCE_MARKER.to_be_bytes());
+        // The journal: the header, then the outputs.
+        let mut journal = header.to_vec();
+        journal.extend_from_slice(b"out=1");
+        let mut out2 = journal.clone();
+        *out2.last_mut().unwrap() = b'2';
+        let mut hdr = journal.clone();
+        hdr[6] ^= 1;
+        let limits = CycleLimits {
+            host: 1 << 30,
+            job: 1 << 22,
+        };
+        let run = |d: &JobDescriptor, j: &[u8]| {
+            let judge = Judge {
+                descriptor: d,
+                job_id: job,
+                prover,
+                baseline_journal: &journal,
+            };
+            classify(&judge, Ok(resp(j, 0, pid, 1 << 20)), &[20], limits).0
+        };
+        // FIELDS over the header: the outputs are the prover's to choose, the header is not.
+        let fields = descriptor(alloy_primitives::keccak256(header), header_pinned);
+        assert_eq!(run(&fields, &journal), MutationOutcome::IdenticalJournal);
+        assert!(
+            matches!(run(&fields, &out2), MutationOutcome::SoundnessFailure { first_difference, .. } if first_difference == journal.len() - 1),
+            "outputs changed under the pinned header: {:?}",
+            run(&fields, &out2)
+        );
+        assert!(matches!(
+            run(&fields, &hdr),
+            MutationOutcome::BindingRejects { .. }
+        ));
+        // FULL: every journal but the honest one is refused.
+        let full = descriptor(full_hash(sp1_groth16_v1_id(), pid, &journal), marker_only);
+        assert_eq!(run(&full, &journal), MutationOutcome::IdenticalJournal);
+        for changed in [&out2, &hdr] {
+            assert!(matches!(
+                run(&full, changed),
+                MutationOutcome::BindingRejects { .. }
+            ));
+        }
+        // NONE: nothing binds the journal, so any change stands.
+        let none = descriptor(B256::ZERO, marker_only);
+        for changed in [&out2, &hdr] {
+            assert!(matches!(
+                run(&none, changed),
+                MutationOutcome::SoundnessFailure { .. }
+            ));
         }
     }
 
