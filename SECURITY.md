@@ -682,6 +682,20 @@ Linux with Landlock ABI 6 or later is required; a worker with more than one thre
 it confines itself (the SP1 worker, a GPU runtime's threads) needs ABI 8
 (`LANDLOCK_RESTRICT_SELF_TSYNC`), or it refuses to run guests.
 
+**macOS: the workers are not confined.** Nothing in this section exists on a Mac. `confine()` does
+nothing there: the RISC Zero Metal worker, the SP1 worker and its `sp1-gpu-server-metal` run every
+requester's guest as ordinary processes of the miner's user, with no Landlock, seccomp, cgroup or
+reaper, and macOS's own sandbox is not used. Between a guest and the key there is the zkVM's
+executor and nothing else. A guest that escapes it can read and write whatever that user can: the
+home directory, `~/.zkminer` and a key file in it, and the network. It can read a key given as
+`ZKMINER_PRIVATE_KEY` too: on macOS any process of a user can read the environment another of that
+user's processes was started with (`sysctl` `KERN_PROCARGS2`, what `ps -E` shows), which the miner
+cannot erase. So on a Mac, run the miner as a macOS user account of its own that holds nothing but
+the miner, with a key that holds only the stake and ETH mining needs. `ZKMINER_SP1_METAL=0` (or
+`[prover] sp1_metal = false`) keeps SP1 guests off a Mac; RISC Zero guests run unconfined there all
+the same. Witness jobs, whose builder and execute sandboxes are Linux's and Windows's, are not
+served on a Mac. See [docs/macos-beta.md](docs/macos-beta.md), "No confinement on a Mac".
+
 ## Windows workers: Low integrity
 
 Windows has no Landlock or seccomp, and `confine()` does nothing there. The workers are kept
@@ -923,6 +937,13 @@ no second one):
   restarts until the operator runs `zkminer resume-claims`, held locks still driven. Clearing it
   while the cause remains allows another round. None of this prevents the slash. Size the stake to
   what you accept losing, and run on a DDoS-protected link where you can.
+- **A Mac has no worker confinement.** On macOS the inline workers and the SP1 server are not
+  confined at all ("Inline workers: confined", its macOS paragraph): a guest that escapes its
+  executor there runs as the miner's user, reads the key file or the key in the miner's starting
+  environment, and has the network. Every boundary this document draws between the miner and a
+  worker is Linux's (Landlock, seccomp, cgroups) or Windows's (Low integrity). Run a Mac miner as a
+  macOS user of its own, with a key that holds only what mining needs
+  ([docs/macos-beta.md](docs/macos-beta.md), "No confinement on a Mac").
 
 - **DNS lookups leak, to public resolvers.** Resolving a requester's name tells the
   DNS-over-HTTPS resolver the name, and the name's own DNS servers that the resolver asked, and
