@@ -6575,7 +6575,8 @@ impl WitnessRuntime {
                 budget.as_secs()
             );
         }
-        let stage_deadline = Instant::now() + (budget - reserve);
+        // As the inline lifecycle's: a deadline a sleep of the machine counts against.
+        let stage_deadline = zkminer_prover::slept::Deadline::after(budget - reserve);
         self.state.write().await.set_job_note(
             jid,
             zkminer_tui::state::JobNoteKind::Submit,
