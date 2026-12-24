@@ -936,7 +936,22 @@ no second one):
   Low-integrity workers on Windows): `PAGE: SLASHED` / `PAGE: STAKE-DROP`, no new claims across
   restarts until the operator runs `zkminer resume-claims`, held locks still driven. Clearing it
   while the cause remains allows another round. None of this prevents the slash. Size the stake to
-  what you accept losing, and run on a DDoS-protected link where you can.
+  what you accept losing, and run on a DDoS-protected link where you can. These bounds hold against
+  an honest chain endpoint only (next).
+- **The chain endpoint is trusted for everything it says.** The miner reads each job's terms (its
+  price, collateral rate, deadline and program), its own stake and locks, every receipt, and what
+  the slash latch watches (`jobsSlashed`, the stake, the staking contract's events) from the one
+  `[chain] rpc_url`. A claim it signs names the job and two price floors, nothing else: not the
+  collateral it locks, the deadline or the program. So the caps above are applied to the terms the
+  endpoint shows. An endpoint that lies, or anyone on the network path of a plain `http://` one
+  (who can answer in its place and read a provider key in the URL), can show a job with ordinary
+  terms whose claim really locks the whole free stake, keep its fulfil from landing or report one
+  that never happened, and hide the slash from the latch, so that the next round goes the same way.
+  It can also have the miner pay gas for transactions that cannot succeed. What that can cost is the
+  whole stake and the key's ETH, not the `max_locked_stake_fraction` share of one round. The key
+  itself never leaves the host. Use an endpoint you run yourself, or a provider you trust, over
+  `https://` (a node on this host may be plain `http://`), and keep on the key only what you accept
+  losing to it.
 - **A Mac has no worker confinement.** On macOS the inline workers and the SP1 server are not
   confined at all ("Inline workers: confined", its macOS paragraph): a guest that escapes its
   executor there runs as the miner's user, reads the key file or the key in the miner's starting

@@ -1374,6 +1374,11 @@ Worth knowing:
   not clear it while the cause is still there. Neither stops the slash itself. Stake only what you
   accept losing, lower `max_locked_stake_fraction` on a link a booter can saturate, and prefer a
   DDoS-protected host with an RPC endpoint you trust.
+- **The chain endpoint is trusted.** Job terms, receipts, the stake and what the slash latch
+  watches are all read from `[chain] rpc_url`, and a claim names only the job and two price
+  floors. An endpoint that lies, or anyone on the path of a plain `http://` one, can therefore
+  cost the whole stake and the key's ETH, not the capped share of one round. Use an endpoint you
+  run or a provider you trust, over `https://` (SECURITY.md, "Known limits").
 - **SP1 jobs are sized by gas** (protocol 15): SP1's measured cost weights precompiles (keccak,
   sha, bigint) by what they cost to prove, where the instruction count counted each as one.
   Benchmarks saved by an older miner count SP1 instructions per second, which is close for code
