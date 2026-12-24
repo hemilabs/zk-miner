@@ -235,11 +235,13 @@ pub fn found_summary(provers: &[(String, Option<String>)]) -> String {
         .join("; ")
 }
 
-/// The status line's text, cut to `max` characters: a wrapped line would break the erase.
+/// The status line's text, cut to `max` characters: a wrapped line would break the erase. Without
+/// what a terminal would act on ([`crate::app::drawable`]): a worker's setup step is part of it.
 fn status_text(status: &str, elapsed: Duration, max: usize) -> String {
     let spinner = SPINNER[(elapsed.as_millis() / FRAME.as_millis()) as usize % SPINNER.len()];
     format!("{spinner} {status}... {}s", elapsed.as_secs())
         .chars()
+        .filter(|c| crate::app::drawable(*c))
         .take(max)
         .collect()
 }
@@ -273,7 +275,13 @@ fn status_lines(status: &str, elapsed: Duration, max: usize) -> Vec<String> {
     let mut parts = status.split('\n');
     let first = status_text(parts.next().unwrap_or_default(), elapsed, max);
     std::iter::once(first)
-        .chain(parts.map(|part| format!("  {part}").chars().take(max).collect()))
+        .chain(parts.map(|part| {
+            format!("  {part}")
+                .chars()
+                .filter(|c| crate::app::drawable(*c))
+                .take(max)
+                .collect()
+        }))
         .collect()
 }
 
@@ -382,6 +390,28 @@ mod tests {
         assert!(status_lines(&"x\n".repeat(3), Duration::ZERO, 5)
             .iter()
             .all(|l| l.chars().count() <= 5));
+    }
+
+    /// A setup step's text is a worker's: nothing a terminal would act on is painted.
+    #[test]
+    fn the_status_paints_no_control_character() {
+        let step = zkminer_prover_protocol::SetupStep {
+            status: "Downloading\u{1b}]52;c;QUJD\u{7}\u{1b}[2K\r the circuit\u{202e}".to_string(),
+            done_bytes: None,
+            total_bytes: None,
+        };
+        let status = format!(
+            "Setting up the provers\n{}",
+            setup_line("SP1", Some(&step), false)
+        );
+        let lines = status_lines(&status, Duration::ZERO, 200);
+        assert_eq!(
+            lines,
+            [
+                "| Setting up the provers... 0s",
+                "  SP1        Downloading]52;c;QUJD[2K the circuit"
+            ]
+        );
     }
 
     #[test]

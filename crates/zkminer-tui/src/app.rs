@@ -1391,6 +1391,30 @@ fn draw(f: &mut Frame, state: &MinerState) {
         Paragraph::new(status_bar(state, state.chain_link())).style(theme::status_bar()),
         chunks[4],
     );
+
+    // Last, over everything drawn: text from an RPC, a worker or a driver is cleaned where it
+    // enters the state, and this holds for whatever was not.
+    scrub(f.buffer_mut());
+}
+
+/// Take every character that is not [`drawable`] out of the frame's cells. ratatui stores a
+/// string's characters as they are (a control character gets a cell of its own, or is appended to
+/// the one before), and the backend prints each cell's symbol to the terminal.
+fn scrub(buf: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buf.content {
+        if cell.symbol().chars().all(drawable) {
+            continue;
+        }
+        let kept: String = cell.symbol().chars().filter(|c| drawable(*c)).collect();
+        // A cell is never empty: the terminal would keep what it showed there before.
+        cell.set_symbol(if kept.is_empty() { " " } else { &kept });
+    }
+}
+
+/// Whether `c` may stand in a cell: not a control character (the terminal would act on it: an
+/// escape sequence, a carriage return, a tab) and not a bidi control or a line separator.
+pub(crate) fn drawable(c: char) -> bool {
+    !c.is_control() && !zkminer_chain::programs::is_log_unsafe_format(c)
 }
 
 /// The PAGE banner: the latest unacknowledged page, how many more, and how to acknowledge them.
@@ -2420,6 +2444,205 @@ mod batch5_tests {
         assert_eq!(
             startup_benchmark_plan(&s, &[pair("gpu0", "risc0")]),
             StartupBenchmark::Complete
+        );
+    }
+}
+
+/// Text an RPC or a worker sent must never put a control character into a cell: ratatui stores a
+/// string's characters as they are, and the terminal acts on them (an OSC 52 sets the clipboard, a
+/// cursor move rewrites the lines above).
+#[cfg(test)]
+mod hostile_text_tests {
+    use super::*;
+    use crate::state::{
+        ActivePage, ActivityEntry, JobNote, JobNoteKind, MinerJobStatus, ShutdownStage,
+        ShutdownView, TrackedJob, WorkerStatus,
+    };
+    use alloy_primitives::B256;
+    use ratatui::backend::TestBackend;
+
+    /// Between visible marks: a clipboard write (OSC 52), a cursor move and a line erase, CR LF, a
+    /// tab, a C1 CSI, a bidi override and a line separator.
+    const HOSTILE: &str = "mark1\u{1b}]52;c;QUJD\u{7}\u{1b}[1A\u{1b}[2K\r\n\tmark2\u{9b}31m\u{202e}mark3\u{2028}mark4";
+
+    fn job(id: u8, status: MinerJobStatus) -> TrackedJob {
+        TrackedJob {
+            info: zkminer_chain::jobs::JobInfo {
+                job_id: B256::repeat_byte(id),
+                ..Default::default()
+            },
+            status,
+            current_price: 20,
+            gpu_bus_id: Some("0000:01:00.0".into()),
+            prover_backend: HOSTILE.into(),
+            estimated_cycles: 0,
+        }
+    }
+
+    /// A state with the hostile text wherever a string an RPC, a worker or a driver supplied is
+    /// kept: set directly, past the setters that clean it.
+    fn hostile_state() -> MinerState {
+        use crate::hardware::gpu_identity_tests::{gpu, row};
+        let mut s = MinerState {
+            address: HOSTILE.into(),
+            recovery_scan: Some(HOSTILE.into()),
+            open_jobs: vec![
+                job(1, MinerJobStatus::Open),
+                job(
+                    5,
+                    MinerJobStatus::Skipped {
+                        reason: HOSTILE.into(),
+                    },
+                ),
+            ],
+            active_jobs: vec![job(2, MinerJobStatus::Queued)],
+            kept_locks: vec![job(3, MinerJobStatus::Queued)],
+            startup_problems: vec![HOSTILE.into()],
+            claims_latched: Some(HOSTILE.into()),
+            errors: vec![HOSTILE.into()],
+            wallet_stake_note: Some(HOSTILE.into()),
+            last_refresh: Some(chrono::Utc::now()),
+            ..MinerState::default()
+        };
+        s.kept_reasons
+            .insert(B256::repeat_byte(3), format!("kept ({HOSTILE})"));
+        s.job_why.insert(B256::repeat_byte(1), HOSTILE.into());
+        s.job_notes.insert(
+            B256::repeat_byte(2),
+            JobNote {
+                kind: JobNoteKind::Wait,
+                text: HOSTILE.into(),
+                since: std::time::Instant::now(),
+            },
+        );
+        s.claim_outlook.declined = vec![(HOSTILE.into(), 2)];
+        s.activity_log.push_back(ActivityEntry {
+            timestamp: chrono::Utc::now(),
+            level: LogLevel::Error,
+            message: HOSTILE.into(),
+        });
+        s.active_pages.insert(
+            "X".into(),
+            ActivePage {
+                at: 1,
+                text: format!("PAGE: X {HOSTILE}"),
+            },
+        );
+        s.setup_status.last_error = Some(HOSTILE.into());
+        s.setup_status.pending_action = Some(HOSTILE.into());
+        s.worker_status.push(WorkerStatus {
+            backend: HOSTILE.into(),
+            source: zkminer_prover::engine::BackendSource::Subprocess,
+            healthy: true,
+            pid: Some(1),
+            version: Some(HOSTILE.into()),
+        });
+        s.hardware.cpu.model = HOSTILE.into();
+        let mut card = gpu(
+            0,
+            HOSTILE,
+            crate::hardware::GpuVendor::Nvidia,
+            "0000:01:00.0",
+        );
+        card.pcie_speed = HOSTILE.into();
+        card.vbios = HOSTILE.into();
+        card.throttle_reasons = vec![HOSTILE.into()];
+        s.hardware.gpus.push(card);
+        let mut bench = row("gpu0", HOSTILE, "0000:01:00.0", 1e6);
+        bench.prover_backend = "risc0".into();
+        bench.program_stages = vec![zkminer_prover::benchmark::ProgramStage {
+            program_name: HOSTILE.into(),
+            cycles: 1 << 20,
+            stark_secs: 1.0,
+            wrap_secs: Some(1.0),
+            power_reduced: None,
+        }];
+        s.benchmark_results = Some(zkminer_prover::benchmark::BenchmarkSuite {
+            results: vec![zkminer_prover::benchmark::BenchmarkResult {
+                program_name: HOSTILE.into(),
+                prover_backend: HOSTILE.into(),
+                cycles: 1,
+                duration: Duration::from_millis(1),
+                throughput: 1000.0,
+                weight: 0.2,
+                precompile: true,
+            }],
+            device_benchmarks: vec![bench],
+            cpu_info: HOSTILE.into(),
+            timestamp: HOSTILE.into(),
+            ..Default::default()
+        });
+        s
+    }
+
+    /// The cells of `state` drawn at `w` x `h`, as one string per row.
+    fn rows(state: &MinerState, w: u16, h: u16) -> Vec<String> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, state)).unwrap();
+        let buf = t.backend().buffer();
+        buf.content
+            .chunks(buf.area.width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn no_screen_draws_a_control_character() {
+        let mut state = hostile_state();
+        let mut shown = std::collections::BTreeSet::new();
+        for stopping in [false, true] {
+            if stopping {
+                let mut view = ShutdownView::new(ShutdownStage::Draining);
+                view.status = HOSTILE.into();
+                view.lines.push(HOSTILE.into());
+                state.shutdown = Some(view);
+                state.stop_handled_by_miner = true;
+            }
+            for screen in Screen::all().iter().chain([&Screen::Setup]) {
+                state.current_screen = *screen;
+                // The held lock on Job Detail.
+                state.selected_job_id = Some(B256::repeat_byte(3));
+                for (w, h) in [(300, 60), (120, 40), (80, 24)] {
+                    for (y, row) in rows(&state, w, h).iter().enumerate() {
+                        let bad: Vec<char> = row.chars().filter(|c| !drawable(*c)).collect();
+                        assert!(
+                            bad.is_empty(),
+                            "{screen:?} {w}x{h} row {y}: {bad:?} in {row:?}"
+                        );
+                        if row.contains("mark1") {
+                            shown.insert(format!("{screen:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        // The text was drawn, cleaned, where the report traced it and beyond: the test is not
+        // passing for want of anything hostile on screen.
+        for screen in ["Jobs", "JobDetail", "Logs", "Dashboard", "Benchmark"] {
+            assert!(
+                shown.contains(screen),
+                "{screen} drew none of it: {shown:?}"
+            );
+        }
+    }
+
+    /// The Jobs page's held row and Job Detail's status line keep the reason's visible text; each
+    /// control character's cell is blank.
+    #[test]
+    fn a_held_locks_reason_is_drawn_without_its_escape_sequences() {
+        let mut state = hostile_state();
+        state.current_screen = Screen::Jobs;
+        let jobs = rows(&state, 300, 40).join("\n");
+        assert!(
+            jobs.contains("Held, not being proven: kept (mark1 ]52;c;QUJD  [1A [2K"),
+            "{jobs}"
+        );
+        state.current_screen = Screen::JobDetail;
+        state.selected_job_id = Some(B256::repeat_byte(3));
+        let detail = rows(&state, 300, 40).join("\n");
+        assert!(
+            detail.contains("Held, not being proven: kept (mark1 ]52;c;QUJD  [1A [2K"),
+            "{detail}"
         );
     }
 }

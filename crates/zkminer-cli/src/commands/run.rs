@@ -3446,7 +3446,9 @@ static KEPT_REASON: std::sync::Mutex<Option<std::collections::HashMap<B256, Stri
     std::sync::Mutex::new(None);
 
 fn note_kept_reason(job_id: B256, reason: impl Into<String>) {
-    let reason = reason.into();
+    // A hand-back's reason may quote an RPC's error text, and the dashboard draws the reason as it
+    // is kept: no control or bidi character, bounded, URLs cut to their host.
+    let reason = zkminer_chain::programs::clean_error_text(&reason.into());
     {
         let mut g = KEPT_REASON.lock().unwrap_or_else(|p| p.into_inner());
         let m = g.get_or_insert_with(Default::default);
@@ -3493,6 +3495,54 @@ fn kept_reason_of(job_id: B256) -> Option<String> {
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
         .and_then(|m| m.get(&job_id).cloned())
+}
+
+#[cfg(test)]
+mod kept_reason_tests {
+    use super::*;
+
+    /// A hand-back quotes what the RPC answered (`post-claim view unreadable: {e:#}`), and the
+    /// Jobs page draws the reason kept for the lock: it holds no escape sequence, line break or
+    /// bidi control, no URL path (a provider's key), and is bounded.
+    #[test]
+    fn a_kept_locks_reason_is_kept_clean() {
+        let id = B256::repeat_byte(0xC7);
+        let hand_back = HandBack(format!(
+            "post-claim view unreadable: getJobStatusView: error sending request for url \
+             (https://rpc.example.org/v2/SECRETKEY): server returned an error response: error \
+             code 1: \u{1b}]52;c;QUJD\u{7}\u{1b}[2K\r\n\u{202e}{}",
+            "x".repeat(4000)
+        ));
+        note_kept_reason(
+            id,
+            format!(
+                "kept ({}); the recovery pass takes it up again",
+                hand_back.0
+            ),
+        );
+        let kept = kept_reason_of(id).expect("recorded");
+        forget_kept_reason(id);
+        assert!(
+            !kept
+                .chars()
+                .any(|c| c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c)),
+            "{kept:?}"
+        );
+        assert!(
+            kept.starts_with("kept (post-claim view unreadable")
+                && kept.contains("(https://rpc.example.org/…)")
+                && !kept.contains("SECRETKEY"),
+            "{kept}"
+        );
+        assert!(kept.chars().count() <= 513, "{}", kept.chars().count());
+        // A plain reason is kept as it is.
+        note_kept_reason(id, "kept for the next start (keep-locks stop)");
+        assert_eq!(
+            kept_reason_of(id).as_deref(),
+            Some("kept for the next start (keep-locks stop)")
+        );
+        forget_kept_reason(id);
+    }
 }
 
 /// Programs whose registry lists no ELF source (unregistered, or registered without URIs), with when
@@ -17138,7 +17188,13 @@ async fn process_job_lifecycle(
             .downcast_ref::<FulfilFailure>()
             .is_some_and(|f| f.published && f.class == FulfilClass::Unknown);
         let (class, name, reason) = match e.downcast_ref::<FulfilFailure>() {
-            Some(f) => (f.class, f.error_name.clone(), f.reason.clone()),
+            // A typed reason can quote an RPC's error too (a DA-held fulfil whose replacement
+            // failed), and it goes to the log and the job's note.
+            Some(f) => (
+                f.class,
+                f.error_name.clone(),
+                zkminer_chain::programs::clean_error_text(&f.reason),
+            ),
             None => (
                 FulfilClass::Unknown,
                 String::new(),

@@ -1895,13 +1895,16 @@ pub fn page_code(message: &str) -> &str {
 impl MinerState {
     /// How long a proving job has been proving, in seconds: live from when it started, or what its
     /// status last carried when the start was not seen.
-    /// Note what `job_id` is waiting on (`JobNote`). The same kind keeps its start time.
+    /// Note what `job_id` is waiting on (`JobNote`). The same kind keeps its start time. The text
+    /// is cleaned as an error's is (`clean_error_text`: no control or bidi character, bounded, URLs
+    /// cut to their host): a note may quote what an RPC answered.
     pub fn set_job_note(
         &mut self,
         job_id: alloy_primitives::B256,
         kind: JobNoteKind,
         text: impl Into<String>,
     ) {
+        let text = zkminer_chain::programs::clean_error_text(&text.into());
         let since = match self.job_notes.get(&job_id) {
             Some(note) if note.kind == kind => note.since,
             _ => std::time::Instant::now(),
@@ -1917,14 +1920,7 @@ impl MinerState {
             .collect();
         self.job_notes
             .retain(|id, _| *id == job_id || listed.contains(id));
-        self.job_notes.insert(
-            job_id,
-            JobNote {
-                kind,
-                text: text.into(),
-                since,
-            },
-        );
+        self.job_notes.insert(job_id, JobNote { kind, text, since });
     }
 
     /// Drop `job_id`'s note if it is of `kind`: that stage is over.
@@ -2910,6 +2906,39 @@ mod mining_state_tests {
             s.activity_log.back().unwrap().message,
             "bad ]52;c;QUFB news next"
         );
+    }
+
+    /// A job's note may quote an RPC's error: it keeps no control or bidi character and no URL
+    /// path (where a provider's key is), and is bounded.
+    #[test]
+    fn a_job_note_is_cleaned_as_it_is_set() {
+        let mut s = MinerState::default();
+        let id = B256::repeat_byte(1);
+        s.set_job_note(
+            id,
+            JobNoteKind::Submit,
+            format!(
+                "submitting the proof: not settled (replacing it failed: error sending request \
+                 for url (https://rpc.example.org/v2/SECRETKEY): \u{1b}]52;c;QUJD\u{7}\r\n\u{202e}{}); \
+                 trying again",
+                "x".repeat(2000)
+            ),
+        );
+        let text = &s.job_notes[&id].text;
+        assert!(
+            !text
+                .chars()
+                .any(|c| c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c)),
+            "{text:?}"
+        );
+        assert!(
+            text.contains("(https://rpc.example.org/…)") && !text.contains("SECRETKEY"),
+            "{text}"
+        );
+        assert!(text.chars().count() <= 513, "{}", text.chars().count());
+        // Plain text is kept as it is.
+        s.set_job_note(id, JobNoteKind::Wait, "waiting for host memory");
+        assert_eq!(s.job_notes[&id].text, "waiting for host memory");
     }
 
     /// A failed write leaves the banner up and says so.
