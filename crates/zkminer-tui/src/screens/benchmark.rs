@@ -839,11 +839,9 @@ fn render_gpu_telemetry(f: &mut Frame, area: Rect, state: &MinerState, tracker: 
             )),
             Line::from(format!(
                 "  Fan {}%  Core {}%",
-                if gpu.fan_max_rpm > 0 {
-                    gpu.fan_rpm * 100 / gpu.fan_max_rpm
-                } else {
-                    0
-                },
+                (gpu.fan_rpm * 100)
+                    .checked_div(gpu.fan_max_rpm)
+                    .unwrap_or(0),
                 gpu.gpu_usage_percent,
             )),
         ]

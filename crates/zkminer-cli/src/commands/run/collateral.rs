@@ -546,6 +546,7 @@ struct Registry {
     lock_at: HashMap<B256, u64>,
     reserved: HashMap<B256, Reservation>,
     /// The order reservations were made in (a renewal keeps its place).
+    #[cfg(any(target_os = "linux", windows, test))]
     next_seq: u64,
     /// Submitters whose reservations held room for [`MAX_RESERVATION_HOLD`], and until when none of
     /// their jobs may reserve again. By submitter, not job: a fresh job id would start over.
@@ -574,6 +575,7 @@ struct Registry {
 struct Stretch {
     /// The job whose reservation runs in it now (or last did), and its place in line.
     holder: B256,
+    #[cfg(any(target_os = "linux", windows, test))]
     seq: u64,
     /// When it began.
     since: Instant,
@@ -602,6 +604,7 @@ impl Shares {
     }
 
     /// The shares the refusals that hold only while other locks are held name.
+    #[cfg(any(target_os = "linux", windows, test))]
     fn of(vs: &[CapVerdict]) -> Shares {
         vs.iter().fold(Shares::default(), |acc, v| {
             acc | match v {
@@ -817,6 +820,7 @@ const CLAIM_GRACE: Duration = Duration::from_secs(10 * 60);
 
 /// `jid`'s claim landed, by whatever path (a recovered lock too): the stretch it was admitted from
 /// ends without a cool-off. A no-op unless `jid` was admitted from a stretch.
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn claimed_pending(jid: B256) {
     let submitter = with_registry(|r| r.pending.get(&jid).map(|(s, _)| *s));
     if let Some(s) = submitter {
@@ -827,10 +831,12 @@ pub(crate) fn claimed_pending(jid: B256) {
 /// `jid`'s claim landed: the stretch of its submitter's reservations it was admitted from ends
 /// without a cool-off, whichever job of the submitter holds it now (one that reserved while the
 /// claim was on its way starts a stretch of its own).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn claimed(jid: B256, submitter: Address) {
     claimed_at(jid, submitter, Instant::now());
 }
 
+#[cfg(any(target_os = "linux", windows, test))]
 fn claimed_at(jid: B256, submitter: Address, now: Instant) {
     with_registry(|r| {
         let Some((s, since)) = r.pending.remove(&jid) else {
@@ -873,6 +879,7 @@ fn claimed_at(jid: B256, submitter: Address, now: Instant) {
 ///   time);
 /// - its submitter's reservations held room for [`MAX_RESERVATION_HOLD`] (they are dropped, and none
 ///   of its jobs may reserve for [`RESERVATION_COOL_OFF`]), or are cooling off.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn reserve(jid: B256, job: Exposure, caps: Caps) -> bool {
     let now = Instant::now();
     let shares = with_registry(|r| {
@@ -882,6 +889,7 @@ pub(crate) fn reserve(jid: B256, job: Exposure, caps: Caps) -> bool {
     reserve_shares_at(jid, job, shares, now)
 }
 
+#[cfg(any(target_os = "linux", windows, test))]
 fn reserve_shares_at(jid: B256, job: Exposure, shares: Shares, now: Instant) -> bool {
     with_registry(|r| {
         r.purge(now);
@@ -966,6 +974,7 @@ fn reserve_shares_at(jid: B256, job: Exposure, shares: Shares, now: Instant) -> 
 /// Keeps `jid`'s reservation, if it holds one, for another [`RESERVATION_TTL`] (never past its
 /// stretch's end): the job still waits though nothing could look at it now. At the end of the
 /// stretch its submitter cools off.
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn renew(jid: B256) {
     renew_at(jid, Instant::now());
 }
@@ -1044,6 +1053,7 @@ pub(crate) fn refused_only_for_reservations(jid: B256, job: &Exposure, caps: Cap
 }
 
 /// Whether `jid` holds a reservation that has not lapsed.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn is_reserved(jid: B256) -> bool {
     with_registry(|r| {
         r.reserved
@@ -2418,11 +2428,9 @@ mod tests {
             CapVerdict::Admit
         );
         forget(c);
-        assert_eq!(
-            with_registry(|r| r.reserved.get(&d).is_none()
-                && r.stretch.contains_key(&job(4, 8, FLOOR).submitter)),
-            true
-        );
+        assert!(with_registry(
+            |r| !r.reserved.contains_key(&d) && r.stretch.contains_key(&job(4, 8, FLOOR).submitter)
+        ));
         assert!(reserve_at(
             d,
             job(4, 8, FLOOR),

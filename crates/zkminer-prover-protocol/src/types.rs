@@ -345,7 +345,7 @@ pub enum WorkerCommand {
         /// execution's journal hashes to `expect_journal_sha256` (else `JournalDiverged`). risc0 and
         /// (protocol 22) SP1; the other workers refuse it. Appended last, as bincode is positional.
         #[serde(default)]
-        witness: Option<WitnessProve>,
+        witness: Option<Box<WitnessProve>>,
         /// What this host's pre-claim measurement of the job found (protocol v19), when it measured
         /// the job with its journal: `None` on every other path (a job recovered after a restart, the
         /// benchmark and calibration paths). An SP1 worker then proves without executing the guest

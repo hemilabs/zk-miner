@@ -2318,7 +2318,9 @@ impl ChainClient {
         const MAX_GAS_BUMPS: u64 = 3;
         let what = call.name();
         let proof_system_id = call.proof_system_id();
-        let started = std::time::Instant::now();
+        // Counts a sleep: after a wake the budget (which ends at the job's release margin) is spent
+        // by the time asleep too, and the loop hands the job to its release instead of trying on.
+        let started = crate::sleep_clock::SleepAwareStart::now();
         let fail = |class: FulfilClass,
                     error_name: String,
                     reason: String,
@@ -2717,7 +2719,7 @@ impl ChainClient {
                             );
                             let mut poll_end = std::time::Instant::now() + FULFIL_HELD_WAIT;
                             if let Some(b) = budget {
-                                poll_end = poll_end.min(started + b);
+                                poll_end = poll_end.min(started.deadline(b));
                             }
                             if let Some(at) = self
                                 .poll_fulfilled_until(job_id, poll_end, FULFIL_HELD_POLL)
@@ -2963,7 +2965,7 @@ impl ChainClient {
                     );
                     let mut poll_end = std::time::Instant::now() + FULFIL_STATE_POLL;
                     if let Some(b) = budget {
-                        poll_end = poll_end.min(started + b);
+                        poll_end = poll_end.min(started.deadline(b));
                     }
                     if let Some(at) = self
                         .poll_fulfilled_until(job_id, poll_end, Duration::from_secs(5))

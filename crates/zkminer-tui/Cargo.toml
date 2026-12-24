@@ -17,3 +17,6 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 alloy-primitives = { workspace = true }
 nvml-wrapper = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

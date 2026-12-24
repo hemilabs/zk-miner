@@ -1,0 +1,137 @@
+//! How long this machine has slept, for deadlines kept on `Instant`.
+//!
+//! `std::time::Instant` stops while the machine sleeps (macOS: `CLOCK_UPTIME_RAW`; Linux:
+//! `CLOCK_MONOTONIC`). A deadline set as `Instant::now() + budget` therefore moves later by however
+//! long the machine sleeps: a laptop whose lid closes mid-proof wakes with its proof's watchdog still
+//! counting from where it stopped, and the proof runs on past its job's release margin, to a slash.
+//! The kernel counts the sleep itself: [`since_boot`] is the clock that keeps counting
+//! (`CLOCK_MONOTONIC_RAW` on macOS, `CLOCK_BOOTTIME` on Linux) less the one `Instant` uses. A
+//! [`SleepMark`] taken when a deadline is set says how much of the sleep since then to count.
+//! Elsewhere (Windows, whose `Instant` counts a sleep already) it reads zero.
+
+use std::time::{Duration, Instant};
+
+/// Time this machine has spent asleep since it booted; zero where it cannot be read.
+pub fn since_boot() -> Duration {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        #[cfg(target_os = "macos")]
+        let (awake, counting) = (libc::CLOCK_UPTIME_RAW, libc::CLOCK_MONOTONIC_RAW);
+        #[cfg(target_os = "linux")]
+        let (awake, counting) = (libc::CLOCK_MONOTONIC, libc::CLOCK_BOOTTIME);
+        // The awake clock first: read the other way round, the second reading could run ahead of
+        // the first and show a sleep that never happened.
+        // Whole milliseconds: the two readings are taken nanoseconds apart, so on a machine that has
+        // not slept their difference jitters about zero.
+        match (read(awake), read(counting)) {
+            (Some(awake), Some(counting)) => {
+                Duration::from_millis(counting.saturating_sub(awake).as_millis() as u64)
+            }
+            _ => Duration::ZERO,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Duration::ZERO
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read(clock: libc::clockid_t) -> Option<Duration> {
+    // SAFETY: plain old data, filled by the call.
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: `ts` is valid for writes; the clock id is a constant this platform defines.
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+        return None;
+    }
+    Some(Duration::new(
+        u64::try_from(ts.tv_sec).ok()?,
+        u32::try_from(ts.tv_nsec).ok()?,
+    ))
+}
+
+/// A point to count sleep from: taken where a deadline on `Instant` is set.
+#[derive(Debug, Clone, Copy)]
+pub struct SleepMark(Duration);
+
+impl SleepMark {
+    pub fn now() -> Self {
+        Self(since_boot())
+    }
+
+    /// How long the machine has slept since this mark.
+    pub fn slept(&self) -> Duration {
+        since_boot().saturating_sub(self.0)
+    }
+
+    /// `Instant::now()` moved on by the sleep since this mark: what to compare a deadline set at the
+    /// mark with.
+    pub fn now_counting_sleep(&self) -> Instant {
+        Instant::now() + self.slept()
+    }
+}
+
+/// A deadline `budget` from when it was made, a sleep of the machine counting against it.
+#[derive(Debug, Clone, Copy)]
+pub struct Deadline {
+    at: Instant,
+    mark: SleepMark,
+}
+
+impl Deadline {
+    pub fn after(budget: Duration) -> Self {
+        Self {
+            at: Instant::now() + budget,
+            mark: SleepMark::now(),
+        }
+    }
+
+    /// Time left, a sleep since it was made spent.
+    pub fn remaining(&self) -> Duration {
+        self.at
+            .saturating_duration_since(self.mark.now_counting_sleep())
+    }
+
+    pub fn passed(&self) -> bool {
+        self.remaining().is_zero()
+    }
+
+    /// Sleeps (async) until the deadline, looking again at least every `TICK`, so a sleep of the
+    /// machine meanwhile ends the wait at the wake rather than as long after it as the sleep lasted.
+    pub async fn reached(&self) {
+        const TICK: Duration = Duration::from_secs(5);
+        loop {
+            let left = self.remaining();
+            if left.is_zero() {
+                return;
+            }
+            tokio::time::sleep(left.min(TICK)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reading is sane on this machine (no sleep while the test runs) and never goes backwards.
+    #[test]
+    fn a_mark_counts_no_sleep_while_awake() {
+        let mark = SleepMark::now();
+        let first = since_boot();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(since_boot() + Duration::from_millis(1) >= first);
+        assert!(mark.slept() < Duration::from_secs(1));
+        assert!(mark.now_counting_sleep() >= Instant::now() - Duration::from_millis(1));
+    }
+
+    /// A deadline counts down, and a passed one has nothing left.
+    #[test]
+    fn a_deadline_counts_down() {
+        let d = Deadline::after(Duration::from_secs(60));
+        assert!(d.remaining() <= Duration::from_secs(60));
+        assert!(d.remaining() > Duration::from_secs(59));
+        assert!(!d.passed());
+        assert!(Deadline::after(Duration::ZERO).passed());
+    }
+}

@@ -519,11 +519,25 @@ impl JobJournal {
         // Windows, with Low-integrity workers: unreadable to them from its creation.
         #[cfg(windows)]
         let written = zkminer_prover::windows_sandbox::write_secret_file(&tmp, content.as_bytes());
+        // Flushed before the rename, and the rename after it: a power loss (a laptop's battery) leaves
+        // the old file or the new one, never an empty one. On macOS `sync_all` is `F_FULLFSYNC`, which a
+        // network or FUSE volume may refuse: best effort, so a volume without it never stops a save.
         #[cfg(not(windows))]
-        let written = std::fs::write(&tmp, content);
+        let written = (|| {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(content.as_bytes())?;
+            let _ = f.sync_all();
+            Ok::<(), std::io::Error>(())
+        })();
         written.with_context(|| format!("Failed to write journal tmp {}", tmp.display()))?;
         std::fs::rename(&tmp, path)
             .with_context(|| format!("Failed to rename journal tmp to {}", path.display()))?;
+        // And the rename itself (best effort: the file is already complete either way).
+        #[cfg(unix)]
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        }
         Ok(())
     }
 
@@ -781,6 +795,7 @@ impl JobJournal {
 
     /// Record the bundle a witness lock is (about to be) proven from. Only on an existing entry:
     /// written right after the claim intent, and again when a journal divergence re-versions it.
+    #[cfg(any(target_os = "linux", windows, test))]
     pub fn record_witness_bundle(&mut self, job_id: B256, bundle: WitnessBundleRef) {
         if let Some(e) = self.entries.get_mut(&job_id) {
             e.witness = Some(bundle);

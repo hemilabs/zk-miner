@@ -199,6 +199,7 @@ pub(super) const CALLBACK_GAS_CEILING: u64 = 500_000;
 
 /// The gas a fulfil's callback may burn on the prover's account, from the job's `callbackGasLimit`
 /// (0 meaning 200k), as `fulfill_gas_formula` counts it.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(super) fn callback_gas(callback_gas_limit: u32) -> u64 {
     if callback_gas_limit == 0 {
         200_000
@@ -523,6 +524,7 @@ fn locks() -> std::sync::MutexGuard<'static, Locks> {
 }
 
 /// A hash job was admitted for a claim (its claim digest when its journal was measured).
+#[cfg(any(target_os = "linux", windows, test))]
 pub(super) fn note_lock(job: B256, claim: Option<(Address, B256)>) {
     locks().held.insert(job, (claim, false));
 }
@@ -561,6 +563,7 @@ impl Locks {
 }
 
 /// A lock noted for an admission that did not claim after all.
+#[cfg(any(target_os = "linux", windows))]
 pub(super) fn forget_lock(job: B256) {
     locks().held.remove(&job);
 }
@@ -591,6 +594,7 @@ pub(super) fn unverified_claims_besides(claim: Option<(Address, B256)>) -> usize
 /// [`unverified_claims_besides`] without `job`'s own entry: a lock pricing a new claim of its own
 /// (a re-versioned journal) while the table still holds it under its old one, which is not a
 /// session ahead of it.
+#[cfg(any(target_os = "linux", windows))]
 pub(super) fn unverified_claims_besides_job(claim: Option<(Address, B256)>, job: B256) -> usize {
     unverified_claims_besides_in(&locks(), claim, Some(job))
 }
@@ -624,6 +628,7 @@ pub(super) fn claim_in_flight(claim: (Address, B256)) -> bool {
 }
 
 /// [`claim_in_flight`] by a lock other than `job`.
+#[cfg(any(target_os = "linux", windows))]
 pub(super) fn claim_in_flight_besides_job(claim: (Address, B256), job: B256) -> bool {
     claim_in_flight_in(&locks(), claim, Some(job))
 }

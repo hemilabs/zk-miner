@@ -1,3 +1,6 @@
+// The contracts' own signatures: sol! generates a function per call with one argument per parameter.
+#![allow(clippy::too_many_arguments)]
+
 use alloy::sol;
 
 // Bindings for the HemiProve v2 stack deployed on Hemi testnet 743111 on 2026-11-16

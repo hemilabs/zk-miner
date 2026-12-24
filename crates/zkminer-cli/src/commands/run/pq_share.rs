@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
 use anyhow::{bail, Context, Result};
@@ -328,7 +328,7 @@ pub(super) async fn keccak_stark_stage(
     succinct: Vec<u8>,
     groth16_seal: &[u8],
     bound: bool,
-    deadline: Instant,
+    deadline: zkminer_prover::slept::Deadline,
 ) -> Result<(Vec<u8>, StageReport, Served)> {
     let claim = pq::claim_digest(image_id, journal);
     let mut succinct = Some(succinct);
@@ -363,7 +363,7 @@ pub(super) async fn keccak_stark_stage(
                                 ),
                             }
                         }
-                        _ = tokio::time::sleep_until(deadline.into()) => bail!(
+                        _ = deadline.reached() => bail!(
                             "the Keccak stage {} runs for claim {claim} did not write its fact \
                              before this job's stage deadline",
                             leader.map_or_else(|| "another job".to_string(), short)

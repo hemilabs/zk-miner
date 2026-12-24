@@ -10871,6 +10871,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "crossterm",
+ "libc",
  "nvml-wrapper",
  "ratatui",
  "tokio",

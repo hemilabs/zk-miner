@@ -156,7 +156,7 @@ fn run(worker: &Path, args: &[&str], env: &HashMap<String, String>) -> (i32, Str
 }
 
 fn handshake(worker: &Path, env: &HashMap<String, String>) -> Result<(), String> {
-    WorkerHandle::spawn("sp1", &worker.to_path_buf(), env)
+    WorkerHandle::spawn("sp1", worker, env)
         .map(drop)
         .map_err(|e| format!("{e:#}"))
 }

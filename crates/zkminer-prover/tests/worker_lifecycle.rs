@@ -493,9 +493,11 @@ fn crash_then_ensure_alive_respawns_successfully() {
     assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(0));
 }
 
-/// What the dispatcher makes of an SP1 worker that lost its `sp1-gpu-server` and exited: a new worker,
-/// whose next proof succeeds, and a slot not retired however often it happens, as that can be one
-/// job's doing and the job is what the retry budget is for. Exit code 75 is told apart only for a host
+/// What the dispatcher makes of an SP1 worker that lost its `sp1-gpu-server` and exited: a worker
+/// death mid-proof like any other. The dead worker is never sent another request, each death counts
+/// one failure (the respawn that follows clears it), and the next worker's proof succeeds. A third
+/// death with no completed proof between sets the card aside (`note_death_mid_proof`): a server
+/// lost in every proof is the card's doing, not one job's. Exit code 75 is told apart only for a host
 /// OOM, which `a_lost_server_after_a_host_oom_is_a_memory_shortage` covers.
 #[test]
 fn a_worker_that_lost_its_server_is_replaced_and_the_next_proof_succeeds() {
@@ -505,12 +507,13 @@ fn a_worker_that_lost_its_server_is_replaced_and_the_next_proof_succeeds() {
         "MOCK_CRASH_CODE".to_string(),
         zkminer_prover_protocol::types::WORKER_EXIT_SERVER_LOST.to_string(),
     );
-    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env.clone())
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
         .expect("failed to spawn mock worker");
 
-    for round in 0..3 {
-        let result = pool.prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None);
-        let e = result.expect_err("this worker exits on every proof");
+    let lose_the_server = |pool: &WorkerPool, round: u32| {
+        let e = pool
+            .prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+            .expect_err("this worker exits on every proof");
         assert!(
             e.downcast_ref::<zkminer_prover::worker::WorkerDied>()
                 .is_some(),
@@ -519,11 +522,26 @@ fn a_worker_that_lost_its_server_is_replaced_and_the_next_proof_succeeds() {
         // Never sent to a dead worker again: the handle is gone, and the PID with it.
         assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
         assert_eq!(pool.test_pid("mock:generic"), Some(0));
-        // One failure: the respawn that follows clears it, so repeats cannot retire the slot.
+    };
+
+    // Two deaths: one failure each, as the respawn between clears it, so the slot stays in use.
+    for round in 0..2 {
+        lose_the_server(&pool, round);
         assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(1));
     }
+    // The third with no proof between sets the card aside.
+    lose_the_server(&pool, 2);
+    assert!(
+        pool.test_consecutive_failures("mock:generic") >= Some(3),
+        "the card is set aside after three deaths without a proof"
+    );
+    pool.prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+        .expect_err("a card set aside takes no proof");
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
 
+    // Once its cooldown has passed (here, cleared), a fresh worker proves and the count clears.
     pool.test_set_spawn_env("mock:generic", mock_env("", ""));
+    pool.test_reset_failures("mock:generic");
     let output = pool
         .prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
         .expect("the replacement proves");

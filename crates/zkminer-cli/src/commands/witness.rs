@@ -14,7 +14,10 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+#[cfg(any(target_os = "linux", windows))]
+use anyhow::Context;
+use anyhow::{bail, Result};
+#[cfg(any(target_os = "linux", windows))]
 use zkminer_config::ZkMinerConfig;
 
 /// The prover address the store is bound to: `[witness] prover_address` (non-secret), else the

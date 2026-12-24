@@ -1,12 +1,12 @@
 # zk-miner for macOS (Apple Silicon): beta
 
 <!-- kit:no-sp1 -->
-This kit has the zk-miner CLI and its RISC Zero 3.1 prover for Apple GPUs (Metal). The prover makes
+This kit has the zk-miner CLI and its RISC Zero 3.2 prover for Apple GPUs (Metal). The prover makes
 the segment proofs, the recursion and the Groth16 wrap on the GPU. Docker, CUDA and Xcode are not
 needed. SP1 and OpenVM jobs are not proven on a Mac.
 <!-- /kit:no-sp1 -->
 <!-- kit:sp1 -->
-This kit has the zk-miner CLI, its RISC Zero 3.1 prover for Apple GPUs (Metal), and an SP1 prover
+This kit has the zk-miner CLI, its RISC Zero 3.2 prover for Apple GPUs (Metal), and an SP1 prover
 for Apple GPUs. The RISC Zero prover makes the segment proofs, the recursion and the Groth16 wrap on
 the GPU. Docker, CUDA and Xcode are not needed.
 **SP1 on Metal is on by default on M5 Max Macs with 36 GB or more, and off on every other Mac**:
@@ -28,6 +28,7 @@ quarantines a downloaded copy, and Gatekeeper blocks the programs until the quar
 | Mac | Apple Silicon (M1 or later) with **16 GB of RAM or more**. Not supported: Intel Macs, Macs with 8 GB, and a Terminal running under Rosetta. The prover refuses them and says why. |
 | Disk | About 0.2 GB for the kit, plus 6.5 GB for RISC Zero's Groth16 component (downloaded once, see below; `du -h` shows it as 6.1G, in GiB). While the component installs, its 2.6 GB archive and the unpacked 6.5 GB are on disk together: about 9.2 GB must be free. |
 | Network | The first warm-up downloads the 2.6 GB Groth16 component from RISC Zero's artifact store. |
+| Sleep | While the miner holds a claimed job, it keeps the Mac from idle sleep (`caffeinate`; `pmset -g assertions` lists it), and lets it sleep again once it holds none. A sleep you ask for still happens, and so does closing a laptop's lid without an external display: asleep, the Mac proves nothing, and a claimed job whose deadline passes meanwhile loses its whole bond. Keep a laptop open and on power while it mines. |
 <!-- /kit:no-sp1 -->
 <!-- kit:sp1 -->
 | | |
@@ -36,6 +37,7 @@ quarantines a downloaded copy, and Gatekeeper blocks the programs until the quar
 | Mac | Apple Silicon (M1 or later) with **16 GB of RAM or more** for RISC Zero, and **24 GB or more for SP1** (`install.sh` does not install the SP1 prover on a smaller Mac). Not supported: Intel Macs, Macs with 8 GB, and a Terminal running under Rosetta. The provers refuse them and say why. |
 | Disk | About 0.35 GB for the kit, plus 6.5 GB for RISC Zero's Groth16 component (downloaded once, see below; `du -h` shows it as 6.1G, in GiB). While the component installs, its 2.6 GB archive and the unpacked 6.5 GB are on disk together: about 9.2 GB must be free. For SP1 add 8.4 GB for its Groth16 circuit and 1.5 GB for the copy its first warm-up builds; while the circuit installs, its 6.2 GB download and the unpacked 8.4 GB are on disk together (`install.sh` wants about 15 GB free). |
 | Network | The first warm-up downloads the 2.6 GB Groth16 component from RISC Zero's artifact store, and, with SP1 turned on, SP1's 6.2 GB Groth16 circuit from Succinct's (`sp1-circuits.s3-us-east-2.amazonaws.com`). |
+| Sleep | While the miner holds a claimed job, it keeps the Mac from idle sleep (`caffeinate`; `pmset -g assertions` lists it), and lets it sleep again once it holds none. A sleep you ask for still happens, and so does closing a laptop's lid without an external display: asleep, the Mac proves nothing, and a claimed job whose deadline passes meanwhile loses its whole bond. Keep a laptop open and on power while it mines. |
 <!-- /kit:sp1 -->
 
 ### Memory tiers
@@ -50,15 +52,16 @@ off by default: set `ZKMINER_OWNER_ACTIVE=auto` in the miner's environment to tu
 
 | Mac | GPU limit, po2 (default) | with `ZKMINER_OWNER_ACTIVE=auto`, while you use it |
 |---|---|---|
-| 16 GB | 8 GiB, 19 | 4 GiB, 18 |
-| 18 GB | 10 GiB, 19 | 4 GiB, 18 |
+| 16 GB | 8 GiB, 19 | 4.5 GiB, 18 |
+| 18 GB | 10 GiB, 19 | 4.5 GiB, 18 |
 | 24 GB | 16 GiB, 20 | 8 GiB, 19 |
 | 36 GB | 28 GiB, 20 | 20 GiB, 20 |
 | 48 GB and more | about 75 % of RAM, 20 | 8 GiB less, 20 |
 
-You can set a lower cap yourself with `RISC0_METAL_MAX_WORKING_SET_BYTES` (for example `4G`). A run
+You can set a lower cap yourself with `RISC0_METAL_MAX_WORKING_SET_BYTES` (for example `5G`). A run
 that would go over the cap fails early with "Metal working-set budget exceeded" and does not swap.
-Below 4 GiB no Groth16 wrap fits.
+Below 4.5 GiB no Groth16 wrap fits (the smallest RISC Zero 3.2 plan needs 4.1 GiB, plus room), and the
+prover refuses the job before it starts.
 
 <!-- kit:sp1 -->
 The SP1 prover reads that variable too while `SP1_METAL_MAX_WORKING_SET_BYTES` is unset, and needs
@@ -78,8 +81,10 @@ over HTTPS, and check the tarball against the release's `SHA256SUMS` before you 
 both files in one folder and run, in that folder:
 
 ```sh
-shasum -a 256 -c --ignore-missing SHA256SUMS   # must print: zkminer-<version>-macos-arm64.tar.gz: OK
+shasum -a 256 -c --ignore-missing SHA256SUMS
 ```
+
+It must print `zkminer-<version>-macos-arm64.tar.gz: OK`.
 
 `--ignore-missing` skips the release's Linux and Windows files, which you did not download; without
 it the check reports them as missing and fails. If it prints `no file was verified`, the tarball is
@@ -92,8 +97,11 @@ about who made the kit.
 ```sh
 tar -xzf zkminer-<version>-macos-arm64.tar.gz
 cd zkminer-<version>-macos-arm64
-./install.sh                 # or: ./install.sh --with-groth16 --warm
+./install.sh
 ```
+
+(or `./install.sh --with-groth16 --warm`, below). Paste commands without the explanations that
+follow them here: zsh, the Mac's shell, does not treat a `#` typed at its prompt as a comment.
 
 `install.sh` does the following:
 
@@ -136,19 +144,28 @@ not install the SP1 prover), `--warm` (prove one small RISC Zero program now), `
 Then, to mine on Hemi testnet (chain 743111, the HemiProve deployment of 2026-11-16):
 
 ```sh
-export PATH="$HOME/.zkminer:$PATH"       # add to ~/.zshrc to keep it
-zkminer init --generate-key             # writes ~/.zkminer/config.toml for testnet and a new key file
-                                        # beside it, prints its address, lists these steps
-zkminer stake 150                       # approve and stake 150 tHEMI (needs the tHEMI and ETH below)
-zkminer status                          # balance, stake, collateral
-zkminer benchmark                       # optional: measures this Mac the way the miner does
+export PATH="$HOME/.zkminer:$PATH"
+zkminer init --generate-key
+zkminer stake 150
+zkminer status
+zkminer benchmark
 zkminer run
 ```
 
+In order: put `zkminer` on the PATH (add that line to `~/.zshrc` to keep it); write
+`~/.zkminer/config.toml` for testnet and a new key file beside it (it prints the key's address and
+lists these steps); approve and stake 150 tHEMI (needs the tHEMI and ETH below); show the balance,
+stake and collateral; measure this Mac the way the miner does (optional); mine.
+
 - **The key.** `init --generate-key` makes a new key in a file only you can read
   (`~/.zkminer/key`) and points the config at it. Without it, `init` leaves the key to
-  `ZKMINER_PRIVATE_KEY` (`export ZKMINER_PRIVATE_KEY=0x...`; the config's `[wallet]` can name
-  another variable). Use a key that holds nothing else.
+  `ZKMINER_PRIVATE_KEY` (the config's `[wallet]` can name another variable). Do not type
+  `export ZKMINER_PRIVATE_KEY=0x...` at a zsh prompt: zsh saves the line in `~/.zsh_history` (and
+  `~/.zsh_sessions`), which Time Machine backs up. To use a key you already have, read it without
+  echoing or saving it and copy it into a key file only you can read:
+  `read -rs ZKMINER_PRIVATE_KEY && export ZKMINER_PRIVATE_KEY && zkminer init --import-env-key`
+  (paste the key, then Return).
+  Use a key that holds nothing else.
 - **tHEMI and gas.** Before `zkminer stake`, ask the HemiProve team for testnet ETH (gas; a Hemi
   testnet faucet also works) and tHEMI for the key's address. tHEMI is minted only by its owner.
   A claim typically locks about 150 tHEMI of stake, so stake at least that per job you want in
@@ -305,7 +322,8 @@ that failed because a GPU pipeline did not compile. Rows printed above it under 
 are incomplete` are the programs that did prove; nothing was saved or used for pricing, so `zkminer
 run` does not price jobs from it. Then:
 
-1. Run `tools/macos-smoke.sh` from the kit folder. It proves and verifies one small proof and ends
+1. Stop `zkminer run` (`zkminer stop`), then run `tools/macos-smoke.sh` from the kit folder; it
+   refuses with exit 10 while a zkminer process runs. It proves and verifies one small proof and ends
    with `RESULT:` and an exit status: 1 means the proof failed (send its log with your report), 4
    that this is a virtual machine's GPU (results there say nothing about a real Mac), 5 that the
    prover refuses this Mac, 7 that the Groth16 component is missing (`./install.sh --with-groth16`),

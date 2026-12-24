@@ -26,6 +26,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use zkminer_chain::binding::full_hash;
+#[cfg(any(target_os = "linux", windows, test))]
 use zkminer_contracts::bindings::JobDescriptor;
 use zkminer_witness::binding::{
     clear_marker, fields_slots, journal_fields_for_header, marker, pinned_by_mutation, runs,
@@ -68,6 +69,7 @@ pub struct DescriptorFile {
 }
 
 impl DescriptorFile {
+    #[cfg(any(target_os = "linux", windows, test))]
     pub fn descriptor(&self) -> JobDescriptor {
         JobDescriptor {
             programId: self.program_id,
@@ -85,6 +87,7 @@ impl DescriptorFile {
 
     /// The file's `jobId`, else one derived from the descriptor hash (stable for one descriptor, and
     /// never a real job's: real ids come from the router's counter).
+    #[cfg(any(target_os = "linux", windows, test))]
     pub fn job_id_or_default(&self) -> B256 {
         self.job_id.unwrap_or_else(|| {
             let dh = zkminer_chain::descriptor::compute_descriptor_hash(&self.descriptor());

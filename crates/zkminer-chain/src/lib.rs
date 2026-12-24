@@ -18,6 +18,7 @@ pub mod programs;
 pub mod revert;
 pub mod rpc_meter;
 pub mod send_guard;
+pub mod sleep_clock;
 pub mod stake_logs;
 pub mod staking;
 pub mod tx;

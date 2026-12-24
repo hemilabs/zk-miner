@@ -365,6 +365,11 @@ fn detect_color_mode() -> ColorMode {
 
         let term = std::env::var("TERM").unwrap_or_default();
 
+        // The Linux virtual console shows the 16 ANSI colors only.
+        if term == "linux" {
+            return ColorMode::Basic;
+        }
+
         // GNU screen and tmux don't reliably pass through 24-bit RGB sequences.
         // Use 256-color approximation instead.
         if term.starts_with("screen") || term.starts_with("tmux") {

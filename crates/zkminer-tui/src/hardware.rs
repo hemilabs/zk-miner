@@ -556,6 +556,8 @@ fn refresh_cpu(cpu: &mut CpuInfo, prev: &mut CpuStatSnapshot) {
     if count > 0 {
         cpu.freq_mhz = (total_freq / count as u64 / 1000) as u32;
     }
+    #[cfg(target_os = "macos")]
+    macos::refresh_cpu(cpu, prev);
 }
 
 // ---------------------------------------------------------------------------
@@ -598,6 +600,125 @@ fn refresh_memory(mem: &mut MemoryInfo) {
         mem.used_bytes = mem.total_bytes.saturating_sub(mem.available_bytes);
         mem.swap_total_bytes = swap_total_kb * 1024;
         mem.swap_used_bytes = swap_total_kb.saturating_sub(swap_free_kb) * 1024;
+    }
+    #[cfg(target_os = "macos")]
+    macos::refresh_memory(mem);
+}
+
+/// macOS has no `/proc`: the load average from `getloadavg`, CPU use from Mach's host CPU ticks,
+/// memory as the dispatcher reads it (`zkminer_prover::memory`), swap from `vm.swapusage`.
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::{CpuInfo, CpuStatSnapshot, MemoryInfo};
+
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> libc::c_int;
+        /// What `mach_task_self()` (a macro in `<mach/mach_init.h>`) reads.
+        static mach_task_self_: u32;
+    }
+
+    pub(super) fn refresh_cpu(cpu: &mut CpuInfo, prev: &mut CpuStatSnapshot) {
+        let mut load = [0f64; 3];
+        // SAFETY: `load` has room for the 3 values asked for.
+        if unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == 3 {
+            cpu.load_avg = load;
+        }
+        if let Some((idle, total)) = cpu_ticks() {
+            if prev.total > 0 {
+                let d_total = total.saturating_sub(prev.total);
+                let d_idle = idle.saturating_sub(prev.idle);
+                if d_total > 0 {
+                    cpu.usage_percent = (1.0 - d_idle as f64 / d_total as f64) * 100.0;
+                }
+            }
+            prev.idle = idle;
+            prev.total = total;
+        }
+    }
+
+    /// All CPUs' (idle, total) ticks since boot (`host_statistics(HOST_CPU_LOAD_INFO)`).
+    fn cpu_ticks() -> Option<(u64, u64)> {
+        // SAFETY: plain old data, filled by the call.
+        let mut info: libc::host_cpu_load_info = unsafe { std::mem::zeroed() };
+        let mut count = (std::mem::size_of::<libc::host_cpu_load_info>()
+            / std::mem::size_of::<libc::integer_t>())
+            as libc::mach_msg_type_number_t;
+        // SAFETY: no preconditions; returns a send right to the host port.
+        let host = unsafe { mach_host_self() };
+        // SAFETY: `info` is valid for `count` 32-bit words of writes; `host` is the host port.
+        let rc = unsafe {
+            libc::host_statistics(
+                host,
+                libc::HOST_CPU_LOAD_INFO,
+                (&mut info as *mut libc::host_cpu_load_info).cast(),
+                &mut count,
+            )
+        };
+        // Give back the reference `mach_host_self` added, so readings every refresh do not pile up.
+        // SAFETY: `host` is a send right this task holds; `mach_task_self_` is this task's port.
+        unsafe { mach_port_deallocate(mach_task_self_, host) };
+        if rc != 0 {
+            return None;
+        }
+        let ticks = info.cpu_ticks;
+        let idle = u64::from(ticks[libc::CPU_STATE_IDLE as usize]);
+        let total = ticks.iter().map(|&t| u64::from(t)).sum();
+        Some((idle, total))
+    }
+
+    pub(super) fn refresh_memory(mem: &mut MemoryInfo) {
+        if let Some(total) = zkminer_prover::memory::mem_total_bytes() {
+            mem.total_bytes = total;
+        }
+        if let Some(available) = zkminer_prover::memory::mem_available_bytes() {
+            mem.available_bytes = available.min(mem.total_bytes);
+        }
+        mem.used_bytes = mem.total_bytes.saturating_sub(mem.available_bytes);
+        if let Some(swap) = swap_usage() {
+            mem.swap_total_bytes = swap.xsu_total;
+            mem.swap_used_bytes = swap.xsu_used;
+        }
+    }
+
+    fn swap_usage() -> Option<libc::xsw_usage> {
+        // SAFETY: plain old data, filled by the call.
+        let mut swap: libc::xsw_usage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::xsw_usage>();
+        // SAFETY: the name is NUL-terminated; `swap` is valid for `len` bytes of writes.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"vm.swapusage".as_ptr(),
+                (&mut swap as *mut libc::xsw_usage).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && len == std::mem::size_of::<libc::xsw_usage>()).then_some(swap)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// This Mac's readings are there and sane.
+        #[test]
+        fn this_mac_reports_cpu_and_memory() {
+            let (idle, total) = cpu_ticks().expect("host_statistics");
+            assert!(total > 0 && idle <= total);
+            let mut mem = MemoryInfo::default();
+            refresh_memory(&mut mem);
+            assert!(
+                mem.total_bytes > 0 && mem.used_bytes <= mem.total_bytes,
+                "{mem:?}"
+            );
+            let mut cpu = CpuInfo::default();
+            let mut prev = CpuStatSnapshot::default();
+            refresh_cpu(&mut cpu, &mut prev);
+            assert!(prev.total > 0);
+            assert!(cpu.load_avg.iter().all(|l| *l >= 0.0));
+        }
     }
 }
 
@@ -1987,9 +2108,10 @@ pub(crate) mod gpu_identity_tests {
     }
 
     pub(crate) fn suite(rows: Vec<DeviceBenchmark>) -> BenchmarkSuite {
-        let mut s = BenchmarkSuite::default();
-        s.device_benchmarks = rows;
-        s
+        BenchmarkSuite {
+            device_benchmarks: rows,
+            ..Default::default()
+        }
     }
 
     /// The exact reported bug: a non-proving AMD card first in DRM order shifted

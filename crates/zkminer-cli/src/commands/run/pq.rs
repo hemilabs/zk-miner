@@ -281,6 +281,7 @@ impl std::fmt::Display for ReceiptDefect {
 
 /// Whether a Keccak stage failed on the receipt it was given ([`ReceiptDefect`], or the CPU unit's
 /// `RewrapRefused`): the proving device's failure, as any other defect of a proof it returned.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(super) fn is_receipt_defect(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ReceiptDefect>().is_some()
         || e.downcast_ref::<zkminer_prover::pq_unit::RewrapRefused>()
@@ -523,7 +524,7 @@ pub(super) async fn keccak_stark_stage(
     succinct: Vec<u8>,
     groth16_seal: &[u8],
     bound: bool,
-    deadline: Instant,
+    deadline: zkminer_prover::slept::Deadline,
 ) -> Result<(Vec<u8>, StageReport)> {
     let mut report = StageReport::default();
     let claim = claim_digest(image_id, journal);
@@ -569,7 +570,7 @@ pub(super) async fn keccak_stark_stage(
             break r;
         }
         attempts += 1;
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.remaining();
         ensure!(
             remaining > Duration::from_secs(60),
             "too little time left for the Keccak stage"

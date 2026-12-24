@@ -171,7 +171,8 @@ fn every_binding_is_in_the_deployed_abi() {
     }
     // The native verifiers have no ABI in hemiprove-abi (the mocks lack these getters): the handoff's
     // Appendix A selectors, which are keccak256 of the signatures (recomputed here).
-    for (sig, want) in [("SELECTOR()", "053c238d")] {
+    {
+        let (sig, want) = ("SELECTOR()", "053c238d");
         assert_eq!(alloy::hex::encode(&keccak256(sig)[..4]), want, "{sig}");
         assert!(IRiscZeroSelectable::IRiscZeroSelectableCalls::SELECTORS
             .iter()

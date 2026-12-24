@@ -114,6 +114,7 @@ impl HostGrinder {
     }
 
     /// The CPU grinder alone (tests, and a unit without a host channel).
+    #[cfg(test)]
     pub fn cpu_only() -> Self {
         Self {
             request_id: 0,

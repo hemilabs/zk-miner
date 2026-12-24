@@ -175,8 +175,16 @@ if [ $uninstall = 1 ]; then
       listed+=("$f")
     done < "$(manifest)"
   fi
+  # Files (or links) only, and the one directory a kit installs (provers/metal-aot): with an unusual
+  # --prefix (say ~), "<prefix>/zkminer" may be a directory of the user's own, never this kit's.
   for f in "${known[@]}" ${listed[@]+"${listed[@]}"}; do
-    if [ -e "$f" ] || [ -L "$f" ]; then rm -rf "$f" && say "removed $f"; fi
+    if [ -L "$f" ] || [ -f "$f" ]; then
+      rm -f "$f" && say "removed $f"
+    elif [ -d "$f" ] && [ "$(squeeze_slashes "$f")" = "$(squeeze_slashes "$provers/metal-aot")" ]; then
+      rm -rf "$f" && say "removed $f"
+    elif [ -e "$f" ]; then
+      say "left $f: not a file this kit installs (a directory of the same name?)"
+    fi
   done
   # A copy an interrupted install left (place() below: .<name>.tmp.<pid>).
   for f in "$prefix"/.zkminer.tmp.* "$provers"/.zkminer-prove-*.tmp.* "$provers"/.sp1-gpu-server-*.tmp.* "$HOME"/.sp1/bin/.sp1-gpu-server-*.tmp.*; do
@@ -239,6 +247,9 @@ trap 'for c in ${cleanup[@]+"${cleanup[@]}"}; do rm -rf "$c"; done' EXIT
 # sees a signed binary modified in place (it kills such a process).
 place() { # <src> <dest>
   local tmp
+  # mv -f onto a directory (or a link to one) moves INTO it: the file would not be where it is
+  # recorded, and --uninstall would later meet the directory.
+  if [ -d "$2" ]; then die "$2 is a directory: install into another --prefix, or move it away first"; fi
   tmp="$(dirname "$2")/.$(basename "$2").tmp.$$"
   cleanup+=("$tmp")
   cp "$1" "$tmp"
@@ -258,9 +269,12 @@ write_manifest() {
   {
     say "# Installed by zk-miner's macOS kit install.sh (version $(info version), commit $(info commit | cut -c1-12))."
     say "# ./install.sh --uninstall from this or any later kit removes these files. One path per line."
-    for f in "$prefix/zkminer" "$worker" "$cpu_unit" "$provers/metal-aot" "$sp1_worker" "$sp1_server" "$sp1_bin"; do
-      if [ -e "$f" ]; then say "$f"; fi
+    # Files and links only (and the kit's metal-aot directory): never a directory of the user's own
+    # that happens to have one of these names (an older kit's --uninstall would rm -rf it).
+    for f in "$prefix/zkminer" "$worker" "$cpu_unit" "$sp1_worker" "$sp1_server" "$sp1_bin"; do
+      if [ -f "$f" ] || [ -L "$f" ]; then say "$f"; fi
     done
+    if [ -d "$provers/metal-aot" ]; then say "$provers/metal-aot"; fi
   } > "$tmp"
   mv -f "$tmp" "$(manifest)"
 }
@@ -401,7 +415,11 @@ if [ $groth16 = 1 ]; then
   else
     tmp=$g16_home/tmp
     mkdir -p "$tmp"
-    exec 9>"$tmp/.risc0-groth16-$(info groth16_version).lock"
+    # Readable by its owner only (as the worker makes it): flock needs no write access, so a lock
+    # file another account on this Mac can open is one it can hold.
+    (umask 077; : >> "$tmp/.risc0-groth16-$(info groth16_version).lock")
+    chmod 600 "$tmp/.risc0-groth16-$(info groth16_version).lock" 2>/dev/null || true
+    exec 9>>"$tmp/.risc0-groth16-$(info groth16_version).lock"
     say "taking the risc0-groth16 install lock (waits while a worker installs it)"
     perl -e 'use Fcntl qw(:flock); open(my $f, ">&=", 9) or die "$!\n"; flock($f, LOCK_EX) or die "$!\n"' \
       || die "cannot lock $tmp/.risc0-groth16-$(info groth16_version).lock"

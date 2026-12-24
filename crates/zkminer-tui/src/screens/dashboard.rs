@@ -1287,18 +1287,19 @@ mod headroom_verdict_tests {
     ];
 
     fn state_with(headroom: Option<HeadroomView>) -> MinerState {
-        let mut state = MinerState::default();
-        state.stake_info = Some(zkminer_chain::staking::StakeInfo {
-            total_staked: 3750 * HEMI,
-            locked_collateral: 2955 * HEMI,
-            available_collateral: 295 * HEMI,
-            unstake_amount: 0,
-            unstake_request_time: 0,
-            deposit_block: 0,
-            read_block: None,
-        });
-        state.collateral_headroom = headroom;
-        state
+        MinerState {
+            stake_info: Some(zkminer_chain::staking::StakeInfo {
+                total_staked: 3750 * HEMI,
+                locked_collateral: 2955 * HEMI,
+                available_collateral: 295 * HEMI,
+                unstake_amount: 0,
+                unstake_request_time: 0,
+                deposit_block: 0,
+                read_block: None,
+            }),
+            collateral_headroom: headroom,
+            ..Default::default()
+        }
     }
 
     /// Render the WHOLE dashboard, exactly as `app.rs` does, and read the screen back.
@@ -1606,8 +1607,10 @@ mod card_job_tests {
     use super::*;
 
     fn job(id: u8, bus: Option<&str>, status: MinerJobStatus) -> TrackedJob {
-        let mut info = zkminer_chain::jobs::JobInfo::default();
-        info.job_id = alloy_primitives::B256::repeat_byte(id);
+        let info = zkminer_chain::jobs::JobInfo {
+            job_id: alloy_primitives::B256::repeat_byte(id),
+            ..Default::default()
+        };
         TrackedJob {
             info,
             status,
