@@ -16187,6 +16187,11 @@ async fn process_job_lifecycle(
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
+                    // For the log lines of this attempt: `msg` embeds the worker's own text (a
+                    // guest's too, megabytes of it at most), so they get it without control
+                    // characters and bounded. The checks below and the errors returned (cleaned
+                    // where the lifecycle's error is logged) keep `msg` as it is.
+                    let msg_log = zkminer_chain::programs::sanitize_log(&msg);
                     // A deadline abort is terminal: the same deadline binds every GPU,
                     // so retrying is pointless — return so the job is released while it
                     // still can be. (The dispatcher reports these distinctly.)
@@ -16232,7 +16237,7 @@ async fn process_job_lifecycle(
                             DeadlineRefusalAction::RetryOnBenchmark => {
                                 tracing::warn!(
                                     "{}: no card here could finish it by the rates learned this \
-                                     run ({msg}); trying once more on the benchmark's rates",
+                                     run ({msg_log}); trying once more on the benchmark's rates",
                                     short_id(job_id)
                                 );
                                 retried_on_benchmark = true;
@@ -16401,7 +16406,7 @@ async fn process_job_lifecycle(
                             }
                         }
                         tracing::error!(
-                            "{} could not be proved on {}: {msg}",
+                            "{} could not be proved on {}: {msg_log}",
                             short_id(job_id),
                             used_slot.as_deref().unwrap_or("a card")
                         );
@@ -16499,9 +16504,9 @@ async fn process_job_lifecycle(
                             && !pool.fits_when_ours_finish(backend, shortage.needed, shortage.kind);
                         if hopeless && waited >= HOST_MEMORY_HOPELESS_WAIT {
                             tracing::warn!(
-                                "{} gives up waiting for {}: {msg}; even with every proof and idle \
-                                 worker of the miner's done it would not fit, so the memory is held \
-                                 by something else on this host",
+                                "{} gives up waiting for {}: {msg_log}; even with every proof and \
+                                 idle worker of the miner's done it would not fit, so the memory is \
+                                 held by something else on this host",
                                 short_id(job_id),
                                 shortage.kind.name(),
                             );
@@ -16518,7 +16523,7 @@ async fn process_job_lifecycle(
                             memory_waits += 1;
                             attempt = attempt.saturating_sub(1);
                             tracing::warn!(
-                                "{} is waiting for {}, not failing: {msg}. Retrying the same \
+                                "{} is waiting for {}, not failing: {msg_log}. Retrying the same \
                                  slot in {}s at most (waited {}s of {}s, try {}); the deadline \
                                  budget decides when to give up.",
                                 short_id(job_id),
@@ -16572,7 +16577,7 @@ async fn process_job_lifecycle(
                         // Still not the slot's fault, so do not exclude it or call it unhealthy —
                         // but this one DOES cost an attempt, so fall through to the normal budget.
                         tracing::warn!(
-                            "{} hit a host-memory limit that cost a real attempt ({}): {msg}",
+                            "{} hit a host-memory limit that cost a real attempt ({}): {msg_log}",
                             short_id(job_id),
                             if shortage.attempted {
                                 "the proof was OOM-killed mid-run"
@@ -16628,7 +16633,8 @@ async fn process_job_lifecycle(
                     if free_retry_after_recycle(&e, &mut recycled_retries) {
                         attempt = attempt.saturating_sub(1);
                         tracing::warn!(
-                            "{}: {msg}; retrying, not counted as an attempt (recycled retry {}/{})",
+                            "{}: {msg_log}; retrying, not counted as an attempt (recycled retry \
+                             {}/{})",
                             short_id(job_id),
                             recycled_retries,
                             MAX_RECYCLED_RETRIES,
@@ -16705,7 +16711,7 @@ async fn process_job_lifecycle(
                         disk_short = true;
                         tracing::warn!(
                             "{}: this host's segment disk has too little room for the job's segments \
-                             (see README, risc0 segments): {msg}",
+                             (see README, risc0 segments): {msg_log}",
                             short_id(job_id),
                         );
                     }
@@ -16794,7 +16800,8 @@ async fn process_job_lifecycle(
                         );
                         // invalid ⇒ just re-prove (round-robin may pick another worker).
                         tracing::warn!(
-                            "Proof attempt {attempt}/{} for {} failed ({}); retrying{}. Error: {msg}",
+                            "Proof attempt {attempt}/{} for {} failed ({}); retrying{}. Error: \
+                             {msg_log}",
                             MAX_PROVE_ATTEMPTS,
                             short_id(job_id),
                             if invalid {

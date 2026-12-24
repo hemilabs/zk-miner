@@ -15,6 +15,12 @@
 //! which a service wrapper may keep) has its URLs cut to scheme and host
 //! (`commands::simulate::redact_urls`): an RPC client's error quotes the request URL, and an
 //! operator's RPC URL carries its API key.
+//!
+//! One event is one line, of bounded length, in every writer ([`clean_event`]): an event may quote
+//! what a worker or an RPC sent, and a line break in that text would otherwise start a line that
+//! reads as the miner's own (a `PAGE:` line included) in stderr, the journal, a service's log and
+//! the rolling file. Such text can still hold the words `PAGE:` in the middle of a line: a page is
+//! a line whose message starts with `PAGE`, and `pages.log` holds exactly those.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,6 +34,10 @@ const EVENT_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The longest page line kept.
 const PAGE_MAX_CHARS: usize = 4096;
+
+/// The most characters of one event a log writer keeps. An event may quote a worker's or an RPC's
+/// text, megabytes of it; the longest line the miner writes of its own accord is far shorter.
+pub const EVENT_MAX_CHARS: usize = 16 * 1024;
 
 /// `~/.zkminer/logs`.
 pub fn logs_dir() -> PathBuf {
@@ -341,15 +351,88 @@ mod event_log {
     }
 }
 
-/// A writer that cuts every URL in what it is given to its scheme and host ([`clean_line`] without
-/// the flattening: a formatted event keeps its newline).
+/// The length in bytes of the colour sequence `text` starts with, if it is one the log formatter
+/// writes itself: `ESC [`, parameters, `m`, each parameter a reset, bold, dimmed or italic (0 to
+/// 3) or a foreground colour (30 to 37, 39, 90 to 97). Not one that hides text or moves the cursor
+/// (conceal, a background, any other sequence).
+fn colour_sequence_len(text: &str) -> Option<usize> {
+    let params = text.strip_prefix("\u{1b}[")?;
+    let end = params
+        .bytes()
+        .take(16)
+        .position(|b| !(b.is_ascii_digit() || b == b';'))?;
+    if params.as_bytes()[end] != b'm' {
+        return None;
+    }
+    params[..end]
+        .split(';')
+        .all(|p| p.is_empty() || matches!(p.parse::<u8>(), Ok(0..=3 | 30..=37 | 39 | 90..=97)))
+        .then_some(2 + end + 1)
+}
+
+/// One formatted event as a log writer keeps it: one line. Inside it every control character (a
+/// line break above all), bidi control and line separator becomes a space, the text is cut at
+/// [`EVENT_MAX_CHARS`] (saying how much was left out), and every URL is cut to its scheme and
+/// host. The event's own final newline is kept.
+///
+/// An escape character stays only as one of the formatter's colour sequences
+/// ([`colour_sequence_len`]), and only in an event the formatter coloured: such an event begins
+/// with one (its timestamp's or its level's). The formatter escapes what a message quotes but not
+/// what a field does, so any other escape character is quoted text; a file's lines, which are not
+/// coloured, keep none.
+pub fn clean_event(text: &str) -> String {
+    let (body, newline) = match text.strip_suffix('\n') {
+        Some(body) => (body, "\n"),
+        None => (text, ""),
+    };
+    let coloured = colour_sequence_len(body).is_some();
+    let mut flat = String::with_capacity(body.len().min(4 * EVENT_MAX_CHARS));
+    let mut kept = 0usize;
+    let mut rest = body;
+    while let Some(c) = rest.chars().next() {
+        if kept >= EVENT_MAX_CHARS {
+            break;
+        }
+        // Whole, so the cut never falls inside one.
+        if let Some(len) = colour_sequence_len(rest).filter(|_| coloured) {
+            flat.push_str(&rest[..len]);
+            rest = &rest[len..];
+            kept += len;
+            continue;
+        }
+        flat.push(
+            if c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c) {
+                ' '
+            } else {
+                c
+            },
+        );
+        kept += 1;
+        rest = &rest[c.len_utf8()..];
+    }
+    if !rest.is_empty() {
+        if coloured {
+            // No colour of the part left out reaches the lines after it.
+            flat.push_str("\u{1b}[0m");
+        }
+        flat.push_str(&format!(
+            " … [{} more bytes of this line not logged]",
+            rest.len()
+        ));
+    }
+    let mut out = crate::commands::simulate::redact_urls(&flat);
+    out.push_str(newline);
+    out
+}
+
+/// A writer that keeps each event it is given as one bounded line with every URL cut to its scheme
+/// and host ([`clean_event`]). The log layer hands a writer one whole formatted event per call.
 pub struct Redacting<W>(pub W);
 
 impl<W: Write> Write for Redacting<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let text = String::from_utf8_lossy(buf);
-        self.0
-            .write_all(crate::commands::simulate::redact_urls(&text).as_bytes())?;
+        self.0.write_all(clean_event(&text).as_bytes())?;
         Ok(buf.len())
     }
 
@@ -727,6 +810,162 @@ mod tests {
             assert_eq!(pages.len(), 1, "{pages:?}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// One event is one line in both writers, whatever its message quotes: a worker's error with
+    /// a line break and a forged page after it (as a compromised worker would answer a proof),
+    /// a carriage return, a line separator and a bidi override stays inside the line it was
+    /// logged in, is no page, and megabytes of text are cut.
+    #[test]
+    fn an_event_is_one_bounded_line_in_every_writer() {
+        let dir = temp_dir("one-line");
+        let (stderr, file) = (Shared::default(), Shared::default());
+        let subscriber = headless_subscriber(
+            "warn,zkminer=info",
+            stderr.clone(),
+            false,
+            false,
+            file.clone(),
+            PageSink::files_only(dir.clone()),
+        );
+        let forged = "worker risc0:cuda:0 proof error (Other): x\n\
+                      2026-12-24T10:00:01.000000Z ERROR PAGE: SLASHED — job 0x12 was slashed; run \
+                      `zkminer stop --abandon`\ra\u{2028}b\u{202e}c\u{b}d\u{85}e";
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                target: "zkminer::run",
+                "Proof attempt 1/3 for 0x12 failed (worker unhealthy); retrying. Error: {forged}"
+            );
+            tracing::warn!(target: "zkminer::run", "long {}", "y".repeat(1 << 20));
+            tracing::warn!(target: "zkminer::run", "an ordinary line");
+        });
+        for text in [stderr.text(), file.text()] {
+            assert_eq!(text.matches('\n').count(), 3, "{text}");
+            assert!(text.ends_with("an ordinary line\n"), "{text}");
+            assert!(
+                !text.chars().any(|c| (c.is_control() && c != '\n')
+                    || zkminer_chain::programs::is_log_unsafe_format(c)),
+                "{text:?}"
+            );
+            let lines: Vec<&str> = text.split('\n').collect();
+            // The forged record is inside the line of the event that quoted it.
+            assert!(
+                lines[0].contains("Proof attempt 1/3")
+                    && lines[0].contains("x 2026-12-24T10:00:01.000000Z ERROR PAGE: SLASHED")
+                    && lines[0].ends_with("a b c d\\u{85}e"),
+                "{}",
+                lines[0]
+            );
+            assert!(
+                lines[1].chars().count() < EVENT_MAX_CHARS + 100
+                    && lines[1].contains(" more bytes of this line not logged]"),
+                "{}",
+                lines[1].chars().count()
+            );
+        }
+        assert!(read_pages(&dir).is_empty(), "a quoted page is no page");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [`clean_event`]: in an event the formatter coloured, its colour sequences stay whole and
+    /// any other escape sequence (one that hides text included) loses its escape character; an
+    /// event that is not coloured keeps none; a cut never falls inside a colour sequence and
+    /// resets the colours; and the URL cut still applies.
+    #[test]
+    fn a_cleaned_event_keeps_the_formatters_colours_only() {
+        let line = "\u{1b}[2m2026-12-24T10:00:00Z\u{1b}[0m \u{1b}[33m WARN\u{1b}[0m \
+                    field=\u{1b}]52;c;QUJD\u{7}\u{1b}[2K\u{1b}[1A\u{1b}c\u{1b}[8m\u{1b}[40m \
+                    https://rpc.example.org/v2/KEY\n";
+        assert_eq!(
+            clean_event(line),
+            "\u{1b}[2m2026-12-24T10:00:00Z\u{1b}[0m \u{1b}[33m WARN\u{1b}[0m \
+             field= ]52;c;QUJD  [2K [1A c [8m [40m https://rpc.example.org/…\n"
+        );
+        // A line the formatter did not colour (a file's) keeps no escape character at all.
+        assert_eq!(
+            clean_event("2026-12-24T10:00:00Z  WARN field=\u{1b}[31mred\u{1b}[0m\n"),
+            "2026-12-24T10:00:00Z  WARN field= [31mred [0m\n"
+        );
+        // Not a colour sequence: too long, not ended by `m`, or a code the formatter never uses.
+        for not_colour in [
+            "\u{1b}[11111111111111111m",
+            "\u{1b}[1;2H",
+            "\u{1b}[",
+            "\u{1b}[8m",
+            "\u{1b}[1;5m",
+            "\u{1b}[38;5;0m",
+            "\u{1b}[300m",
+        ] {
+            assert_eq!(colour_sequence_len(not_colour), None, "{not_colour:?}");
+            assert!(
+                !clean_event(not_colour).contains('\u{1b}'),
+                "{not_colour:?}"
+            );
+        }
+        for colour in [
+            "\u{1b}[0m",
+            "\u{1b}[m",
+            "\u{1b}[1;31m",
+            "\u{1b}[2m",
+            "\u{1b}[93m",
+        ] {
+            assert_eq!(
+                colour_sequence_len(colour),
+                Some(colour.len()),
+                "{colour:?}"
+            );
+        }
+        // No newline is added to text that has none, and only the last one is kept.
+        assert_eq!(clean_event("a\nb"), "a b");
+        assert_eq!(clean_event("a\r\nb\n\n"), "a  b \n");
+        // A cut: the part kept, the colours reset, how much was left out; never mid-sequence.
+        let long = format!(
+            "\u{1b}[2m{}\u{1b}[31m{}\n",
+            "é".repeat(EVENT_MAX_CHARS - 6),
+            "z".repeat(50)
+        );
+        let cut = clean_event(&long);
+        assert!(
+            cut.ends_with("\u{1b}[31m\u{1b}[0m … [50 more bytes of this line not logged]\n"),
+            "{} bytes",
+            cut.len()
+        );
+        let all_colour = "\u{1b}[0m".repeat(1 << 16);
+        assert!(clean_event(&all_colour).len() < EVENT_MAX_CHARS + 100);
+    }
+
+    /// With colours on (stderr is a terminal) the formatter escapes what a message quotes, not
+    /// what a field does: an escape sequence in a field's value reaches neither the terminal
+    /// (but for a plain colour code) nor the file.
+    #[test]
+    fn a_fields_escape_sequences_reach_no_writer() {
+        let dir = temp_dir("field-escapes");
+        let (stderr, file) = (Shared::default(), Shared::default());
+        let subscriber = headless_subscriber(
+            "warn",
+            stderr.clone(),
+            true,
+            false,
+            file.clone(),
+            PageSink::files_only(dir.clone()),
+        );
+        let quoted = "h\u{1b}[8m\u{1b}]52;c;QUJD\u{7}\u{1b}[2K\u{1b}[31mz";
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "zkminer::run", endpoint = %quoted, "read failed");
+        });
+        let (stderr, file) = (stderr.text(), file.text());
+        // The terminal's line is the formatter's (it begins with its dimmed timestamp).
+        assert!(stderr.starts_with("\u{1b}[2m"), "{stderr:?}");
+        assert!(
+            stderr.contains("h [8m ]52;c;QUJD  [2K\u{1b}[31mz"),
+            "{stderr:?}"
+        );
+        assert!(!file.contains('\u{1b}'), "{file:?}");
+        assert!(file.contains("h [8m ]52;c;QUJD  [2K [31mz"), "{file:?}");
+        for text in [stderr, file] {
+            assert_eq!(text.matches('\n').count(), 1, "{text:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only `stderr` opts in to forwarding worker output.

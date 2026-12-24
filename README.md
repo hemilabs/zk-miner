@@ -1266,7 +1266,15 @@ Worth knowing:
   lock is at risk. The dashboard shows them; headless, they go to stderr. Either way `zkminer
   run` also keeps its log in `~/.zkminer/logs/zkminer.log.<date>` (a file per UTC day, two weeks; worker output
   stays out of it) and every page in `~/.zkminer/logs/pages.log` (1 MB and one `.1`), with URLs
-  cut to their host in both (an RPC URL's key never reaches a file). On Windows each page also
+  cut to their host in both (an RPC URL's key never reaches a file). A page is a log line whose
+  message starts with `PAGE`, right after the timestamp and the `WARN` or `ERROR` level. A log
+  line may also quote what a worker or an RPC sent, and that text can hold the words `PAGE:`.
+  Every log event is written as one line (a line break or other control character inside it
+  becomes a space, and a line is cut at 16,384 characters), so quoted text never starts a line
+  of its own, but a search for `PAGE:` anywhere in a line still matches it. So alert on
+  `pages.log`, which holds only the miner's own pages, or on `zkminer status` (below), not on a
+  search of stderr, the journal or `service.log`; a rule that does read those must match `PAGE`
+  at the start of the message. On Windows each page also
   goes to the Application event log, source `zkminer`, at most once per code every 5 minutes,
   with a fixed event id per code (`SLASHED` 100, `LOCK-LATE` 101, `JOB-CRASH-LOOP` 106,
   `SECRETS-UNLABELLED` 110, `PRIVILEGED-ACCOUNT` 111, `PASSWORD-EXPIRES` 117, `STAKE-DROP` 140,

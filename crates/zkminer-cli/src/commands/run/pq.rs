@@ -591,8 +591,9 @@ pub(super) async fn keccak_stark_stage(
                         .is_none() =>
             {
                 tracing::warn!(
-                    "{}: the Keccak stage failed ({e:#}); running it again",
-                    short(job_id)
+                    "{}: the Keccak stage failed ({}); running it again",
+                    short(job_id),
+                    zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
                 );
                 continue;
             }
@@ -651,8 +652,9 @@ pub(super) async fn keccak_stark_stage(
             }
             Err(e) if attempts < 2 => {
                 tracing::warn!(
-                    "{}: the CPU unit's receipt failed the host check ({e:#}); running the stage again",
-                    short(job_id)
+                    "{}: the CPU unit's receipt failed the host check ({}); running the stage again",
+                    short(job_id),
+                    zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
                 );
             }
             Err(e) => {
