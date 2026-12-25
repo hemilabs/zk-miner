@@ -934,7 +934,8 @@ for the GPUs it found; and when the stake-wide cap holds claims back, the dashbo
 ### ETH for gas
 
 The node admits a transaction only while the balance covers its gas limit at its fee cap, and a
-fulfil is sent with a 10M gas limit (`[chain] fulfill_gas_limit`). So the miner claims only while
+fulfil is sent with a 10M gas limit (`[chain] fulfill_gas_limit`, a floor; above 30M, the block gas
+limit, it is refused at start). So the miner claims only while
 the key's ETH covers the fulfil of every lock it holds plus one more claim (300k gas) and its fulfil,
 at today's fee; below that it holds new claims and logs `FUNDS-SHORT` in ETH, with the address and
 what to send (a `PAGE: FUNDS-SHORT` when even the locks already held are short of their fulfils).

@@ -358,7 +358,8 @@ pub struct ChainConfig {
     /// (`4.6M + callbackGasLimit + 250k + 16 x calldata + 8 x journal + 500k`, ~5.6M for a 1 KB
     /// adapter job): the router refuses to start verifying below `4.6M + callbackGasLimit` and
     /// reverts `InsufficientGasForFullSettlement()`. 5,000,000 is TOO LOW. None = built-in default
-    /// (10,000,000, above every valid job's formula).
+    /// (10,000,000, above every valid job's formula). At most 30,000,000 (the chain's block gas
+    /// limit): a larger value is refused at start, since no block could hold a fulfil sent with it.
     #[serde(default)]
     pub fulfill_gas_limit: Option<u64>,
     /// Key-wide fee ceiling (gwei, handoff §10): the most priority fee (tip) per gas any
@@ -1662,10 +1663,28 @@ impl ZkMinerConfig {
         })
     }
 
+    /// The most `[chain] fulfill_gas_limit` may be: Hemi's block gas limit. A fulfil sent with
+    /// more could be in no block.
+    pub const MAX_FULFILL_GAS_LIMIT: u64 = 30_000_000;
+
     /// Validate that required fields are set for production use.
     pub fn validate_for_chain(&self) -> Result<()> {
         // First, so no other error can hide it.
         self.validate_network()?;
+        // A floor for the fulfil's gas limit (every fulfil is sent with at least what its job
+        // needs), so only a value too HIGH can hurt: above the block gas limit no block can hold
+        // the fulfil, and every job claimed would end in a release at its penalty.
+        if let Some(g) = self.chain.fulfill_gas_limit {
+            let max = Self::MAX_FULFILL_GAS_LIMIT;
+            if g > max {
+                anyhow::bail!(
+                    "chain.fulfill_gas_limit is {g}, above {max} (the chain's block gas limit): no \
+                     block could hold a fulfil sent with it, so every job claimed would be \
+                     released at its penalty. It is only a floor (every fulfil is sent with at \
+                     least what its job needs): omit it to use the default (10,000,000)"
+                );
+            }
+        }
         // `gas_price_gwei` reaches the client as `(g * 1e9).round() as u128`, which saturates
         // a negative or NaN to 0 — and `base_fees` short-circuits `Some(0)` to `(0, 0)` BEFORE
         // the floor. Every escalation path is gated on `base_max_fee > 0`, so a zero
@@ -2745,6 +2764,38 @@ mod validation_tests {
             fresh.chain.assigned_job_callers,
             c.chain.assigned_job_callers
         );
+    }
+
+    /// `fulfill_gas_limit` is a floor, so only a value no block can hold is refused: one zero too
+    /// many made every fulfil unsendable after its claim.
+    #[test]
+    fn a_fulfil_gas_limit_above_the_block_gas_limit_is_refused() {
+        for g in [30_000_001_u64, 100_000_000, u64::MAX] {
+            let mut c = ZkMinerConfig::default();
+            c.chain.fulfill_gas_limit = Some(g);
+            let err = c
+                .validate_for_chain()
+                .expect_err("above the block gas limit")
+                .to_string();
+            assert!(err.contains("chain.fulfill_gas_limit"), "{g}: {err}");
+            assert!(err.contains("omit it"), "{err}");
+        }
+        for g in [
+            None,
+            Some(0),
+            Some(5_000_000),
+            Some(10_000_000),
+            Some(30_000_000),
+        ] {
+            let mut c = ZkMinerConfig::default();
+            c.chain.fulfill_gas_limit = g;
+            if let Err(e) = c.validate_for_chain() {
+                assert!(
+                    !e.to_string().contains("fulfill_gas_limit"),
+                    "refused a valid {g:?}: {e}"
+                );
+            }
+        }
     }
 
     /// The guard must not reject a genuine value — it is easy to write one that rejects all.
