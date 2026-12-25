@@ -922,8 +922,9 @@ struct SourceMemory {
     until: std::time::Instant,
     /// The keccak256 of the whole body it served last, when that was another ELF than expected.
     served: Option<B256>,
-    /// The size of the body it last declared or served: one larger than what the program may
-    /// still read is not asked for.
+    /// The size of the body it last declared or served, never above the size cap (a source over
+    /// the cap waits out its back-off like any other refusal): one larger than what the program
+    /// may still read is not asked for.
     size: Option<u64>,
 }
 
@@ -1567,7 +1568,6 @@ async fn download_elf_inner(
                 }
                 // Reject an over-cap body up front when the server declares its size.
                 if let Some(len) = response.content_length() {
-                    read.size(len);
                     if len > MAX_ELF_BYTES {
                         tracing::warn!(
                             "ELF at {} declares {} bytes (> {} cap) — skipping",
@@ -1579,6 +1579,10 @@ async fn download_elf_inner(
                         read.failed(true, None);
                         continue;
                     }
+                    // Remembered only under the cap: a size above it is more than any allowance
+                    // ever leaves, so the source would never be asked again; it waits out the
+                    // back-off above instead, and is then read again.
+                    read.size(len);
                     // More than the program may still read today: not started. The next source
                     // may be smaller.
                     if len > body_cap {
@@ -2619,6 +2623,47 @@ mod fetch_tests {
         .await
         .unwrap_err();
         assert!(held(&e) > Duration::from_secs(23 * 3600), "{e:#}");
+    }
+
+    /// A source that once declares a body over the size cap waits out its back-off (10 minutes)
+    /// and is then asked again, as any refused source is: the size it declared is not remembered,
+    /// so it does not read as over the program's download allowance for the rest of the process.
+    #[tokio::test]
+    async fn a_source_that_declared_too_large_a_body_is_asked_again_after_its_back_off() {
+        let fetcher = real(NetMode::DevPrivate);
+        let ledger = FetchLedger::default();
+        let program = B256::repeat_byte(5);
+        let answered = Arc::new(AtomicUsize::new(0));
+        let seen = answered.clone();
+        // The first answer declares one byte over the cap (and sends no body); the next ones
+        // serve 40 bytes.
+        let server = serve(move |_| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_ELF_BYTES + 1
+                )
+                .into_bytes()
+            } else {
+                let mut r =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n".to_vec();
+                r.extend_from_slice(&[b'x'; 40]);
+                r
+            }
+        });
+        let uris = [local(&server)];
+        let get = || download_elf_bounded(&fetcher, &ledger, program, &uris, None);
+        let e = get().await.unwrap_err();
+        assert!(format!("{e:#}").contains("over the ELF size cap"), "{e:#}");
+        assert_eq!(hits(&server), 1);
+        // Within its back-off it is not asked.
+        let e = get().await.unwrap_err();
+        assert!(held(&e) <= Duration::from_secs(600), "{e:#}");
+        assert_eq!(hits(&server), 1);
+        // Once it is over, the source is asked again, and what it serves now is read.
+        ledger.advance(Duration::from_secs(601));
+        assert_eq!(get().await.unwrap(), vec![b'x'; 40]);
+        assert_eq!(hits(&server), 2);
     }
 
     /// A read its caller gave up on (the measure path's time budget) is a failure of the source
