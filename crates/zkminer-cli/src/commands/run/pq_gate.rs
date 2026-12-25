@@ -1156,37 +1156,46 @@ pub(super) fn log_hold(h: &Hold) {
 /// The post-proof reserve of a hash job being proven now (`bound`: nothing withheld), with
 /// `ahead` stages running on the CPU unit, at the last backlog reading's band ([`reserve_band`]).
 pub(super) fn prove_reserve_secs(bound: bool, ahead: usize, cores: usize) -> u64 {
-    static LAST: Mutex<Option<Band>> = Mutex::new(None);
-    let read = CACHE.try_lock().ok().map(|c| {
-        c.readings
-            .backlog
-            .as_ref()
-            .and_then(|r| live_band(r.backlog))
-    });
-    let band = {
-        let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
-        let band = reserve_band(read, *last);
-        if read.is_some() {
-            *last = Some(band);
-        }
-        band
-    };
+    let band = reserve_band_now();
     let seen = seen();
     let wrap = pq_wrap_secs(cores, seen.stage, seen.slowest_wall);
     let budget = upload_budget_secs(session_txs(band, bound).len(), seen.p95_tx);
     post_proof_reserve_secs(wrap, ahead, budget)
 }
 
+/// How long the last band read stands for when there is none to go by now.
+const LAST_BAND_MAX_AGE: Duration = Duration::from_secs(600);
+
+/// [`reserve_band`] at the readings now, the last band read remembered.
+fn reserve_band_now() -> Band {
+    static LAST: Mutex<Option<(Band, Instant)>> = Mutex::new(None);
+    let read = CACHE.try_lock().ok().map(|c| {
+        c.readings
+            .backlog
+            .as_ref()
+            .and_then(|r| live_band(r.backlog))
+    });
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(Some(b)) = read {
+        *last = Some((b, Instant::now()));
+    }
+    reserve_band(read, last.map(|(b, at)| (b, at.elapsed())))
+}
+
 /// The band the post-proof reserve plans the upload at: `read` is the live band at the last
-/// backlog reading (`Some(None)`: none to go by), `None` while a refresh holds the readings, when
-/// the band `last` read stands. With no band to go by (no reading yet, an unknown one, a backlog
-/// above every band's) it is the deepest band, the longest session: a proof's budget then leaves
-/// room for the upload the DA may come to need, and a proof that runs long is given up while its
-/// release is on time, not after the proof with too little left to upload it.
-fn reserve_band(read: Option<Option<Band>>, last: Option<Band>) -> Band {
+/// backlog reading (`Some(None)`: none to go by), `None` while a refresh holds the readings;
+/// `last` is the last band read and its age. With no live band (a refresh under way, no reading,
+/// an unknown one, a backlog above every band's) the last band stands while it is under
+/// [`LAST_BAND_MAX_AGE`] old; after that, or with none, it is the deepest band, the longest
+/// session: a proof's budget then leaves room for the upload the DA may come to need, and a proof
+/// that runs long is given up while its release is on time, not after the proof with too little
+/// left to upload it.
+fn reserve_band(read: Option<Option<Band>>, last: Option<(Band, Duration)>) -> Band {
     match read {
-        Some(band) => band.unwrap_or(Band::SplitTwo),
-        None => last.unwrap_or(Band::SplitTwo),
+        Some(Some(band)) => band,
+        _ => last
+            .filter(|(_, age)| *age <= LAST_BAND_MAX_AGE)
+            .map_or(Band::SplitTwo, |(band, _)| band),
     }
 }
 
@@ -1543,17 +1552,18 @@ mod tests {
     }
 
     /// The reserve a proof's budget gives up plans the upload at the live band; with none to go by
-    /// (no reading yet, an unknown one, a backlog above every band's) at the deepest band, the
-    /// longest session, where it used to plan the shortest; while a refresh holds the readings,
-    /// at the band last read.
+    /// at the band last read while it is under ten minutes old, then at the deepest band, the
+    /// longest session (it used to plan the shortest).
     #[test]
     fn the_reserve_plans_the_longest_session_when_the_band_is_not_known() {
-        assert_eq!(reserve_band(Some(Some(Band::Three)), None), Band::Three);
-        assert_eq!(
-            reserve_band(Some(None), Some(Band::BelowHold)),
-            Band::SplitTwo
-        );
-        assert_eq!(reserve_band(None, Some(Band::Four)), Band::Four);
+        let fresh = Some((Band::Four, Duration::from_secs(120)));
+        let stale = Some((Band::Four, LAST_BAND_MAX_AGE + Duration::from_secs(1)));
+        assert_eq!(reserve_band(Some(Some(Band::Three)), stale), Band::Three);
+        // No live band: the last one while it is recent (right after a short cut-off reading, or
+        // a restart's first look), else the deepest.
+        assert_eq!(reserve_band(Some(None), fresh), Band::Four);
+        assert_eq!(reserve_band(None, fresh), Band::Four);
+        assert_eq!(reserve_band(Some(None), stale), Band::SplitTwo);
         assert_eq!(reserve_band(None, None), Band::SplitTwo);
         assert_eq!(live_band(Backlog::Unknown), None);
         // The deepest band is the longest session, and its budget the largest.
