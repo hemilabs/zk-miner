@@ -1299,6 +1299,10 @@ pub struct DaSend {
     pub estimated_bytes: u64,
     /// The head when the node first accepted a fulfil at this nonce (re-publishes keep it).
     pub first_accepted_head: u64,
+    /// The stuck detector's backlog readings for this fulfil cut off in a row
+    /// ([`DaSendBook::note_detector_cut_off`]). Kept with the fulfil, so a new send call for it
+    /// (a published fulfil not mined yet is sent again by the next call) goes on counting.
+    pub detector_cut_offs: u32,
 }
 
 impl DaSend {
@@ -1338,6 +1342,7 @@ impl DaSendBook {
             nonce,
             estimated_bytes,
             first_accepted_head: head,
+            detector_cut_offs: 0,
         });
         if e.job_id != job_id {
             // The nonce now carries another job's fulfil: a fresh acceptance.
@@ -1346,6 +1351,7 @@ impl DaSendBook {
                 nonce,
                 estimated_bytes,
                 first_accepted_head: head,
+                detector_cut_offs: 0,
             };
         }
         e.estimated_bytes = e.estimated_bytes.max(estimated_bytes);
@@ -1359,6 +1365,23 @@ impl DaSendBook {
 
     pub fn forget(&mut self, nonce: u64) {
         self.sends.remove(&nonce);
+    }
+
+    /// The stuck detector's backlog reading for the fulfil at `nonce` was cut off by its wait:
+    /// how many in a row now, this one included (0: no fulfil is recorded there).
+    pub fn note_detector_cut_off(&mut self, nonce: u64) -> u32 {
+        self.sends.get_mut(&nonce).map_or(0, |s| {
+            s.detector_cut_offs = s.detector_cut_offs.saturating_add(1);
+            s.detector_cut_offs
+        })
+    }
+
+    /// The stuck detector took a reading for the fulfil at `nonce` as evidence: the next cut-off
+    /// is the first in a row again.
+    pub fn clear_detector_cut_offs(&mut self, nonce: u64) {
+        if let Some(s) = self.sends.get_mut(&nonce) {
+            s.detector_cut_offs = 0;
+        }
     }
 
     /// Forget every send of `job_id` (settled, or the lock is gone).
@@ -1772,6 +1795,43 @@ mod tests {
         assert_eq!(reader.recent(STALE_READING), Some(capped));
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(reader.recent(Duration::from_millis(10)), None, "too old");
+    }
+
+    /// The stuck detector's cut-offs in a row are kept with the fulfil's entry: the next send call
+    /// for the same fulfil (a re-publish) goes on counting. A reading taken as evidence, another
+    /// job's fulfil at the nonce, or a replacement starts again.
+    #[test]
+    fn the_detectors_cut_offs_are_kept_with_the_fulfil() {
+        let mut book = DaSendBook::default();
+        let (job, other) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        assert_eq!(book.note_detector_cut_off(7), 0, "no fulfil there");
+        book.note_accepted(job, 7, 1_200, 100);
+        assert_eq!(book.note_detector_cut_off(7), 1);
+        assert_eq!(book.note_detector_cut_off(7), 2);
+        book.note_accepted(job, 7, 1_200, 130);
+        assert_eq!(
+            book.note_detector_cut_off(7),
+            3,
+            "a re-publish keeps the count"
+        );
+        book.clear_detector_cut_offs(7);
+        assert_eq!(book.note_detector_cut_off(7), 1);
+        book.note_accepted(other, 7, 1_200, 140);
+        assert_eq!(book.note_detector_cut_off(7), 1, "another job's fulfil");
+        book.note_replaced(
+            other,
+            Replaced {
+                nonce: 7,
+                head: 150,
+                estimated_bytes: 1_200,
+            },
+        );
+        book.note_accepted(other, 8, 1_200, 160);
+        assert_eq!(
+            book.note_detector_cut_off(8),
+            1,
+            "re-sent after a replacement"
+        );
     }
 
     /// The detector reads the backlog exactly where a trigger needs the evidence.
