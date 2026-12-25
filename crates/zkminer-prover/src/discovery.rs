@@ -967,18 +967,28 @@ fn number_by_level_zero(
     left_out
 }
 
+/// Why the Level Zero devices were not listed (`list_level_zero_devices`).
+struct ZeUnlisted {
+    why: String,
+    /// Whether there was a risc0 Intel worker to list them with: one that failed, not one missing.
+    probe_found: bool,
+}
+
 /// The Level Zero devices the risc0 Intel worker lists (`--list-ze-devices`), or why it could not.
 /// A listing that ran out of time (a large binary's first start, a loaded host) is tried once more
 /// with twice the time; any other failure would fail again.
 fn list_level_zero_devices(
     explicit_binaries: &HashMap<String, PathBuf>,
     search_dirs: &[PathBuf],
-) -> Result<Vec<ZeListedDevice>, String> {
+) -> Result<Vec<ZeListedDevice>, ZeUnlisted> {
     let Some(probe) = find_ze_probe(explicit_binaries, search_dirs) else {
-        return Err(format!(
-            "no {} to list them with",
-            worker_binary_name(BACKEND_RISC0, "intel")
-        ));
+        return Err(ZeUnlisted {
+            why: format!(
+                "no {} to list them with",
+                worker_binary_name(BACKEND_RISC0, "intel")
+            ),
+            probe_found: false,
+        });
     };
     let mut budget = GPU_TOOL_TIMEOUT * 4;
     loop {
@@ -1016,13 +1026,79 @@ fn list_level_zero_devices(
             }
             other => other.describe(),
         };
-        return Err(format!("{} --list-ze-devices: {why}", probe.display()));
+        return Err(ZeUnlisted {
+            why: format!("{} --list-ze-devices: {why}", probe.display()),
+            probe_found: true,
+        });
     }
+}
+
+/// Whether some worker would start on an Intel card, as `survey_workers` decides: a backend's
+/// Intel build (`zkminer-prove-<backend>-intel`), or the SP1 worker with the server it runs an
+/// Intel card with (`sp1_serves_card`). A backend's configured binary is the only one looked at
+/// for it, as there.
+fn intel_worker_found(
+    explicit_binaries: &HashMap<String, PathBuf>,
+    search_dirs: &[PathBuf],
+) -> bool {
+    let dirs = worker_search_dirs(search_dirs);
+    let find = |name: &str| search_in_dirs(name, &dirs).or_else(|| search_in_path(name));
+    ALL_BACKENDS.iter().any(|backend| {
+        let serves = |path: &Path, tag: &str| {
+            tag == "intel"
+                || (tag == "generic"
+                    && drives_cuda_without_visibility_pin(backend)
+                    && sp1_serves_card("intel", path))
+        };
+        match explicit_binaries.get(*backend).filter(|p| p.is_file()) {
+            Some(path) => serves(path, &infer_gpu_tag(path)),
+            None => {
+                find(&worker_binary_name(backend, "intel")).is_some()
+                    || find(&worker_binary_name(backend, "generic"))
+                        .is_some_and(|path| serves(&path, "generic"))
+            }
+        }
+    })
+}
+
+/// What is said of the Intel cards `left_out` (`number_by_level_zero`'s reasons, one a card), and
+/// whether as a page: a page where a worker would have started on them (`worker_found`,
+/// [`intel_worker_found`]), else an info line, since no worker was going to run there (an operator
+/// who mines on another vendor's cards and keeps an Arc for the display has nothing to fix, and a
+/// page at every start would teach them to ignore pages). `None` when no card is left out.
+fn unpinned_intel_report(left_out: &[String], worker_found: bool) -> Option<(bool, String)> {
+    if left_out.is_empty() {
+        return None;
+    }
+    Some(if worker_found {
+        (
+            true,
+            format!(
+                "{} Intel GPU(s) get no worker, as none could be pinned to its own device: {}. \
+                 Check that the risc0 Intel worker beside the miner lists the cards (`{} \
+                 --list-ze-devices` prints one `ze|` line per device with its PCI address) and \
+                 that the Intel graphics driver is current, then restart the miner",
+                left_out.len(),
+                left_out.join("; "),
+                worker_binary_name(BACKEND_RISC0, "intel"),
+            ),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "{} Intel GPU(s) left out, as no Intel worker is installed: {}",
+                left_out.len(),
+                left_out.join("; ")
+            ),
+        )
+    })
 }
 
 /// Number the Intel cards as Level Zero does (see `number_by_level_zero`), from the risc0 Intel
 /// worker's listing, taking out the cards that cannot be numbered so (no worker starts on them;
-/// paged once a process). `others` is how many Intel GPUs the host has besides `gpus`.
+/// paged once a process where a worker would have, `unpinned_intel_report`). `others` is how many
+/// Intel GPUs the host has besides `gpus`.
 fn number_intel_gpus_by_level_zero(
     gpus: &mut Vec<DetectedGpu>,
     others: usize,
@@ -1031,31 +1107,33 @@ fn number_intel_gpus_by_level_zero(
 ) {
     let listing = list_level_zero_devices(explicit_binaries, search_dirs);
     let before: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
-    let left_out = number_by_level_zero(gpus, listing.as_deref().map_err(String::as_str), others);
-    if let Err(why) = &listing {
-        if left_out.is_empty() {
+    let left_out =
+        number_by_level_zero(gpus, listing.as_deref().map_err(|e| e.why.as_str()), others);
+    if let Err(e) = &listing {
+        // Kept on discovery's numbering, which is Level Zero's here. A missing worker is the
+        // normal case on a host that proves on another vendor's cards.
+        if left_out.is_empty() && e.probe_found {
             tracing::warn!(
-                "listing the Level Zero devices failed ({why}); the Intel GPUs keep discovery's \
-                 numbering, which is Level Zero's on this host (it has no other Intel GPU)"
+                "listing the Level Zero devices failed ({}); the Intel GPUs keep discovery's \
+                 numbering, which is Level Zero's on this host (it has no other Intel GPU)",
+                e.why
             );
+        } else if left_out.is_empty() {
+            tracing::debug!("{}; the Intel GPUs keep discovery's numbering", e.why);
         }
     }
-    if !left_out.is_empty() {
-        static PAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let message = format!(
-            "{} Intel GPU(s) get no worker, as none could be pinned to its own device: {}. Check \
-             that the risc0 Intel worker beside the miner lists the cards (`{} \
-             --list-ze-devices` prints one `ze|` line per device with its PCI address) and that \
-             the Intel graphics driver is current, then restart the miner",
-            left_out.len(),
-            left_out.join("; "),
-            worker_binary_name(BACKEND_RISC0, "intel"),
-        );
-        if !PAGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::error!("PAGE: INTEL-GPU-UNPINNED — {message}");
-        } else {
-            tracing::warn!("{message}");
+    let worker_found = !left_out.is_empty() && intel_worker_found(explicit_binaries, search_dirs);
+    match unpinned_intel_report(&left_out, worker_found) {
+        Some((true, message)) => {
+            static PAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !PAGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::error!("PAGE: INTEL-GPU-UNPINNED — {message}");
+            } else {
+                tracing::warn!("{message}");
+            }
         }
+        Some((false, message)) => tracing::info!("{message}"),
+        None => {}
     }
     let after: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
     if !gpus.is_empty() && after != before {
@@ -4034,6 +4112,36 @@ mod tests {
         );
         // A worker that predates the flag prints no `ze|` lines.
         assert!(parse_ze_device_list("0|0000:03:00.0|0|1|x\n").is_empty());
+    }
+
+    /// W11-e-multigpu-2: Intel cards left out are paged only where a worker would have started on
+    /// one. A host with no Intel worker installed (an Arc kept for the display beside the NVIDIA
+    /// cards it mines on) got the page at every start, naming a worker its operator never meant to
+    /// install; it gets an info line. A configured Intel build is such a worker.
+    #[test]
+    fn left_out_intel_cards_are_paged_only_where_a_worker_would_start() {
+        assert_eq!(unpinned_intel_report(&[], true), None);
+        let left_out = vec!["Arc B580 at 0000:03:00.0: Level Zero does not list it".to_string()];
+        let (page, message) = unpinned_intel_report(&left_out, true).unwrap();
+        assert!(page);
+        assert!(
+            message.contains("0000:03:00.0") && message.contains("--list-ze-devices"),
+            "{message}"
+        );
+        let (page, message) = unpinned_intel_report(&left_out, false).unwrap();
+        assert!(!page);
+        assert!(
+            message.contains("no Intel worker is installed") && message.contains("0000:03:00.0"),
+            "{message}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let risc0 = dir.path().join(worker_file_name(&worker_binary_name(
+            BACKEND_RISC0,
+            "intel",
+        )));
+        std::fs::write(&risc0, b"x").unwrap();
+        let explicit = HashMap::from([(BACKEND_RISC0.to_string(), risc0)]);
+        assert!(intel_worker_found(&explicit, &[]));
     }
 
     /// Without Level Zero's listing, discovery's numbering is kept where it is Level Zero's (no

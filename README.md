@@ -2264,7 +2264,8 @@ worker (`zkminer-prove-risc0-intel --list-ze-devices`) lists at start. A card Le
 list gets no worker; and if the listing cannot be had at all on a PC with another Intel GPU (an
 integrated one, which Level Zero counts first), no Intel worker is started, since one pinned by
 the miner's own numbering would run on the other GPU. `PAGE: INTEL-GPU-UNPINNED` says which cards
-and why.
+and why; where no Intel worker is installed (an Arc card kept for the display), an info line does
+instead, as no worker was going to run there.
 
 The dashboard's Settings screen turns devices, backends and device x backend pairs off and on while
 the miner runs; it saves them to `~/.zkminer/devices.toml`, which every start applies (headless
