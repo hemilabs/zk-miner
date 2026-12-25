@@ -6170,12 +6170,12 @@ pub async fn run(
     // each lock is released at its release point unless the miner is started again with the
     // directory fixed before then (`start_config`).
     #[cfg(windows)]
-    if zkminer_prover::windows_sandbox::low_il_workers() {
+    {
         let queue = std::env::var_os("SP1_GROTH16_QUEUE_DIR")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from);
         let segments = config.retention.as_ref().map(|r| r.segment_dir.clone());
-        for dir in segments.into_iter().chain(queue) {
+        for dir in segments.into_iter().chain(queue.clone()) {
             if let Some(why) = zkminer_prover::windows_sandbox::low_writable_dir_refusal(&dir) {
                 // An earlier build labelled what this setting names Low-writable before any
                 // refusal existed; that label is taken off here (`take_back_own_low_label`).
@@ -6215,6 +6215,38 @@ pub async fn run(
                 tracing::error!("{page}");
                 note_page(page);
                 break;
+            }
+        }
+        // An operator's SP1 queue directory that another account can write lets that account
+        // hold a slot file and stop every SP1 final wrap (the server waits without end): refused
+        // now, made this account's alone first if it is missing (so no other account makes it).
+        // With locks on record, as above: held-locks-only, not an exit.
+        if let Some(queue) = &queue {
+            if std::fs::symlink_metadata(queue).is_err() {
+                zkminer_config::wallet::create_private_dir(queue).map_err(|e| {
+                    anyhow::anyhow!("SP1_GROTH16_QUEUE_DIR {}: {e}", queue.display())
+                })?;
+            }
+            if let Some(why) = zkminer_prover::windows_sandbox::queue_dir_exposure(queue) {
+                if !locks.any() {
+                    tracing::error!(
+                        "{}",
+                        crate::logging::clean_line(&format!(
+                            "PAGE: CONFIG-REFUSED — the miner did not start: {why}"
+                        ))
+                    );
+                    anyhow::bail!("{why}");
+                }
+                HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                pool.only_backends(Vec::<String>::new());
+                let page = crate::logging::clean_line(&format!(
+                    "PAGE: CONFIG-REFUSED — {why}. The locks on record are driven but not proven: \
+                     no prover worker is started, nothing is claimed, and each lock is released at \
+                     its release point unless the miner is started again with the directory \
+                     fixed before then"
+                ));
+                tracing::error!("{page}");
+                note_page(page);
             }
         }
     }
