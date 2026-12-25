@@ -75,12 +75,52 @@ extern "system" {
         length: u32,
     ) -> i32;
     fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    fn IsProcessInJob(process: *mut c_void, job: *mut c_void, result: *mut i32) -> i32;
+    fn QueryInformationJobObject(
+        job: *mut c_void,
+        class: i32,
+        info: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
     fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 /// The job's handle (as an address), made once; `Err` if it could not be made.
 static JOB: OnceLock<Result<usize, String>> = OnceLock::new();
+
+/// The job the miner was started in, as found just before it joined its own ([`job`]): `None` for
+/// none; else that job's user-interface limits (0 for none, or where they could not be read).
+static STARTER_JOB: OnceLock<Option<u32>> = OnceLock::new();
+
+/// [`STARTER_JOB`], once the miner has joined its own job (`None` before, too).
+pub(crate) fn starter_job_ui_limits() -> Option<u32> {
+    STARTER_JOB.get().copied().flatten()
+}
+
+/// Whether this process is in a job now, and that (immediate) job's user-interface limits.
+fn current_job_ui_limits() -> Option<u32> {
+    let mut in_job = 0i32;
+    // SAFETY: plain kernel32 calls on this process's pseudo-handle and a NULL job (the process's
+    // own immediate job), into locals of the size given.
+    unsafe {
+        if IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) == 0
+            || in_job == 0
+        {
+            return None;
+        }
+        let mut ui = 0u32;
+        let read = QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JOB_OBJECT_BASIC_UI_RESTRICTIONS,
+            (&mut ui as *mut u32).cast(),
+            4,
+            std::ptr::null_mut(),
+        );
+        Some(if read == 0 { 0 } else { ui })
+    }
+}
 
 fn job() -> Result<*mut c_void, String> {
     JOB.get_or_init(|| {
@@ -109,6 +149,7 @@ fn job() -> Result<*mut c_void, String> {
             // which puts itself in a job of its own early; a process already in a job can join
             // another only if that one is empty or in its tree, so the miner's assignment failed.
             // Jobs nest, so the SP1 worker's job now sits inside this one.)
+            let _ = STARTER_JOB.set(current_job_ui_limits());
             if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
                 let e = std::io::Error::last_os_error().to_string();
                 CloseHandle(job);

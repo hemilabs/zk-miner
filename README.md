@@ -1742,15 +1742,19 @@ Worth knowing:
   the desktop and the clipboard and ends what it starts; a miner started inside another program's
   job that limits the user interface (some launchers, remote-application shells and supervisors do
   that) cannot give it one, starts no worker, and pages `WORKER-JOB-REFUSED`: start it outside
-  that program. The workers share one more job, which keeps them at the Normal priority class and
-  lets them use together all of the PC's logical CPUs but one, so the miner always has one to
-  itself (a worker's CPU-bound phases, SP1's execution and risc0's witness generation, run up to
-  that share slower on a busy CPU). A worker the miner ended that does not exit (a call into a GPU
-  driver that does not recover keeps a process from exiting) is not waited for: its slot starts no
-  new worker on that card and claims nothing until the process is gone, and after 30 s that is
-  paged (`PAGE: WORKER-UNKILLABLE`; restart the PC if it stays). Out of memory to commit, Windows
-  refuses new threads: the miner does not start a worker or a Keccak STARK stage without the
-  thread that watches it, and pages that once (`PAGE: THREAD-REFUSED`). A job whose
+  that program. Microsoft documents that no such job nests under any job; Windows 11 nests it
+  under one without user-interface limits, but a Windows that follows the documentation refuses
+  every worker, however the miner is started, and the page then says so with the Windows build
+  (not tested on Windows 10 yet). The workers share one more job, which keeps them at the Normal
+  priority class and lets them use together all of the PC's logical CPUs but one, so the miner
+  always has one to itself (a worker's CPU-bound phases, SP1's execution and risc0's witness
+  generation, run up to that share slower on a busy CPU). A worker the miner ended that does not
+  exit (a call into a GPU driver that does not recover keeps a process from exiting) is not waited
+  for: its slot starts no new worker on that card and claims nothing until the process is gone,
+  and after 30 s that is paged (`PAGE: WORKER-UNKILLABLE`; restart the PC if it stays). Out of
+  memory to commit, Windows refuses new threads: the miner does not start a worker or a Keccak
+  STARK stage without the thread that watches it, and pages that once (`PAGE: THREAD-REFUSED`). A
+  job whose
   proof (once a worker accepted it) the miner has died in the middle of three runs in a row (a
   crash, or a guest that broke out and ended it) is released, with `PAGE: JOB-CRASH-LOOP`, rather
   than proven again, and is not claimed again for a week (nor its submitter's jobs of the same

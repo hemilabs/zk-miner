@@ -1182,21 +1182,74 @@ pub(crate) fn low_il_setup_failed(key: &str, program: &Path, why: &str) {
 /// What `CreateProcess` fails with when the worker cannot be created in its job (`spawn`).
 const ERROR_NOT_SUPPORTED: i32 = 50;
 
-/// A worker of `backend` (`program`) could not be created in a job of its own: Windows puts no job
-/// that limits the user interface, as a worker's does, inside another such job, so the miner is
-/// running inside one, made by whatever started it (a launcher, a remote-application shell, a
-/// supervisor). The worker is not started without it: its job is what keeps it from the desktop
-/// and the clipboard and ends what it starts with it.
+/// This Windows' build number (`RtlGetVersion`, which no compatibility shim changes); 0 if unread.
+pub(crate) fn windows_build() -> u32 {
+    #[repr(C)]
+    struct OsVersionInfoW {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+    }
+    // SAFETY: a zeroed structure whose size field is set, filled by the call.
+    unsafe {
+        let mut info: OsVersionInfoW = std::mem::zeroed();
+        info.size = std::mem::size_of::<OsVersionInfoW>() as u32;
+        if RtlGetVersion(&mut info) == 0 {
+            info.build
+        } else {
+            0
+        }
+    }
+}
+
+/// Why Windows refused to create a worker in its job (error 50), by what the miner was started in
+/// (`starter`: [`crate::windows_job::starter_job_ui_limits`]) on Windows `build`. Windows nests no
+/// job that limits the user interface, as a worker's does, under one that does (measured, build
+/// 26300); Microsoft's "Nested Jobs" says no such job nests under any job, which this build does
+/// not do, and an older Windows (10) may: then every worker is refused, however the miner starts.
+fn job_refused_why(starter: Option<u32>, build: u32) -> String {
+    match starter {
+        Some(ui) if ui != 0 => format!(
+            "the miner runs inside a job that limits the user interface (limits {ui:#x}), made by \
+             the program that started it (a launcher, a remote-application shell or a \
+             supervisor), and Windows puts no such job inside another. Start the miner outside \
+             that program (from a console of its own, as a service, or as a scheduled task)"
+        ),
+        Some(_) => format!(
+            "the miner was started inside another program's job (a launcher, a remote-application \
+             shell or a supervisor), and Windows would not nest the worker's job, which limits \
+             the user interface, there: a job above that one limits the user interface, or this \
+             Windows (build {build}) nests no such job at all. Start the miner outside that \
+             program; if it is refused started on its own too, this Windows cannot run the \
+             workers in their jobs: report it, with build {build}"
+        ),
+        None => format!(
+            "the miner was started in no other job, so this Windows (build {build}) does not nest \
+             a job that limits the user interface (the worker's) inside another (the miner's own, \
+             which ends the workers with it). No worker can start on it however the miner is \
+             started, and nothing the operator does changes that: report it, with build {build}"
+        ),
+    }
+}
+
+/// A worker of `backend` (`program`) could not be created in a job of its own (error 50, see
+/// [`job_refused_why`]). The worker is not started without it: its job is what keeps it from the
+/// desktop and the clipboard and ends what it starts with it.
 pub(crate) fn worker_job_refused(backend: &str, program: &Path) {
     let name = worker_name(program);
+    let why = job_refused_why(crate::windows_job::starter_job_ui_limits(), windows_build());
     tracing::error!(
         "PAGE: WORKER-JOB-REFUSED ({backend}, {name}) — Windows would not create the worker in a \
-         job of its own (error 50): the miner itself runs inside a job that limits the user \
-         interface, made by the program that started it (a launcher, a remote-application shell or \
-         a supervisor), and Windows puts no such job inside another. A worker is not started \
-         without its job, which keeps it from the desktop and the clipboard and ends what it \
-         starts: this {backend} slot proves nothing. Start the miner outside that program (from a \
-         console of its own, as a service, or as a scheduled task)"
+         job of its own (error 50): {why}. A worker is not started without its job, which keeps \
+         it from the desktop and the clipboard and ends what it starts: this {backend} slot \
+         proves nothing"
     );
 }
 
@@ -6837,6 +6890,7 @@ mod tests {
             return;
         }
         crate::windows_job::join();
+        println!("STARTER {:?}", crate::windows_job::starter_job_ui_limits());
         let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32")
             .join("cmd.exe");
@@ -6942,6 +6996,21 @@ mod tests {
     /// A miner started inside another program's job that limits the user interface (where
     /// Windows nests no job of a worker's) starts no worker at all, rather than one outside its
     /// job; under a job that sets no such limit, every worker is in its own.
+    /// The job refusal's page tells the three cases apart: a starter's job that limits the user
+    /// interface (start outside it), one that does not, and none (this Windows nests no such job:
+    /// nothing the operator does helps), naming the build.
+    #[test]
+    fn a_job_refusal_says_which_job_refused_it() {
+        let limited = job_refused_why(Some(0xFF), 19045);
+        assert!(limited.contains("limits 0xff") && limited.contains("Start the miner outside"));
+        let other = job_refused_why(Some(0), 19045);
+        assert!(other.contains("another program's job") && other.contains("build 19045"));
+        let none = job_refused_why(None, 19045);
+        assert!(none.contains("started in no other job") && none.contains("build 19045"));
+        assert!(!none.contains("Start the miner outside"));
+        assert!(windows_build() >= 10240, "{}", windows_build());
+    }
+
     #[test]
     fn a_worker_is_never_started_outside_its_job() {
         let run = |limits: u32| -> String {
@@ -6969,7 +7038,10 @@ mod tests {
                 "a worker was started (or failed otherwise) under a UI-limited job:\n{limited}"
             );
         }
+        // The page can tell why: the starter's job and its limits are on record.
+        assert!(limited.contains("STARTER Some(1)"), "{limited}");
         let plain = run(0);
+        assert!(plain.contains("STARTER Some(0)"), "{plain}");
         for low in [false, true] {
             assert!(
                 plain.contains(&format!("SPAWN low={low} Ok in_job=true")),

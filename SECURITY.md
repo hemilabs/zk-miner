@@ -970,7 +970,9 @@ escape its executor:
   layered provider or legacy IME of another program is loaded into it; its own children, such as
   SP1's server, are not created so), lowered to Low and resumed. A worker Windows cannot create in its
   job is not started (`PAGE: WORKER-JOB-REFUSED`: the miner runs inside a job that limits the
-  user interface, made by whatever started it, where Windows nests no other such job).
+  user interface, made by whatever started it, where Windows nests no other such job; or, on a
+  Windows that nests no such job under any job as Microsoft documents, every worker, which the
+  page names with the build: not seen on Windows 11, not tested on Windows 10).
   `ZKMINER_WINDOWS_LOW_IL_WORKERS=0`
   runs them at Medium instead, as the operator's own processes; that is paged at every start
   (`PAGE: MEDIUM-WORKERS`) and `zkminer doctor` warns. A Low worker's token is the operator's
