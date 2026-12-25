@@ -1582,6 +1582,15 @@ a size, the job waits for one (switch a card back on, or give one a po2 under Se
 Advanced; a config size or a calibration applies only after a restart, which releases it) and
 is released before its deadline.
 
+A backend measures a couple of jobs at a time, and the measure workers are shared between
+submitters: while jobs of several submitters wait, one submitter's jobs take at most half of a
+backend's workers and the next free one goes to the submitter that holds the fewest, so a
+submitter's later jobs wait behind other submitters' first ones. A measurement that runs out of
+its time limit costs a worker two minutes: a submitter whose jobs did that three times in an hour
+gets no new measurement for 30 minutes, doubling each time up to a day, and so does a program on
+which the jobs of several submitters did. The Jobs page says so on such a job's row. Jobs already
+measured are claimed as before.
+
 ### Choosing devices and backends
 
 By default the miner starts a worker on every card it finds, for every backend installed. To

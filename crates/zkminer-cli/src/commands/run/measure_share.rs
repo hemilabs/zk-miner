@@ -1,0 +1,544 @@
+//! Who gets the measure workers, and who is kept off them for a while.
+//!
+//! A job is claimed only on a measurement of its exact (program, input), and a backend has a
+//! couple of measure workers. They went to the jobs with the highest price, which each job's
+//! submitter sets, with nothing kept of whose jobs took the time or how they ended: a dozen open
+//! jobs of one guest that runs past the measuring time limit kept both workers of a backend
+//! executing for good (three tries each, a rest, and again), so no other job was measured, and so
+//! none was claimed.
+//!
+//! - **A share per submitter** ([`admit`]): while jobs of several submitters ask for a
+//!   measurement, one submitter's jobs hold at most half of a backend's executes, and the next
+//!   free worker goes to the submitter that holds the fewest, then to the one whose measurements
+//!   took the least time in the last hour. A submitter alone may use every worker.
+//! - **A hold after measurements that ran out of time** ([`Holds`]): each one costs a worker its
+//!   whole time limit and its process. A submitter whose jobs did that [`TIMEOUTS_BEFORE_HOLD`]
+//!   times in an hour gets no new measurement for 30 minutes, doubling with each hold up to a
+//!   day; so does a program on which the jobs of at least [`PROGRAM_HOLD_SUBMITTERS`] submitters
+//!   did it that often in a day (one submitter's heavy input does not hold a program others
+//!   use). Only new measurements are held: a job already measured is claimed as before.
+//!
+//! What this leaves: addresses cost nothing, so a requester with many of them gets one share each,
+//! and two of them can have a program others use held for new inputs by posting inputs of it that
+//! run out of time. Both now cost a registration or a posted job for every few minutes of a worker
+//! taken, where a dozen jobs posted once took all of them.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use alloy::primitives::{Address, B256};
+
+/// Measurements of one submitter's jobs, or (from several submitters) of one program, that ran
+/// out of time before new ones are held.
+pub(crate) const TIMEOUTS_BEFORE_HOLD: usize = 3;
+/// The submitters whose jobs must have run out of time on a program before the program is held.
+pub(crate) const PROGRAM_HOLD_SUBMITTERS: usize = 2;
+/// The window a submitter's timeouts are counted over.
+const SUBMITTER_WINDOW: Duration = Duration::from_secs(3600);
+/// The window a program's are: long enough that submitters taking turns an hour apart still count
+/// together.
+const PROGRAM_WINDOW: Duration = Duration::from_secs(24 * 3600);
+/// The first hold, doubled by each further one.
+const HOLD_BASE: Duration = Duration::from_secs(30 * 60);
+/// The longest hold, and how long after a hold ended the next one starts over at [`HOLD_BASE`].
+const HOLD_MAX: Duration = Duration::from_secs(24 * 3600);
+/// The window measure time is summed over for [`admit`]'s order.
+const USE_WINDOW: Duration = Duration::from_secs(3600);
+/// Bound on the programs and submitters remembered.
+const MAX_ENTRIES: usize = 4096;
+
+/// What is said of a job whose submitter is held.
+pub(crate) const SUBMITTER_HELD: &str =
+    "not measured for now: its submitter's jobs kept running out of measuring time";
+/// What is said of a job whose program is held.
+pub(crate) const PROGRAM_HELD: &str =
+    "not measured for now: its program's jobs kept running out of measuring time";
+
+/// A job that wants a measurement this pass.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ask {
+    pub(crate) submitter: Address,
+    /// The backend's tag (`backend_tag`).
+    pub(crate) backend: u8,
+    /// The executes it lacks: one per size not measured yet.
+    pub(crate) wants: usize,
+    /// The executes its backend runs at once (its measure workers).
+    pub(crate) budget: usize,
+}
+
+/// Which of `asks` start measuring now, and with how many executes each, given the measurements
+/// `in_flight` (backend tag, submitter, executes). `asks` are in the order the candidate loop met
+/// them (by price); among equals that order stands. `used_secs` is the measure time a submitter's
+/// jobs took lately.
+///
+/// For each backend, while a worker is free: the submitter holding the fewest executes goes next
+/// (then the one that used the least time, then the first to ask), with its first job in order.
+/// While another submitter is asking too, it gets no more executes than bring it to half the
+/// backend's workers, and none once it holds half.
+pub(crate) fn admit(
+    asks: &[Ask],
+    in_flight: &[(u8, Address, usize)],
+    used_secs: &dyn Fn(Address) -> u64,
+) -> Vec<(usize, usize)> {
+    let mut admitted = Vec::new();
+    let mut backends: Vec<u8> = asks.iter().map(|a| a.backend).collect();
+    backends.sort_unstable();
+    backends.dedup();
+    for backend in backends {
+        let mut pending: Vec<usize> = (0..asks.len())
+            .filter(|i| asks[*i].backend == backend)
+            .collect();
+        let budget = pending.first().map_or(0, |i| asks[*i].budget);
+        let mut held: HashMap<Address, usize> = HashMap::new();
+        let mut executing = 0usize;
+        for (_, submitter, executes) in in_flight.iter().filter(|f| f.0 == backend) {
+            *held.entry(*submitter).or_default() += executes;
+            executing += executes;
+        }
+        while executing < budget && !pending.is_empty() {
+            // The submitters still asking, in the order of their first ask.
+            let mut asking: Vec<Address> = Vec::new();
+            for i in &pending {
+                if !asking.contains(&asks[*i].submitter) {
+                    asking.push(asks[*i].submitter);
+                }
+            }
+            let others_ask = asking.len() > 1;
+            let Some(next) = asking
+                .iter()
+                .enumerate()
+                .min_by_key(|(order, s)| {
+                    (held.get(*s).copied().unwrap_or(0), used_secs(**s), *order)
+                })
+                .map(|(_, s)| *s)
+            else {
+                break;
+            };
+            let holds = held.get(&next).copied().unwrap_or(0);
+            if others_ask && holds * 2 >= budget {
+                // Half already, and it holds the fewest: its jobs wait for the others' turns.
+                pending.retain(|i| asks[*i].submitter != next);
+                continue;
+            }
+            let Some(i) = pending.iter().copied().find(|i| asks[*i].submitter == next) else {
+                break;
+            };
+            // As many as are free, at least one; to half at most while others ask.
+            let mut executes = super::measure_admits(executing, asks[i].wants, budget);
+            if others_ask {
+                executes = executes.min(budget.div_ceil(2).saturating_sub(holds).max(1));
+            }
+            admitted.push((i, executes));
+            executing += executes;
+            *held.entry(next).or_default() += executes;
+            pending.retain(|p| *p != i);
+        }
+    }
+    admitted
+}
+
+/// The timeouts counted against one program or submitter, and its hold.
+#[derive(Debug, Default)]
+struct Tally {
+    /// When, and whose job.
+    timeouts: Vec<(Instant, Address)>,
+    /// Holds so far (not counting ones that ended over [`HOLD_MAX`] ago).
+    level: u32,
+    until: Option<Instant>,
+}
+
+impl Tally {
+    /// Counts a timeout of `submitter`'s job at `now`. Returns the hold it starts, if it starts
+    /// one: when [`TIMEOUTS_BEFORE_HOLD`] are within `window`, from at least `submitters`
+    /// submitters.
+    fn note(
+        &mut self,
+        submitter: Address,
+        now: Instant,
+        window: Duration,
+        submitters: usize,
+    ) -> Option<Duration> {
+        self.timeouts
+            .retain(|(t, _)| now.saturating_duration_since(*t) < window);
+        self.timeouts.push((now, submitter));
+        let mut distinct: Vec<Address> = self.timeouts.iter().map(|(_, s)| *s).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if self.timeouts.len() < TIMEOUTS_BEFORE_HOLD || distinct.len() < submitters {
+            return None;
+        }
+        if self
+            .until
+            .is_some_and(|u| now.saturating_duration_since(u) >= HOLD_MAX)
+        {
+            self.level = 0;
+        }
+        self.level = self.level.saturating_add(1);
+        let hold = HOLD_BASE
+            .saturating_mul(1u32 << (self.level - 1).min(16))
+            .min(HOLD_MAX);
+        self.until = Some(now + hold);
+        // The next hold takes as many again.
+        self.timeouts.clear();
+        Some(hold)
+    }
+
+    fn held(&self, now: Instant) -> bool {
+        self.until.is_some_and(|u| now < u)
+    }
+
+    /// Nothing a later timeout or hold would build on.
+    fn idle(&self, now: Instant, window: Duration) -> bool {
+        self.until
+            .is_none_or(|u| now.saturating_duration_since(u) >= HOLD_MAX)
+            && self
+                .timeouts
+                .iter()
+                .all(|(t, _)| now.saturating_duration_since(*t) >= window)
+    }
+}
+
+/// The measurements that ran out of time, by program (under its backend) and by submitter, the
+/// holds they led to, and the measure time each submitter's jobs took lately.
+#[derive(Debug, Default)]
+pub(crate) struct Holds {
+    programs: HashMap<(u8, B256), Tally>,
+    submitters: HashMap<Address, Tally>,
+    /// Per submitter: when a measurement of its job ended, and how many seconds it took.
+    used: HashMap<Address, VecDeque<(Instant, u64)>>,
+}
+
+impl Holds {
+    /// A measurement of `submitter`'s job of `program` ran out of time. Returns the holds this
+    /// started: the program's and the submitter's.
+    pub(crate) fn note_timeout(
+        &mut self,
+        backend: u8,
+        program: B256,
+        submitter: Address,
+        now: Instant,
+    ) -> (Option<Duration>, Option<Duration>) {
+        if self.programs.len() >= MAX_ENTRIES && !self.programs.contains_key(&(backend, program)) {
+            self.programs.retain(|_, t| !t.idle(now, PROGRAM_WINDOW));
+        }
+        if self.submitters.len() >= MAX_ENTRIES && !self.submitters.contains_key(&submitter) {
+            self.submitters
+                .retain(|_, t| !t.idle(now, SUBMITTER_WINDOW));
+        }
+        // A full map of live entries: the new one is not counted (the share still bounds it).
+        let program_hold = (self.programs.len() < MAX_ENTRIES
+            || self.programs.contains_key(&(backend, program)))
+        .then(|| {
+            self.programs.entry((backend, program)).or_default().note(
+                submitter,
+                now,
+                PROGRAM_WINDOW,
+                PROGRAM_HOLD_SUBMITTERS,
+            )
+        })
+        .flatten();
+        let submitter_hold = (self.submitters.len() < MAX_ENTRIES
+            || self.submitters.contains_key(&submitter))
+        .then(|| {
+            self.submitters
+                .entry(submitter)
+                .or_default()
+                .note(submitter, now, SUBMITTER_WINDOW, 1)
+        })
+        .flatten();
+        (program_hold, submitter_hold)
+    }
+
+    /// Why no new measurement of `submitter`'s job of `program` starts now, if one is held.
+    pub(crate) fn held(
+        &self,
+        backend: u8,
+        program: B256,
+        submitter: Address,
+        now: Instant,
+    ) -> Option<&'static str> {
+        if self.submitters.get(&submitter).is_some_and(|t| t.held(now)) {
+            Some(SUBMITTER_HELD)
+        } else if self
+            .programs
+            .get(&(backend, program))
+            .is_some_and(|t| t.held(now))
+        {
+            Some(PROGRAM_HELD)
+        } else {
+            None
+        }
+    }
+
+    /// A measurement of `submitter`'s job ended at `now` after `secs` seconds.
+    pub(crate) fn note_use(&mut self, submitter: Address, secs: u64, now: Instant) {
+        if self.used.len() >= MAX_ENTRIES && !self.used.contains_key(&submitter) {
+            self.used.retain(|_, u| {
+                u.back()
+                    .is_some_and(|(t, _)| now.saturating_duration_since(*t) < USE_WINDOW)
+            });
+            if self.used.len() >= MAX_ENTRIES {
+                return;
+            }
+        }
+        let u = self.used.entry(submitter).or_default();
+        while u
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= USE_WINDOW)
+        {
+            u.pop_front();
+        }
+        u.push_back((now, secs));
+    }
+
+    /// The seconds measurements of `submitter`'s jobs took in the last hour.
+    pub(crate) fn used_secs(&self, submitter: Address, now: Instant) -> u64 {
+        self.used.get(&submitter).map_or(0, |u| {
+            u.iter()
+                .filter(|(t, _)| now.saturating_duration_since(*t) < USE_WINDOW)
+                .map(|(_, s)| *s)
+                .sum()
+        })
+    }
+}
+
+static HOLDS: LazyLock<Mutex<Holds>> = LazyLock::new(|| Mutex::new(Holds::default()));
+
+/// The miner's own [`Holds`] (one per process).
+pub(crate) fn holds() -> MutexGuard<'static, Holds> {
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SP1: u8 = 1;
+    const RISC0: u8 = 0;
+
+    fn who(n: u8) -> Address {
+        Address::repeat_byte(n)
+    }
+
+    fn ask(submitter: u8, backend: u8, wants: usize, budget: usize) -> Ask {
+        Ask {
+            submitter: who(submitter),
+            backend,
+            wants,
+            budget,
+        }
+    }
+
+    fn none_used(_: Address) -> u64 {
+        0
+    }
+
+    /// Thirteen jobs of one submitter priced above one job of another: the other's measurement
+    /// starts on the first free worker, whatever the first holds, and a submitter alone may use
+    /// every worker.
+    #[test]
+    fn another_submitters_job_gets_the_next_free_worker() {
+        let (a, b) = (1, 2);
+        let mut asks: Vec<Ask> = (0..13).map(|_| ask(a, SP1, 1, 2)).collect();
+        asks.push(ask(b, SP1, 1, 2));
+        // Both workers free: one each, the higher-priced submitter's first.
+        assert_eq!(admit(&asks, &[], &none_used), vec![(0, 1), (13, 1)]);
+        // One of A's is executing (two minutes, until it runs out of time): the free worker is
+        // B's, not A's next job.
+        assert_eq!(admit(&asks, &[(SP1, who(a), 1)], &none_used), vec![(13, 1)]);
+        // Both of A's executing (B was not asking then): nothing to give, and B is first when
+        // one frees.
+        assert_eq!(admit(&asks, &[(SP1, who(a), 2)], &none_used), vec![]);
+        // B's is executing: A gets the other, and only one.
+        assert_eq!(
+            admit(&asks[..13], &[(SP1, who(b), 1)], &none_used),
+            vec![(0, 1)]
+        );
+        // A alone: both workers.
+        assert_eq!(admit(&asks[..13], &[], &none_used), vec![(0, 1), (1, 1)]);
+        // Another backend's measurements in flight do not count.
+        assert_eq!(
+            admit(&asks, &[(RISC0, who(a), 2)], &none_used),
+            vec![(0, 1), (13, 1)]
+        );
+    }
+
+    /// With one worker (SP1 on a Mac) the half rule cannot split it: the worker goes to the
+    /// submitter whose measurements took the least time lately.
+    #[test]
+    fn one_worker_goes_to_the_submitter_that_used_it_least() {
+        let asks = [ask(1, SP1, 1, 1), ask(1, SP1, 1, 1), ask(2, SP1, 1, 1)];
+        let used = |s: Address| if s == who(1) { 360 } else { 0 };
+        assert_eq!(admit(&asks, &[], &used), vec![(2, 1)]);
+        // Nothing used by either: the order they asked in (price).
+        assert_eq!(admit(&asks, &[], &none_used), vec![(0, 1)]);
+        // In use: nobody.
+        assert_eq!(admit(&asks, &[(SP1, who(2), 1)], &none_used), vec![]);
+    }
+
+    /// A job measured at several sizes (risc0) takes the executes that are free, to half the
+    /// workers while another submitter asks; each backend is shared out on its own.
+    #[test]
+    fn executes_are_shared_per_backend_and_a_job_takes_at_most_half_while_others_ask() {
+        // Four risc0 workers; A's job lacks three sizes, B's two.
+        let asks = [ask(1, RISC0, 3, 4), ask(2, RISC0, 2, 4)];
+        assert_eq!(admit(&asks, &[], &none_used), vec![(0, 2), (1, 2)]);
+        // A alone takes three.
+        assert_eq!(admit(&asks[..1], &[], &none_used), vec![(0, 3)]);
+        // Three workers: half is two; the third goes to whoever holds fewer.
+        let asks = [
+            ask(1, RISC0, 1, 3),
+            ask(1, RISC0, 1, 3),
+            ask(1, RISC0, 1, 3),
+            ask(2, RISC0, 1, 3),
+        ];
+        assert_eq!(admit(&asks, &[], &none_used), vec![(0, 1), (3, 1), (1, 1)]);
+        // Two backends at once.
+        let asks = [ask(1, SP1, 1, 2), ask(1, RISC0, 1, 2), ask(2, SP1, 1, 2)];
+        let mut got = admit(&asks, &[], &none_used);
+        got.sort_unstable();
+        assert_eq!(got, vec![(0, 1), (1, 1), (2, 1)]);
+        // No ask, nothing admitted; a backend with no worker admits nothing.
+        assert_eq!(admit(&[], &[], &none_used), vec![]);
+        assert_eq!(admit(&[ask(1, SP1, 1, 0)], &[], &none_used), vec![]);
+    }
+
+    /// Three timeouts of a submitter's jobs in an hour hold its new measurements for 30 minutes,
+    /// then for twice as long each time, up to a day; a day after a hold ended it starts over.
+    #[test]
+    fn a_submitter_whose_measurements_run_out_of_time_is_held_for_longer_each_time() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let (a, b) = (who(1), who(2));
+        let program = |n: u8| B256::repeat_byte(n);
+        let mut h = Holds::default();
+        // Two are not enough, on whatever programs.
+        assert_eq!(h.note_timeout(SP1, program(1), a, at(0)), (None, None));
+        assert_eq!(h.note_timeout(SP1, program(2), a, at(130)), (None, None));
+        assert_eq!(h.held(SP1, program(3), a, at(131)), None);
+        // The third holds the submitter, on every program, and nobody else.
+        assert_eq!(
+            h.note_timeout(SP1, program(3), a, at(260)),
+            (None, Some(HOLD_BASE))
+        );
+        assert_eq!(h.held(SP1, program(9), a, at(261)), Some(SUBMITTER_HELD));
+        assert_eq!(h.held(RISC0, program(9), a, at(261)), Some(SUBMITTER_HELD));
+        assert_eq!(h.held(SP1, program(1), b, at(261)), None);
+        // It ends by itself.
+        let after = 260 + HOLD_BASE.as_secs();
+        assert_eq!(h.held(SP1, program(9), a, at(after)), None);
+        // Three more: an hour. And so on, up to a day.
+        let mut expect = HOLD_BASE;
+        let mut now = after;
+        for _ in 0..8 {
+            expect = (expect * 2).min(HOLD_MAX);
+            for n in 0..TIMEOUTS_BEFORE_HOLD {
+                let hold = h.note_timeout(SP1, program(1), a, at(now)).1;
+                assert_eq!(hold.is_some(), n + 1 == TIMEOUTS_BEFORE_HOLD);
+                if let Some(hold) = hold {
+                    assert_eq!(hold, expect);
+                    now += hold.as_secs();
+                }
+                now += 1;
+            }
+        }
+        assert_eq!(expect, HOLD_MAX);
+        // Timeouts more than an hour apart never add up.
+        let mut h = Holds::default();
+        for n in 0..10 {
+            let hold = h.note_timeout(SP1, program(1), a, at(n * 3601));
+            assert_eq!(hold, (None, None));
+        }
+        // A day after its hold ended, a submitter starts over at 30 minutes.
+        let mut h = Holds::default();
+        for n in 0..3 {
+            h.note_timeout(SP1, program(1), a, at(n));
+        }
+        for n in 0..3 {
+            h.note_timeout(SP1, program(1), a, at(HOLD_BASE.as_secs() + 10 + n));
+        }
+        assert!(h
+            .held(SP1, program(1), a, at(HOLD_BASE.as_secs() + 20))
+            .is_some());
+        let later = HOLD_BASE.as_secs() * 3 + HOLD_MAX.as_secs() + 100;
+        let mut last = None;
+        for n in 0..3 {
+            last = h.note_timeout(SP1, program(1), a, at(later + n)).1;
+        }
+        assert_eq!(last, Some(HOLD_BASE));
+    }
+
+    /// A program is held only when the jobs of two submitters ran out of time on it: one
+    /// submitter's heavy inputs hold that submitter, not a program others use. Submitters taking
+    /// turns hours apart still count together.
+    #[test]
+    fn a_program_is_held_only_for_timeouts_of_several_submitters() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let (a, b, c) = (who(1), who(2), who(3));
+        let p = B256::repeat_byte(7);
+        let mut h = Holds::default();
+        for n in 0..6 {
+            // Only A's jobs: A is held (twice), the program never.
+            let (program, _) = h.note_timeout(SP1, p, a, at(n));
+            assert_eq!(program, None);
+        }
+        assert_eq!(h.held(SP1, p, b, at(10)), None);
+        // B's job runs out of time on it three hours later: the program is held, for everyone,
+        // under that backend only.
+        let later = 3 * 3600;
+        assert_eq!(
+            h.note_timeout(SP1, p, b, at(later)),
+            (Some(HOLD_BASE), None)
+        );
+        assert_eq!(h.held(SP1, p, c, at(later + 1)), Some(PROGRAM_HELD));
+        assert_eq!(h.held(RISC0, p, c, at(later + 1)), None);
+        assert_eq!(h.held(SP1, B256::repeat_byte(8), c, at(later + 1)), None);
+        assert_eq!(h.held(SP1, p, c, at(later + HOLD_BASE.as_secs())), None);
+        // The next hold needs three more, again from two submitters, and lasts an hour.
+        let now = later + HOLD_BASE.as_secs();
+        assert_eq!(h.note_timeout(SP1, p, c, at(now)).0, None);
+        assert_eq!(h.note_timeout(SP1, p, c, at(now + 1)).0, None);
+        assert_eq!(
+            h.note_timeout(SP1, p, c, at(now + 2)).0,
+            None,
+            "one submitter"
+        );
+        assert_eq!(
+            h.note_timeout(SP1, p, b, at(now + 3)).0,
+            Some(HOLD_BASE * 2)
+        );
+    }
+
+    /// The time a submitter's measurements took is summed over the last hour, and the maps stay
+    /// bounded however many submitters and programs there are.
+    #[test]
+    fn use_is_summed_over_an_hour_and_the_maps_are_bounded() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let a = who(1);
+        let mut h = Holds::default();
+        h.note_use(a, 120, at(0));
+        h.note_use(a, 30, at(1800));
+        assert_eq!(h.used_secs(a, at(1801)), 150);
+        assert_eq!(h.used_secs(a, at(3601)), 30);
+        assert_eq!(h.used_secs(a, at(2 * 3600)), 0);
+        assert_eq!(h.used_secs(who(2), at(0)), 0);
+
+        let id = |n: usize| B256::from(alloy::primitives::U256::from(n));
+        let addr = |n: usize| Address::from_word(id(n));
+        for n in 0..MAX_ENTRIES + 100 {
+            h.note_timeout(SP1, id(n), addr(n), at(0));
+            h.note_use(addr(n), 1, at(0));
+        }
+        assert!(h.programs.len() <= MAX_ENTRIES);
+        assert!(h.submitters.len() <= MAX_ENTRIES);
+        assert!(h.used.len() <= MAX_ENTRIES);
+        // Once those have aged out, new ones are counted again.
+        let later = 2 * HOLD_MAX.as_secs();
+        h.note_timeout(SP1, id(1_000_000), addr(1_000_000), at(later));
+        assert!(h.programs.contains_key(&(SP1, id(1_000_000))));
+        assert!(h.submitters.contains_key(&addr(1_000_000)));
+    }
+}

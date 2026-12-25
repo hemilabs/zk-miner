@@ -45,6 +45,10 @@ mod segment_disk;
 /// claimed.
 mod sp1_bind;
 
+/// The measure workers are shared between submitters, and measurements that keep running out of
+/// time hold their submitter and program.
+mod measure_share;
+
 /// The slash latch: after a slash, no new claims until `zkminer resume-claims` (review r6 M6-1).
 pub(crate) mod slash_latch;
 
@@ -9007,6 +9011,18 @@ fn risc0_prove_sizes(cards: &[Risc0Card], measured: &[u8]) -> (HashMap<String, V
     )
 }
 
+/// A job the candidate loop found unmeasured and worth measuring: what its measurement task is
+/// started with, and its ask for the pass's share-out (`measure_share::admit`).
+struct MeasureAsk {
+    jid: B256,
+    dh: B256,
+    pid: B256,
+    backend: &'static str,
+    /// The sizes it is measured at (see `measure_sizes`).
+    sizes: Vec<u8>,
+    ask: measure_share::Ask,
+}
+
 /// The executes one more job measuring `adding` sizes may start, with `executing` executes of its
 /// backend in flight against `budget` (the measure workers): as many as are free, at least one, or
 /// none when every worker is busy. A job runs one execute per size it still lacks, side by side; one
@@ -9553,12 +9569,18 @@ async fn miner_brain(
     let desc_input_hash: DescInputCache =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     // Descriptor hashes already being measured, so N sightings of the same job spawn ONE measuring
-    // task. Maps dh -> (backend_tag, executes admitted for it: see `measure_admits`) so the measure
-    // budget below can be counted PER-BACKEND (one backend's in-flight measurement must not consume
-    // the slot the other backend needs) in executes; dedup is still global by descriptor hash (a dh is
-    // unique to one job).
+    // task. Maps dh -> (backend_tag, executes admitted for it: see `measure_admits`, the job's
+    // submitter) so the measure budget below can be counted PER-BACKEND (one backend's in-flight
+    // measurement must not consume the slot the other backend needs) in executes, and shared between
+    // submitters (`measure_share::admit`); dedup is still global by descriptor hash (a dh is unique to
+    // one job).
     let measuring: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<alloy::primitives::B256, (u8, usize)>>,
+        std::sync::Mutex<
+            std::collections::HashMap<
+                alloy::primitives::B256,
+                (u8, usize, alloy::primitives::Address),
+            >,
+        >,
     > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     // (backend, program, input) triples with an execution IN FLIGHT. The `measuring` set
     // above dedups by DESCRIPTOR hash, but the measured cache keys by (backend, program, input): a
@@ -11301,6 +11323,9 @@ async fn miner_brain(
         // one, or the escape hatch is set — then the single-claim path handles each).
         let mut batch: Vec<(TrackedJob, JobStatusSnapshot, u128)> = Vec::new();
 
+        // The jobs this pass finds unmeasured and worth measuring. Their measurements start after the
+        // loop, the free measure workers shared out between their submitters (`measure_share`).
+        let mut measure_asks: Vec<MeasureAsk> = Vec::new();
         for job in &candidates {
             let jid = job.info.job_id;
             // Guard against a double-claim: open_jobs is pushed without dedup, and a job
@@ -12954,6 +12979,9 @@ async fn miner_brain(
             // and the fallback is ~the market median so it is rare.)
             let pid = job.info.program_id;
             let dh = snapshot.descriptor_hash;
+            // Why no measurement of it is asked for now, when its submitter or program is held
+            // (`measure_share::Holds`): said on its row below.
+            let mut measure_held: Option<&'static str> = None;
             if backend_measurable
                 && measured_for_job.is_none()
                 && matches!(eval.recommendation, Recommendation::Claim)
@@ -13003,83 +13031,36 @@ async fn miner_brain(
                         _ => job_sizes.len(),
                     }
                 };
-                let fresh = measuring
-                    .lock()
-                    .map(|mut m| {
-                        // Budget PER-BACKEND: count only THIS backend's in-flight measurements, so one
-                        // backend's long measurement (e.g. a ~115s SP1 decoy on its dedicated measure
-                        // worker) cannot monopolize the slot the OTHER backend (risc0, now on its OWN
-                        // dedicated measure pool) needs. Dedup stays global by descriptor hash.
-                        let tag = backend_tag(backend_opt.unwrap_or(""));
-                        let executing: usize =
-                            m.values().filter(|(b, _)| *b == tag).map(|(_, n)| *n).sum();
-                        let admitted = measure_admits(executing, to_measure, measure_budget);
-                        if m.contains_key(&dh) || admitted == 0 {
-                            None
-                        } else {
-                            m.insert(dh, (tag, admitted));
-                            Some(admitted)
-                        }
-                    })
-                    .unwrap_or(None);
-                if let Some(admitted) = fresh {
-                    let sizes2 = job_sizes.clone();
-                    let submitter = job.info.caller;
-                    let (
-                        c2,
-                        st2,
-                        cache,
-                        resolver,
-                        inflight,
-                        inflight_inputs,
-                        strikes2,
-                        jcache2,
-                        pcache2,
-                        acache,
-                    ) = (
-                        client.clone(),
-                        state.clone(),
-                        measured_cycles.clone(),
-                        desc_input_hash.clone(),
-                        measuring.clone(),
-                        measuring_inputs.clone(),
-                        measure_strikes.clone(),
-                        measured_journal.clone(),
-                        desc_payload.clone(),
-                        assigned_elsewhere.clone(),
-                    );
-                    tokio::spawn(async move {
-                        // measure_cycles does all caching: it records desc->input, negative-caches a
-                        // too-heavy guest (sized infeasible so it is never claimed nor re-measured),
-                        // caches a real measurement by (backend, program, input), and leaves a
-                        // transient failure uncached so it retries. Classification is by
-                        // the backend's precise cap error, never a loose substring like "cycle".
-                        // `inflight_inputs` collapses a concurrent same-input/different-tag
-                        // burst to ONE execution per (backend, program, input).
-                        measure_cycles(
-                            &c2,
-                            &st2,
-                            backend,
-                            &sizes2,
-                            admitted,
-                            jid,
-                            dh,
-                            pid,
-                            submitter,
-                            &cache,
-                            &resolver,
-                            &inflight_inputs,
-                            &strikes2,
-                            &jcache2,
-                            &pcache2,
-                            &acache,
-                            true,
-                        )
-                        .await;
-                        // Clear the per-descriptor in-flight marker so a transient failure can retry.
-                        if let Ok(mut m) = inflight.lock() {
-                            m.remove(&dh);
-                        }
+                // Not while its submitter's jobs, or its program's (from several submitters), kept
+                // running out of measuring time: each such measurement costs a worker its whole
+                // time limit and its process.
+                measure_held = measure_share::holds().held(
+                    backend_tag(backend),
+                    pid,
+                    job.info.caller,
+                    std::time::Instant::now(),
+                );
+                // Asked for here, started after the loop: the pass's asks are shared out between
+                // their submitters (`measure_share::admit`), per backend (one backend's long
+                // measurement must not take the worker another backend's job needs), instead of
+                // going to whichever jobs the price order reaches first. One ask per descriptor
+                // (`open_jobs` can hold a job twice), and none for one being measured.
+                if measure_held.is_none()
+                    && !measure_asks.iter().any(|a| a.dh == dh)
+                    && measuring.lock().is_ok_and(|m| !m.contains_key(&dh))
+                {
+                    measure_asks.push(MeasureAsk {
+                        jid,
+                        dh,
+                        pid,
+                        backend,
+                        sizes: job_sizes.clone(),
+                        ask: measure_share::Ask {
+                            submitter: job.info.caller,
+                            backend: backend_tag(backend),
+                            wants: to_measure,
+                            budget: measure_budget,
+                        },
                     });
                 }
             }
@@ -13262,6 +13243,8 @@ async fn miner_brain(
                             .is_ok_and(|m| m.contains_key(&snapshot.descriptor_hash));
                         if running {
                             "measuring its cycles"
+                        } else if let Some(held) = measure_held {
+                            held
                         } else {
                             "waiting to be measured"
                         }
@@ -13438,6 +13421,104 @@ async fn miner_brain(
                 {
                     break;
                 }
+            }
+        }
+
+        // Start this pass's measurements: each backend's free measure workers, shared out between
+        // the submitters whose jobs asked.
+        if !measure_asks.is_empty() {
+            let starts: Vec<(usize, usize)> = match measuring.lock() {
+                Ok(mut m) => {
+                    let in_flight_now: Vec<(u8, alloy::primitives::Address, usize)> =
+                        m.values().map(|(b, n, s)| (*b, *s, *n)).collect();
+                    let asks: Vec<measure_share::Ask> =
+                        measure_asks.iter().map(|a| a.ask).collect();
+                    let starts = {
+                        let now = std::time::Instant::now();
+                        let holds = measure_share::holds();
+                        measure_share::admit(&asks, &in_flight_now, &|s| holds.used_secs(s, now))
+                    };
+                    for (i, executes) in &starts {
+                        let a = &measure_asks[*i];
+                        m.insert(a.dh, (a.ask.backend, *executes, a.ask.submitter));
+                    }
+                    starts
+                }
+                Err(_) => Vec::new(),
+            };
+            for (i, admitted) in starts {
+                let MeasureAsk {
+                    jid,
+                    dh,
+                    pid,
+                    backend,
+                    ref sizes,
+                    ask,
+                } = measure_asks[i];
+                let (sizes2, submitter) = (sizes.clone(), ask.submitter);
+                let (
+                    c2,
+                    st2,
+                    cache,
+                    resolver,
+                    inflight,
+                    inflight_inputs,
+                    strikes2,
+                    jcache2,
+                    pcache2,
+                    acache,
+                ) = (
+                    client.clone(),
+                    state.clone(),
+                    measured_cycles.clone(),
+                    desc_input_hash.clone(),
+                    measuring.clone(),
+                    measuring_inputs.clone(),
+                    measure_strikes.clone(),
+                    measured_journal.clone(),
+                    desc_payload.clone(),
+                    assigned_elsewhere.clone(),
+                );
+                tokio::spawn(async move {
+                    // measure_cycles does all caching: it records desc->input, negative-caches a
+                    // too-heavy guest (sized infeasible so it is never claimed nor re-measured),
+                    // caches a real measurement by (backend, program, input), and leaves a
+                    // transient failure uncached so it retries. Classification is by
+                    // the backend's precise cap error, never a loose substring like "cycle".
+                    // `inflight_inputs` collapses a concurrent same-input/different-tag
+                    // burst to ONE execution per (backend, program, input).
+                    let started = std::time::Instant::now();
+                    measure_cycles(
+                        &c2,
+                        &st2,
+                        backend,
+                        &sizes2,
+                        admitted,
+                        jid,
+                        dh,
+                        pid,
+                        submitter,
+                        &cache,
+                        &resolver,
+                        &inflight_inputs,
+                        &strikes2,
+                        &jcache2,
+                        &pcache2,
+                        &acache,
+                        true,
+                    )
+                    .await;
+                    // What it took, for its submitter's place in line for the next free worker.
+                    measure_share::holds().note_use(
+                        submitter,
+                        started.elapsed().as_secs(),
+                        std::time::Instant::now(),
+                    );
+                    // Clear the per-descriptor in-flight marker so a transient failure can retry.
+                    if let Ok(mut m) = inflight.lock() {
+                        m.remove(&dh);
+                    }
+                });
             }
         }
 
@@ -19205,6 +19286,36 @@ async fn measure_cycles(
                 // win the lenient retry TTL below. (A cap trip is matched by string, but that only
                 // ever grants the SAFE permanent verdict, so forging it is self-defeating.)
                 let wall_clock_timeout = is_measure_wall_clock_timeout(&e);
+                // Each one cost a measure worker its whole time limit and its process: counted
+                // against the job's submitter and, from several submitters, its program, which get
+                // no new measurement for a while once it keeps happening (`measure_share`). Not the
+                // watch-only inspector's, which a miner would not have run.
+                if wall_clock_timeout && paces_claims {
+                    let (program_hold, submitter_hold) = measure_share::holds().note_timeout(
+                        backend_tag(backend),
+                        program_id,
+                        submitter,
+                        std::time::Instant::now(),
+                    );
+                    if let Some(hold) = submitter_hold {
+                        tracing::warn!(
+                            "measure {} ({backend}): measurements of submitter {submitter}'s jobs \
+                             keep running out of time — none of its unmeasured jobs is measured for \
+                             {} min (longer each time)",
+                            short_id(program_id),
+                            hold.as_secs() / 60
+                        );
+                    }
+                    if let Some(hold) = program_hold {
+                        tracing::warn!(
+                            "measure {} ({backend}): measurements of this program's jobs, from \
+                             several submitters, keep running out of time — no unmeasured job of \
+                             it is measured for {} min (longer each time)",
+                            short_id(program_id),
+                            hold.as_secs() / 60
+                        );
+                    }
+                }
                 if clean_cap_trip {
                     tracing::warn!(
                         "measure {} ({backend}): program exceeds the execute cycle cap — marking \
@@ -23201,6 +23312,45 @@ mod tests {
             .unwrap()..];
         assert!(deferred.contains("return;"));
         assert!(!deferred.contains("mark_program_vkey_mismatch"));
+    }
+
+    /// The candidate loop only asks for measurements: none starts inside it, where the price order
+    /// would hand out the workers. They start after it, shared out between the submitters that
+    /// asked; a held submitter or program asks for none. The measure path counts a measurement
+    /// that ran out of time against both, for a miner's own measurements only.
+    #[test]
+    fn measurements_start_after_the_candidate_loop_shared_between_submitters() {
+        let src = include_str!("run.rs");
+        let brain = body(src, "\nasync fn miner_brain(");
+        let held = brain
+            .find("measure_held = measure_share::holds().held(")
+            .expect("the holds are read");
+        let ask = brain
+            .find("measure_asks.push(MeasureAsk {")
+            .expect("asks are collected");
+        assert!(held < ask);
+        assert!(brain[held..ask].contains("if measure_held.is_none()"));
+        let share = brain
+            .find("measure_share::admit(&asks, &in_flight_now, &|s| holds.used_secs(s, now))")
+            .expect("the asks are shared out");
+        assert!(ask < share);
+        let start = brain
+            .find("measure_cycles(\n")
+            .expect("a measurement is started");
+        assert!(share < start, "only what the share-out admitted is started");
+        assert_eq!(brain.matches("measure_cycles(\n").count(), 1);
+        // What the row says while it is held.
+        assert!(brain.contains(
+            "} else if let Some(held) = measure_held {\n                            held"
+        ));
+
+        let measure = body(src, "\nasync fn measure_cycles(");
+        let counted = measure
+            .find("if wall_clock_timeout && paces_claims {")
+            .expect("a timeout is counted");
+        assert!(measure[counted..].starts_with(
+            "if wall_clock_timeout && paces_claims {\n                    let (program_hold, submitter_hold) = measure_share::holds().note_timeout("
+        ));
     }
 
     /// With journal-bound jobs turned off, a NONE job assigned to this prover is claimed only for
