@@ -1209,7 +1209,9 @@ escape its executor:
   share, which keeps their priority class Normal and holds them together, whatever their
   threads' priorities, to all of the machine's logical CPUs but one, so the miner keeps at least
   one (an honest worker's CPU phases, SP1's execution and risc0's witness generation, lose that
-  share). A thread registered with Windows' multimedia scheduler (MMCSS, priority 26) is not held
+  share). Where Windows refuses the cap (Dynamic Fair Share Scheduling, the default on a Remote
+  Desktop session host) the workers run without it, paged (`PAGE: CPU-CAP-UNAVAILABLE`), and a
+  guest can starve the miner there. A thread registered with Windows' multimedia scheduler (MMCSS, priority 26) is not held
   to that cap (measured), but that scheduler itself leaves other threads about a fifth of each
   CPU it runs on: the miner then runs slower, not never. End and wait for any process of the user's that carries no label of its
   own: the user's other programs. The program that started the miner's console host (the terminal

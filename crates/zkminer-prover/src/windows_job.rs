@@ -283,37 +283,69 @@ pub(crate) fn workers_cpu_rate(logical_cpus: u32) -> u32 {
 /// machine, a hard cap that binds whatever priority they give their threads (measured: a
 /// priority-15 thread capped at half a CPU left a Normal one on its CPU 81%). It does not bind a
 /// thread the multimedia scheduler (MMCSS) runs at 26 (measured), which that scheduler itself
-/// holds to about four fifths of a CPU. Made once; ends everything in it with the miner.
+/// holds to about four fifths of a CPU. Where Windows refuses a CPU cap (Dynamic Fair Share
+/// Scheduling, on by default on a Remote Desktop session host: error 50, documented) the job is
+/// kept without it, and that is paged once ([`cpu_cap_unavailable`]): workers start as before the
+/// cap. Made once it succeeds (a failure is tried again at the next worker, its Windows error kept);
+/// ends everything in it with the miner.
 pub(crate) fn workers_job() -> std::io::Result<RawHandle> {
     const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
     #[link(name = "kernel32")]
     extern "system" {
         fn GetActiveProcessorCount(group: u16) -> u32;
     }
-    static WORKERS: OnceLock<Result<usize, String>> = OnceLock::new();
-    WORKERS
-        .get_or_init(|| {
-            // SAFETY: a plain kernel32 call.
-            let cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
-            // Kept for the life of the process: the system closes it when the miner ends, which
-            // ends every worker still in it. What a worker starts is closed to the other workers
-            // as it joins (`windows_sandbox::watch_worker_children`).
-            capped_job(workers_cpu_rate(cpus))
-                .and_then(|job| {
-                    crate::windows_sandbox::watch_worker_children(job.as_raw_handle())?;
-                    Ok(job.into_raw_handle() as usize)
-                })
-                .map_err(|e| e.to_string())
-        })
-        .clone()
-        .map(|h| h as RawHandle)
-        .map_err(std::io::Error::other)
+    static WORKERS: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+    let mut made = WORKERS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(job) = *made {
+        return Ok(job as RawHandle);
+    }
+    // SAFETY: a plain kernel32 call.
+    let cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+    let (job, cap) = capped_job(workers_cpu_rate(cpus))?;
+    if let Err(e) = cap {
+        cpu_cap_unavailable(&e);
+    }
+    // What a worker starts is closed to the other workers as it joins.
+    crate::windows_sandbox::watch_worker_children(job.as_raw_handle())?;
+    // Kept for the life of the process: the system closes it when the miner ends, which ends
+    // every worker still in it.
+    let job = job.into_raw_handle() as usize;
+    *made = Some(job);
+    Ok(job as RawHandle)
+}
+
+/// The workers' CPU cap was refused (`why`): paged once a run. The workers still keep the Normal
+/// priority class, but a guest that escaped can take the CPU from the miner by raising its threads'
+/// priority (SECURITY.md).
+pub(crate) fn cpu_cap_unavailable(why: &std::io::Error) {
+    static PAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if PAGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    tracing::error!(
+        "PAGE: CPU-CAP-UNAVAILABLE — Windows would not cap the prover workers' CPU ({why}; \
+         error 50 where Dynamic Fair Share Scheduling is on, as on a Remote Desktop session host): \
+         they run without the cap that leaves the miner a CPU of its own, so a requester's guest \
+         that breaks out of one can raise its threads above the miner's and starve it, held locks \
+         included. The workers keep the Normal priority class. Where you can, turn Dynamic Fair \
+         Share Scheduling off (EnableCpuQuota under \
+         HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Quota System) or mine on a \
+         host that is not a session host"
+    );
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the CPU-rate call fails on this thread with this Windows error, as under DFSS (50).
+    pub(crate) static REFUSE_CPU_RATE: std::cell::Cell<Option<i32>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A job (see [`workers_job`]) whose processes keep the Normal priority class and get together at
 /// most `rate` 1/10,000 of the machine's CPU, whatever their threads' priorities, and that ends
-/// them when its last handle closes.
-pub(crate) fn capped_job(rate: u32) -> std::io::Result<OwnedHandle> {
+/// them when its last handle closes. The cap is best-effort: the job, and `Err` with Windows' error
+/// where the cap was refused (the job then has its other limits).
+pub(crate) fn capped_job(rate: u32) -> std::io::Result<(OwnedHandle, std::io::Result<()>)> {
     const JOB_OBJECT_LIMIT_PRIORITY_CLASS: u32 = 0x0000_0020;
     const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
     const JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION: i32 = 15;
@@ -347,16 +379,25 @@ pub(crate) fn capped_job(rate: u32) -> std::io::Result<OwnedHandle> {
             (&info as *const ExtendedLimitInformation).cast(),
             std::mem::size_of::<ExtendedLimitInformation>() as u32,
         ) == 0
-            || SetInformationJobObject(
-                job.as_raw_handle(),
-                JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
-                (&cap as *const CpuRateControl).cast(),
-                std::mem::size_of::<CpuRateControl>() as u32,
-            ) == 0
         {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(job)
+        #[cfg(test)]
+        if let Some(code) = REFUSE_CPU_RATE.with(|r| r.get()) {
+            return Ok((job, Err(std::io::Error::from_raw_os_error(code))));
+        }
+        let capped = SetInformationJobObject(
+            job.as_raw_handle(),
+            JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
+            (&cap as *const CpuRateControl).cast(),
+            std::mem::size_of::<CpuRateControl>() as u32,
+        ) != 0;
+        let cap = if capped {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+        Ok((job, cap))
     }
 }
 
@@ -384,6 +425,33 @@ mod tests {
         assert_eq!(workers_cpu_rate(4), 7_500);
         assert_eq!(workers_cpu_rate(16), 9_375);
         assert_eq!(workers_cpu_rate(32), 9_687);
+    }
+
+    /// A CPU cap Windows refuses (error 50, as under Dynamic Fair Share Scheduling) leaves the job
+    /// with its other limits, the error kept with its code: a worker is still created in it.
+    #[test]
+    fn a_refused_cpu_cap_keeps_the_job() {
+        use std::os::windows::io::AsRawHandle;
+        super::REFUSE_CPU_RATE.with(|r| r.set(Some(50)));
+        let made = super::capped_job(5_000);
+        super::REFUSE_CPU_RATE.with(|r| r.set(None));
+        let (job, cap) = made.unwrap();
+        assert_eq!(cap.unwrap_err().raw_os_error(), Some(50));
+        let child = std::process::Command::new(
+            std::path::Path::new(&std::env::var_os("SystemRoot").unwrap())
+                .join("System32")
+                .join("cmd.exe"),
+        )
+        .args(["/c", "set /p X="])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+        // A process can still join it (as a worker is created in it).
+        let joined = super::assign(&job, child.as_raw_handle());
+        let mut child = child;
+        drop(child.stdin.take());
+        let _ = child.wait();
+        joined.unwrap();
     }
 
     /// A worker's job sets every user-interface limit this build of Windows knows, the input-method

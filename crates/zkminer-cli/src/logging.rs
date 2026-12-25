@@ -178,6 +178,7 @@ pub fn event_id(code: &str) -> u32 {
         "WORKER-JOB-REFUSED" => 193,
         "WORKER-UNKILLABLE" => 194,
         "THREAD-REFUSED" => 195,
+        "CPU-CAP-UNAVAILABLE" => 196,
         _ => 199,
     }
 }
@@ -993,6 +994,7 @@ mod tests {
             ("WORKER-JOB-REFUSED", 193),
             ("WORKER-UNKILLABLE", 194),
             ("THREAD-REFUSED", 195),
+            ("CPU-CAP-UNAVAILABLE", 196),
         ] {
             assert_eq!(event_id(code), id, "{code}");
         }

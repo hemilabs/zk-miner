@@ -1843,6 +1843,9 @@ pub fn spawn_with_stderr(
         cpu.ControlFlags =
             JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
         cpu.Anonymous.Weight = limits.cpu_weight.unwrap_or(DEFAULT_CPU_WEIGHT).clamp(1, 9);
+        // Where Windows refuses a CPU rate (Dynamic Fair Share Scheduling, the default on a Remote
+        // Desktop session host: error 50, documented), the sandbox runs without its weight rather
+        // than not at all; a weight only orders the sandboxes' CPU share.
         if SetInformationJobObject(
             jh,
             JobObjectCpuRateControlInformation,
@@ -1850,7 +1853,10 @@ pub fn spawn_with_stderr(
             std::mem::size_of_val(&cpu) as u32,
         ) == 0
         {
-            return Err(os("setting the job's CPU weight"));
+            let e = os("setting the job's CPU weight");
+            if !matches!(&e, SandboxError::Os { source, .. } if source.raw_os_error() == Some(50)) {
+                return Err(e);
+            }
         }
     }
     // The completion port that reports a memory-limit hit.
