@@ -1163,7 +1163,9 @@ resumed.
 | Retention store: `openat` relative walks, `O_NOFOLLOW`, ext4/xfs/btrfs/zfs/f2fs | `NtCreateFile` relative to the parent's handle, one component at a time, opening every reparse point as itself and refusing it (symlinks, junctions, mount points); NTFS or ReFS on a local volume (a remote or DFS volume is refused whatever name it reports; `allow_any_filesystem` lifts the check, as on Linux); `require_dedicated_mount` means the root of a volume |
 
 Each sandboxed process and its thread get their own descriptor before they run: SYSTEM all, the
-miner's user only to see, wait for, end and duplicate a handle into them, and a Medium label
+miner's user only to see, wait for and end them (not to duplicate a handle into them: whoever
+may do that can duplicate a process's own handle to itself out of it, with every right; the
+miner hands the broker its pipe ends with the handle it created the broker with), and a Medium label
 refusing read, write and execute up, so no Low-integrity process of the user (a GPU worker running
 a hostile guest) can open one, as the prover's own Low workers are locked down. Every thread a
 sandboxed process starts locks itself the same way first thing (`zkminer_prover_protocol::threads`,
@@ -1249,8 +1251,8 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   and thread holds that is charged to no quota, for as long as the process runs: at most 64 MiB of
   object names for the runner's or the execute worker's 1024 handles and 256 MiB for the broker's
   4096, and a few MiB of kernel stacks.
-- **Any Medium process of the user can end a sandboxed process or duplicate a handle into it**
-  (the rights the miner needs, which the descriptor cannot give the miner alone).
+- **Any Medium process of the user can end a sandboxed process** (the descriptor cannot give that
+  right to the miner alone); it can neither read one's memory nor duplicate a handle into one.
 - **The GPU workers' segment directories** are writable by every Low worker (they share the
   user's identity and integrity, and GPU drivers rule out an AppContainer for them): one worker
   could rewrite another's segments. A proof made from them fails its worker's own check of the

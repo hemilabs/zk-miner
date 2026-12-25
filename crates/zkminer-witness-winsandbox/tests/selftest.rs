@@ -141,15 +141,38 @@ fn a_sandboxed_process_carries_a_medium_no_up_label() {
     )
     .unwrap();
     let sddl = zkminer_witness_winsandbox::security_sddl(child.process_handle()).unwrap();
+    // This test runs as the miner's user at Medium, as any other program of the user's does: it
+    // may open the process to wait for it, never to duplicate a handle into it (which would hand
+    // it the process's own handle to itself, with every right).
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    let open = |access: u32| {
+        // SAFETY: plain FFI; a handle opened here is closed at once.
+        unsafe {
+            let h = OpenProcess(access, 0, child.pid());
+            if h.is_null() {
+                return Err(GetLastError());
+            }
+            CloseHandle(h);
+            Ok(())
+        }
+    };
+    let (wait, dup) = (open(0x0010_0000), open(0x0040));
     let _ = child.kill();
     assert!(sddl.contains("S:(ML;;NWNRNX;;;ME)"), "{sddl}");
     assert!(sddl.contains("D:P"), "protected DACL: {sddl}");
-    // The owner may only see, wait for, end and duplicate a handle into it; nobody else but SYSTEM
-    // is named.
+    // The owner may only see, wait for and end it; nobody else but SYSTEM is named.
+    assert!(sddl.contains("(A;;0x101001;;;OW)"), "{sddl}");
     assert!(
         !sddl.contains(";;;WD)") && !sddl.contains(";;;AU)"),
         "{sddl}"
     );
+    assert_eq!(wait, Ok(()), "SYNCHRONIZE by pid");
+    assert_eq!(dup, Err(5), "PROCESS_DUP_HANDLE by pid");
 }
 
 /// The probe in the builder runner's sandbox under a memory cap of `cap`, told to commit

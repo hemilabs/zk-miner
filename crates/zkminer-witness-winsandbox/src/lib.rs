@@ -2154,10 +2154,13 @@ pub fn spawn_with_stderr(
 /// would grant this user every right and carry the child's Low label: any Low-integrity process of
 /// the user (a GPU worker running a hostile guest) could open it, inject code, forge an execute's
 /// journal or read the broker's key files. So: SYSTEM all; the owner (this user, at Medium: the
-/// miner) only to see it, wait for it, end it, and duplicate a handle into it; and a Medium label
-/// refusing read, write and execute up, so a Low process gets no right at all (as the prover's Low
-/// workers are locked down, `zkminer_prover::windows_sandbox`).
-const PROCESS_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x101041;;;OW)S:(ML;;NWNRNX;;;ME)";
+/// miner) only to see it, wait for it and end it; and a Medium label refusing read, write and
+/// execute up, so a Low process gets no right at all (as the prover's Low workers are locked down,
+/// `zkminer_prover::windows_sandbox`). Not the right to duplicate a handle into it: whoever holds
+/// that can duplicate the process's own handle to itself out of it, with every right (measured),
+/// and so read its memory or run code in it, and the miner, which hands the broker its pipe ends,
+/// does that with the handle it created the process with, never by opening it again.
+const PROCESS_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x101001;;;OW)S:(ML;;NWNRNX;;;ME)";
 /// What a sandboxed process and its thread are created with, until [`lock_down`]: SYSTEM, the marker
 /// SID (`zkminer_prover_protocol::logon::marker_sid`) and the process's own AppContainer SID every right, the
 /// owner (this user) only `SYNCHRONIZE` (the `OW` entry also takes away the owner's implicit
