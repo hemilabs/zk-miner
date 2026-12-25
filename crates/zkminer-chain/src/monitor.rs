@@ -509,7 +509,8 @@ pub struct GapTiming {
     pub retry_first: Duration,
     pub retry_max: Duration,
     /// A block the endpoint has refused for this long since its first refusal is paged
-    /// (`LOG-GAP`), once.
+    /// (`LOG-GAP`), once: it is asked for again at that moment at the latest, so the page comes
+    /// then (when that read is refused too).
     pub page_after: Duration,
 }
 
@@ -534,6 +535,20 @@ struct Skip {
     paged: bool,
 }
 
+impl Skip {
+    /// The next read after one at `now`: `wait` later, but while the block is not paged no later
+    /// than the moment it has been refused for [`GapTiming::page_after`], so its page is not held
+    /// back by a long wait (30 s doubling would read it at about 16 minutes, not 10).
+    fn schedule(&mut self, now: tokio::time::Instant, t: GapTiming) {
+        let page_at = self.since + t.page_after;
+        self.next = if !self.paged && page_at > now {
+            (now + self.wait).min(page_at)
+        } else {
+            now + self.wait
+        };
+    }
+}
+
 /// The blocks the monitor moved past unread, asked for again until they read. Open jobs do not
 /// expire, so a block's events matter for as long as the monitor scans its history: none leaves
 /// for its age, and the set is bounded instead ([`MAX_SKIPPED`]).
@@ -555,15 +570,14 @@ impl Skipped {
         } else {
             None
         };
-        self.0.insert(
-            block,
-            Skip {
-                since,
-                next: now + t.retry_first,
-                wait: t.retry_first,
-                paged: false,
-            },
-        );
+        let mut skip = Skip {
+            since,
+            next: now,
+            wait: t.retry_first,
+            paged: false,
+        };
+        skip.schedule(now, t);
+        self.0.insert(block, skip);
         dropped
     }
 
@@ -598,8 +612,11 @@ impl Skipped {
         if refused {
             s.wait = s.wait.saturating_mul(2).min(t.retry_max);
         }
-        s.next = now + s.wait;
-        refused && self.page_now(block, now, t)
+        let page = refused && self.page_now(block, now, t);
+        if let Some(s) = self.0.get_mut(&block) {
+            s.schedule(now, t);
+        }
+        page
     }
 
     /// Whether `block` is to be paged now: refused for [`GapTiming::page_after`] since its first
@@ -956,9 +973,9 @@ mod tests {
         );
     }
 
-    /// A block passed unread is asked for again with a growing wait, paged once after the
-    /// endpoint has refused it for `page_after` (an outage neither grows the wait nor counts), and
-    /// forgotten once it reads. The set is bounded: past it the lowest block is dropped.
+    /// A block passed unread is asked for again with a growing wait, and at the moment it has been
+    /// refused for `page_after`, when it is paged, once (an outage neither grows the wait nor
+    /// counts); it is forgotten once it reads. The set is bounded: past it the lowest is dropped.
     #[test]
     fn a_block_passed_unread_is_asked_for_again_and_paged_once() {
         let t = GapTiming::default();
@@ -978,23 +995,29 @@ mod tests {
         assert!(!s.page_now(500, at(25), t));
         assert!(s.due(at(54)).is_empty());
         assert_eq!(s.due(at(55)), vec![500]);
-        // Refused again: the wait doubles (60, 120, 240, 480, then 600 at most).
+        // Refused again: the wait doubles (60, 120, 240, 480, then 600 at most), and the read due
+        // past 600 s from the first refusal comes at 600 s, so the page comes then, not at 955 s.
         let mut now = 55;
-        let mut waits = Vec::new();
+        let mut reads = Vec::new();
         let mut paged_at = None;
         for _ in 0..7 {
+            reads.push(now);
             if s.not_read(500, true, at(now), t) {
                 assert!(paged_at.is_none(), "paged twice");
                 paged_at = Some(now);
             }
-            let (_, wait) = s.age_and_wait(500, at(now)).unwrap();
-            waits.push(wait.as_secs());
-            now += wait.as_secs();
-            assert!(s.due(at(now - 1)).is_empty() && s.due(at(now)) == vec![500]);
+            let next = s.0[&500].next.duration_since(t0).as_secs();
+            assert!(s.due(at(next - 1)).is_empty() && s.due(at(next)) == vec![500]);
+            now = next;
         }
-        assert_eq!(waits, vec![60, 120, 240, 480, 600, 600, 600]);
-        // Paged at the first refusal 600 s after t0 (at 955 s), once.
-        assert_eq!(paged_at, Some(955));
+        assert_eq!(reads, vec![55, 115, 235, 475, 600, 1_200, 1_800]);
+        assert_eq!(s.age_and_wait(500, at(now)).unwrap().1.as_secs(), 600);
+        // Paged at the refusal 600 s after the first one, once.
+        assert_eq!(paged_at, Some(600));
+        // A block passed after more than `page_after` of refusals is read again `retry_first` on.
+        let mut late = Skipped::default();
+        late.add(800, t0, at(700), t);
+        assert_eq!(late.0[&800].next, at(730));
         // An outage: the same wait, and no page.
         let before = s.age_and_wait(500, at(now)).unwrap().1;
         assert!(!s.not_read(500, false, at(now), t));
