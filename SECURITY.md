@@ -555,6 +555,23 @@ executor:
   witness binaries in a directory of their own (`~/.zkminer/bin/`), the miner's own files in
   `~/.zkminer`. Commands other than `zkminer run` (`benchmark`, `simulate`) start workers without
   this check.
+- **Directories a worker writes.** A write rule is for everything below its path, so a directory
+  the operator names for workers to write in must hold nothing else: `[retention] segment_dir`
+  (each risc0 worker's own directory is made below it), `SP1_GROTH16_QUEUE_DIR`,
+  `RISC0_G16_CACHE_DIR`, `SYCL_CACHE_DIR`, `NEO_CACHE_DIR` and the caches below `XDG_CACHE_HOME`.
+  A worker refuses one (it answers with the reason and runs no guest; an SP1 worker declines SP1)
+  that is, or holds, the home directory, `~/.zkminer`, the worker's own directory, a directory on
+  `PATH`, `/opt` or a shared temporary directory (`/tmp`, `/var/tmp`, `/run/lock`, `/dev/shm`),
+  or that is, holds or lies inside what the miner keeps in `~/.zkminer` (`provers`, `bin`, the
+  logs and its other files; `risc0-segments` and `locks` are the workers' own, and a new
+  directory of its own there is fine), `~/.sp1`, `~/.risc0`, a runtime shipped beside the worker
+  (`zkminer-rocm/`, `zkminer-intel/`), a directory on `LD_LIBRARY_PATH` or a system directory
+  (`/usr`, `/etc`, `/lib*`, `/bin`, `/sbin`). `zkminer run` checks the same at start, and also
+  against every worker's directory, the retention store, and the directory that holds the config
+  or the key file: `PAGE: WORKER-WRITABLE-DIR` names the setting, the directory and why, and no
+  worker that runs guests is started until it is changed and the miner restarted (`zkminer
+  doctor` fails on it too). On Windows the Low-writable directories have the corresponding rule
+  (below).
 - **Filesystems within reach.** Landlock decides what may be opened, read, written or executed,
   but not the path walk: `stat`, `access`, `readlink`, `getxattr`, `statfs`, and the lookups of
   an `open` that Landlock then refuses, go through every directory on the way. On a network

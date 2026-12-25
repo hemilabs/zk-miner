@@ -93,7 +93,7 @@ mod imp {
             .ok_or("no private temporary directory to confine this worker to")?;
         crate::groth16_wrap::start_helper_if_needed()?;
         pre_init_gpu();
-        let c = policy(tmp);
+        let c = policy(tmp)?;
         let report = confine::confine_all_threads(&c).map_err(|e| e.to_string())?;
         tracing::info!("worker confined: {report}");
         Ok(())
@@ -111,13 +111,32 @@ mod imp {
             .or_else(|| home().map(|h| h.join(".cache")))
     }
 
-    /// A cache directory the confined worker writes: made now (once confined it could not make it).
-    fn writable_cache(c: &mut Confinement, dir: PathBuf) {
-        let _ = std::fs::create_dir_all(&dir);
+    /// `dir` for the confined worker to write in, unless it is a place no worker may write in
+    /// (`confine::writable_dir_refusal`: the miner's own directory, one programs or libraries are
+    /// loaded from, a shared temporary directory, or one that holds such): then the reason, and
+    /// this worker runs no guest. A rule is for everything below its path, whatever the variable
+    /// or setting that named the directory was meant for.
+    fn allow_write(c: &mut Confinement, dir: impl Into<PathBuf>) -> Result<(), String> {
+        let dir = dir.into();
+        if let Some(why) = confine::writable_dir_refusal(&dir) {
+            return Err(why);
+        }
         c.allow(dir, Rights::WRITE);
+        Ok(())
     }
 
-    fn policy(tmp: &std::path::Path) -> Confinement {
+    /// A cache directory the confined worker writes ([`allow_write`]): made now (once confined it
+    /// could not make it), unless it is refused.
+    fn writable_cache(c: &mut Confinement, dir: PathBuf) -> Result<(), String> {
+        if let Some(why) = confine::writable_dir_refusal(&dir) {
+            return Err(why);
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        c.allow(dir, Rights::WRITE);
+        Ok(())
+    }
+
+    fn policy(tmp: &std::path::Path) -> Result<Confinement, String> {
         let mut c = Confinement::with_system(Sockets::None);
         // Of its own directory only what a release ships beside a worker (the GPU runtimes it
         // loads from there), and no library directory that would hand over the rest: installed
@@ -127,11 +146,11 @@ mod imp {
         c.allow(tmp, Rights::WRITE);
         // Its proofs' segment files (segments.rs), made at startup.
         if let Some(dir) = crate::segments::dir() {
-            c.allow(dir, Rights::WRITE);
+            allow_write(&mut c, dir)?;
         }
         // `--benchmark`'s receipts, when asked for (`allow_benchmark_receipt_dir`).
         if let Some(dir) = BENCHMARK_RECEIPT_DIR.get() {
-            c.allow(dir, Rights::WRITE);
+            allow_write(&mut c, dir)?;
         }
         // The risc0-groth16 component: rzup's home and the component itself.
         match std::env::var_os("RISC0_HOME") {
@@ -180,7 +199,7 @@ mod imp {
                 .map(PathBuf::from)
                 .or_else(|| cache_home().map(|c| c.join("risc0-groth16")))
             {
-                writable_cache(&mut c, dir);
+                writable_cache(&mut c, dir)?;
             }
         }
         if cfg!(feature = "intel") {
@@ -194,11 +213,11 @@ mod imp {
                     .map(PathBuf::from)
                     .or_else(|| cache_home().map(|c| c.join(name)))
                 {
-                    writable_cache(&mut c, dir);
+                    writable_cache(&mut c, dir)?;
                 }
             }
         }
-        c
+        Ok(c)
     }
 
     /// The retention store a witness proof reads its input from, when the miner named one.
@@ -241,6 +260,29 @@ mod imp {
     mod tests {
         use super::*;
 
+        /// A directory named for this worker to write in is not granted where a write would reach
+        /// what the miner runs or reads; a directory of its own is.
+        #[test]
+        fn a_directory_the_miner_runs_or_reads_from_is_not_given_for_writing() {
+            let mut c = Confinement::new(Sockets::None);
+            let own_dir = std::env::current_exe().unwrap();
+            let own_dir = own_dir.parent().unwrap();
+            for dir in [
+                own_dir,
+                "/".as_ref(),
+                "/tmp".as_ref(),
+                "/usr/lib/x".as_ref(),
+            ] {
+                let refused = allow_write(&mut c, dir);
+                assert!(refused.is_err(), "{}", dir.display());
+                assert!(writable_cache(&mut c, dir.to_path_buf()).is_err());
+            }
+            assert!(c.rules().is_empty());
+            let own = std::env::temp_dir().join(format!("zkminer-r0-own-{}", std::process::id()));
+            allow_write(&mut c, &own).unwrap();
+            assert_eq!(c.rules().len(), 1);
+        }
+
         /// The directory this worker is in is never granted, whole or for listing, and neither is
         /// one above it: only entries of it, and only those a release ships beside a worker. In
         /// `~/.zkminer`, beside the miner, the key file is then out of reach.
@@ -251,7 +293,7 @@ mod imp {
             std::fs::create_dir_all(&tmp).unwrap();
             let exe = std::env::current_exe().unwrap();
             let dir = exe.parent().unwrap();
-            let c = policy(&tmp);
+            let c = policy(&tmp).unwrap();
             assert!(c.rules().iter().any(|(p, _)| p == &exe));
             for (path, rights) in c.rules() {
                 assert!(

@@ -253,6 +253,12 @@ pub(crate) fn route_server_through_shim(device: Option<u32>) -> Result<(), Strin
             queue.display()
         ));
     }
+    // Nor any place the miner runs or reads from: the server may write everything below it.
+    if let Some(why) = zkminer_witness_sandbox::confine::writable_dir_refusal(&queue) {
+        return Err(format!(
+            "SP1_GROTH16_QUEUE_DIR: {why}, or unset it for ~/.zkminer/locks"
+        ));
+    }
     if home().is_some_and(|h| queue == zkminer_prover_protocol::types::sp1_groth16_queue_dir(&h)) {
         private_dir(&queue);
     } else {
@@ -519,6 +525,12 @@ mod imp {
             if crate::warmup::server_name().ends_with("-sycl") {
                 for name in ["libsycl_cache", "neo_compiler_cache"] {
                     let dir = cache.join(name);
+                    // Not where the miner runs or reads from (an XDG_CACHE_HOME that names such a
+                    // place): the server then compiles its kernels anew every time.
+                    if let Some(why) = confine::writable_dir_refusal(&dir) {
+                        eprintln!("zkminer: no kernel cache for sp1-gpu-server: {why}");
+                        continue;
+                    }
                     let _ = std::fs::create_dir_all(&dir);
                     c.allow(dir, Rights::WRITE);
                 }
@@ -586,6 +598,10 @@ mod imp {
                  is given; refusing to start sp1-gpu-server",
                 dir.display()
             );
+            return 1;
+        }
+        if let Some(why) = queue.as_deref().and_then(confine::writable_dir_refusal) {
+            eprintln!("zkminer: SP1_GROTH16_QUEUE_DIR: {why}; refusing to start sp1-gpu-server");
             return 1;
         }
         let c = server_policy(real, &tmp, &sockets, queue.as_deref());

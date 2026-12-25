@@ -283,6 +283,15 @@ miner restarted; `zkminer doctor` reports the same without starting anything. An
 this README used to describe, with `zkminer` and the witness binaries in `~/.zkminer` itself, is
 such a case: move them to `~/.zkminer/bin/` and point your `PATH` or unit there.
 
+The same goes for a directory you name for workers to write in (`[retention] segment_dir`,
+`SP1_GROTH16_QUEUE_DIR`, `RISC0_G16_CACHE_DIR`, `SYCL_CACHE_DIR`, `NEO_CACHE_DIR`,
+`XDG_CACHE_HOME`): give each a directory of its own, since a worker may write everything below
+it. One that is, or holds, your home directory, `~/.zkminer`, `/tmp` or a directory on `PATH`, or
+that lies in a directory programs or libraries are loaded from (`~/.zkminer/provers`,
+`~/.zkminer/bin`, `~/.sp1`, `/usr`), is refused at start with `PAGE: WORKER-WRITABLE-DIR`, which
+names the setting and the reason, and no worker starts until it is changed (`zkminer doctor`
+reports it too). A new directory of its own inside `~/.zkminer` is fine.
+
 `zkminer-prove-risc0-cpu` is also the CPU unit of the RISC Zero Keccak STARK proof systems
 (`risczero.keccak-stark.v1.r2`, `risczero.groth16+keccak-stark.v1.r2`): it re-proves each of their GPU
 proofs with the Keccak identity stage. The miner looks for it in `~/.zkminer/provers/` and then beside

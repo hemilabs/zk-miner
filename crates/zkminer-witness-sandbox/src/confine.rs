@@ -53,7 +53,7 @@ use landlock::{
 };
 
 pub use crate::netdeny::{OpenSocket, Sockets};
-use crate::reach::{self, EntryKind, LibraryDir};
+use crate::reach::{self, EntryKind, LibraryDir, Protected};
 use crate::restrict::{landlock_abi, thread_count, MIN_LANDLOCK_ABI};
 use crate::{localfs, netdeny, SandboxError};
 
@@ -850,6 +850,96 @@ pub fn program_dir_read_paths(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The places no worker may be given to write in, as this process finds them, for
+/// [`reach::writable_dir_refusal`]: the miner's own directory (`~/.zkminer`, the first of the two),
+/// and the home directory, `~/.sp1` and `~/.risc0`, the directory this program is in
+/// ([`program_dir_places`]), the directories of `PATH` and `LD_LIBRARY_PATH`, the system's
+/// directories and the shared temporary ones. Each as [`reach::resolved`] gives it. The miner adds what only it knows (every worker's
+/// directory, the config's and the key file's, the retention store).
+pub fn protected_places() -> (Option<PathBuf>, Vec<Protected>) {
+    let mut places = Vec::new();
+    let mut add = |path: PathBuf, inside: bool, what: &str| {
+        places.push(Protected {
+            path: reach::resolved(&path),
+            inside,
+            what: what.to_string(),
+        });
+    };
+    let home = std::env::home_dir();
+    if let Some(home) = &home {
+        add(home.clone(), false, "the home directory");
+        add(
+            home.join(".sp1"),
+            true,
+            "SP1's directory, with the server it runs",
+        );
+        add(home.join(".risc0"), true, "risc0's directory");
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
+            add(dir, false, "a directory on PATH");
+        }
+    }
+    for dir in library_path_dirs() {
+        add(dir, true, "a directory on LD_LIBRARY_PATH");
+    }
+    for dir in [
+        "/usr", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/bin", "/sbin",
+    ] {
+        add(PathBuf::from(dir), true, "a system directory");
+    }
+    for dir in ["/", "/opt", "/tmp", "/var/tmp", "/run/lock", "/dev/shm"] {
+        add(
+            PathBuf::from(dir),
+            false,
+            "a directory shared with other programs or users",
+        );
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        places.extend(program_dir_places(&dir, "the directory this program is in"));
+    }
+    let state = home.map(|home| reach::resolved(&home.join(".zkminer")));
+    (state, places)
+}
+
+/// The places of a directory programs are run from (`dir`: this program's own, or a worker's;
+/// `what` says which), for [`reach::writable_dir_refusal`]: the directory itself, which no worker
+/// may be given to write in, nor a directory that holds it; and each runtime directory a release
+/// ships in it ([`program_dir_read_paths`]: `zkminer-rocm/`, `zkminer-intel/`, a server's `-lib`),
+/// nor anything inside one. Another directory below it (data kept beside an install, in a
+/// directory of its own) is none of them: nothing is run or loaded from there.
+pub fn program_dir_places(dir: &Path, what: &str) -> Vec<Protected> {
+    let dir = reach::resolved(dir);
+    let mut places: Vec<Protected> = program_dir_read_paths(&dir)
+        .into_iter()
+        .filter(|entry| entry.is_dir())
+        .map(|path| Protected {
+            path,
+            inside: true,
+            what: format!("a runtime shipped in {what}"),
+        })
+        .collect();
+    places.push(Protected {
+        path: dir,
+        inside: false,
+        what: what.to_string(),
+    });
+    places
+}
+
+/// Why this process must not be given `dir` to write in once it is confined, if it must not
+/// ([`reach::writable_dir_refusal`] with [`protected_places`]): a write rule is for everything
+/// below its path, and `dir` is, holds or lies in what the miner runs or reads. A worker asks
+/// before it adds a write rule for a directory the operator can name, and runs no guest if the
+/// answer is a reason.
+pub fn writable_dir_refusal(dir: &Path) -> Option<String> {
+    let (state, places) = protected_places();
+    reach::writable_dir_refusal(&reach::resolved(dir), state.as_deref(), &places)
+}
+
 /// Why the miner starts no worker that runs guests, if it does not ([`refuse_guest_workers`]).
 static GUEST_WORKERS_REFUSED: Mutex<Option<String>> = Mutex::new(None);
 
@@ -1149,6 +1239,21 @@ mod tests {
             assert!(path != dir && !dir.starts_with(path), "{}", path.display());
             assert_eq!(path.parent(), Some(dir), "{}", path.display());
         }
+    }
+
+    /// This process's own surroundings are not given to a worker to write in; a private directory
+    /// below the shared temporary one is.
+    #[test]
+    fn this_programs_directory_is_not_given_for_writing() {
+        let exe = std::env::current_exe().unwrap();
+        let why = writable_dir_refusal(exe.parent().unwrap()).expect("refused");
+        assert!(why.contains("must not be able to write"), "{why}");
+        for dir in ["/", "/tmp", "/usr/lib", "/etc/zkminer", "/dev/shm"] {
+            assert!(writable_dir_refusal(Path::new(dir)).is_some(), "{dir}");
+        }
+        let own = tempfile::tempdir().unwrap();
+        assert_eq!(writable_dir_refusal(own.path()), None);
+        assert_eq!(writable_dir_refusal(&own.path().join("not-made-yet")), None);
     }
 
     #[test]

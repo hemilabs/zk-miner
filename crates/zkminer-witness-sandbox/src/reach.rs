@@ -19,8 +19,13 @@
 //! - **The miner's side** ([`secrets_in_reach`]). Which of the miner's secrets lie in or below a
 //!   path a worker is granted for reading: the miner starts no worker beside a secret one could
 //!   read. [`url_carries_key`] says whether a config's URL makes the config a secret.
+//! - **Directories a worker writes** ([`writable_dir_refusal`]). A write rule is for everything
+//!   below its path too, and some of those paths are the operator's to name (a segment directory,
+//!   a queue directory, cache directories). One that is, holds or lies in what the miner runs or
+//!   reads would let a guest that escaped its executor replace a worker binary or the config: it is
+//!   refused, by the worker before it adds the rule and by the miner at start.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// What a directory entry is, as `lstat` says: a symbolic link is itself, never its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +166,114 @@ pub fn secrets_in_reach(secrets: &[PathBuf], granted: &[PathBuf]) -> Vec<(usize,
                 .map(|g| (i, g))
         })
         .collect()
+}
+
+/// A place a confined worker must not be able to write in ([`writable_dir_refusal`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Protected {
+    pub path: PathBuf,
+    /// Whether a directory inside it is refused as well (programs or libraries are loaded from
+    /// below it, or the miner reads what is below it), or only one that is it or holds it (the
+    /// home directory, a shared temporary directory, a directory on `PATH`, of which only the
+    /// files directly in it are run).
+    pub inside: bool,
+    /// What it is, for the message: "a directory on PATH".
+    pub what: String,
+}
+
+/// The directories below the miner's own (`~/.zkminer`) that are the workers' to write in: a
+/// risc0 worker's proof segments, and the SP1 servers' Groth16 queue.
+pub const WORKER_DIRS_IN_STATE: &[&str] = &["risc0-segments", "locks"];
+
+/// `path` made absolute, with its symbolic links resolved as far as it exists and the rest as it
+/// is: what a rule on it would reach, also before the directory is made.
+pub fn resolved(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut rest = Vec::new();
+    let mut at = path.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return path.clone(),
+        }
+    }
+}
+
+/// Why a confined worker must not be given the directory `dir` to write in, if it must not. A
+/// write rule is for everything below its path, so `dir` may not be, nor hold, the miner's own
+/// directory (`state_dir`: `~/.zkminer`) or any of `protected`, nor lie inside one of those marked
+/// so. Inside the miner's own directory it may be one of the workers' own
+/// ([`WORKER_DIRS_IN_STATE`], whatever else is said of them) or a new directory of its own, but not
+/// one the miner keeps there (`provers`, `bin`, or a name of its state: [`is_miner_state`]), nor
+/// inside one. All paths as [`resolved`] gives them. A `..` left in `dir` (in a part that does not
+/// exist yet) is refused: where it leads cannot be told before the directory is made.
+pub fn writable_dir_refusal(
+    dir: &Path,
+    state_dir: Option<&Path>,
+    protected: &[Protected],
+) -> Option<String> {
+    const WHY: &str = "where a worker that ran a guest must not be able to write (it could \
+                       replace what the miner, or another program, runs or reads): point it at a \
+                       directory of its own";
+    let refusal = |relation: &str, path: &Path, what: &str| {
+        let place = match relation {
+            "is" => what.to_string(),
+            _ => format!("{} ({what})", path.display()),
+        };
+        format!("{} {relation} {place}, {WHY}", dir.display())
+    };
+    if dir.components().any(|c| c == Component::ParentDir) {
+        return Some(format!(
+            "{} has a `..` in it, so where it leads cannot be told: name the directory itself",
+            dir.display()
+        ));
+    }
+    if let Some(state) = state_dir {
+        const STATE: &str = "the miner's own directory";
+        if dir == state {
+            return Some(refusal("is", state, STATE));
+        }
+        if state.starts_with(dir) {
+            return Some(refusal("holds", state, STATE));
+        }
+        if let Ok(below) = dir.strip_prefix(state) {
+            let first = below
+                .components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if WORKER_DIRS_IN_STATE.contains(&first.as_str()) {
+                return None;
+            }
+            if first == "provers" || first == "bin" || is_miner_state(&first) {
+                let kept = state.join(&first);
+                let relation = if dir == kept { "is" } else { "is inside" };
+                return Some(refusal(
+                    relation,
+                    &kept,
+                    "a part of the miner's own directory that the miner runs or reads",
+                ));
+            }
+        }
+    }
+    protected.iter().find_map(|p| {
+        let relation = if dir == p.path {
+            "is"
+        } else if p.path.starts_with(dir) {
+            "holds"
+        } else if p.inside && dir.starts_with(&p.path) {
+            "is inside"
+        } else {
+            return None;
+        };
+        Some(refusal(relation, &p.path, &p.what))
+    })
 }
 
 /// Whether `url` may carry a provider's key, which makes the file that holds it a secret: a user
@@ -509,6 +622,156 @@ mod tests {
         assert_eq!(secrets_in_reach(&secrets, &old), [(0, 0), (2, 0)]);
         assert!(secrets_in_reach(&secrets, &[]).is_empty());
         assert!(secrets_in_reach(&[], &old).is_empty());
+    }
+
+    fn place(path: &str, inside: bool, what: &str) -> Protected {
+        Protected {
+            path: PathBuf::from(path),
+            inside,
+            what: what.to_string(),
+        }
+    }
+
+    /// A directory named for workers to write in is refused where a write would reach what the
+    /// miner runs or reads: the home or the miner's own directory (or one above them), what the
+    /// miner keeps there, a directory programs or libraries are loaded from, a shared temporary
+    /// directory. A directory of its own is granted, in the miner's own directory too.
+    #[test]
+    fn a_worker_is_not_given_what_the_miner_runs_or_reads_to_write_in() {
+        let state = Path::new("/home/m/.zkminer");
+        let places = [
+            place("/home/m", false, "the home directory"),
+            place("/home/m/.sp1", true, "SP1's directory"),
+            place("/home/m/.risc0", true, "risc0's directory"),
+            place(
+                "/home/m/.zkminer/bin",
+                true,
+                "the directory this program is in",
+            ),
+            place("/home/m/.local/bin", false, "a directory on PATH"),
+            place("/opt/rocm/lib", true, "a directory on LD_LIBRARY_PATH"),
+            place("/usr", true, "a system directory"),
+            place(
+                "/",
+                false,
+                "a directory shared with other programs or users",
+            ),
+            place(
+                "/opt",
+                false,
+                "a directory shared with other programs or users",
+            ),
+            place(
+                "/tmp",
+                false,
+                "a directory shared with other programs or users",
+            ),
+            place("/srv/zk", false, "the directory of the config file"),
+            place("/srv/store", true, "the retention store"),
+        ];
+        let refusal = |dir: &str| writable_dir_refusal(Path::new(dir), Some(state), &places);
+        for (dir, part) in [
+            ("/home/m/.zkminer", "is the miner's own directory"),
+            (
+                "/home/m",
+                "holds /home/m/.zkminer (the miner's own directory)",
+            ),
+            ("/home", "holds /home/m/.zkminer"),
+            ("/", "holds /home/m/.zkminer"),
+            (
+                "/home/m/.zkminer/provers",
+                "is a part of the miner's own directory",
+            ),
+            (
+                "/home/m/.zkminer/provers/cache",
+                "is inside /home/m/.zkminer/provers",
+            ),
+            (
+                "/home/m/.zkminer/bin",
+                "is a part of the miner's own directory",
+            ),
+            ("/home/m/.zkminer/logs/x", "is inside /home/m/.zkminer/logs"),
+            (
+                "/home/m/.zkminer/key",
+                "is a part of the miner's own directory",
+            ),
+            (
+                "/home/m/.zkminer/pq-seals",
+                "is a part of the miner's own directory",
+            ),
+            ("/home/m/.sp1", "is SP1's directory"),
+            (
+                "/home/m/.sp1/bin",
+                "is inside /home/m/.sp1 (SP1's directory)",
+            ),
+            ("/home/m/.risc0/cache", "is inside /home/m/.risc0"),
+            ("/home/m/.local/bin", "is a directory on PATH"),
+            (
+                "/home/m/.local",
+                "holds /home/m/.local/bin (a directory on PATH)",
+            ),
+            ("/opt/rocm/lib/cache", "is inside /opt/rocm/lib"),
+            ("/opt/rocm", "holds /opt/rocm/lib"),
+            ("/usr/lib/zkminer", "is inside /usr (a system directory)"),
+            ("/tmp", "is a directory shared with other programs or users"),
+            ("/opt", "holds /opt/rocm/lib"),
+            ("/srv/zk", "is the directory of the config file"),
+            ("/srv", "holds /srv/zk"),
+            (
+                "/srv/store/segments",
+                "is inside /srv/store (the retention store)",
+            ),
+            ("/data/x/../../home/m/.zkminer", "has a `..` in it"),
+        ] {
+            let why = refusal(dir).unwrap_or_else(|| panic!("{dir} is granted"));
+            // (Where this test runs on Windows, a joined path is shown with its separator.)
+            let why = why.replace('\\', "/");
+            assert!(why.starts_with(&format!("{dir} {part}")), "{why}");
+            assert!(!why.contains("  "), "{why}");
+        }
+        assert!(refusal("/home/m/.zkminer")
+            .unwrap()
+            .ends_with("point it at a directory of its own"));
+        for dir in [
+            // The workers' own, and a directory of its own in the miner's.
+            "/home/m/.zkminer/risc0-segments",
+            "/home/m/.zkminer/risc0-segments/4242-17",
+            "/home/m/.zkminer/locks",
+            "/home/m/.zkminer/segments",
+            "/home/m/.zkminer/segments/inline/4242-17",
+            // The usual caches, a disk of its own, a private directory below a shared one.
+            "/home/m/.cache/risc0-groth16",
+            "/home/m/.cache/libsycl_cache",
+            "/data/segments",
+            "/var/lib/zkminer/segments",
+            "/tmp/zkminer-risc0-4242-AbCdEf",
+            "/opt/zkminer-cache",
+            "/srv/zk/segments",
+            "/home/m/.zkminer2",
+            "/home/other/.zkminer",
+        ] {
+            assert_eq!(refusal(dir), None, "{dir}");
+        }
+        // Without a home directory to go by, the other places still count.
+        assert!(writable_dir_refusal(Path::new("/tmp"), None, &places).is_some());
+        assert_eq!(
+            writable_dir_refusal(Path::new("/data/segments"), None, &[]),
+            None
+        );
+    }
+
+    /// A path is judged as it resolves: what exists with its links followed, the rest as named.
+    #[test]
+    fn a_path_is_resolved_as_far_as_it_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(dir.path().join("made")).unwrap();
+        assert_eq!(resolved(&dir.path().join("made")), real.join("made"));
+        assert_eq!(
+            resolved(&dir.path().join("made").join("not").join("yet")),
+            real.join("made").join("not").join("yet")
+        );
+        assert!(resolved(Path::new("relative-and-missing")).is_absolute());
     }
 
     #[test]

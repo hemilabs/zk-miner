@@ -26,6 +26,11 @@
 //!   older release read all of its own). One that does not is a `PAGE:
 //!   SECRETS-IN-WORKER-REACH` at start-up and a doctor failure, and the miner then starts no
 //!   worker that runs guests: a guest that escaped its executor would otherwise read the key.
+//! - **Directories a worker writes.** A directory the operator names for workers to write in
+//!   (`[retention] segment_dir`, the SP1 servers' queue, the cache directories) must not be, hold
+//!   or lie in what the miner runs or reads ([`unsafe_writable_dirs`]): a write rule is for
+//!   everything below its path. One that does is a `PAGE: WORKER-WRITABLE-DIR`, a doctor failure,
+//!   and likewise no worker that runs guests; the workers refuse such a directory themselves too.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
@@ -573,40 +578,156 @@ fn worker_reach_page(found: &SecretInReach) -> String {
     )
 }
 
+/// A directory the operator named for workers to write in that is, holds or lies in what the
+/// miner runs or reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnsafeWritableDir {
+    pub dir: PathBuf,
+    /// The setting or variable that names it: "[retention] segment_dir".
+    pub named_by: String,
+    /// `reach::writable_dir_refusal`'s reason, which names the directory and what to do.
+    pub why: String,
+}
+
+/// The directories the operator named that workers are given to write in, each with what names
+/// it: `[retention] segment_dir` (each risc0 worker's own directory is made below it), the SP1
+/// servers' Groth16 queue and the cache directories, where the miner's environment, which its
+/// workers inherit, names them.
+fn named_writable_dirs(config: &ZkMinerConfig) -> Vec<(PathBuf, String)> {
+    let env = |var: &str| {
+        std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let mut dirs = Vec::new();
+    if let Some(retention) = &config.retention {
+        dirs.push((
+            retention.segment_dir.clone(),
+            "[retention] segment_dir".to_string(),
+        ));
+    }
+    for var in [
+        "SP1_GROTH16_QUEUE_DIR",
+        "RISC0_G16_CACHE_DIR",
+        "SYCL_CACHE_DIR",
+        "NEO_CACHE_DIR",
+    ] {
+        dirs.extend(env(var).map(|dir| (dir, var.to_string())));
+    }
+    if let Some(cache) = env("XDG_CACHE_HOME") {
+        for name in ["risc0-groth16", "libsycl_cache", "neo_compiler_cache"] {
+            dirs.push((cache.join(name), format!("XDG_CACHE_HOME (for {name})")));
+        }
+    }
+    dirs
+}
+
+/// Those of [`named_writable_dirs`] that no worker may be given to write in
+/// (`reach::writable_dir_refusal`): the places every worker protects for itself
+/// (`confine::protected_places`), and what only the miner knows: the directory of every worker it
+/// may start, the config's and the key file's directory, and the retention store.
+pub(crate) fn unsafe_writable_dirs(config: &ZkMinerConfig) -> Vec<UnsafeWritableDir> {
+    let (state, mut places) = confine::protected_places();
+    for binary in worker_binaries(config) {
+        let real = std::fs::canonicalize(&binary).ok();
+        if let Some(dir) = real.as_deref().and_then(Path::parent) {
+            let what = format!("the directory of the worker {}", binary.display());
+            places.extend(confine::program_dir_places(dir, &what));
+        }
+    }
+    let mut add = |path: &Path, inside: bool, what: String| {
+        places.push(reach::Protected {
+            path: reach::resolved(path),
+            inside,
+            what,
+        });
+    };
+    // The files themselves are what matters there: a directory of its own beside them is fine.
+    if let Some(dir) = config.source.as_deref().and_then(Path::parent) {
+        add(dir, false, "the directory of the config file".to_string());
+    }
+    if config.wallet.key_source == "file" {
+        let key = config.wallet.key_file_path.as_deref().map(Path::new);
+        if let Some(dir) = key.and_then(Path::parent) {
+            add(dir, false, "the directory of the key file".to_string());
+        }
+    }
+    if let Some(retention) = &config.retention {
+        add(&retention.dir, true, "the retention store".to_string());
+    }
+    named_writable_dirs(config)
+        .into_iter()
+        .filter_map(|(dir, named_by)| {
+            let why =
+                reach::writable_dir_refusal(&reach::resolved(&dir), state.as_deref(), &places)?;
+            Some(UnsafeWritableDir { dir, named_by, why })
+        })
+        .collect()
+}
+
+/// The page for a directory no worker may be given to write in.
+fn writable_dir_page(found: &UnsafeWritableDir) -> String {
+    format!(
+        "PAGE: WORKER-WRITABLE-DIR {}: {}. No worker that runs guests is started until then; \
+         restart the miner after changing it",
+        found.named_by, found.why
+    )
+}
+
 /// At the miner's start: the pages of [`secrets_in_worker_reach`], with the environment files of
-/// the unit this process runs in. With any, this process starts no worker that runs guests from
-/// here on (`confine::refuse_guest_workers`, which the worker spawn asks), as a Windows miner
-/// starts no Low worker beside a secret it could not label: the miner itself runs on, to drive
-/// (and release) what it holds.
+/// the unit this process runs in, and of [`unsafe_writable_dirs`]. With any, this process starts no
+/// worker that runs guests from here on (`confine::refuse_guest_workers`, which the worker spawn
+/// asks), as a Windows miner starts no Low worker beside a secret it could not label: the miner
+/// itself runs on, to drive (and release) what it holds.
 pub(crate) fn worker_reach_pages(config: &ZkMinerConfig) -> Vec<String> {
     let found = secrets_in_worker_reach(config, &own_unit_env_files(&config.wallet).0);
-    confine::refuse_guest_workers(found.first().map(|f| {
+    let writable = unsafe_writable_dirs(config);
+    let secret = found.first().map(|f| {
         format!(
             "{} (PAGE: SECRETS-IN-WORKER-REACH): a worker that ran a guest could read it, so \
              none is started until it is moved and the miner restarted",
             f.place()
         )
-    }));
-    found.iter().map(worker_reach_page).collect()
+    });
+    let directory = writable.first().map(|w| {
+        format!(
+            "{}: {} (PAGE: WORKER-WRITABLE-DIR); no worker is started until then, and the miner \
+             restarted",
+            w.named_by, w.why
+        )
+    });
+    confine::refuse_guest_workers(secret.or(directory));
+    found
+        .iter()
+        .map(worker_reach_page)
+        .chain(writable.iter().map(writable_dir_page))
+        .collect()
 }
 
 /// `zkminer doctor`: [`secrets_in_worker_reach`] with the installed [`SERVICE`]'s environment
-/// files (`service`: [`installed_service`]'s output), each as a failure's text. Nothing is
-/// refused here.
+/// files (`service`: [`installed_service`]'s output) and [`unsafe_writable_dirs`], each as a
+/// failure's text. Nothing is refused here.
 pub(crate) fn worker_reach_findings(config: &ZkMinerConfig, service: Option<&str>) -> Vec<String> {
     let env_files = service.map(environment_files).unwrap_or_default();
-    secrets_in_worker_reach(config, &env_files)
-        .iter()
-        .map(|f| {
-            format!(
-                "{}: a guest that escaped its executor in a worker could read it there, so \
-                 `zkminer run` starts no worker that runs guests (PAGE: \
-                 SECRETS-IN-WORKER-REACH). {}",
-                f.place(),
-                f.grant.fix
-            )
-        })
-        .collect()
+    let secrets = secrets_in_worker_reach(config, &env_files);
+    let secrets = secrets.iter().map(|f| {
+        format!(
+            "{}: a guest that escaped its executor in a worker could read it there, so \
+             `zkminer run` starts no worker that runs guests (PAGE: \
+             SECRETS-IN-WORKER-REACH). {}",
+            f.place(),
+            f.grant.fix
+        )
+    });
+    let writable = unsafe_writable_dirs(config);
+    let writable = writable.iter().map(|w| {
+        format!(
+            "{}: {}. `zkminer run` starts no worker that runs guests until then (PAGE: \
+             WORKER-WRITABLE-DIR)",
+            w.named_by, w.why
+        )
+    });
+    secrets.chain(writable).collect()
 }
 
 /// Why another user could replace the file or directory of mode `mode` owned by `uid`, if one
@@ -916,6 +1037,40 @@ mod tests {
         assert!(!page.contains("  "), "{page}");
         let page = worker_reach_page(&found[1]);
         assert!(page.contains("/opt/zkminer/broker.key") && page.contains("/etc/zkminer"));
+    }
+
+    /// A directory named for workers to write in that is the miner's own is paged with the
+    /// setting that names it, the reason and what to do.
+    #[test]
+    fn a_writable_directory_the_miner_reads_from_is_paged() {
+        let state = Path::new("/home/m/.zkminer");
+        let why = reach::writable_dir_refusal(state, Some(state), &[]).unwrap();
+        let page = writable_dir_page(&UnsafeWritableDir {
+            dir: state.to_path_buf(),
+            named_by: "[retention] segment_dir".into(),
+            why,
+        });
+        assert!(
+            page.starts_with(
+                "PAGE: WORKER-WRITABLE-DIR [retention] segment_dir: /home/m/.zkminer is the \
+                 miner's own directory, "
+            ),
+            "{page}"
+        );
+        for part in [
+            "point it at a directory of its own",
+            "No worker that runs guests is started",
+            "restart the miner",
+        ] {
+            assert!(page.contains(part), "{part}: {page}");
+        }
+        assert!(!page.contains("  "), "{page}");
+        // The default config names no directory of its own: nothing to refuse.
+        let named = named_writable_dirs(&ZkMinerConfig::default());
+        assert!(
+            named.iter().all(|(_, by)| by != "[retention] segment_dir"),
+            "{named:?}"
+        );
     }
 
     /// The secrets are found where the config puts them: the key file, the config itself only
