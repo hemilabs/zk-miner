@@ -39,8 +39,13 @@ Every connection a requester can cause goes through one guard
   not route skipped), at startup, at once whenever the uplink changes, every 15 seconds while a
   host with IPv6 and no IPv4 route has found none, and every 5 minutes; also from a router
   advertisement's PREF64 option (RFC 8781: macOS's configuration daemon, and on Linux the
-  advertisements the kernel processes, from the IPv6 default gateway only); or named in
-  `[egress] nat64_prefixes`, which are always in force. A DNS answer reveals a prefix only where
+  advertisements the kernel processes, from the IPv6 default gateway only; Windows offers no way
+  to read them); or named in `[egress] nat64_prefixes`, which are always in force. Windows 11's
+  own CLAT takes the prefix from those advertisements, so a Windows host behind a CLAT (an
+  IPv4 address in `192.0.0.0/29`, as Windows' CLAT numbers itself) that knows no prefix refuses
+  every IPv6 destination until `[egress] nat64_prefixes` names it (`netsh interface clat show
+  instance` shows it) or its DNS servers reveal one; IPv4 destinations still go out through the
+  CLAT. A DNS answer reveals a prefix only where
   both of `ipv4only.arpa`'s addresses sit under it, at most two per answer; a router names at
   most four; learned prefixes are kept per network and source and synthesized with only on the
   network they were learned on (every one is still refused). A source that names more, or a
@@ -1573,8 +1578,12 @@ no second one):
   NAT64 box, a DNS64 the host does not use) must be named in `[egress] nat64_prefixes`. On Linux
   a router's PREF64 is read only from advertisements the kernel processes while the miner runs,
   and only from the IPv6 default gateway (none where systemd-networkd or NetworkManager handle
-  router advertisements themselves, which keep it to their own interfaces). A DNS64 that answers
-  `ipv4only.arpa` with one of its two addresses only reveals nothing. On an
+  router advertisements themselves, which keep it to their own interfaces). Windows reads no
+  router advertisement: on a network that names its prefix only there (PREF64, which Windows'
+  own CLAT uses), a Windows host behind a CLAT refuses IPv6 destinations until the prefix is
+  configured, and one with no IPv4 route at all and no CLAT judges `<prefix>::<private IPv4>` as
+  an ordinary address unless the prefix is configured: name it in `[egress] nat64_prefixes`. A
+  DNS64 that answers `ipv4only.arpa` with one of its two addresses only reveals nothing. On an
   IPv6-only host, addresses under a prefix are refused until the translator's IPv4 address is
   learned through it (or stated in `public_addresses`). The
   witness broker learns the prefix itself at startup and also gets, from the miner, the

@@ -266,6 +266,12 @@ pub struct RawFacts {
     /// that is not believed: why ([`crate::nat64::unheld`]; every IPv6 destination is refused on
     /// any host meanwhile: review round 5, cross-1).
     pub nat64_unheld: Option<String>,
+    /// Windows: the host's IPv4 goes out through a CLAT and no NAT64 prefix is known (none
+    /// configured, none learned from its DNS servers), while the CLAT takes the network's prefix
+    /// from router advertisements, which are not read there: every IPv6 destination is refused
+    /// until `[egress] nat64_prefixes` names it
+    /// ([`crate::nat64::refuses_ipv6_behind_unknown_clat`]).
+    pub clat_prefix_unknown: bool,
     /// [IPv4, IPv6]: a default gateway of the family whose link-layer address was known has no
     /// neighbour entry now, and did not resolve when asked (Linux, review round 6, bypass-2 =
     /// cross-5: the first reads after a move over a link that went down, to a network numbered
@@ -304,6 +310,8 @@ pub struct HostFacts {
     nat64_unsettled: bool,
     /// [`RawFacts::nat64_unheld`].
     nat64_unheld: Option<String>,
+    /// [`RawFacts::clat_prefix_unknown`].
+    clat_prefix_unknown: bool,
     /// The uplink signature NAT64 discovery runs on for facts read from this host, whose unheld
     /// marks are read live ([`Self::nat64_unheld`]).
     nat64_uplink: Option<u64>,
@@ -568,12 +576,16 @@ fn warn_tunnelled_ipv4_without_nat64(v4_links: &[crate::routes::Link], clat: boo
         && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
     {
         let names: Vec<&str> = v4_links.iter().map(|l| l.name.as_str()).collect();
+        let learned = if crate::nat64::READS_PREF64 {
+            "none learned from DNS64 or router advertisements"
+        } else {
+            "none learned from DNS64; router advertisements are not read on this platform"
+        };
         tracing::warn!(
             "network guard: this host's IPv4 default route goes through {} (a tunnel or a CLAT, \
-             464XLAT) and no NAT64 prefix is known (none configured, none learned from DNS64 or \
-             router advertisements). If that interface is a CLAT, name the network's NAT64 \
-             prefix in [egress] nat64_prefixes: an address under it can carry a private IPv4 \
-             address",
+             464XLAT) and no NAT64 prefix is known (none configured, {learned}). If that \
+             interface is a CLAT, name the network's NAT64 prefix in [egress] nat64_prefixes: an \
+             address under it can carry a private IPv4 address",
             names.join(", ")
         );
     }
@@ -1248,6 +1260,7 @@ impl HostFacts {
             unreadable: None,
             nat64_unsettled: false,
             nat64_unheld: None,
+            clat_prefix_unknown: false,
             nat64_uplink: None,
             nexthops: Vec::new(),
         }
@@ -1338,6 +1351,7 @@ impl HostFacts {
             unreadable: None,
             nat64_unsettled: raw.nat64_unsettled,
             nat64_unheld: raw.nat64_unheld,
+            clat_prefix_unknown: raw.clat_prefix_unknown,
             nat64_uplink: None,
             nexthops: raw.nexthops,
         }
@@ -1368,6 +1382,12 @@ impl HostFacts {
     /// route ([`RawFacts::nat64_unsettled`]).
     pub(crate) fn nat64_unsettled(&self) -> bool {
         self.nat64_unsettled
+    }
+
+    /// Whether the host goes out through a CLAT whose NAT64 prefix is not known and cannot be
+    /// learned here ([`RawFacts::clat_prefix_unknown`]: Windows).
+    pub(crate) fn clat_prefix_unknown(&self) -> bool {
+        self.clat_prefix_unknown
     }
 
     /// Why a NAT64 prefix named on the uplink could not be held ([`RawFacts::nat64_unheld`]),
@@ -1644,6 +1664,17 @@ impl HostFacts {
         warn_tunnelled_ipv4_without_nat64(&v4_links, clat);
         let (nat64_unsettled, nat64_unheld) =
             nat64_unsettled_on(&table, &nexthops, signature, clat);
+        // Windows: behind a CLAT, whose prefix comes from router advertisements the guard does
+        // not read there, IPv6 is refused while no prefix is known.
+        let clat_prefix_unknown = crate::nat64::refuses_ipv6_behind_unknown_clat(
+            crate::nat64::Uplink {
+                signature,
+                routed: [table.routes_family(false), table.routes_family(true)],
+                clat,
+            },
+            !crate::nat64::in_force().is_empty(),
+            crate::nat64::READS_PREF64,
+        );
         let public = if opts.discover_public_addresses {
             // Addresses confirmed under another uplink (a new default gateway, a VPN that came
             // up) are not this one's: discovery runs again, and meanwhile they are not known.
@@ -1668,6 +1699,7 @@ impl HostFacts {
                 pppoe_sessions: crate::routes::pppoe_sessions(),
                 nat64_unsettled,
                 nat64_unheld,
+                clat_prefix_unknown,
                 gateway_unresolved: uplink.unresolved,
             },
             opts,
