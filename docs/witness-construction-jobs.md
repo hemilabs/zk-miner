@@ -337,7 +337,10 @@ reads it still needs (recovery, the chain) use reserved lanes that bypass per-ca
     highest pending nonce; if it stays unmined while the head advances, or the safe-head lag passes
     600 s, it is replaced at its nonce by a minimal self-transfer so later nonces proceed, and re-sent
     when the throttle clears (inline jobs' fulfils are sent the same way: `fulfillJobHashed`, under
-    this rule);
+    this rule, except that for them the safe-head lag alone replaces a fulfil only when §13.5's
+    reading does not show the throttle would take it). The estimate and the reading a send waits
+    for take at most 5 s together (`da::FULFIL_DA_WAIT`); what is not read by then is unknown, which
+    never holds a first send, and the rest of the window is read in the background;
   - a batcher-stall fill eventually strands *any* fulfil, inline ones included; the guardian's router
     pause at a 2.75 MB backlog is what protects locks then.
 - **Ordinary blockspace.** Anyone can buy blockspace past a deadline; priced by the tip ladder and

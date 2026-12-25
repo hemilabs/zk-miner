@@ -37,9 +37,7 @@ use std::time::{Duration, Instant};
 use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use zkminer_chain::client::ChainClient;
-use zkminer_chain::da::{
-    batcher_view, da_bytes_upper_bound, live_tx_cap, Backlog, BacklogReader, BacklogReading,
-};
+use zkminer_chain::da::{batcher_view, da_bytes_upper_bound, live_tx_cap, Backlog, BacklogReading};
 use zkminer_contracts::bindings::{IGasPriceOracle, GAS_PRICE_ORACLE};
 
 // ── measured figures (743111, both ids; rounded up) ──────────────────────────────────────────
@@ -693,7 +691,6 @@ static CACHE: LazyLock<tokio::sync::Mutex<Cache>> = LazyLock::new(|| {
         readings: Readings::default(),
     })
 });
-static BACKLOG_READER: LazyLock<BacklogReader> = LazyLock::new(BacklogReader::default);
 
 /// The gate's readings: the chain's (read again at most once a minute) and the uploader keys'
 /// balances as the uploader last read them.
@@ -749,7 +746,8 @@ async fn chain_readings(client: &ChainClient) -> Readings {
     let dev = CONFIG.get().and_then(|c| c.dev_backlog);
     r.backlog = Some(match dev {
         Some(b) => BacklogReading::fixed(Backlog::Known(b), Some(0)),
-        None => BACKLOG_READER.read(client).await,
+        // The miner's one reader (the witness runtime's, the uploader's and every fulfil's).
+        None => client.backlog_reader().read(client).await,
     });
     cache.at = Some(Instant::now());
     cache.readings.clone()

@@ -60,9 +60,8 @@ pub(super) fn init_uploaders(
         Some(b) => zkminer_chain::da::BacklogSource::Fixed(
             zkminer_chain::da::BacklogReading::fixed(zkminer_chain::da::Backlog::Known(b), Some(0)),
         ),
-        None => zkminer_chain::da::BacklogSource::Reader(Arc::new(
-            zkminer_chain::da::BacklogReader::default(),
-        )),
+        // The miner's one reader: the claim gates and every fulfil read through the same cache.
+        None => zkminer_chain::da::BacklogSource::Reader(client.backlog_reader()),
     };
     match new_pool(
         client,
@@ -200,9 +199,7 @@ fn uploaders(client: &ChainClient, gpus: usize) -> Result<Arc<UploaderPool>> {
         client,
         &Default::default(),
         gpus,
-        zkminer_chain::da::BacklogSource::Reader(Arc::new(
-            zkminer_chain::da::BacklogReader::default(),
-        )),
+        zkminer_chain::da::BacklogSource::Reader(client.backlog_reader()),
         None,
     )?;
     Ok(UPLOADERS.get_or_init(|| pool).clone())

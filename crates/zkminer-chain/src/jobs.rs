@@ -31,6 +31,21 @@ const FULFIL_STATE_POLL: Duration = Duration::from_secs(4);
 /// (each re-publish also re-broadcasts it, should a node have dropped it), reading once a block.
 const FULFIL_HELD_WAIT: Duration = Duration::from_secs(60);
 const FULFIL_HELD_POLL: Duration = Duration::from_secs(12);
+/// What one fulfil send attempt needs of its budget: a few requests to send it, then its receipt
+/// wait and state poll. The DA rules' readings never wait into it ([`da_wait`]).
+const FULFIL_ATTEMPT: Duration =
+    Duration::from_secs(FULFIL_RECEIPT_WAIT.as_secs() + FULFIL_STATE_POLL.as_secs() + 2);
+
+/// How long the DA rules may wait for their estimate and backlog reading before a fulfil's send,
+/// `spent` into a send loop of `budget`: [`crate::da::FULFIL_DA_WAIT`], less where the budget left
+/// would then not hold one more attempt ([`FULFIL_ATTEMPT`]); zero once it does not.
+fn da_wait(budget: Option<Duration>, spent: Duration) -> Duration {
+    let wait = crate::da::FULFIL_DA_WAIT;
+    match budget {
+        Some(b) => wait.min(b.saturating_sub(spent).saturating_sub(FULFIL_ATTEMPT)),
+        None => wait,
+    }
+}
 /// Wait between reads while a lagging replica's head is still below a block we hold a receipt for.
 const LAG_RETRY_WAIT: Duration = Duration::from_secs(2);
 /// Per-rung receipt wait and state poll on the RELEASE ladder (~3 blocks + 1). The release window
@@ -2554,38 +2569,64 @@ impl ChainClient {
         }
         // The DA throttle rules (witness-construction-jobs §5.5), for a hashed fulfil sent with them:
         // estimate the exact transaction, then gate a re-send after a replacement, or a large
-        // fulfil's first send, on a backlog reading. A hold touches no nonce.
+        // fulfil's first send, on a backlog reading. A hold touches no nonce. The step waits at most
+        // `da_wait` for the estimate and the reading together: what is not known by then is
+        // unknown, which never holds a first send.
         let da_run: Option<DaRun> = match (&call, da) {
             (FulfilCall::Hashed(f), Some(cfg)) => {
-                let est = match crate::da::estimate_fulfil_da_bytes(
-                    self,
-                    job_id,
-                    f,
-                    &public_values,
-                    &crate::da::SealSpec::Exact(proof_bytes.clone()),
-                )
-                .await
-                {
-                    Ok(e) => e.estimated_bytes,
-                    Err(e) => {
+                let wait = da_wait(budget, started.elapsed());
+                let step = std::time::Instant::now();
+                // Sized with the seal's proof replaced by filler of its length: the same estimate,
+                // and the proof does not reach the endpoint before the fulfil is broadcast.
+                let sized = if wait.is_zero() {
+                    Err("no time was left in the budget".to_string())
+                } else {
+                    match tokio::time::timeout(
+                        wait,
+                        crate::da::estimate_fulfil_da_bytes(
+                            self,
+                            job_id,
+                            f,
+                            &public_values,
+                            &crate::da::SealSpec::proof_hidden(&proof_bytes),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(e)) => Ok(e),
+                        Ok(Err(e)) => Err(format!("{e:#}")),
+                        Err(_) => Err(format!("no answer within {} ms", wait.as_millis())),
+                    }
+                };
+                let (est, large) = match sized {
+                    Ok(e) => (e.estimated_bytes, e.is_large()),
+                    Err(why) => {
                         let tx = crate::da::conservative_fulfil_tx(
                             self.chain_id,
                             self.hemi_prove,
                             calldata.clone(),
                         );
                         let bound = crate::da::da_bytes_upper_bound(tx.len());
+                        // The bound counts the ABI's zero words as incompressible: held to the
+                        // standard shapes' own bound, not to the oracle's 600-byte line.
+                        let standard = crate::da::standard_fulfil_da_upper_bound();
+                        let large = bound > standard;
                         tracing::warn!(
-                            "{what}: DA estimate for {job_id} failed ({e:#}); using the FastLZ upper \
-                             bound, {bound} bytes"
+                            "{what}: DA estimate for {job_id} failed ({why}); using the FastLZ upper \
+                             bound, {bound} bytes: {} for the DA nonce rule (standard fulfils bound \
+                             at up to {standard})",
+                            if large { "large" } else { "standard" }
                         );
-                        bound
+                        (bound, large)
                     }
                 };
-                let large = est > crate::da::STANDARD_FULFIL_DA_BYTES;
                 let replaced = self.da_book().replaced(job_id);
                 let stashed = self.has_abandoned_nonce(job_id);
                 if replaced.is_some() || (large && !stashed) {
-                    let reading = cfg.backlog.read(self).await;
+                    let reading = cfg
+                        .backlog
+                        .read_within(self, wait.saturating_sub(step.elapsed()))
+                        .await;
                     let gate = match replaced {
                         Some(r) => {
                             let head = match reading.head {
@@ -2664,7 +2705,8 @@ impl ChainClient {
             // DA nonce rule: a published large fulfil that stays unmined while the head advances (or
             // the safe-head lag passes its limit) is replaced at its nonce by a self-transfer.
             if let Some(d) = da_run.as_ref().filter(|d| d.large && published) {
-                match self.da_stuck_step(job_id, nonce, d).await {
+                let wait = da_wait(budget, started.elapsed());
+                match self.da_stuck_step(job_id, nonce, d, wait).await {
                     DaStep::Continue => {}
                     DaStep::Replaced(why) => {
                         // The nonce is spent by the self-transfer: nothing to stash.
@@ -3514,10 +3556,16 @@ impl ChainClient {
     }
 
     /// The DA nonce rule's detector, once per send attempt of a published large fulfil at `nonce`:
-    /// observe the head, the mined count and the safe-head lag; past the head-advance threshold,
-    /// read the backlog for evidence that the throttle may be what holds it; replace it by a
-    /// self-transfer when [`crate::da::NonceRuleConfig::verdict`] says so.
-    async fn da_stuck_step(&self, job_id: B256, nonce: u64, d: &DaRun<'_>) -> DaStep {
+    /// observe the head, the mined count and the safe-head lag; where a trigger needs it, read the
+    /// backlog (waiting at most `wait`, see [`da_wait`]) for evidence that the throttle may be what
+    /// holds it; replace it by a self-transfer when [`crate::da::NonceRuleConfig::verdict`] says so.
+    async fn da_stuck_step(
+        &self,
+        job_id: B256,
+        nonce: u64,
+        d: &DaRun<'_>,
+        wait: Duration,
+    ) -> DaStep {
         let entry = self.da_book().get(nonce);
         let Some(entry) = entry.filter(|e| e.job_id == job_id) else {
             return DaStep::Continue;
@@ -3531,9 +3579,14 @@ impl ChainClient {
         };
         let rule = d.cfg.rule;
         let unmined = obs.head.saturating_sub(entry.first_accepted_head);
-        // Only read the backlog when it can change the verdict (past the head-advance threshold).
-        let filter = if rule.require_da_evidence && unmined >= rule.unmined_blocks.max(1) {
-            d.cfg.backlog.read(self).await.backlog.would_filter(d.est)
+        // Only read the backlog when it can change the verdict.
+        let filter = if rule.reads_backlog(unmined, obs.safe_lag_secs) {
+            d.cfg
+                .backlog
+                .read_within(self, wait)
+                .await
+                .backlog
+                .would_filter(d.est)
         } else {
             None
         };
@@ -4709,6 +4762,31 @@ mod fees_over_floor_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod da_wait_tests {
+    use super::*;
+
+    /// The DA rules wait a few seconds at most before a fulfil's send, and never into the time the
+    /// budget keeps for one attempt.
+    #[test]
+    fn the_da_rules_wait_a_few_seconds_at_most() {
+        let s = Duration::from_secs;
+        let most = crate::da::FULFIL_DA_WAIT;
+        assert_eq!(most, s(5));
+        assert_eq!(FULFIL_ATTEMPT, s(20));
+        assert_eq!(da_wait(None, s(0)), most);
+        assert_eq!(da_wait(None, s(9_999)), most);
+        assert_eq!(da_wait(Some(s(3_600)), s(10)), most);
+        // The shortest round the lifecycle starts (30 s) waits the whole of it...
+        assert_eq!(da_wait(Some(s(30)), s(1)), most);
+        // ...less once the budget left would not hold an attempt after it, then nothing.
+        assert_eq!(da_wait(Some(s(30)), s(7)), s(3));
+        assert_eq!(da_wait(Some(s(30)), s(10)), Duration::ZERO);
+        assert_eq!(da_wait(Some(s(10)), s(0)), Duration::ZERO);
+        assert_eq!(da_wait(Some(s(10)), s(60)), Duration::ZERO);
     }
 }
 

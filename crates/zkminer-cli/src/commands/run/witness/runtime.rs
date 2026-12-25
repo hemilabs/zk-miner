@@ -87,8 +87,8 @@ use zkminer_chain::auction::{
 use zkminer_chain::binding::check_journal_binding;
 use zkminer_chain::client::ChainClient;
 use zkminer_chain::da::{
-    estimate_fulfil_da_bytes, Backlog, BacklogReader, BacklogReading, BacklogSource, DaCapPolicy,
-    Decision, NonceRuleConfig, SealSpec,
+    estimate_fulfil_da_bytes, Backlog, BacklogReading, BacklogSource, DaCapPolicy, Decision,
+    NonceRuleConfig, SealSpec,
 };
 use zkminer_chain::descriptor::{
     compute_descriptor_hash, fetch_job_descriptor_checked_with_form, FetchedDescriptor,
@@ -1148,7 +1148,9 @@ impl WitnessRuntime {
                 );
                 BacklogSource::Fixed(BacklogReading::fixed(Backlog::Known(b), Some(0)))
             }
-            None => BacklogSource::Reader(Arc::new(BacklogReader::default())),
+            // The miner's one reader: inline fulfils, the Keccak STARK claim gate and the session
+            // uploader read through the same cache.
+            None => BacklogSource::Reader(client.backlog_reader()),
         };
         let mut da_policy = DaCapPolicy::new(w.fulfil_da_cap_bytes).unwrap_or_default();
         da_policy.hold_backlog_bytes = w.da_backlog_hold_bytes;

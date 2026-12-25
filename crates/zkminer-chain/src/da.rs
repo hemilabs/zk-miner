@@ -30,7 +30,9 @@
 //! curve at `1.159 x` the measured backlog ([`batcher_view`]).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use alloy::consensus::{SignableTransaction, TxEip1559};
 use alloy::eips::BlockNumberOrTag;
@@ -82,6 +84,17 @@ pub const DEFAULT_BACKLOG_MAX_BLOCKS: u64 = 150;
 pub const MIN_ESTIMATED_DA_BYTES: u64 = 100;
 /// A RISC Zero Groth16 seal: the 4-byte verifier selector, then the 256-byte proof.
 pub const RISC0_GROTH16_SEAL_LEN: usize = 260;
+/// A Groth16 proof (eight BN254 field elements), the last bytes of every Groth16 seal: RISC Zero's
+/// behind its selector, SP1's behind its verifier hash, exit code, vk root and proof nonce.
+pub const GROTH16_PROOF_LEN: usize = 256;
+/// The longest a fulfil waits before a send for its DA estimate and its backlog reading together.
+/// The DA rules hold a fulfil only on a reading that proves the throttle would filter it, so what
+/// is not read by then is unknown, which never holds a first send. About 17 receipt reads at the
+/// default 4 requests a second, beside the estimate and the two headers: a window the miner's
+/// other readings keep cached is read well within it.
+pub const FULFIL_DA_WAIT: Duration = Duration::from_secs(5);
+/// The longest one reading started by [`BacklogReader::read_in_background`] runs.
+const BACKGROUND_READING_LIMIT: Duration = Duration::from_secs(120);
 /// `FulfilFailure::error_name` of a fulfil held (or replaced) by the DA throttle rules: KEEP the lock
 /// and call the fulfil again later; it re-sends once the throttle clears.
 pub const DA_THROTTLE_HOLD_NAME: &str = "DaThrottleHold";
@@ -393,6 +406,23 @@ pub fn hashed_fulfil_da_upper_bound(
     da_bytes_upper_bound(conservative_fulfil_tx(u64::MAX, Address::ZERO, calldata).len())
 }
 
+/// What a fulfil is held to for the DA nonce rule when the oracle cannot be read for it: the
+/// size-only bound ([`hashed_fulfil_da_upper_bound`]) of the longest fulfil of standard shape, an
+/// SP1 Groth16 seal with a 32-byte journal and no extra data: 917 estimated bytes (913 on Hemi's
+/// chain ids), where the oracle puts such fulfils at 527-645, depending on the descriptor's
+/// fields. A fulfil whose own bound is above it is large then.
+///
+/// The bound counts every byte as incompressible, where the ABI's zero words compress: a standard
+/// RISC Zero fulfil's is 830 against the oracle's 491-593, so held to the 600 of
+/// [`STANDARD_FULFIL_DA_BYTES`] every fulfil would be large for that send. Held to this, a fulfil
+/// no longer than an SP1 one of standard shape (any RISC Zero Groth16 fulfil with a journal of up
+/// to 128 bytes and no extra data) is standard, which the oracle would put at most about 80 bytes
+/// over the line; the throttle leaves such a fulfil out at the same backlog as a 600-byte one (the
+/// live cap falls below 680 and below 600 within 0.02 MB of each other).
+pub fn standard_fulfil_da_upper_bound() -> u64 {
+    hashed_fulfil_da_upper_bound(32, 0, 0, crate::binding::SP1_GROTH16_SEAL_BYTES)
+}
+
 /// A fulfil that does not fit the operator's DA cap ([`hashed_fulfil_fits_da_cap`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FulfilOverDaCap {
@@ -451,6 +481,9 @@ pub enum SealSpec {
     /// filler must be too — zeros would compress to almost nothing and under-estimate by about
     /// `len` bytes.
     Placeholder { len: usize },
+    /// A proven seal before its fulfil is broadcast ([`SealSpec::proof_hidden`]): its bytes in
+    /// front of the Groth16 proof as they are, the proof replaced by filler.
+    ProofHidden(Bytes),
 }
 
 impl SealSpec {
@@ -461,9 +494,26 @@ impl SealSpec {
         }
     }
 
+    /// The seal to size a proven `seal` with before it is broadcast: what is in front of its last
+    /// [`GROTH16_PROOF_LEN`] bytes as it is (a verifier selector; SP1's exit code, vk root and
+    /// proof nonce, words anyone can compute), the proof itself replaced by incompressible filler
+    /// of its length. The estimate is that of the transaction sent, since a proof does not compress
+    /// and the words in front of it compress the same, and the proof does not reach the endpoint
+    /// before the fulfil does. (Filler for the whole seal would size an SP1 fulfil about 46 bytes
+    /// high: its zero exit code and proof-nonce padding compress.)
+    pub fn proof_hidden(seal: &[u8]) -> Self {
+        let keep = seal.len().saturating_sub(GROTH16_PROOF_LEN);
+        let mut out = seal[..keep].to_vec();
+        out.extend_from_slice(&incompressible(
+            seal.len() - keep,
+            b"zkminer/da/seal-placeholder",
+        ));
+        SealSpec::ProofHidden(out.into())
+    }
+
     pub fn bytes(&self) -> Bytes {
         match self {
-            SealSpec::Exact(b) => b.clone(),
+            SealSpec::Exact(b) | SealSpec::ProofHidden(b) => b.clone(),
             SealSpec::Placeholder { len } => incompressible(*len, b"zkminer/da/seal-placeholder"),
         }
     }
@@ -591,13 +641,41 @@ pub struct BlockDa {
 }
 
 /// Reads the backlog, caching each unposted block's contribution by number and hash, so a reading
-/// fetches only the blocks it has not seen: two headers (head, safe), the receipts of each new block,
-/// and one header to check that the new blocks extend the cached ones. A head whose hash changed, or
-/// new blocks that do not extend the cache, drop the cache (a reorg). Readers are serialized, so
-/// concurrent callers never fetch the same block twice.
+/// fetches only the blocks no reading has seen: two headers (head, safe), the receipts of each new
+/// block, and one header to check that the new blocks extend the cached ones. A head whose hash
+/// changed, or new blocks that do not extend the cache, drop the cache (a reorg).
+///
+/// One reader serves the whole miner ([`ChainClient::backlog_reader`]): the claim gates, the
+/// session uploader and every fulfil read through the same cache, each in the pacer lane of its
+/// own work. Readings in one lane take turns, so they never fetch the same block twice. Readings
+/// in different lanes do not wait for one another (the cache is never locked across a request): a
+/// held lock's reading is not held behind a candidate's scan, and at most fetches again a block
+/// the other was fetching at that moment.
 pub struct BacklogReader {
     cfg: BacklogConfig,
-    cache: tokio::sync::Mutex<BTreeMap<u64, BlockDa>>,
+    cache: std::sync::Mutex<BlockCache>,
+    /// One reading at a time in each pacer lane.
+    turns: [tokio::sync::Mutex<()>; crate::rpc_meter::Lane::ALL.len()],
+    /// A reading of [`Self::read_in_background`] is under way.
+    background: AtomicBool,
+}
+
+/// The unposted blocks read so far.
+#[derive(Default)]
+struct BlockCache {
+    /// Raised each time the cache is dropped for a reorg: a reading that began before then holds
+    /// blocks of the chain as it was, and writes none of them here.
+    epoch: u64,
+    blocks: BTreeMap<u64, BlockDa>,
+}
+
+impl BlockCache {
+    /// Drop everything (a reorg), for the readings still running too. The new epoch.
+    fn reset(&mut self) -> u64 {
+        self.blocks.clear();
+        self.epoch += 1;
+        self.epoch
+    }
 }
 
 impl Default for BacklogReader {
@@ -610,7 +688,9 @@ impl BacklogReader {
     pub fn new(cfg: BacklogConfig) -> Self {
         Self {
             cfg,
-            cache: tokio::sync::Mutex::new(BTreeMap::new()),
+            cache: std::sync::Mutex::new(BlockCache::default()),
+            turns: Default::default(),
+            background: AtomicBool::new(false),
         }
     }
 
@@ -618,8 +698,55 @@ impl BacklogReader {
         self.cfg
     }
 
+    /// Read the window in the background, for a reading that was cut off
+    /// ([`BacklogSource::read_within`]): what it fetches is cached, so the next reading (the
+    /// fulfil's next round, its stuck detector, a claim gate) finds the window read. In the pacer's
+    /// default lane, behind every held lock's, lock and pre-claim request, so it holds none of
+    /// them, and nothing waits for it; one at a time, and for at most two minutes.
+    pub fn read_in_background(self: &Arc<Self>, client: &ChainClient) {
+        if self.background.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Cleared however the task ends (also when the runtime drops it).
+        struct Running(Arc<BacklogReader>);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                self.0.background.store(false, Ordering::Release);
+            }
+        }
+        let running = Running(self.clone());
+        let client = client.clone();
+        tokio::spawn(crate::rpc_meter::with_lane(
+            crate::rpc_meter::Lane::Default,
+            async move {
+                match tokio::time::timeout(BACKGROUND_READING_LIMIT, running.0.read(&client)).await
+                {
+                    Ok(r) => tracing::debug!(
+                        "DA backlog read in the background: {:?} ({} blocks fetched)",
+                        r.backlog,
+                        r.blocks_fetched
+                    ),
+                    Err(_) => tracing::debug!(
+                        "DA backlog background reading stopped after {} s; what it read is cached",
+                        BACKGROUND_READING_LIMIT.as_secs()
+                    ),
+                }
+                drop(running);
+            },
+        ));
+    }
+
+    /// The cache. Never held across an `.await`.
+    fn cache(&self) -> std::sync::MutexGuard<'_, BlockCache> {
+        self.cache.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// One reading. Never fails: whatever cannot be read leaves the backlog [`Backlog::Unknown`]
     /// (with a [`BacklogReading::note`]), and a failed header read leaves the lag `None`.
+    ///
+    /// It takes as long as the endpoint takes to serve every unposted block not cached yet (up to
+    /// [`BacklogConfig::max_blocks`] receipt reads, one after the other). Dropped part-way, it
+    /// leaves what it read cached.
     pub async fn read(&self, client: &ChainClient) -> BacklogReading {
         let own = client.da_book().unmined_bytes();
         let mut r = BacklogReading::fixed(Backlog::Unknown, None);
@@ -630,6 +757,11 @@ impl BacklogReader {
             r.note = Some(why);
             r
         };
+        // Taken before the headers are read: a reading that waited here starts from the head as it
+        // is once its turn comes, with the blocks the one before it fetched already cached.
+        let _turn = self.turns[crate::rpc_meter::current_lane() as usize]
+            .lock()
+            .await;
         let lag = match client.safe_head_lag().await {
             Ok(l) => l,
             Err(e) => return unknown(r, format!("head/safe read failed: {e:#}")),
@@ -661,24 +793,36 @@ impl BacklogReader {
         let Some(unposted_from) = lag.safe.checked_add(1) else {
             return unknown(r, format!("safe block {} is out of range", lag.safe));
         };
-        let mut cache = self.cache.lock().await;
-        // Posted blocks no longer count; a changed head is a reorg.
-        cache.retain(|n, _| *n > lag.safe);
-        if cache
-            .get(&lag.head)
-            .and_then(|b| b.hash)
-            .is_some_and(|h| h != lag.head_hash)
-        {
-            cache.clear();
-        }
+        let reorged = || "the unposted blocks changed during the reading (a reorg)".to_string();
+        // This reading's own copy of its window: what is cached now, then what it fetches. Another
+        // reading may drop posted blocks from the cache meanwhile; it cannot change these.
+        let (mut epoch, mut have) = {
+            let mut cache = self.cache();
+            // Posted blocks no longer count; a changed head is a reorg.
+            cache.blocks.retain(|n, _| *n > lag.safe);
+            if cache
+                .blocks
+                .get(&lag.head)
+                .and_then(|b| b.hash)
+                .is_some_and(|h| h != lag.head_hash)
+            {
+                cache.reset();
+            }
+            let have: BTreeMap<u64, BlockDa> = cache
+                .blocks
+                .range(unposted_from..=lag.head)
+                .map(|(n, b)| (*n, b.clone()))
+                .collect();
+            (cache.epoch, have)
+        };
         let mut missing: Vec<u64> = (unposted_from..=lag.head)
-            .filter(|n| !cache.contains_key(n))
+            .filter(|n| !have.contains_key(n))
             .collect();
         // The new blocks must extend the cached ones.
         if let Some(&first) = missing.first() {
             let below = first
                 .checked_sub(1)
-                .and_then(|p| cache.get(&p))
+                .and_then(|p| have.get(&p))
                 .and_then(|b| b.hash);
             if let Some(cached) = below {
                 match client
@@ -688,7 +832,12 @@ impl BacklogReader {
                 {
                     Ok(Some(b)) if b.header.parent_hash == cached => {}
                     Ok(Some(_)) => {
-                        cache.clear();
+                        let mut cache = self.cache();
+                        if cache.epoch != epoch {
+                            return unknown(r, reorged());
+                        }
+                        epoch = cache.reset();
+                        have.clear();
                         missing = (unposted_from..=lag.head).collect();
                     }
                     Ok(None) => return unknown(r, format!("block {first} not served")),
@@ -697,6 +846,17 @@ impl BacklogReader {
             }
         }
         for n in missing {
+            {
+                let cache = self.cache();
+                if cache.epoch != epoch {
+                    return unknown(r, reorged());
+                }
+                // A reading in another lane fetched it meanwhile.
+                if let Some(b) = cache.blocks.get(&n) {
+                    have.insert(n, b.clone());
+                    continue;
+                }
+            }
             let receipts: serde_json::Value = match client
                 .provider
                 .raw_request("eth_getBlockReceipts".into(), (format!("0x{n:x}"),))
@@ -709,15 +869,26 @@ impl BacklogReader {
             let Some(list) = receipts.as_array() else {
                 return unknown(r, format!("eth_getBlockReceipts({n}) returned no list"));
             };
-            cache.insert(n, block_da(list, n));
+            let block = block_da(list, n);
+            {
+                let mut cache = self.cache();
+                if cache.epoch != epoch {
+                    return unknown(r, reorged());
+                }
+                cache.blocks.insert(n, block.clone());
+            }
+            have.insert(n, block);
         }
         // A head that moved under the scan.
-        if cache
+        if have
             .get(&lag.head)
             .and_then(|b| b.hash)
             .is_some_and(|h| h != lag.head_hash)
         {
-            cache.clear();
+            let mut cache = self.cache();
+            if cache.epoch == epoch {
+                cache.reset();
+            }
             return unknown(
                 r,
                 format!("block {} changed during the scan (a reorg)", lag.head),
@@ -725,7 +896,7 @@ impl BacklogReader {
         }
         let mut sum: u64 = 0;
         for n in unposted_from..=lag.head {
-            match cache.get(&n) {
+            match have.get(&n) {
                 Some(b) => {
                     if let Some(why) = &b.unreadable {
                         return unknown(r, why.clone());
@@ -815,6 +986,37 @@ impl BacklogSource {
             BacklogSource::Fixed(r) => r.clone(),
         }
     }
+
+    /// [`Self::read`] for a fulfil, which waits at most `wait` for it (see [`FULFIL_DA_WAIT`]): a
+    /// chain reading not done by then is [`Backlog::Unknown`] (no lag, a note saying so). What it
+    /// fetched stays cached, and the rest of the window is read in the background
+    /// ([`BacklogReader::read_in_background`]). The cut-off part ran in the caller's pacer lane.
+    pub async fn read_within(&self, client: &ChainClient, wait: Duration) -> BacklogReading {
+        let reader = match self {
+            BacklogSource::Reader(r) => r,
+            BacklogSource::Fixed(r) => return r.clone(),
+        };
+        let unknown = |why: String| {
+            let mut r = BacklogReading::fixed(Backlog::Unknown, None);
+            r.own_unmined_bytes = client.da_book().unmined_bytes();
+            r.note = Some(why);
+            r
+        };
+        if wait.is_zero() {
+            return unknown("no time was left for a backlog reading".into());
+        }
+        match tokio::time::timeout(wait, reader.read(client)).await {
+            Ok(r) => r,
+            Err(_) => {
+                reader.read_in_background(client);
+                unknown(format!(
+                    "the backlog reading did not finish within {} ms (it goes on in the \
+                     background)",
+                    wait.as_millis()
+                ))
+            }
+        }
+    }
 }
 
 // ── the DA nonce rule ─────────────────────────────────────────────────────────
@@ -837,6 +1039,9 @@ pub struct NonceRuleConfig {
     /// blockspace competition keeps its fee ladder: replacing it would restart the ladder at the
     /// bottom, and make holding it out cheap (INTERACTION_GUIDE §6).
     pub require_da_evidence: bool,
+    /// The same for the safe-lag trigger. Off in §5.5's rule (the witness path's): a high lag
+    /// alone replaces there. On for inline fulfils ([`Self::inline`]).
+    pub safe_lag_requires_da_evidence: bool,
 }
 
 impl Default for NonceRuleConfig {
@@ -846,7 +1051,34 @@ impl Default for NonceRuleConfig {
             safe_lag_secs: SAFE_LAG_REPLACE_SECS,
             resend_backoff_blocks: DEFAULT_RESEND_BACKOFF_BLOCKS,
             require_da_evidence: true,
+            safe_lag_requires_da_evidence: false,
         }
+    }
+}
+
+impl NonceRuleConfig {
+    /// The rule an inline fulfil is sent under: §5.5's, except that a high safe-head lag replaces
+    /// it only with the head-advance trigger's evidence (a reading that does not show it fits). A
+    /// lag over 600 s is a batcher that has not posted for 10 minutes, which on a quiet chain leaves
+    /// the backlog far below the throttle: replacing a fulfil that missed one block then held it for
+    /// up to 50 blocks (10 minutes) each time, where a reading that shows it fits now keeps it
+    /// pooled on its fee ladder. A reading that is unknown (a lag past the 150-block scan cap, 30
+    /// minutes) still replaces it as before.
+    pub fn inline() -> Self {
+        Self {
+            safe_lag_requires_da_evidence: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether [`Self::verdict`] reads its `filter` for a fulfil unmined for `blocks` blocks at a
+    /// safe-head lag of `safe_lag_secs`, i.e. whether the detector needs a backlog reading for it.
+    pub fn reads_backlog(&self, blocks: u64, safe_lag_secs: Option<u64>) -> bool {
+        let head_advanced = self.require_da_evidence && blocks >= self.unmined_blocks.max(1);
+        let lagging = self.safe_lag_requires_da_evidence
+            && blocks >= 1
+            && safe_lag_secs.is_some_and(|s| s > self.safe_lag_secs);
+        head_advanced || lagging
     }
 }
 
@@ -905,8 +1137,8 @@ pub enum Gate {
 impl NonceRuleConfig {
     /// The verdict on the fulfil at `nonce`, first accepted at head `first_head`, given `obs` and
     /// `filter` — [`Backlog::would_filter`] of a fresh reading (`None`: unknown, which counts as
-    /// evidence). The caller may pass anything for `filter` while the head-advance threshold is not
-    /// reached: it is read only past it.
+    /// evidence). The caller may pass anything for `filter` where [`Self::reads_backlog`] says it
+    /// is not read.
     pub fn verdict(
         &self,
         nonce: u64,
@@ -919,7 +1151,10 @@ impl NonceRuleConfig {
         }
         let blocks = obs.head.saturating_sub(first_head);
         if let Some(secs) = obs.safe_lag_secs {
-            if blocks >= 1 && secs > self.safe_lag_secs {
+            if blocks >= 1
+                && secs > self.safe_lag_secs
+                && (!self.safe_lag_requires_da_evidence || filter != Some(false))
+            {
                 return StuckVerdict::Replace(StuckReason::SafeLag { secs, blocks });
             }
         }
@@ -1366,6 +1601,156 @@ mod tests {
             c.verdict(7, 100, obs(90, 7, None), None),
             StuckVerdict::Waiting { blocks_unmined: 0 }
         );
+    }
+
+    /// Inline fulfils: a high safe-head lag replaces a fulfil only with the head-advance trigger's
+    /// evidence. One a reading shows the throttle would let through stays on its fee ladder; an
+    /// unknown reading, or one that shows it filtered, replaces it as §5.5's rule does.
+    #[test]
+    fn the_inline_safe_lag_trigger_needs_evidence() {
+        let c = NonceRuleConfig::inline();
+        assert_eq!(
+            c.verdict(7, 100, obs(101, 7, Some(601)), Some(false)),
+            StuckVerdict::Waiting { blocks_unmined: 1 }
+        );
+        for filter in [None, Some(true)] {
+            assert_eq!(
+                c.verdict(7, 100, obs(101, 7, Some(601)), filter),
+                StuckVerdict::Replace(StuckReason::SafeLag {
+                    secs: 601,
+                    blocks: 1
+                }),
+                "{filter:?}"
+            );
+        }
+        // Not before a missed block, nor at the limit.
+        assert_eq!(
+            c.verdict(7, 100, obs(100, 7, Some(9_999)), None),
+            StuckVerdict::Waiting { blocks_unmined: 0 }
+        );
+        assert_eq!(
+            c.verdict(7, 100, obs(101, 7, Some(600)), None),
+            StuckVerdict::Waiting { blocks_unmined: 1 }
+        );
+        // The head-advance trigger is §5.5's.
+        assert_eq!(
+            c.verdict(7, 100, obs(140, 7, Some(9_999)), Some(false)),
+            StuckVerdict::Waiting { blocks_unmined: 40 }
+        );
+        assert_eq!(
+            c.verdict(7, 100, obs(110, 7, Some(30)), None),
+            StuckVerdict::Replace(StuckReason::HeadAdvanced { blocks: 10 })
+        );
+        // The witness path keeps §5.5's: the lag alone replaces.
+        assert!(!NonceRuleConfig::default().safe_lag_requires_da_evidence);
+    }
+
+    /// The detector reads the backlog exactly where a trigger needs the evidence.
+    #[test]
+    fn the_detector_reads_where_a_trigger_needs_evidence() {
+        let witness = NonceRuleConfig::default();
+        let inline = NonceRuleConfig::inline();
+        for c in [witness, inline] {
+            assert!(!c.reads_backlog(9, Some(30)));
+            assert!(c.reads_backlog(10, Some(30)));
+            assert!(c.reads_backlog(10, None));
+            assert!(!c.reads_backlog(0, Some(9_999)));
+        }
+        // The lag trigger: evidence on the inline path only.
+        assert!(!witness.reads_backlog(1, Some(601)));
+        assert!(inline.reads_backlog(1, Some(601)));
+        assert!(!inline.reads_backlog(1, Some(600)));
+        assert!(!inline.reads_backlog(1, None));
+        let literal = NonceRuleConfig {
+            require_da_evidence: false,
+            ..witness
+        };
+        assert!(!literal.reads_backlog(50, Some(30)));
+    }
+
+    /// Before a fulfil is broadcast its estimate carries no byte of its proof: the bytes in front
+    /// of the Groth16 proof (a selector; SP1's exit code, vk root and proof nonce) as they are, the
+    /// proof replaced by filler of its length.
+    #[test]
+    fn a_proven_seal_is_sized_with_its_proof_hidden() {
+        let proof = incompressible(GROTH16_PROOF_LEN, b"the proof");
+        let risc0 = [&[0x73, 0xc4, 0x57, 0xba][..], &proof[..]].concat();
+        let sp1 = [
+            &[0xa4, 0x59, 0x4c, 0x59][..],
+            &[0u8; 32][..],
+            &incompressible(32, b"vk root")[..],
+            &[0u8; 32][..],
+            &proof[..],
+        ]
+        .concat();
+        assert_eq!(sp1.len(), crate::binding::SP1_GROTH16_SEAL_BYTES);
+        for seal in [&risc0, &sp1] {
+            let hidden = SealSpec::proof_hidden(seal).bytes();
+            assert_eq!(hidden.len(), seal.len());
+            let front = seal.len() - GROTH16_PROOF_LEN;
+            assert_eq!(hidden[..front], seal[..front]);
+            assert_ne!(hidden[front..], seal[front..]);
+            // No run of the proof survives.
+            let shown = hidden.windows(8).any(|w| proof.windows(8).any(|p| p == w));
+            assert!(!shown, "a piece of the proof is in the spec");
+            // ...and the filler is as incompressible as the proof was.
+            let mut seen = std::collections::HashSet::new();
+            assert!(hidden[front..].windows(8).all(|w| seen.insert(w.to_vec())));
+        }
+        // Shorter than a proof (a single-leg Keccak STARK selector): filler of its length.
+        let short = SealSpec::proof_hidden(&[0x0b, 0xd8, 0xee, 0x7e]).bytes();
+        assert_eq!(short.len(), 4);
+        assert_ne!(short[..], [0x0b, 0xd8, 0xee, 0x7e]);
+        assert!(SealSpec::proof_hidden(&[]).bytes().is_empty());
+    }
+
+    /// When the oracle cannot be read, a standard fulfil is not large: the size-only bound of the
+    /// real calldata is held to the standard shapes' bound, not to the 600-byte line it always
+    /// exceeds (a standard RISC Zero fulfil bounds at 830).
+    #[test]
+    fn a_failed_estimate_leaves_a_standard_fulfil_standard() {
+        let standard = standard_fulfil_da_upper_bound();
+        assert_eq!(standard, 917);
+        let router = Address::repeat_byte(0xcc);
+        // What the fulfil path computes for the calldata it is about to send.
+        let bound = |journal: usize, callback: usize, seal: usize| {
+            let d = sized_descriptor(4_096, callback, 0);
+            let calldata = crate::jobs::fulfill_job_hashed_calldata(
+                B256::repeat_byte(9),
+                &HashedFulfil::from_descriptor(&d),
+                &incompressible(journal, b"journal"),
+                &incompressible(seal, b"seal"),
+            );
+            da_bytes_upper_bound(conservative_fulfil_tx(743111, router, calldata).len())
+        };
+        let sp1 = crate::binding::SP1_GROTH16_SEAL_BYTES;
+        assert_eq!(bound(32, 0, RISC0_GROTH16_SEAL_LEN), 830);
+        assert!(bound(32, 0, RISC0_GROTH16_SEAL_LEN) > STANDARD_FULFIL_DA_BYTES);
+        for (journal, seal) in [
+            (32, RISC0_GROTH16_SEAL_LEN),
+            (0, RISC0_GROTH16_SEAL_LEN),
+            (128, RISC0_GROTH16_SEAL_LEN),
+            (32, sp1),
+            (32, 4),
+        ] {
+            assert!(
+                bound(journal, 0, seal) <= standard,
+                "journal {journal}, seal {seal}: {}",
+                bound(journal, 0, seal)
+            );
+        }
+        // Past the standard shapes: large.
+        for (journal, callback, seal) in [
+            (160, 0, RISC0_GROTH16_SEAL_LEN),
+            (64, 0, sp1),
+            (32, 1_024, RISC0_GROTH16_SEAL_LEN),
+            (1_024, 0, RISC0_GROTH16_SEAL_LEN),
+        ] {
+            assert!(
+                bound(journal, callback, seal) > standard,
+                "journal {journal}, callback {callback}, seal {seal}"
+            );
+        }
     }
 
     #[test]

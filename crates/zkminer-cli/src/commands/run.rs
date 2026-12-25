@@ -17897,7 +17897,7 @@ async fn process_job_lifecycle(
     .then(|| {
         (
             zkminer_chain::jobs::HashedFulfil::from_descriptor(&descriptor),
-            fulfil::inline_fulfil_da(),
+            fulfil::inline_fulfil_da(client),
         )
     });
     // Retried BY CLASS until the job settles or its window closes (handoff §9). Each round re-reads

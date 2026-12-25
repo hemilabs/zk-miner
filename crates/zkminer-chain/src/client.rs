@@ -104,6 +104,8 @@ pub struct ChainClient {
     /// §5.5): each accepted fulfil's estimated DA bytes and first-acceptance head, and the large
     /// fulfils replaced by a self-transfer awaiting a re-send. Shared across clones.
     da_book: Arc<std::sync::Mutex<crate::da::DaSendBook>>,
+    /// The DA backlog reader of this client and its clones ([`Self::backlog_reader`]).
+    backlog_reader: Arc<crate::da::BacklogReader>,
     /// Locks whose fulfil was mined without settling them (keyed by jobId): what bounds the sends
     /// made after such a revert (see [`crate::jobs::MAX_BLIND_FULFIL_RESENDS`]). Shared across
     /// clones.
@@ -748,6 +750,7 @@ impl ChainClient {
             nonce_mgr: Arc::new(crate::nonce::NonceManager::new()),
             abandoned_fulfill_nonces: Arc::new(std::sync::Mutex::new(Default::default())),
             da_book: Arc::new(std::sync::Mutex::new(Default::default())),
+            backlog_reader: Arc::new(crate::da::BacklogReader::default()),
             fulfil_reverts: Arc::new(std::sync::Mutex::new(Default::default())),
             rpc_meter,
             throttle,
@@ -1710,6 +1713,15 @@ impl ChainClient {
     /// `.await`.
     pub fn da_book(&self) -> std::sync::MutexGuard<'_, crate::da::DaSendBook> {
         self.da_book.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The one DA backlog reader of this client and its clones (see
+    /// [`crate::da::BacklogReader`]). Everything that reads the backlog through this endpoint (the
+    /// claim gates, the session uploader, every fulfil) takes it from here, so each unposted
+    /// block's receipts are fetched once for all of them, and a fulfil that needs a reading finds
+    /// the window the others already read.
+    pub fn backlog_reader(&self) -> Arc<crate::da::BacklogReader> {
+        self.backlog_reader.clone()
     }
 
     /// Requests dispatched and waiting in each lane of this client's pacer

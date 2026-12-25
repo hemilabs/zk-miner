@@ -7,11 +7,10 @@
 //! under the linked risc0's verifier parameters, which is what the chain's verifier will decide. An
 //! SP1 seal is held to its size and its circuit's prefix only: this build links no SP1 verifier.
 
-use std::sync::{Arc, OnceLock};
-
 use alloy::primitives::B256;
 use zkminer_chain::auction::ProofSystem;
-use zkminer_chain::da::{Backlog, BacklogReader, BacklogReading, BacklogSource, NonceRuleConfig};
+use zkminer_chain::client::ChainClient;
+use zkminer_chain::da::{Backlog, BacklogReading, BacklogSource, NonceRuleConfig};
 use zkminer_chain::jobs::FulfilDa;
 use zkminer_contracts::bindings::JobDescriptor;
 use zkminer_prover::engine::ProofOutput;
@@ -227,24 +226,22 @@ pub(super) fn hashed_entry_point(deployment_verified: bool, code_pins_skipped: b
 }
 
 /// The DA throttle rules an inline fulfil is sent under: the witness path's
-/// (witness-construction-jobs §5.5). A fulfil of the standard size is sent as it always was; a
-/// LARGE one (a long journal or long extra data) goes out only as this key's highest pending
-/// nonce, is held while a backlog reading proves the sequencer would leave it out, and is replaced
-/// at its nonce if it stays unmined, so that it cannot hold every later transaction of the key.
-/// One backlog reader serves every inline fulfil of the process (`[dev] da_backlog_bytes` in its
-/// place on a local test network).
-pub(super) fn inline_fulfil_da() -> FulfilDa {
-    static BACKLOG: OnceLock<BacklogSource> = OnceLock::new();
-    let backlog =
-        BACKLOG.get_or_init(
-            || match super::pq_gate::config().and_then(|c| c.dev_backlog) {
-                Some(b) => BacklogSource::Fixed(BacklogReading::fixed(Backlog::Known(b), Some(0))),
-                None => BacklogSource::Reader(Arc::new(BacklogReader::default())),
-            },
-        );
+/// (witness-construction-jobs §5.5), but for the safe-lag trigger (`NonceRuleConfig::inline`). A
+/// fulfil of the standard size is sent as it always was; a LARGE one (a long journal or long
+/// extra data) goes out only as this key's highest pending nonce, is held while a backlog reading
+/// proves the sequencer would leave it out, and is replaced at its nonce if it stays unmined, so
+/// that it cannot hold every later transaction of the key. The backlog is read through `client`'s
+/// reader, the one the witness claim gate, the Keccak STARK claim gate and the session uploader
+/// read through: an inline fulfil finds the unposted window they already read (`[dev]
+/// da_backlog_bytes` in its place on a local test network). No reading holds the send for more
+/// than a few seconds (`zkminer_chain::da::FULFIL_DA_WAIT`).
+pub(super) fn inline_fulfil_da(client: &ChainClient) -> FulfilDa {
     FulfilDa {
-        rule: NonceRuleConfig::default(),
-        backlog: backlog.clone(),
+        rule: NonceRuleConfig::inline(),
+        backlog: match super::pq_gate::config().and_then(|c| c.dev_backlog) {
+            Some(b) => BacklogSource::Fixed(BacklogReading::fixed(Backlog::Known(b), Some(0))),
+            None => BacklogSource::Reader(client.backlog_reader()),
+        },
     }
 }
 
@@ -541,16 +538,54 @@ mod tests {
         // With the DA rules, and at the lock's block like the full form.
         let call = &f[hashed..full];
         assert!(call.contains("Some(da),") && call.contains("Some(lock_block),"));
-        // The witness path's rule, and one reader.
-        let da = inline_fulfil_da();
-        assert_eq!(da.rule, NonceRuleConfig::default());
-        assert!(matches!(da.backlog, BacklogSource::Reader(_)));
-        let (BacklogSource::Reader(a), BacklogSource::Reader(b)) =
-            (da.backlog, inline_fulfil_da().backlog)
-        else {
-            panic!("a chain reader")
-        };
-        assert!(Arc::ptr_eq(&a, &b));
+        assert!(f.contains("fulfil::inline_fulfil_da(client),"));
+    }
+
+    /// One backlog reader serves the miner: the chain client's. The inline fulfil, the witness
+    /// runtime (its claim gate and its fulfils), the Keccak STARK claim gate and the session
+    /// uploader all read through it, so an inline fulfil that needs a reading finds the unposted
+    /// window the others already read, and no path keeps a cache of its own to scan from cold.
+    #[test]
+    fn every_backlog_reading_goes_through_the_clients_reader() {
+        let own = include_str!("fulfil.rs");
+        let own = &own[..own.find("#[cfg(test)]").expect("the tests")];
+        let da = &own[own.find("pub(super) fn inline_fulfil_da(").expect("moved")..];
+        let da = &da[..da.find("\n}\n").expect("its end")];
+        assert!(da.contains("None => BacklogSource::Reader(client.backlog_reader()),"));
+        // The witness path's rule, but for the safe-lag trigger, which needs evidence here.
+        assert!(da.contains("rule: NonceRuleConfig::inline(),"));
+        let inline = NonceRuleConfig::inline();
+        assert!(inline.safe_lag_requires_da_evidence);
+        assert_eq!(
+            NonceRuleConfig {
+                safe_lag_requires_da_evidence: false,
+                ..inline
+            },
+            NonceRuleConfig::default()
+        );
+        for (name, src) in [
+            ("fulfil.rs", own),
+            ("pq.rs", include_str!("pq.rs")),
+            ("pq_gate.rs", include_str!("pq_gate.rs")),
+            ("witness/runtime.rs", include_str!("witness/runtime.rs")),
+        ] {
+            let code = src.split("#[cfg(test)]").next().unwrap();
+            for made in ["BacklogReader::default()", "BacklogReader::new("] {
+                assert!(
+                    !code.contains(made),
+                    "{name} makes a backlog reader of its own ({made})"
+                );
+            }
+        }
+        // Each of them takes the client's.
+        for (name, src, uses) in [
+            ("pq.rs", include_str!("pq.rs"), 2),
+            ("pq_gate.rs", include_str!("pq_gate.rs"), 1),
+            ("witness/runtime.rs", include_str!("witness/runtime.rs"), 1),
+        ] {
+            let code = src.split("#[cfg(test)]").next().unwrap();
+            assert_eq!(code.matches(".backlog_reader()").count(), uses, "{name}");
+        }
     }
 
     /// The claim gate's size check: an ordinary job fits whatever its `inputData`; a journal or
