@@ -536,7 +536,7 @@ pub(crate) fn save(path: &Path, file: &LatchFile) -> Result<()> {
     // Flushed before the rename, and the rename after it: a power loss (a laptop's battery) leaves
     // the old file or the new one, never an empty one. On Windows a scanner or indexer holding either
     // file for a moment is waited out (`replace_file`).
-    zkminer_chain::replace::replace_file(path, &tmp, |tmp| {
+    zkminer_config::replace::replace_file(path, &tmp, |tmp| {
         #[cfg(windows)]
         {
             zkminer_prover::windows_sandbox::write_secret_file(tmp, content.as_bytes())

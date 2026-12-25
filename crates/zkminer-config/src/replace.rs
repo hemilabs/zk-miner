@@ -1,7 +1,12 @@
 //! Replacing a state file whole: the new contents go to a temporary file beside it, which is flushed
 //! to disk and then renamed over it, so a crash or a power cut leaves the old file or the new one,
-//! never a torn or an empty one. The lock journal, the slash latch and the Keccak STARK session's
-//! records (the session record, the top-up ledger, the seals) are saved this way.
+//! never a torn or an empty one. The lock journal, the slash latch, the Keccak STARK session's
+//! records (the session record, the top-up ledger, the seals and transaction records) and the saved
+//! benchmark are written this way.
+//!
+//! The rename itself is made durable too: on Unix by flushing the directory after it, on Windows,
+//! where a directory cannot be opened to flush, by moving with `MOVEFILE_WRITE_THROUGH`, which
+//! returns once the move is on disk.
 //!
 //! On Windows a rename is refused while another process has the file it replaces, or the temporary
 //! file, open without delete sharing (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`), and a stale
@@ -9,7 +14,10 @@
 //! agents open files they did not write for a few milliseconds, and not every one shares delete: one
 //! such moment failed a save outright. So on Windows each step is tried again while it fails that way,
 //! for about a second in all ([`BUSY_RETRY_FOR`]). A hold that lasts longer still fails the save, and
-//! its caller reports it as before (the journal pages `JOURNAL-UNWRITABLE`).
+//! its caller reports it as before (the journal pages `JOURNAL-UNWRITABLE`). A read-only attribute on
+//! the file (`attrib +r`, a restore that kept it), which Windows' rename refuses with the same access
+//! denied where Unix renames over a read-only file, is cleared first: the file is replaced whole, and
+//! the attribute would only have made every save fail.
 
 use std::io;
 use std::path::Path;
@@ -46,10 +54,10 @@ impl ReplaceError {
 }
 
 /// Write `path` whole: `write` makes and fills `tmp` (a sibling of `path`; it replaces a stale one),
-/// which is then flushed to disk and renamed over `path`; on Unix the directory is flushed after the
-/// rename. Both flushes are best effort: a volume that refuses one (macOS's `F_FULLFSYNC` on a network
-/// or FUSE volume) does not stop a save, whose file is complete either way. A writer that must know
-/// its data is on disk flushes it itself, inside `write`. On Windows a step refused because another
+/// which is then flushed to disk and renamed over `path`, the rename made durable ([`rename_over`]).
+/// The flushes are best effort: a volume that refuses one (macOS's `F_FULLFSYNC` on a network or
+/// FUSE volume) does not stop a save, whose file is complete either way. A writer that must know its
+/// data is on disk flushes it itself, inside `write`. On Windows a step refused because another
 /// process holds a file in its way ([`is_busy`]) is tried again, for [`BUSY_RETRY_FOR`] in all.
 pub fn replace_file(
     path: &Path,
@@ -66,12 +74,55 @@ pub fn replace_file(
             .open(tmp)?
             .sync_all()
     });
-    retry_busy(until, || std::fs::rename(tmp, path)).map_err(ReplaceError::Rename)?;
-    #[cfg(unix)]
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    retry_busy(until, || rename_over(tmp, path)).map_err(ReplaceError::Rename)
+}
+
+/// `tmp` renamed over `path`, durably. Unix: `rename`, then the directory flushed (best effort).
+/// Windows: the target's read-only attribute cleared (see the module docs), then `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`.
+pub fn rename_over(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+            fn GetFileAttributesW(name: *const u16) -> u32;
+            fn SetFileAttributesW(name: *const u16, attributes: u32) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+        let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+        let (from, to) = (wide(tmp), wide(path));
+        // SAFETY: NUL-terminated paths that outlive the calls.
+        let attributes = unsafe { GetFileAttributesW(to.as_ptr()) };
+        if attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_READONLY != 0 {
+            // SAFETY: as above. A failure shows as the move's own refusal below.
+            unsafe { SetFileAttributesW(to.as_ptr(), attributes & !FILE_ATTRIBUTE_READONLY) };
+        }
+        // SAFETY: as above.
+        if unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, path)?;
+        #[cfg(unix)]
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(())
+    }
 }
 
 /// Whether `e` is Windows refusing an open, a rename or a delete because another process holds the
@@ -237,6 +288,28 @@ mod tests {
             .unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
             holder.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A read-only attribute on the file (an honest `attrib +r`): Windows' rename refuses to
+        /// replace it (access denied; Unix renames over a read-only file), which failed every save of
+        /// the journal. The helper clears it and replaces the file.
+        #[test]
+        fn a_read_only_file_is_replaced() {
+            let dir = tempfile_dir();
+            let path = dir.join("job_journal.json");
+            let tmp = dir.join("job_journal.json.tmp");
+            std::fs::write(&path, b"old").unwrap();
+            let mut ro = std::fs::metadata(&path).unwrap().permissions();
+            ro.set_readonly(true);
+            std::fs::set_permissions(&path, ro).unwrap();
+            // As it was: a plain rename over it is refused.
+            std::fs::write(&tmp, b"new").unwrap();
+            let refused = std::fs::rename(&tmp, &path).unwrap_err();
+            assert_eq!(refused.raw_os_error(), Some(5), "{refused:?}");
+            replace_file(&path, &tmp, |t| std::fs::write(t, b"new")).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert!(!tmp.exists());
             let _ = std::fs::remove_dir_all(&dir);
         }
 

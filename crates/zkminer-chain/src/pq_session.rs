@@ -246,12 +246,13 @@ pub(crate) fn short(id: B256) -> String {
     format!("0x{}", &h[..8])
 }
 
-/// Write `body` to `path` and fsync it (and its directory), replacing it whole
-/// ([`crate::replace::replace_file`], which on Windows waits out a scanner holding a file).
+/// Write `body` to `path` and fsync it, replacing it whole with a durable rename
+/// ([`zkminer_config::replace::replace_file`]: the directory flushed on Unix, a write-through move
+/// on Windows, where a directory cannot be flushed; a scanner holding a file there waited out).
 pub fn write_synced(path: &Path, body: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
-    crate::replace::replace_file(path, &tmp, |tmp| {
+    zkminer_config::replace::replace_file(path, &tmp, |tmp| {
         let mut f = std::fs::File::create(tmp)?;
         f.write_all(body)?;
         f.sync_all()

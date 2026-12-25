@@ -22735,8 +22735,22 @@ fn page_storage(code: &str, why: &str) {
         tracing::error!(
             "PAGE: {code} — {why}: no job is claimed and no proof started until it is fixed (a \
              proof whose start cannot be recorded could crash the miner over and over without the \
-             crash-loop limit ever seeing it). Free disk space on that volume"
+             crash-loop limit ever seeing it). {}",
+            storage_remedy(code)
         );
+    }
+}
+
+/// What to do about a storage page: a full volume for `DISK-LOW`; for a journal that cannot be
+/// saved, what the error above names (it need not be the disk: the folder's permissions, another
+/// program keeping the file open).
+fn storage_remedy(code: &str) -> &'static str {
+    if code == "DISK-LOW" {
+        "Free disk space on that volume"
+    } else {
+        "The error says why: free disk space if the volume is full; otherwise let the miner's \
+         account write `~/.zkminer` and replace the file there (its permissions, a program keeping \
+         it open)"
     }
 }
 
@@ -22930,6 +22944,9 @@ mod host_release_tests {
             1_900_000_000 - DEADLINE_RELEASE_MARGIN_SECS
         )));
         assert_eq!(crate::logging::event_id("BACKEND-UNAVAILABLE"), 155);
+        // A journal that cannot be saved is not always a full disk: the page says so.
+        assert!(storage_remedy("DISK-LOW").starts_with("Free disk space"));
+        assert!(storage_remedy("JOURNAL-UNWRITABLE").contains("permissions"));
     }
 
     /// Where the prove loop pages a release the host caused, and where it holds a lock whose backend

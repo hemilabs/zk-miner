@@ -4341,7 +4341,7 @@ pub fn save_benchmark_to_for_test(
     save_benchmark_to(path, "v-test", "fp-test", suite)
 }
 
-/// Writes `saved` to `path` atomically (temp file, fsync, rename, fsync of the directory).
+/// Writes `saved` to `path` atomically (temp file, fsync, a durable rename: `replace_file`).
 fn write_saved_benchmark(path: &std::path::Path, saved: &SavedBenchmark) -> Result<(), String> {
     // Ensure the directory exists
     if let Some(parent) = path.parent() {
@@ -4365,28 +4365,27 @@ fn write_saved_benchmark(path: &std::path::Path, saved: &SavedBenchmark) -> Resu
     // and rename a torn result, while the error path below deletes the other writer's temp.
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     // fsync the handle we actually WROTE. The first version reopened the file `O_RDONLY` and
-    // synced that, which syncs nothing we care about and whose result was discarded anyway.
-    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+    // synced that, which syncs nothing we care about and whose result was discarded anyway. The
+    // rename is made durable as every state file's is (`replace_file`: the directory flushed on
+    // Unix, a write-through move on Windows, where a directory cannot be flushed), and waits out a
+    // scanner holding either file for a moment.
+    let replaced = zkminer_config::replace::replace_file(path, &tmp, |tmp| {
         use std::io::Write;
+        let mut f = std::fs::File::create(tmp)?;
         f.write_all(json.as_bytes())?;
         f.sync_all()
     });
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed to write benchmark cache temp file: {e}"));
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Failed to install benchmark cache: {e}"));
-    }
-    // And the DIRECTORY, so the rename itself survives a power loss rather than only the
-    // bytes it points at.
-    if let Some(parent) = path.parent() {
-        if let Ok(d) = std::fs::File::open(parent) {
-            let _ = d.sync_all();
+    match replaced {
+        Ok(()) => Ok(()),
+        Err(zkminer_config::replace::ReplaceError::Write(e)) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("Failed to write benchmark cache temp file: {e}"))
+        }
+        Err(zkminer_config::replace::ReplaceError::Rename(e)) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("Failed to install benchmark cache: {e}"))
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

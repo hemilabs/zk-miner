@@ -199,7 +199,7 @@ pub(crate) fn save_last_good(config: &ZkMinerConfig) {
         return;
     }
     let tmp = target.with_extension("toml.tmp");
-    let saved = zkminer_chain::replace::replace_file(&target, &tmp, |tmp| {
+    let saved = zkminer_config::replace::replace_file(&target, &tmp, |tmp| {
         #[cfg(windows)]
         {
             zkminer_prover::windows_sandbox::write_secret_file(tmp, &bytes)

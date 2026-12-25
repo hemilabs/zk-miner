@@ -2,6 +2,7 @@ pub mod config;
 pub mod devices;
 pub mod env;
 pub mod pq;
+pub mod replace;
 pub mod wallet;
 #[cfg(windows)]
 pub mod wallet_win;

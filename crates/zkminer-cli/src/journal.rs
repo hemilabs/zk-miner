@@ -546,7 +546,7 @@ impl JobJournal {
         // shutdown that ends the miner leaves the old file or the new one, never an empty one. On
         // Windows a scanner or indexer that holds either file for a moment is waited out
         // (`replace_file`); a hold that lasts fails the save, as before.
-        zkminer_chain::replace::replace_file(path, &tmp, |tmp| {
+        zkminer_config::replace::replace_file(path, &tmp, |tmp| {
             // Windows, with Low-integrity workers: unreadable to them from its creation.
             #[cfg(windows)]
             {
@@ -1005,12 +1005,10 @@ mod tests {
         let journal = include_str!("journal.rs");
         let save = &journal[journal.find("pub fn save_to(").unwrap()..];
         assert!(save[..save.find("\n    }\n").unwrap()]
-            .contains("zkminer_chain::replace::replace_file("));
-        let replace = include_str!("../../zkminer-chain/src/replace.rs");
+            .contains("zkminer_config::replace::replace_file("));
+        let replace = include_str!("../../zkminer-config/src/replace.rs");
         let body = &replace[replace.find("pub fn replace_file(").unwrap()..];
-        assert!(
-            body.find(".sync_all()").unwrap() < body.find("std::fs::rename(tmp, path)").unwrap()
-        );
+        assert!(body.find(".sync_all()").unwrap() < body.find("rename_over(tmp, path)").unwrap());
     }
 
     #[test]
