@@ -671,6 +671,35 @@ mod tests {
         assert_eq!(event_id("SOMETHING-NEW"), 199);
     }
 
+    /// No two page codes share an event id (a trigger or a monitoring rule names a code by its id),
+    /// and none has 199, the id every code not listed shares: every `"CODE" => id` arm of
+    /// [`event_id`], read from this file, checked against the function itself.
+    #[test]
+    fn every_page_code_has_an_event_id_of_its_own() {
+        let body = include_str!("logging.rs")
+            .split("pub fn event_id(code: &str) -> u32 {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("event_id's body");
+        let arms: Vec<(&str, u32)> = body
+            .lines()
+            .filter_map(|line| {
+                let (code, id) = line.trim().split_once(" => ")?;
+                let code = code.strip_prefix('"')?.strip_suffix('"')?;
+                Some((code, id.trim_end_matches(',').parse().ok()?))
+            })
+            .collect();
+        assert!(arms.len() >= 40, "only {} arms read: {arms:?}", arms.len());
+        let mut seen = std::collections::BTreeMap::new();
+        for (code, id) in &arms {
+            assert_eq!(event_id(code), *id, "{code}");
+            assert_ne!(*id, 199, "{code} has the id of the codes not listed");
+            if let Some(other) = seen.insert(*id, *code) {
+                panic!("{code} and {other} share the event id {id}");
+            }
+        }
+    }
+
     /// A page line keeps no line break, no control character and no URL path or query (where RPC
     /// providers put API keys).
     #[test]
