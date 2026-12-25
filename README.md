@@ -1562,7 +1562,8 @@ Worth knowing:
   paged at every start, and each fails `zkminer doctor`. Every command that starts a process
   removes those variables from its own environment first, so no worker inherits one. `init` keeps an existing key file only if it is owned by the
   account (or Administrators) and its ACL grants no one but the account, SYSTEM and
-  Administrators. For a key file made another way, `icacls "<file>"
+  Administrators (read from the file's security descriptor itself), and, as it did not write
+  it, only once you type `yes` at the terminal: another account may have put it there. For a key file made another way, `icacls "<file>"
   /inheritance:r /grant:r "zkminer:(R,WO)" "SYSTEM:F"` leaves only the account and SYSTEM on it
   (quoted as here, the line works in cmd and in PowerShell). Keep `WO`: the miner
   labels the key file so that its Low-integrity workers cannot read it, which needs the right to

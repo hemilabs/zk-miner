@@ -145,6 +145,43 @@ fn read_env_key(var: &str) -> Option<(String, Zeroizing<String>)> {
     None
 }
 
+/// A key file `init` keeps but did not write (`path`, of `address`): another account may have put
+/// it there for the miner to adopt (in a folder other accounts may add files to, its ACL made to
+/// look private), and whatever the miner stakes and earns would then go to that account's key. Said
+/// plainly, with its owner and creation time, and used only when the operator types `yes` on a
+/// terminal (`terminal`, `answer`); with no terminal to ask on it is refused.
+fn confirm_kept_key(
+    path: &Path,
+    address: Address,
+    terminal: bool,
+    answer: impl FnOnce() -> Option<String>,
+) -> Result<()> {
+    println!(
+        "A key file is already at {} ({}): this init did not write it.",
+        path.display(),
+        origin(path)
+    );
+    println!("Its address is {address:?}. Whatever this miner stakes and earns goes to that key:");
+    println!("use it only if it is yours.");
+    let refused = || {
+        anyhow::anyhow!(
+            "{} is not used as the key: it was not written by this init and was not confirmed. If it \
+             is yours, run `zkminer init` again in a terminal and type yes; if not, move it away and \
+             run `zkminer init` to make a new key",
+            path.display()
+        )
+    };
+    if !terminal {
+        return Err(refused());
+    }
+    print!("Type yes to use it as this miner's key: ");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    match answer() {
+        Some(a) if a.trim().eq_ignore_ascii_case("yes") => Ok(()),
+        _ => Err(refused()),
+    }
+}
+
 /// Refuse to put a key file in a folder a sync client uploads (review 7 HT-1).
 fn refuse_cloud_folder(key_path: &Path) -> Result<()> {
     if let Some(folder) = zkminer_config::wallet::cloud_synced_folder(key_path) {
@@ -351,6 +388,19 @@ pub fn run(
         KeyPlan::Generate => {
             refuse_cloud_folder(&key_path)?;
             let made = zkminer_config::wallet::generate_key_file(&key_path)?;
+            if let KeyFile::Kept(address) = made {
+                // Another account may have put it there for the miner to adopt (a folder others
+                // may add files to): never taken without the operator's word.
+                confirm_kept_key(
+                    &key_path,
+                    address,
+                    std::io::IsTerminal::is_terminal(&std::io::stdin()),
+                    || {
+                        let mut line = String::new();
+                        std::io::stdin().read_line(&mut line).ok().map(|_| line)
+                    },
+                )?;
+            }
             config.wallet.key_source = "file".to_string();
             config.wallet.key_file_path = Some(key_path.to_string_lossy().into_owned());
             Some(made)
@@ -838,6 +888,25 @@ mod tests {
         let mut unread = JobJournal::default();
         unread.unparsed.insert("x".into(), serde_json::Value::Null);
         assert!(network_switch_refusal(Some(&testnet), &mainnet, &Ok(unread), now).is_some());
+    }
+
+    /// A key file init did not write is used only on the operator's `yes` at a terminal; with no
+    /// terminal, or any other answer, it is refused, naming the way on.
+    #[test]
+    fn a_key_file_init_did_not_write_is_used_only_when_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        std::fs::write(&path, b"x").unwrap();
+        let a = Address::repeat_byte(0xaa);
+        assert!(confirm_kept_key(&path, a, true, || Some("yes\n".into())).is_ok());
+        assert!(confirm_kept_key(&path, a, true, || Some(" YES ".into())).is_ok());
+        for answer in [Some("y\n".to_string()), Some(String::new()), None] {
+            let e = confirm_kept_key(&path, a, true, || answer.clone()).unwrap_err();
+            assert!(e.to_string().contains("move it away"), "{e}");
+        }
+        let never = || -> Option<String> { panic!("no terminal: nothing is asked") };
+        let e = confirm_kept_key(&path, a, false, never).unwrap_err();
+        assert!(e.to_string().contains("in a terminal"), "{e}");
     }
 
     /// After an import: check the address first, then delete every copy of the variable, each a

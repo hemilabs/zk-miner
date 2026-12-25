@@ -376,9 +376,9 @@ fn check_private(path: &std::path::Path) -> Result<()> {
     #[cfg(windows)]
     {
         let user = current_user_sid().context("cannot read this process's user")?;
-        let sddl = win_security::sddl(path, win_security::OWNER | win_security::DACL)
+        let view = win_security::acl_view_of(path)
             .with_context(|| format!("cannot read the owner and ACL of {}", path.display()))?;
-        let problems = key_acl_problems(&sddl, &user, &win_security::resolve_alias);
+        let problems = key_acl_problems(&view, &user);
         if !problems.is_empty() {
             bail!(
                 "{} is not private to this user ({}), so it is not used as the key. If this key \
@@ -387,7 +387,7 @@ fn check_private(path: &std::path::Path) -> Result<()> {
                  you did not put it there, do not use it",
                 path.display(),
                 problems.join("; "),
-                private_key_file_fix(&sddl, &user, &win_security::resolve_alias, path)
+                private_key_file_fix(&view, &user, path)
             );
         }
     }
@@ -419,9 +419,9 @@ pub fn ensure_private_file(path: &std::path::Path) -> Result<()> {
     #[cfg(windows)]
     {
         let user = current_user_sid().context("cannot read this process's user")?;
-        let sddl = win_security::sddl(path, win_security::OWNER | win_security::DACL)
+        let view = win_security::acl_view_of(path)
             .with_context(|| format!("cannot read the owner and ACL of {}", path.display()))?;
-        let problems = key_acl_problems(&sddl, &user, &win_security::resolve_alias);
+        let problems = key_acl_problems(&view, &user);
         if !problems.is_empty() {
             bail!(
                 "{} is not private to this user ({})",
@@ -441,10 +441,10 @@ pub fn ensure_private_file(path: &std::path::Path) -> Result<()> {
 #[cfg(windows)]
 fn windows_key_acl_problems(path: &std::path::Path) -> Option<(Vec<String>, String)> {
     let user = current_user_sid().ok()?;
-    let sddl = win_security::sddl(path, win_security::OWNER | win_security::DACL).ok()?;
-    let problems = key_acl_problems(&sddl, &user, &win_security::resolve_alias);
+    let view = win_security::acl_view_of(path).ok()?;
+    let problems = key_acl_problems(&view, &user);
     (!problems.is_empty()).then(|| {
-        let fix = private_key_file_fix(&sddl, &user, &win_security::resolve_alias, path);
+        let fix = private_key_file_fix(&view, &user, path);
         (problems, fix)
     })
 }
@@ -465,8 +465,8 @@ pub struct KeyFileExposure {
 #[cfg(windows)]
 pub fn windows_key_file_exposure(path: &std::path::Path) -> Option<KeyFileExposure> {
     let user = current_user_sid().ok()?;
-    let sddl = win_security::sddl(path, win_security::OWNER | win_security::DACL).ok()?;
-    key_file_exposure(&sddl, &user, &win_security::resolve_alias, path)
+    let view = win_security::acl_view_of(path).ok()?;
+    key_file_exposure(&view, &user, path)
 }
 
 /// Windows, a `file` key: the start-up page (`KEY-FILE-READABLE`, as Linux pages a key file other
@@ -561,49 +561,181 @@ fn sddl_sections(sddl: &str) -> SddlSections<'_> {
     out
 }
 
-/// What makes a key file with the owner-and-DACL `sddl` not private to the user `user` (a SID
-/// string): an owner other than the user or Administrators, no DACL or one that inherits, or an
-/// entry that grants anyone but the user, SYSTEM and Administrators. Deny entries and inherit-only
-/// entries (which do not apply to a file) are fine. `resolve` turns an SDDL SID alias (`SY`, `BA`,
-/// `WD`…) into a SID string and leaves a SID string as it is.
+/// An owner and DACL as the key file checks judge them, read from a security descriptor's binary
+/// form ([`acl_view`]), never from its SDDL text: a conditional entry's string literal is free text
+/// there, and one holding `))O:<sid>D:P(...)` read as a second owner and DACL that replaced the
+/// real ones (measured: a file another account owns, with Everyone: Full control, passed).
 #[cfg(any(windows, test))]
-fn key_acl_problems(sddl: &str, user: &str, resolve: &dyn Fn(&str) -> String) -> Vec<String> {
-    let sections = sddl_sections(sddl);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AclView {
+    owner: Option<String>,
+    /// `None`: no DACL at all, so anyone may open the file.
+    dacl: Option<DaclView>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DaclView {
+    /// `SE_DACL_PROTECTED`: nothing inherited from the folder.
+    protected: bool,
+    entries: Vec<AceView>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AceView {
+    /// `ACCESS_ALLOWED_ACE_TYPE` (0), `ACCESS_DENIED_ACE_TYPE` (1), and so on.
+    kind: u8,
+    /// `INHERIT_ONLY_ACE` (0x8), `INHERITED_ACE` (0x10), ...
+    flags: u8,
+    mask: u32,
+    /// `None` for a type whose SID this does not read.
+    sid: Option<String>,
+}
+
+/// `S-1-…` for the binary SID at the start of `sid`, or `None` if it is not one.
+#[cfg(any(windows, test))]
+fn binary_sid(sid: &[u8]) -> Option<String> {
+    let count = usize::from(*sid.get(1)?);
+    if sid.first() != Some(&1) || sid.len() < 8 + 4 * count {
+        return None;
+    }
+    let authority = sid[2..8].iter().fold(0u64, |a, b| (a << 8) | u64::from(*b));
+    let mut text = format!("S-1-{authority}");
+    for i in 0..count {
+        let at = 8 + 4 * i;
+        let sub = u32::from_le_bytes(sid[at..at + 4].try_into().ok()?);
+        text.push_str(&format!("-{sub}"));
+    }
+    Some(text)
+}
+
+/// [`AclView`] from the self-relative security descriptor `descriptor` (its owner and DACL);
+/// `Err` for one that does not read as such.
+#[cfg(any(windows, test))]
+fn acl_view(descriptor: &[u8]) -> Result<AclView, &'static str> {
+    const SE_DACL_PRESENT: u16 = 0x4;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const SE_SELF_RELATIVE: u16 = 0x8000;
+    let u16_at = |b: &[u8], at: usize| b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
+    let u32_at = |b: &[u8], at: usize| {
+        b.get(at..at + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let control = u16_at(descriptor, 2).ok_or("too short")?;
+    if control & SE_SELF_RELATIVE == 0 {
+        return Err("not self-relative");
+    }
+    let owner_at = u32_at(descriptor, 4).ok_or("too short")? as usize;
+    let owner = match owner_at {
+        0 => None,
+        at => Some(
+            binary_sid(descriptor.get(at..).ok_or("owner out of bounds")?).ok_or("a bad owner")?,
+        ),
+    };
+    let dacl_at = u32_at(descriptor, 16).ok_or("too short")? as usize;
+    if control & SE_DACL_PRESENT == 0 || dacl_at == 0 {
+        return Ok(AclView { owner, dacl: None });
+    }
+    let acl = descriptor.get(dacl_at..).ok_or("DACL out of bounds")?;
+    let count = u16_at(acl, 4).ok_or("DACL too short")?;
+    let mut entries = Vec::new();
+    let mut at = 8;
+    for _ in 0..count {
+        let kind = *acl.get(at).ok_or("an entry out of bounds")?;
+        let flags = *acl.get(at + 1).ok_or("an entry out of bounds")?;
+        let size = usize::from(u16_at(acl, at + 2).ok_or("an entry out of bounds")?);
+        if size < 8 || at + size > acl.len() {
+            return Err("an entry out of bounds");
+        }
+        let ace = &acl[at..at + size];
+        let mask = u32_at(ace, 4).ok_or("an entry too short")?;
+        // Where the SID starts: after the mask, or for an object entry after its flags and the
+        // GUIDs those say it carries.
+        let sid_at = match kind {
+            0 | 1 | 9 | 10 => Some(8),
+            5 | 6 | 11 | 12 => u32_at(ace, 8)
+                .map(|f| 12 + 16 * usize::from(f & 1 != 0) + 16 * usize::from(f & 2 != 0)),
+            _ => None,
+        };
+        let sid = sid_at.and_then(|s| ace.get(s..)).and_then(binary_sid);
+        entries.push(AceView {
+            kind,
+            flags,
+            mask,
+            sid,
+        });
+        at += size;
+    }
+    Ok(AclView {
+        owner,
+        dacl: Some(DaclView {
+            protected: control & SE_DACL_PROTECTED != 0,
+            entries,
+        }),
+    })
+}
+
+/// Whether `kind` is a deny entry (plain, object, callback or callback object).
+#[cfg(any(windows, test))]
+fn denies(kind: u8) -> bool {
+    matches!(kind, 1 | 6 | 10 | 12)
+}
+
+/// What makes a key file with the owner and DACL `view` not private to the user `user` (a SID
+/// string): an owner other than the user or Administrators, no DACL or one that inherits, or an
+/// entry that grants anyone but the user, SYSTEM and Administrators, or of a kind other than a
+/// plain allow (a callback or object entry, one this cannot read). Deny entries and inherit-only
+/// entries (which do not apply to a file) are fine.
+#[cfg(any(windows, test))]
+fn key_acl_problems(view: &AclView, user: &str) -> Vec<String> {
+    const INHERIT_ONLY_ACE: u8 = 0x8;
     let mut problems = Vec::new();
     let allowed = |sid: &str| sid == user || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
-    match sections.owner.map(resolve) {
+    match view.owner.as_deref() {
         Some(o) if o == user || o == ADMINISTRATORS_SID => {}
-        Some(o) => problems.push(format!("owned by {o}")),
+        Some(o) => problems.push(format!("owned by {}", account_of(o))),
         None => problems.push("its owner could not be read".to_string()),
     }
-    match &sections.dacl {
-        Some((flags, _)) if flags.contains("NO_ACCESS_CONTROL") => {
-            problems.push("it has no ACL: anyone may open it".to_string())
-        }
+    match &view.dacl {
         None => problems.push("it has no ACL: anyone may open it".to_string()),
-        Some((flags, aces)) => {
-            if !flags.contains('P') {
+        Some(dacl) => {
+            if !dacl.protected {
                 problems.push(ACL_INHERITS.to_string());
             }
-            for ace in aces {
-                let fields: Vec<&str> = ace.split(';').collect();
-                let (Some(kind), Some(ace_flags), Some(sid)) =
-                    (fields.first(), fields.get(1), fields.get(5))
-                else {
-                    problems.push(format!("an entry it does not understand ({ace})"));
-                    continue;
-                };
-                if ace_flags.contains("IO") || matches!(*kind, "D" | "OD" | "XD") {
+            for ace in &dacl.entries {
+                if ace.flags & INHERIT_ONLY_ACE != 0 || denies(ace.kind) {
                     continue;
                 }
-                let sid = resolve(sid);
-                if *kind != "A" || !allowed(&sid) {
-                    problems.push(format!("an entry ({ace}) for {}", account_of(&sid)));
+                match ace.sid.as_deref() {
+                    Some(sid) if ace.kind == 0 && allowed(sid) => {}
+                    Some(sid) => problems.push(format!(
+                        "an entry ({}, rights {:#x}) for {}",
+                        ace_kind_name(ace.kind),
+                        ace.mask,
+                        account_of(sid)
+                    )),
+                    None => problems.push(format!(
+                        "an entry it does not understand (type {}, rights {:#x})",
+                        ace.kind, ace.mask
+                    )),
                 }
             }
         }
     }
     problems
+}
+
+/// An entry kind as an operator reads it.
+#[cfg(any(windows, test))]
+fn ace_kind_name(kind: u8) -> &'static str {
+    match kind {
+        0 => "allowed",
+        5 => "allowed for an object type",
+        9 => "allowed on a condition",
+        11 => "allowed on a condition for an object type",
+        _ => "of another kind",
+    }
 }
 
 /// [`key_acl_problems`]' reason for a DACL that is not protected. On its own it lets no one else in
@@ -633,18 +765,17 @@ fn account_of(sid: &str) -> String {
 /// commands that take it from them ([`private_key_file_fix`]); `None` when no one may.
 #[cfg(any(windows, test))]
 fn key_file_exposure(
-    sddl: &str,
+    view: &AclView,
     user: &str,
-    resolve: &dyn Fn(&str) -> String,
     path: &std::path::Path,
 ) -> Option<KeyFileExposure> {
-    let why: Vec<String> = key_acl_problems(sddl, user, resolve)
+    let why: Vec<String> = key_acl_problems(view, user)
         .into_iter()
         .filter(|p| p != ACL_INHERITS)
         .collect();
     (!why.is_empty()).then(|| KeyFileExposure {
         why: why.join("; "),
-        fix: private_key_file_fix(sddl, user, resolve, path),
+        fix: private_key_file_fix(view, user, path),
     })
 }
 
@@ -655,35 +786,27 @@ fn key_file_exposure(
 /// SID (`*S-1-...`) and every argument quoted, so each line works as typed in cmd and in
 /// PowerShell (which expands no `%USERNAME%`, and reads `(R,WO)` unquoted as an expression).
 #[cfg(any(windows, test))]
-fn private_key_file_fix(
-    sddl: &str,
-    user: &str,
-    resolve: &dyn Fn(&str) -> String,
-    path: &std::path::Path,
-) -> String {
-    let sections = sddl_sections(sddl);
+fn private_key_file_fix(view: &AclView, user: &str, path: &std::path::Path) -> String {
+    const INHERITED_ACE: u8 = 0x10;
     let p = path.display();
     let mut lines = Vec::new();
-    if sections
+    if view
         .owner
-        .map(resolve)
+        .as_deref()
         .is_none_or(|o| o != user && o != ADMINISTRATORS_SID)
     {
         lines.push(format!("icacls \"{p}\" /setowner \"*{user}\""));
     }
     let mut set =
         format!("icacls \"{p}\" /inheritance:r /grant:r \"*{user}:F\" \"*{SYSTEM_SID}:F\"");
-    let mut removed: Vec<String> = Vec::new();
-    for ace in sections.dacl.map(|(_, aces)| aces).unwrap_or_default() {
-        let fields: Vec<&str> = ace.split(';').collect();
-        let (Some(kind), Some(flags), Some(sid)) = (fields.first(), fields.get(1), fields.get(5))
-        else {
+    let mut removed: Vec<&str> = Vec::new();
+    for ace in view.dacl.iter().flat_map(|d| &d.entries) {
+        let Some(sid) = ace.sid.as_deref() else {
             continue;
         };
-        if flags.contains("ID") || matches!(*kind, "D" | "OD" | "XD") {
+        if ace.flags & INHERITED_ACE != 0 || denies(ace.kind) {
             continue;
         }
-        let sid = resolve(sid);
         if sid != user && sid != SYSTEM_SID && sid != ADMINISTRATORS_SID && !removed.contains(&sid)
         {
             set.push_str(&format!(" /remove:g \"*{sid}\""));
@@ -743,6 +866,93 @@ mod win_security {
         let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
         LocalFree(p.cast());
         s
+    }
+
+    /// The owner and DACL of the file `path` names (a link followed, as the key is read through it),
+    /// read in their binary form ([`super::acl_view`]): the key file checks judge these, never SDDL
+    /// text, which a conditional entry's string literal can fill with a second owner and DACL.
+    pub(super) fn acl_view_of(path: &std::path::Path) -> std::io::Result<super::AclView> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn GetKernelObjectSecurity(
+                handle: *mut c_void,
+                information: u32,
+                descriptor: *mut c_void,
+                length: u32,
+                needed: *mut u32,
+            ) -> i32;
+        }
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .share_mode(0x7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let mut needed = 0u32;
+        // SAFETY: an open handle; a size query (no buffer).
+        unsafe {
+            GetKernelObjectSecurity(
+                file.as_raw_handle(),
+                OWNER | DACL,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if needed == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        // SAFETY: an open handle and a buffer of at least `needed` bytes that outlives the call.
+        if unsafe {
+            GetKernelObjectSecurity(
+                file.as_raw_handle(),
+                OWNER | DACL,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        super::acl_view(&bytes).map_err(std::io::Error::other)
+    }
+
+    /// The self-relative binary form of the security descriptor `sddl`, for tests of
+    /// [`super::acl_view`].
+    #[cfg(test)]
+    pub fn binary_descriptor(sddl: &str) -> Vec<u8> {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl: *const u16,
+                revision: u32,
+                descriptor: *mut *mut c_void,
+                size: *mut u32,
+            ) -> i32;
+        }
+        let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let (mut descriptor, mut size) = (std::ptr::null_mut(), 0u32);
+        // SAFETY: a NUL-terminated string and out-pointers; the descriptor is copied and freed.
+        unsafe {
+            assert!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    &mut size,
+                ) != 0,
+                "{sddl}"
+            );
+            let bytes = std::slice::from_raw_parts(descriptor.cast::<u8>(), size as usize).to_vec();
+            LocalFree(descriptor);
+            bytes
+        }
     }
 
     /// The parts `information` of `path`'s security descriptor, as SDDL. Needs READ_CONTROL only.
@@ -1587,20 +1797,23 @@ mod tests {
         assert_eq!(sddl_sections(""), SddlSections::default());
     }
 
+    /// The owner and DACL of the security descriptor `sddl`, as the checks read a file's: from
+    /// the binary form.
+    #[cfg(windows)]
+    fn view(sddl: &str) -> AclView {
+        acl_view(&win_security::binary_descriptor(sddl)).unwrap()
+    }
+
     /// KE-3: a kept key file must be private to the user: owned by them (or Administrators, as
     /// one an administrator copied in), a protected DACL, and grants to the user, SYSTEM and
-    /// Administrators only.
+    /// Administrators only. Judged from the binary descriptor: a conditional entry whose string
+    /// literal spells a second owner and DACL (`))O:<user>D:P(...)`, which an SDDL-text reading
+    /// took for the real ones) changes nothing.
+    #[cfg(windows)]
     #[test]
     fn a_key_file_is_kept_only_when_private_to_the_user() {
         let user = "S-1-5-21-1-2-3-1001";
-        let resolve = |s: &str| match s {
-            "SY" => SYSTEM_SID.to_string(),
-            "BA" => ADMINISTRATORS_SID.to_string(),
-            "BU" => "S-1-5-32-545".to_string(),
-            "WD" => "S-1-1-0".to_string(),
-            other => other.to_string(),
-        };
-        let ok = |sddl: &str| key_acl_problems(sddl, user, &resolve);
+        let ok = |sddl: &str| key_acl_problems(&view(sddl), user);
         // As `create_private` makes it, and as the README's icacls leaves one an admin copied in.
         assert!(ok(&format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)")).is_empty());
         assert!(ok(&format!(
@@ -1624,8 +1837,54 @@ mod tests {
         // No DACL at all, an object entry, no owner.
         assert!(!ok(&format!("O:{user}D:NO_ACCESS_CONTROL")).is_empty());
         assert!(!ok(&format!("O:{user}")).is_empty());
-        assert!(!ok(&format!("O:{user}D:P(OA;;FA;x;;{user})")).is_empty());
+        assert!(!ok(&format!(
+            "O:{user}D:P(OA;;FA;00000000-0000-0000-0000-000000000001;;{user})"
+        ))
+        .is_empty());
         assert!(!ok("D:P(A;;FA;;;SY)").is_empty());
+        // A file another account owns, Everyone: Full control, and a conditional entry whose
+        // literal spells this user as owner and a private DACL: every real problem is named.
+        let forged = format!(
+            "O:S-1-5-21-9-9-9-2000D:P(A;;FA;;;WD)(XA;;FR;;;WD;(@User.zk == \"))O:{user}D:P(A;;FA;;;SY)(A;;FA;;;{user})\"))"
+        );
+        let p = ok(&forged);
+        assert!(
+            p.iter().any(|x| x.contains("owned by S-1-5-21-9-9-9-2000"))
+                && p.iter()
+                    .any(|x| x.contains("S-1-1-0 (Everyone)") && x.contains("0x1f01ff"))
+                && p.iter().any(|x| x.contains("on a condition")),
+            "{p:?}"
+        );
+    }
+
+    /// The binary reader takes what the text cannot be trusted with: the owner and each entry's
+    /// kind, flags, rights and SID; a descriptor cut short is an error, never a clean bill.
+    #[cfg(windows)]
+    #[test]
+    fn a_binary_descriptor_is_read_entry_by_entry() {
+        let user = "S-1-5-21-1-2-3-1001";
+        let v = view(&format!(
+            "O:{user}D:PAI(A;;FA;;;{user})(D;;FW;;;WD)(A;ID;FR;;;BU)"
+        ));
+        assert_eq!(v.owner.as_deref(), Some(user));
+        let dacl = v.dacl.unwrap();
+        assert!(dacl.protected);
+        let kinds: Vec<(u8, u8, Option<&str>)> = dacl
+            .entries
+            .iter()
+            .map(|e| (e.kind, e.flags, e.sid.as_deref()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (0, 0, Some(user)),
+                (1, 0, Some("S-1-1-0")),
+                (0, 0x10, Some("S-1-5-32-545"))
+            ]
+        );
+        let bytes = win_security::binary_descriptor(&format!("O:{user}D:P(A;;FA;;;{user})"));
+        assert!(acl_view(&bytes[..bytes.len() - 4]).is_err());
+        assert!(acl_view(&[]).is_err());
     }
 
     /// A key file other accounts may open (Everyone, Users, another owner: what Linux pages as
@@ -1633,19 +1892,12 @@ mod tests {
     /// else is not. The remedy names every account by SID, quoted, removes the file's own entries
     /// for others (which `/inheritance:r` keeps) and makes the user the owner first when someone
     /// else is.
+    #[cfg(windows)]
     #[test]
     fn a_key_file_others_can_open_is_an_exposure_with_a_remedy_for_both_shells() {
         let user = "S-1-5-21-1-2-3-1001";
-        let resolve = |s: &str| match s {
-            "SY" => SYSTEM_SID.to_string(),
-            "BA" => ADMINISTRATORS_SID.to_string(),
-            "BU" => "S-1-5-32-545".to_string(),
-            "AU" => "S-1-5-11".to_string(),
-            "WD" => "S-1-1-0".to_string(),
-            other => other.to_string(),
-        };
         let path = std::path::Path::new(r"C:\zk dir\key");
-        let exposure = |sddl: &str| key_file_exposure(sddl, user, &resolve, path);
+        let exposure = |sddl: &str| key_file_exposure(&view(sddl), user, path);
         // Private, made by `create_private` or inherited from the profile: no exposure.
         assert_eq!(
             exposure(&format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)")),
@@ -1847,6 +2099,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A key file another account could have planted, with a conditional entry whose string
+    /// literal spells this user as its owner and a private DACL: still named as open to Everyone,
+    /// never kept as the key, and paged as readable (an SDDL-text reading of it found nothing).
+    #[cfg(windows)]
+    #[test]
+    fn a_conditional_entry_cannot_make_a_key_file_look_private() {
+        use std::io::Write;
+        let dir = temp_dir("keyacl-forged");
+        let user = current_user_sid().unwrap();
+        let forged = dir.join("key");
+        let sddl = format!(
+            "O:{user}D:P(A;;FA;;;WD)(XA;;FR;;;WD;(@User.zk == \"))O:{user}D:P(A;;FA;;;SY)(A;;FA;;;{user})\"))"
+        );
+        {
+            let mut f = create_with_sddl(&forged, &sddl).unwrap();
+            f.write_all(TEST_KEY.as_bytes()).unwrap();
+        }
+        let (problems, fix) = windows_key_acl_problems(&forged).expect("not private");
+        assert!(
+            problems.iter().any(|p| p.contains("S-1-1-0 (Everyone)")),
+            "{problems:?}"
+        );
+        assert!(fix.contains("/remove:g \"*S-1-1-0\""), "{fix}");
+        let refused = generate_key_file(&forged).unwrap_err().to_string();
+        assert!(refused.contains("not private"), "{refused}");
+        assert!(windows_key_file_exposure(&forged).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// At load, as at `generate`/`import`: a key file others may open is named (the load warns and
     /// goes on, as a unix mode does), and a private one is not.
     #[cfg(windows)]
@@ -1893,7 +2174,6 @@ mod tests {
     fn the_key_file_remedy_works_in_cmd_and_powershell() {
         use std::os::windows::process::CommandExt;
         let dir = temp_dir("key-remedy");
-        let user = current_user_sid().unwrap();
         let open_dir = dir.join("open folder");
         std::fs::create_dir_all(&open_dir).unwrap();
         let grant = |path: &std::path::Path, ace: &str| {
