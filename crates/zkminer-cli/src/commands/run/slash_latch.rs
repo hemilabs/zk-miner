@@ -110,6 +110,36 @@ pub(crate) const BUDGET_WINDOW_SECS: u64 = 24 * 3_600;
 /// stake). Counting it as nothing would let unread penalties slip past the budget.
 pub(crate) const UNKNOWN_PENALTY_BPS: u128 = 250;
 
+/// How long a release whose penalty could not be read counts for nothing while the chain's events
+/// are read for it ([`settle_unread_penalties`]); still unread after it, it counts as
+/// [`UNKNOWN_PENALTY_BPS`] of the stake.
+pub(crate) const UNREAD_SETTLE_SECS: u64 = 3_600;
+
+/// How many days in a row, ending `today`, `days` (ascending) holds.
+fn budget_days_in_a_row(days: &[u64], today: u64) -> u64 {
+    let mut n = 0;
+    let mut want = today;
+    for d in days.iter().rev() {
+        if *d != want {
+            break;
+        }
+        n += 1;
+        want = want.saturating_sub(1);
+    }
+    n
+}
+
+/// The trip's kind for a budget reached on too many days in a row.
+pub(crate) const BUDGET_STOP: &str = "PENALTY-BUDGET";
+
+/// `[prover] penalty_budget_days_before_stop`, set at the start of a run.
+static BUDGET_DAYS_STOP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(3);
+
+/// Set [`BUDGET_DAYS_STOP`].
+pub(crate) fn set_budget_days_before_stop(days: u32) {
+    BUDGET_DAYS_STOP.store(days, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The budget's default share of the stake (`[prover] daily_penalty_budget_fraction`).
 pub(crate) const DEFAULT_BUDGET_FRACTION: f64 = 0.1;
 
@@ -373,6 +403,9 @@ pub(crate) struct ProverLatch {
     /// The post-claim failure breaker's marks, so a restart does not clear them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaker: Option<BreakerRecord>,
+    /// The UTC days (unix seconds / 86,400) on which the daily penalty budget held claims.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub budget_days: Vec<u64>,
     #[serde(flatten)]
     pub unknown: Unknown,
     #[serde(skip)]
@@ -819,13 +852,34 @@ impl ProverLatch {
 
     /// What a noted release counts for in the budget: its penalty, or [`UNKNOWN_PENALTY_BPS`] of the
     /// stake last read when it could not be read.
-    fn penalty_value(&self, p: &Penalised) -> u128 {
-        p.wei.unwrap_or_else(|| {
-            self.total_staked_seen
-                .unwrap_or(0)
-                .saturating_mul(UNKNOWN_PENALTY_BPS)
-                / 10_000
-        })
+    fn penalty_value(&self, p: &Penalised, now: u64) -> u128 {
+        match p.wei {
+            Some(w) => w,
+            // Being read again from the chain's events ([`settle_unread_penalties`]): nothing yet.
+            None if now.saturating_sub(p.at) < UNREAD_SETTLE_SECS => 0,
+            None => {
+                self.total_staked_seen
+                    .unwrap_or(0)
+                    .saturating_mul(UNKNOWN_PENALTY_BPS)
+                    / 10_000
+            }
+        }
+    }
+
+    /// Note that the budget held claims at `now` (its UTC day, in [`Self::budget_days`]): `true` when
+    /// that makes `days_before_stop` days in a row, judged on the day's first note.
+    fn note_budget_day(&mut self, now: u64, days_before_stop: u32) -> bool {
+        let day = now / 86_400;
+        if self.budget_days.last() == Some(&day) {
+            // Judged once a day: the day it is first seen.
+            return false;
+        }
+        self.budget_days.push(day);
+        if self.budget_days.len() > 32 {
+            self.budget_days.remove(0);
+        }
+        budget_days_in_a_row(&self.budget_days, day) >= u64::from(days_before_stop)
+            && days_before_stop > 0
     }
 
     /// Drop releases out of the window. One stamped ahead of `now` (the clock stepped back) is
@@ -839,8 +893,8 @@ impl ProverLatch {
         while self.released.len() > RELEASED_KEPT {
             let oldest = self.released.remove(0);
             let sum = self
-                .penalty_value(&oldest)
-                .saturating_add(self.penalty_value(&self.released[0]));
+                .penalty_value(&oldest, now)
+                .saturating_add(self.penalty_value(&self.released[0], now));
             let next = &mut self.released[0];
             next.wei = Some(sum);
             next.job = None;
@@ -894,7 +948,7 @@ impl ProverLatch {
                 now.saturating_sub(p.at.min(now)) < BUDGET_WINDOW_SECS
                     && self.budget_cleared_at.is_none_or(|c| p.at > c)
             })
-            .map(|p| self.penalty_value(p))
+            .map(|p| self.penalty_value(p, now))
             .collect();
         let at: Vec<u64> = self
             .released
@@ -1105,7 +1159,7 @@ fn no_record_event(n: u64) -> Event {
 
 /// An event a trip kept in its `later` list (`"<kind>: <detail>"`), for a trip made again.
 fn event_of(later: &str) -> Event {
-    for kind in ["SLASHED", "STAKE-DROP", SECOND_SENDER] {
+    for kind in ["SLASHED", "STAKE-DROP", SECOND_SENDER, BUDGET_STOP] {
         if let Some(detail) = later.strip_prefix(kind).and_then(|r| r.strip_prefix(": ")) {
             return Event {
                 kind,
@@ -1246,6 +1300,9 @@ impl Live {
                 merged = true;
             }
         }
+        if self.latch.breaker.is_some() && latch.breaker.is_none() {
+            BREAKER_CLEARED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         self.latch = latch;
         self.file = Some(file);
         self.stamp = now_stamp;
@@ -1370,7 +1427,9 @@ impl Live {
                  stake (`{BUDGET_KEY}`)",
                 job.map_or_else(|| "?".to_string(), super::short_id),
                 wei.map_or_else(
-                    || "unread (counted as 2.5% of the stake)".to_string(),
+                    || "not read yet (read again from the chain's events; 2.5% of the stake if still \
+                        unread in an hour)"
+                        .to_string(),
                     |w| format!("{} HEMI", hemi(w))
                 ),
                 hemi(b.spent),
@@ -1381,6 +1440,38 @@ impl Live {
         if b.held && !held_before {
             tracing::error!("{}", budget_page(&b, fraction));
             self.budget_paged = Some(Instant::now());
+        }
+        if b.held {
+            self.note_budget_day();
+        }
+    }
+
+    /// The budget holds today: noted, and on `penalty_budget_days_before_stop` days in a row the
+    /// latch trips (claims stop until `resume-claims`).
+    fn note_budget_day(&mut self) {
+        let days = BUDGET_DAYS_STOP.load(std::sync::atomic::Ordering::SeqCst);
+        let before = self.latch.clone();
+        let stop = self.latch.note_budget_day(unix_now(), days);
+        let already = self
+            .latch
+            .tripped
+            .as_ref()
+            .is_some_and(|t| t.kind == BUDGET_STOP);
+        if stop && !already {
+            let e = Event {
+                kind: BUDGET_STOP,
+                detail: format!(
+                    "the daily penalty budget was reached on {days} days in a row \
+                     (`[prover] penalty_budget_days_before_stop`): release penalties every day are \
+                     a requester forcing releases, or this host failing, and the budget alone would \
+                     let it take that share of the stake again each day"
+                ),
+            };
+            self.latch.trip(&e, unix_now());
+            self.page(&e);
+        }
+        if self.latch != before {
+            self.persist();
         }
     }
 
@@ -1547,9 +1638,21 @@ pub(crate) fn note_second_sender(detail: String) {
 fn page_kind(t: &Trip) -> &'static str {
     if t.kind == SECOND_SENDER {
         SECOND_SENDER
+    } else if t.kind == BUDGET_STOP {
+        BUDGET_STOP
     } else {
         "SLASHED"
     }
+}
+
+/// `resume-claims` cleared the breaker's record: the running miner drops its holds too.
+static BREAKER_CLEARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `resume-claims` cleared the post-claim failure holds since the last call (the running
+/// miner then forgets its own; `run.rs`, `divergence_blocks_claim`).
+pub(crate) fn take_breaker_cleared() -> bool {
+    with_live(|live| live.reload_if_changed(false));
+    BREAKER_CLEARED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Whether the latch holds a trip for another miner on this key (the first trip or a later one).
@@ -1621,6 +1724,45 @@ pub(crate) async fn confirm_newest(client: &zkminer_chain::client::ChainClient) 
         );
     }
     with_live(|live| live.latch.newest_checked(n, exists));
+}
+
+/// When [`settle_unread_penalties`] last ran.
+static LAST_SETTLE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Read the router's events for the releases of ours whose penalty could not be read, and settle
+/// them ([`UNREAD_SETTLE_SECS`]): at most every five minutes, a few each time. Call beside
+/// [`explain_pending`].
+pub(crate) async fn settle_unread_penalties(client: &zkminer_chain::client::ChainClient) {
+    {
+        let mut last = LAST_SETTLE.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let unread: Vec<B256> = with_live(|live| {
+        live.latch
+            .released
+            .iter()
+            .filter(|p| p.wei.is_none())
+            .filter_map(|p| p.job)
+            .take(4)
+            .collect()
+    })
+    .unwrap_or_default();
+    for job in unread {
+        let read = async {
+            let head = client.get_block_number().await?;
+            client
+                .lock_exits_in(job, head.saturating_sub(PAST_END_LOOKBACK), head)
+                .await
+        };
+        if let Ok(Ok(exits)) = tokio::time::timeout(EVENT_READ_TIMEOUT, read).await {
+            if let PastEnd::Released { penalty } = past_end_of(&exits) {
+                with_live(|live| live.note_penalised(Some(job), Some(penalty)));
+            }
+        }
+    }
 }
 
 /// A release of ours on `job_id` is about to be sent, at `penalty` wei (its job's snapshotted
@@ -1909,6 +2051,8 @@ pub(crate) fn hold_short() -> Option<&'static str> {
     if let Some(t) = tripped() {
         Some(if t.kind == SECOND_SENDER {
             SECOND_SENDER_SHORT
+        } else if t.kind == BUDGET_STOP {
+            BUDGET_SHORT
         } else {
             HOLD_SHORT
         })
@@ -1926,6 +2070,7 @@ pub(crate) fn page_again_if_due() {
     with_live(|live| {
         let b = live.budget_now();
         if b.held {
+            live.note_budget_day();
             if live.budget_paged.is_none_or(|p| p.elapsed() >= PAGE_REPEAT) {
                 tracing::error!("{}", budget_page(&b, budget_fraction()));
                 live.budget_paged = Some(Instant::now());
@@ -2103,7 +2248,22 @@ fn resume_at(path: &Path, yes: bool) -> Result<()> {
         .map(|(k, p)| (k.clone(), p.budget(1.0, now)))
         .filter(|(_, b)| b.releases > 0)
         .collect();
-    if !counted.is_empty() {
+    // The post-claim failure breaker's holds kept across restarts: cleared too (they may stand for
+    // this host's own cards failing, after which an honest restart claimed nothing for an hour).
+    let breakers: Vec<String> = file
+        .provers
+        .iter()
+        .filter(|(_, p)| {
+            p.breaker.as_ref().is_some_and(|b| {
+                !b.programs.is_empty() || !b.submitters.is_empty() || !b.recent.is_empty()
+            })
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in &breakers {
+        println!("{k}: post-claim failure holds (submitters, programs, the hour's hold) are kept");
+    }
+    if !counted.is_empty() || !breakers.is_empty() {
         for (k, b) in &counted {
             println!(
                 "{k}: release penalties of the last 24 h: {} HEMI over {} release(s) (the daily \
@@ -2114,7 +2274,8 @@ fn resume_at(path: &Path, yes: bool) -> Result<()> {
         }
         if tripped.is_empty() {
             crate::commands::signer_guard::confirm(
-                "Stop counting these toward the daily penalty budget and allow new claims?",
+                "Stop counting these toward the daily penalty budget, clear the holds, and allow \
+                 new claims?",
                 yes,
             )?;
         }
@@ -2123,6 +2284,11 @@ fn resume_at(path: &Path, yes: bool) -> Result<()> {
         for (k, _) in &counted {
             if let Some(p) = file.provers.get_mut(k) {
                 p.clear_budget(now);
+            }
+        }
+        for k in &breakers {
+            if let Some(p) = file.provers.get_mut(k) {
+                p.breaker = None;
             }
         }
     };
@@ -2695,7 +2861,9 @@ mod tests {
         l.note_penalised(Some(job), None, t);
         assert!(l.budget(0.1, t).held, "no stake read: fail closed");
         l.total_staked_seen = Some(1_000 * H);
-        assert_eq!(l.budget(0.1, t).spent, 25 * H);
+        // Unread: nothing while the chain's events are read for it, 2.5% of the stake after.
+        assert_eq!(l.budget(0.1, t).spent, 0);
+        assert_eq!(l.budget(0.1, t + UNREAD_SETTLE_SECS).spent, 25 * H);
         assert!(!l.budget(0.1, t).held);
         // The penalty read later replaces the guess, and does not count twice.
         assert!(!l.note_penalised(Some(job), Some(5 * H), t + 1));
@@ -2724,6 +2892,25 @@ mod tests {
             1,
             "releases after the resume count"
         );
+    }
+
+    /// The budget reached on `penalty_budget_days_before_stop` days in a row stops claiming for good
+    /// (a latch trip, until `resume-claims`); a day off resets the count; 0 never stops.
+    #[test]
+    fn the_budget_reached_days_in_a_row_stops_claiming_until_resume() {
+        let day = 86_400u64;
+        let t = 1_700_000_000 / day * day;
+        let mut l = ProverLatch::default();
+        assert!(!l.note_budget_day(t, 3));
+        assert!(!l.note_budget_day(t + 100, 3), "the same day counts once");
+        assert!(!l.note_budget_day(t + day, 3));
+        assert!(l.note_budget_day(t + 2 * day, 3));
+        let mut gap = ProverLatch::default();
+        for d in [0, 1, 3, 4] {
+            assert!(!gap.note_budget_day(t + d * day, 3), "day {d}");
+        }
+        assert!(!ProverLatch::default().note_budget_day(t, 0));
+        assert_eq!(event_of(&format!("{BUDGET_STOP}: x")).kind, BUDGET_STOP);
     }
 
     /// The record is bounded: beyond its size the oldest are counted together, nothing lost; one

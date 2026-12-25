@@ -796,6 +796,7 @@ key_env_var = "ZKMINER_PRIVATE_KEY"
 max_concurrent_proofs = 0           # 0 = one proof per detected GPU
 max_locked_stake_fraction = 0.5     # every held lock together: at most this share of the stake
 # daily_penalty_budget_fraction = 0.1  # release penalties of any 24 h: at most this share of the stake, then no new claims
+# penalty_budget_days_before_stop = 3   # budget reached this many days in a row: no claims until resume-claims (0: never)
 # refuse_nonactive_programs = true  # decline jobs of programs the registry marks Deprecated/Revoked
 # status_line_secs = 60             # headless: one INFO status line this often (0 = off)
 # devices = ["gpu0"]                # only these devices; exclude_devices, backends: see "Choosing devices"
@@ -2022,10 +2023,13 @@ Worth knowing:
   PENALTY-BUDGET` says so and new claims wait, across restarts, until the penalties of the last 24
   hours fall under it again or `zkminer resume-claims` (which then counts from that moment). Locks
   already held are still proven, fulfilled or released. A release whose penalty could not be read
-  counts as 2.5% of the stake. `zkminer status` and `zkminer doctor` show the day's count. The
-  post-claim failure holds (a submitter whose job failed after the claim, a program that failed for
-  two submitters, the hour's hold after three programs failed) are kept in the same file, so a
-  restart no longer clears them.
+  is read again from the router's events; still unread after an hour, it counts as 2.5% of the
+  stake. When the budget is reached on `[prover] penalty_budget_days_before_stop` days in a row
+  (default 3; `0`: never), claiming stops until `zkminer resume-claims` (`PAGE: PENALTY-BUDGET`).
+  `zkminer status` and `zkminer doctor` show the day's count. The post-claim failure holds (a
+  submitter whose job failed after the claim, a program that failed for two submitters, the hour's
+  hold after three programs failed) are kept in the same file, so a restart no longer clears them;
+  `zkminer resume-claims` does (after your own cards failed, for instance).
 - **Drain before an upgrade that changes the `sys_rand` rule.** risc0 guests' randomness is a
   public function of the program and input (`crates/zkminer-prover-protocol/src/sys_rand.rs`), so
   a measurement and the proof after it agree on any host, and no key needs keeping (an old

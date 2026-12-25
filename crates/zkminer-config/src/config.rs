@@ -737,6 +737,12 @@ pub struct ProverConfig {
     /// costs in a day. `0` stops claiming at the first penalised release; `1` sets no bound.
     #[serde(default = "default_daily_penalty_budget_fraction")]
     pub daily_penalty_budget_fraction: f64,
+    /// After the daily penalty budget was reached on this many days in a row (UTC days), claiming
+    /// stops until `zkminer resume-claims` instead of lifting by itself (default 3; 0: never, the
+    /// budget then only bounds each day). A requester that forces releases every day otherwise takes
+    /// the budget every day from an unattended miner.
+    #[serde(default = "default_penalty_budget_days_before_stop")]
+    pub penalty_budget_days_before_stop: u32,
     /// Decline jobs whose program the ProgramRegistry marks other than Active (Deprecated or
     /// Revoked: its author pulled it). Default false: such jobs are proven, with a WARN, since the
     /// registry's status numbering is not in its ABI and a wrong reading would refuse Active
@@ -781,6 +787,10 @@ fn default_max_locked_stake_fraction() -> f64 {
 
 fn default_daily_penalty_budget_fraction() -> f64 {
     0.1
+}
+
+fn default_penalty_budget_days_before_stop() -> u32 {
+    3
 }
 
 fn default_status_line_secs() -> u64 {
@@ -897,6 +907,7 @@ impl Default for ProverConfig {
             sp1_metal: None,
             max_locked_stake_fraction: default_max_locked_stake_fraction(),
             daily_penalty_budget_fraction: default_daily_penalty_budget_fraction(),
+            penalty_budget_days_before_stop: default_penalty_budget_days_before_stop(),
             refuse_nonactive_programs: false,
             status_line_secs: default_status_line_secs(),
             devices: Vec::new(),
@@ -1071,6 +1082,7 @@ const PROVER_KEYS: &[&str] = &[
     "sp1_metal",
     "max_locked_stake_fraction",
     "daily_penalty_budget_fraction",
+    "penalty_budget_days_before_stop",
     "refuse_nonactive_programs",
     "status_line_secs",
     "devices",
@@ -2824,6 +2836,12 @@ mod validation_tests {
         let default = |c: ZkMinerConfig| c.prover.daily_penalty_budget_fraction;
         assert_eq!(default(ZkMinerConfig::default()), 0.1);
         assert_eq!(default(parse("[prover]\n").unwrap()), 0.1);
+        assert_eq!(
+            ZkMinerConfig::default()
+                .prover
+                .penalty_budget_days_before_stop,
+            3
+        );
         let c = parse("[prover]\ndaily_penalty_budget_fraction = 0.05\n").unwrap();
         assert_eq!(c.prover.daily_penalty_budget_fraction, 0.05);
         let refused = |f: f64| {

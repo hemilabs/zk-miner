@@ -4151,7 +4151,7 @@ fn note_post_claim_divergence_for(
             "PAGE: {distinct} programs failed after a clean measurement within {}h — claiming only \
              programs already proven in this session (hostile guests, or our own GPUs failing). \
              This lifts by itself once fewer than {DIVERGENCE_HOLD_COUNT} programs have failed in \
-             the last {}h (a restart keeps it)",
+             the last {}h (a restart keeps it; `zkminer resume-claims` clears it)",
             DIVERGENCE_WINDOW.as_secs() / 3600,
             DIVERGENCE_WINDOW.as_secs() / 3600,
         );
@@ -4518,6 +4518,10 @@ fn divergence_blocks_claim(
     backend: &'static str,
 ) -> bool {
     let mut g = DIVERGENCE.lock().unwrap_or_else(|p| p.into_inner());
+    // `zkminer resume-claims` cleared the holds: this run forgets them too.
+    if slash_latch::take_breaker_cleared() {
+        *g = None;
+    }
     let Some(st) = g.as_mut() else {
         return false;
     };
@@ -7602,6 +7606,7 @@ pub async fn run(
     let queue_horizon_secs = config.prover.queue_horizon_secs;
     collateral::set_stake_fraction(config.prover.max_locked_stake_fraction);
     slash_latch::set_budget_fraction(config.prover.daily_penalty_budget_fraction);
+    slash_latch::set_budget_days_before_stop(config.prover.penalty_budget_days_before_stop);
     let client = match watch {
         Some(w) => {
             WATCH_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -8684,6 +8689,7 @@ pub async fn run(
                     // A fall held for the chain's events (also one carried over a restart): one
                     // small eth_getLogs, outside every lock; nothing when none is pending.
                     slash_latch::explain_pending(&refresh_client).await;
+                    slash_latch::settle_unread_penalties(&refresh_client).await;
                     slash_latch::confirm_newest(&refresh_client).await;
                     let mut s = state_refresh.write().await;
                     // Apply each field only if its sub-call succeeded; a single

@@ -1626,7 +1626,13 @@ no second one):
   day is paged. The default, a tenth of the stake per day, is a USER DECISION: it lets about four
   releases at the largest lock through per day and stops a day of forced releases (which, without
   it, could take most of the stake) at that; an honest bad day (a failing card) stops claiming too.
-  A lower share stops sooner, a share of 1 turns the bound off.
+  A lower share stops sooner, a share of 1 turns the bound off. The budget lifts as penalties age
+  out, so on its own it would let a requester take that share of the stake every day; after the
+  budget was reached on `[prover] penalty_budget_days_before_stop` days in a row (default 3) claiming
+  stops until `zkminer resume-claims`. That default is a USER DECISION too: three days cost at most
+  about three tenths of the stake before a human must look; 0 removes the stop. The record lives in
+  the slash latch's file: a file that cannot be used holds every claim, but one deleted forgets the
+  day's penalties and the kept failure holds.
 - **Two miners on one key are noticed late.** `miner.lock` stops a second miner of the same home
   only. One elsewhere (another PC, a cloned VM) is seen when this miner's recovery finds a lock of
   the key that it did not claim (within one recovery pass, about 5 minutes): `PAGE: SECOND-SENDER`,
