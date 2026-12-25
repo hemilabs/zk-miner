@@ -743,7 +743,10 @@ executor:
   CPU helper), and writing the servers' host-wide Groth16
   queue (lock files in `~/.zkminer/locks`, which the worker makes private to the user, mode 0700,
   or in `SP1_GROTH16_QUEUE_DIR`, rather than SP1's own `/run/lock` or `/dev/shm`; a queue
-  directory that is, is in, or holds `/dev/shm` is refused, and SP1 is not offered); stdin is
+  directory that is, is in, or holds `/dev/shm` is refused, and SP1 is not offered; on Windows
+  `zkminer run` refuses to start with an `SP1_GROTH16_QUEUE_DIR` another account can write, or
+  one that is a link, as another account holding a slot file stops every SP1 final wrap, and
+  makes a missing one this account's alone first); stdin is
   `/dev/null`. The supervisor kills the server when the
   worker exits, and the server dies with the supervisor. Its socket is
   `zkminer-confined-<name>-<device>.sock` in its worker's private temporary directory
@@ -1000,10 +1003,36 @@ escape its executor:
   claim. A server that breaks after the handshake fails the proof before it starts; the miner then
   asks a fresh worker, and when that one declines, the failure is the host's, not held against the
   job's program or submitter.
-- **Files.** A Low worker writes only its temporary, cache and segment directories, which the
-  miner makes plain directories again before each Low worker (a file or a link a Low process
-  put there is removed, never followed). What a warm-up downloads or builds in the profile (the
-  SP1 server, the Groth16 artifacts) the worker binary installs first at Medium
+- **Files.** A Low worker writes only its temporary, cache and segment directories. They are made in
+  folders that are not Low-writable (`%LOCALAPPDATA%\zkminer\worker` carries a Medium label of its
+  own; builds before this one labelled it Low-writable), and each carries a protected access list
+  that gives this user, on the directory itself, only what using it takes: no process of the user's,
+  a Low worker included, can change its access list, delete or move it, or turn it into a link (one
+  call by a guest that got out once gave such a directory an access list that refused the account
+  everything, and every later Low worker failed to start, across restarts, with no ordinary tool
+  able to undo it). What is made inside is the user's in full. Before each Low worker the miner
+  makes them again where they are missing; a file or a link in a directory's place, or a directory
+  it cannot use (left so under an older build), is removed as itself or set aside beside itself
+  (`<name>.broken-<time>-<random>`, renamed through a handle that asks for nothing but the right to
+  delete it) and the directory made again, paged (`PAGE: LOW-DIR-REPAIRED`, with what was found).
+  One of the six below `worker` that cannot be (something there held open by a process that outlived
+  an older build's worker) is replaced for the rest of the run by one beside it (`PAGE:
+  LOW-DIR-REPLACED`), so Low workers still start. The miner deletes nothing a Low process made there
+  on the thread that starts workers: a Low process can hold an oplock on a file it made and make
+  each delete of it wait about ten seconds, so the dead workers' leftovers are removed on a
+  background thread, a bounded number at a time, and a risc0 worker sweeps dead workers' segment
+  directories on a thread of its own after it starts, not before its handshake. `[retention]
+  segment_dir` itself is not Low-writable (builds before this one labelled it so as a whole): only
+  its `inline` folder is, where each risc0 worker's own directory is made, and the miner makes and
+  keeps it like the directories above; a risc0 worker told the segment directory that cannot make
+  its own directory there declines its handshake with the reason (it would refuse every witness
+  proof after the claim), paged, and a free space the claim gate cannot read there is paged too
+  (`PAGE: SEGMENT-DISK-UNREADABLE`). An SP1 worker's server writes its progress to a file in a
+  directory of that worker's own, in a folder no Low process can list
+  (`%LOCALAPPDATA%\zkminer\worker\progress`), named in that worker's environment only; it was in the
+  shared temporary directory under the worker's pid, where any Low worker could feed another
+  worker's proof false stages. What a warm-up downloads or builds in the profile (the SP1 server,
+  the Groth16 artifacts) the worker binary installs first at Medium
   (`--install-artifacts`), so no Low process writes anything a worker later runs or reads from
   there. The Groth16 installs keep their lock, download and unpacked staging tree in a directory
   labelled so that no Low process can open anything in it, not even to hold it open
@@ -1027,44 +1056,50 @@ escape its executor:
   profile that holds a keyed URL, unless they are kept elsewhere or labelled). Open, read and end the processes another Low
   worker starts (SP1's `sp1-gpu-server`) and their threads, which keep the token's default DACL
   (and that server's pipe once it listens: the pipe is open to this user, whom the guest runs as),
-  and tamper with the temporary and cache directories every Low worker shares (a poisoned kernel
-  cache, or a full disk), which can fail other jobs' proofs, and with the witness proofs' segment
-  directory (`[retention] segment_dir`), labelled Low-writable as a whole: it can read another
-  witness proof's segments (the guest's memory) or spoil them, failing that proof. No DACL tells
-  one Low worker from another (they are all the user at Low), so a directory per job cannot be
-  kept from the others. A link planted there is removed as itself when the directory is emptied. Reach the GPU driver's kernel
-  interface. End and wait for any process of the user's that carries no label of its own: the user's
-  other programs. The program that started the miner's console host (the terminal program: Windows
-  Terminal, an editor's terminal, an SSH session's host; for a classic console window, the program
-  that opened it) and, under a service, the service host that started the miner (NSSM) get the
-  console host's label at start too, where this account may: no Low process can open them then, for
-  as long as they run, the miner's run or not; nothing else about them changes. One this account may
-  end but not label is warned of (under a service, paged: `SERVICE-HOST-UNPROTECTED`); one it may
-  not even end (another account's, such as an SSH server's, or an elevated one) no Low worker may
-  end either. A terminal ended anyway closes the console: the miner then gets the close event of a
-  closed window and stops as then (keep-locks, releasing first the locks too close to keep: start it
-  again soon), or gets none and carries on without its dashboard, as above. Read those processes'
-  command lines: nothing the miner starts (workers, the SP1 install step, the broker) is given a
-  secret on its command line, only through its environment or a file, and no option may ever pass
-  one that way; give none to another program so either. It shares the operator's desktop: its job
-  keeps it from switching desktops, the clipboard and other processes' windows, not from opening
-  windows of its own there, which Windows marks with nothing that tells them from the miner's or any
-  other program's; and per Windows' documentation an integrity level does not keep it from reading
-  the keyboard's state, so the keys typed on that desktop while it runs may be seen. Never type a
-  key, a password or a recovery phrase into a window that appears while the miner runs requesters'
-  jobs (the miner and its commands ask for secrets only in the terminal they run in, never in a
-  window of their own), and keep typing secrets on that desktop to a minimum while it mines. A miner
-  run as a service (README: Windows service) runs in the services' session with its workers, not on
-  the operator's desktop. It cannot read the key, the miner's memory or the journal, nor write a
-  file a Medium worker or the miner later runs: that holds where NTFS gives those files and
-  directories their implicit Medium label, so before the miner first starts a program it reads the
-  label of the program, the libraries beside it and every directory above it, and starts none that a
-  Low label (one an earlier build put on a directory named for workers to write in survives a
-  changed setting), a link others could re-point or a network drive leaves open (README: Install the
-  workers). It can listen on a loopback port, and end a chain node the user runs as an ordinary
-  program to take its port: for an `rpc_url` on this machine the miner sends nothing to a listener
-  that is a worker or below Medium integrity ("Known limits", "A node on this host"). With the
-  network it can also cut the miner off its RPC
+  (through that server it can also report false progress for that worker's proof), and tamper with
+  what is in the temporary and cache directories every Low worker shares (a poisoned kernel cache,
+  or a full disk), which can fail other jobs' proofs, and with what is in the `inline` folder of the
+  witness proofs' segment directory (`[retention] segment_dir`), where every risc0 worker's own
+  directory is: it can read another proof's segments (the guest's memory) or spoil them, failing
+  that proof. No DACL tells one Low worker from another (they are all the user at Low), so a
+  directory per job cannot be kept from the others. A link planted there is removed as itself when
+  the directory is emptied. In those directories it can also make files and folders whose access
+  list refuses the account (they then stay, costing disk, until an administrator removes them), hold
+  a file it made open so that it cannot be deleted, or hold an oplock on it so that each delete
+  waits about ten seconds (the miner deletes such files only on a background thread). It cannot
+  change those directories themselves (above), nor put anything in their place. Reach the GPU
+  driver's kernel interface. End and wait for any process of the user's that carries no label of its
+  own: the user's other programs. The program that started the miner's console host (the terminal
+  program: Windows Terminal, an editor's terminal, an SSH session's host; for a classic console
+  window, the program that opened it) and, under a service, the service host that started the miner
+  (NSSM) get the console host's label at start too, where this account may: no Low process can open
+  them then, for as long as they run, the miner's run or not; nothing else about them changes. One
+  this account may end but not label is warned of (under a service, paged:
+  `SERVICE-HOST-UNPROTECTED`); one it may not even end (another account's, such as an SSH server's,
+  or an elevated one) no Low worker may end either. A terminal ended anyway closes the console: the
+  miner then gets the close event of a closed window and stops as then (keep-locks, releasing first
+  the locks too close to keep: start it again soon), or gets none and carries on without its
+  dashboard, as above. Read those processes' command lines: nothing the miner starts (workers, the
+  SP1 install step, the broker) is given a secret on its command line, only through its environment
+  or a file, and no option may ever pass one that way; give none to another program so either. It
+  shares the operator's desktop: its job keeps it from switching desktops, the clipboard and other
+  processes' windows, not from opening windows of its own there, which Windows marks with nothing
+  that tells them from the miner's or any other program's; and per Windows' documentation an
+  integrity level does not keep it from reading the keyboard's state, so the keys typed on that
+  desktop while it runs may be seen. Never type a key, a password or a recovery phrase into a window
+  that appears while the miner runs requesters' jobs (the miner and its commands ask for secrets
+  only in the terminal they run in, never in a window of their own), and keep typing secrets on that
+  desktop to a minimum while it mines. A miner run as a service (README: Windows service) runs in
+  the services' session with its workers, not on the operator's desktop. It cannot read the key, the
+  miner's memory or the journal, nor write a file a Medium worker or the miner later runs: that
+  holds where NTFS gives those files and directories their implicit Medium label, so before the
+  miner first starts a program it reads the label of the program, the libraries beside it and every
+  directory above it, and starts none that a Low label (one an earlier build put on a directory
+  named for workers to write in survives a changed setting), a link others could re-point or a
+  network drive leaves open (README: Install the workers). It can listen on a loopback port, and end
+  a chain node the user runs as an ordinary program to take its port: for an `rpc_url` on this
+  machine the miner sends nothing to a listener that is a worker or below Medium integrity ("Known
+  limits", "A node on this host"). With the network it can also cut the miner off its RPC
   without ending it (the host's ephemeral ports held open, or the uplink flooded), so nothing
   crashes and every held lock runs to a slash. The miner pages that (`PAGE: CHAIN-UNREACHABLE`),
   and once no chain read has succeeded for 10 minutes with locks held and workers running it counts
@@ -1082,7 +1117,9 @@ escape its executor:
 
 Each GPU runtime must work at Low: a worker that fails there is paged with its binary's name and
 its last output (`PAGE: LOW-IL-WORKER-FAILED`, `PAGE: LOW-IL-WARMUP-FAILED`) and never falls back
-to Medium on its own.
+to Medium on its own. A worker not started because a directory it writes could not be prepared
+is paged with the directory and what to do, and that page does not suggest Medium workers: they
+would not fix it, and a guest that broke out of one could read the key.
 
 zk-miner's own code reads no Linux system file on Windows (`/proc`, `/sys`, `/etc/resolv.conf`,
 `/dev/tty`): there a path that starts with `/` is relative to the root of the current drive, where
@@ -1275,18 +1312,25 @@ no second one):
   `spool_dir` (`<spool_dir>/zkminer-witness-broker`), where `blob/v1` bodies are spooled: made
   mode 0700 by the broker on Linux and granted to Landlock through the descriptor it was checked
   on (a link there is refused, not followed); made anew by the miner on Windows with an ACL of
-  its account alone and granted to the broker's AppContainer. (What an earlier broker left in it,
-  spool files of one that ran when the PC stopped without shutting down or anything a compromised
-  broker put there, is first moved aside whole, to `zkminer-witness-broker.left-<unix time>`
-  beside it, and paged, `PAGE: WITNESS-BROKER-LEFTOVERS`, so that it never keeps the next broker
-  from starting: look at it, then delete it.) Nothing else below `spool_dir` is the broker's.
-  (Windows builds before this one granted the broker's sandbox all of `spool_dir`,
+  its account alone and granted to the broker's AppContainer. On Windows the miner makes a missing
+  `spool_dir` this account's alone, and refuses one another account can add files or folders to (a
+  folder below `C:\ProgramData`, say): that account could keep the broker's own directory taken, and
+  the broker would never start. The example the refusals name is
+  `%LOCALAPPDATA%\zkminer-broker\spool`. (What an earlier broker left in it, spool files of one that
+  ran when the PC stopped without shutting down or anything a compromised broker put there, is first
+  moved aside whole, to `zkminer-witness-broker.left-<unix time>` beside it, and paged, `PAGE:
+  WITNESS-BROKER-LEFTOVERS`, so that it never keeps the next broker from starting: look at it, then
+  delete it.) Nothing else below `spool_dir` is the broker's. (Windows builds before this one
+  granted the broker's sandbox all of `spool_dir`,
   and such a grant outlives the build that made it. Before a running miner starts the broker it
   takes such a grant back, with what the files below inherited from it, wherever it would still
   reach something, also when it then refuses the file: on `spool_dir`, on the directories of the
   broker file and its key files (a broker that can write there can rewrite the file that tells
   the miner what to grant it), on the directories the spool is kept apart from (below), and on
-  every directory above them. One left on any other directory stays until removed by hand:
+  every directory above them; where one cannot be taken back from the directory of the broker
+  file or of a key file it names, or one above them, the broker is not started (`PAGE:
+  WITNESS-DISABLED`, with the `icacls` line below). One left on any other directory stays until
+  removed by hand:
   `icacls "<dir>" /remove:g
   *S-1-15-3-1024-1806167812-2728954249-1946923014-3681870653-508213648-1950848148-1586525179-4275339341`,
   the broker's capability, the same on every PC.) `spool_dir` is still to be a directory

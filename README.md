@@ -359,7 +359,14 @@ it. One that is, or holds, your home directory, `~/.zkminer`, `/tmp` or a direct
 that lies in a directory programs or libraries are loaded from (`~/.zkminer/provers`,
 `~/.zkminer/bin`, `~/.sp1`, `/usr`), is refused at start with `PAGE: WORKER-WRITABLE-DIR`, which
 names the setting and the reason, and no worker starts until it is changed (`zkminer doctor`
-reports it too). A new directory of its own inside `~/.zkminer` is fine. A cache directory you
+reports it too). A new directory of its own inside `~/.zkminer` is fine. On Windows an
+`SP1_GROTH16_QUEUE_DIR` that another account of the PC can write (a folder made below `C:\` or
+`C:\ProgramData` lets other users add to it), or that is a link, stops `zkminer run` at start
+with the `icacls` line that makes it yours alone: whoever can hold a slot file there stops every
+SP1 final wrap. Leave it unset unless you need it; the miner's own `~/.zkminer\locks` is used then.
+The same holds for the witness broker's `spool_dir`: one other accounts can add to switches
+witness serving off with that line; `%LOCALAPPDATA%\zkminer-broker\spool`, which the miner makes
+yours alone, is a good place. A cache directory you
 did not name is kept below `~/.cache`; where that is no place for a worker to write (a home
 directory below `/usr`, or one on `LD_LIBRARY_PATH`), the worker that keeps it (the risc0 CUDA
 or Intel worker) refuses it and runs no guest, and the same page names the variable to set
@@ -1517,28 +1524,31 @@ Worth knowing:
   have read the file; rotate a key it held. `zkminer doctor` fails while any of them is
   unlabelled. They cannot open or end the miner, nor open each other or the threads each starts; and
   they write only where Low processes may (their temporary, cache and segment directories, which
-  the miner repairs before each Low worker it starts). What their first warm-up downloads or builds
+  the miner makes and checks before each Low worker it starts; none of them can change such a
+  directory itself, only what is in it, and one an older version's worker spoiled is set aside and
+  made again, with `PAGE: LOW-DIR-REPAIRED`). What their first warm-up downloads or builds
   in your profile (the SP1 server in `~/.sp1/bin`, the Groth16 artifacts in `~/.risc0` and
   `~/.sp1/circuits`) the miner installs itself, at Medium, before it. What they still can do: use
   the network, read your other profile files that carry no such label or DACL (keep secrets out
   of them, or label them), see and end the processes a sibling starts (SP1's `sp1-gpu-server`)
   and use the
-  temporary and cache directories every Low worker shares, and the witness proofs' segment
-  directory (`[retention] segment_dir`, every job's below it), where one can read or spoil another
-  job's segments. Builds before this one labelled whatever `segment_dir` or
-  `SP1_GROTH16_QUEUE_DIR` named Low-writable, the directory the miner itself is in included, and
-  that label stays after the setting is changed: a setting that names such a directory is refused
-  at start, and if the directory still carries exactly the label the miner put there, the miner
-  takes it off (Medium again, for everything below it) and says so; one no setting names any more
-  is found when a program below it is to be started, which is then refused with the `icacls ...
-  /setintegritylevel (OI)(CI)M` command that resets it. Either way replace the programs in it from
-  the release. Low workers can also end your other programs and read their command lines (pass no
-  secret to a program on its command line); the miner labels the terminal program around its
-  console (and, as a service, the service host) as it labels itself where it may, and one ended
-  anyway stops the miner as a closed window does. And they share your desktop: they can open
-  windows that look like any other and, per Windows' documentation, read the keyboard's state.
-  Never type a key or a password into a window that appears while the miner mines; a miner run as
-  a service is not on your desktop. It fails closed: a worker that cannot
+  temporary and cache directories every Low worker shares, and the `inline` folder of the witness
+  proofs' segment directory (`[retention] segment_dir`; every risc0 worker's own directory is in
+  it, and nothing else there is Low-writable), where one can read or spoil another job's segments.
+  Builds before this one labelled whatever `segment_dir` or `SP1_GROTH16_QUEUE_DIR` named
+  Low-writable, the directory the miner itself is in included, and that label stays after the
+  setting is changed: a setting that names such a directory is refused at start, and if the
+  directory still carries exactly the label the miner put there, the miner takes it off (Medium
+  again, for everything below it) and says so; one no setting names any more is found when a
+  program below it is to be started, which is then refused with the `icacls ... /setintegritylevel
+  (OI)(CI)M` command that resets it. Either way replace the programs in it from the release. Low
+  workers can also end your other programs and read their command lines (pass no secret to a
+  program on its command line); the miner labels the terminal program around its console (and, as
+  a service, the service host) as it labels itself where it may, and one ended anyway stops the
+  miner as a closed window does. And they share your desktop: they can open windows that look like
+  any other and, per Windows' documentation, read the keyboard's state. Never type a key or a
+  password into a window that appears while the miner mines; a miner run as a service is not on
+  your desktop. It fails closed: a worker that cannot
   start at Low is never started at Medium instead; its slot proves nothing, with `PAGE:
   LOW-IL-WORKER-FAILED` naming the worker binary and its last words (`PAGE: LOW-IL-WARMUP-FAILED`
   for one whose warm-up fails), and the miner tries it again at Low with back-off. A job whose
