@@ -1505,12 +1505,15 @@ Worth knowing:
   Register-ScheduledTask -TaskPath "\zkminer-$env:USERNAME\" -TaskName miner -Settings $s `
     -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $me) `
     -Principal (New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited) `
-    -Action (New-ScheduledTaskAction -Execute 'C:\Program Files\zkminer\zkminer.exe' -Argument 'run --headless')
+    -Action (New-ScheduledTaskAction -Execute conhost.exe -Argument '"C:\Program Files\zkminer\zkminer.exe" run --headless')
   $t = Get-ScheduledTask -TaskPath "\zkminer-$env:USERNAME\" -TaskName miner
   $t.Principal.UserId; $t.Settings.ExecutionTimeLimit   # your account; PT0S
   ```
 
-  If registering says "Access is denied", another account took that name: pick another. Task
+  `conhost.exe` gives the miner the classic console, which a Windows Terminal update cannot close
+  (with Terminal as the default terminal, a console program the task starts directly may be handed
+  to it). If registering says "Access is denied", or "Cannot create a file when that file already
+  exists" and the task is not one you made before, another account took that name: pick another. Task
   Scheduler is believed to restart a task only when it cannot be started, not when the miner
   exits: schedule `zkminer status` as below to be told. A start made before the network is up waits
   for the chain while it holds locks, and pages `CHAIN-UNREACHABLE` after a minute. A PC clock
