@@ -3216,7 +3216,7 @@ impl WitnessRuntime {
             let deadline = Instant::now() + SP1_VKEY_TIMEOUT;
             // Whether the machine slept while it derived: a worker's watchdog counts a sleep on
             // Windows, and fired at the wake.
-            let awake = zkminer_prover::slept::AwakeMark::now();
+            let stretch = zkminer_prover::slept::Stretch::now();
             let e = loop {
                 if token.is_aborted() || shutting_down() {
                     end(Sp1VkeyEnd::NotRun);
@@ -3253,7 +3253,7 @@ impl WitnessRuntime {
             // of the ELF a final, caller-blamed refusal for 8 days.
             let reached = zkminer_prover::dispatcher::take_measure_cost().workers_used > 0;
             use super::super::sp1_bind::{failed_derivation, Derived};
-            let ended_by_host = zkminer_prover::slept::slept_since(&awake)
+            let ended_by_host = stretch.slept()
                 || e.downcast_ref::<t::HostMemoryShortage>().is_some()
                 || e.downcast_ref::<t::ShortageFromOutside>().is_some()
                 || e.downcast_ref::<zkminer_prover::dispatcher::WorkerRecycled>()
@@ -4269,7 +4269,13 @@ impl WitnessRuntime {
                             reason
                         };
                         let detail = format!("{step:?}: {detail}");
-                        if step == zkminer_witness_host::pipeline::Step::StaticGates {
+                        use zkminer_witness_host::pipeline::Step;
+                        // The static gates judge no run of the job's code; nor does a builder whose
+                        // memory gave out while the host's commit was at its low-water mark
+                        // (`ProveResources` there): both are set aside, never final.
+                        if step == Step::StaticGates
+                            || (step == Step::Builder && reason == SkipReason::ProveResources)
+                        {
                             self.record_gate_refusal(jid, caller, reason, &detail).await;
                         } else {
                             self.record_verdict(jid, caller, reason, &detail).await;
@@ -9919,6 +9925,19 @@ mod tests {
         rt.shutdown();
         assert!(!rt.drive_recovered(B256::repeat_byte(0x61)));
         assert!(rt.owned_jobs().is_empty());
+    }
+
+    /// A builder whose memory gave out while the host's commit was at its low-water mark
+    /// (`ProveResources` at the builder) is set aside like a gate's passing refusal: no attempt,
+    /// never final, never the caller's. Recorded as a backoff verdict, the eighth was final.
+    #[test]
+    fn a_builder_the_hosts_commit_ended_is_set_aside() {
+        let src = include_str!("runtime.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(code.contains("|| (step == Step::Builder && reason == SkipReason::ProveResources)"));
+        assert!(super::super::policy::passes_on_its_own(
+            SkipReason::ProveResources
+        ));
     }
 
     /// An SP1 vkey derivation that ended without an answer counts against its ELF (and caller) only

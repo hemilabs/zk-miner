@@ -16,14 +16,37 @@
 
 use std::time::{Duration, Instant};
 
-/// How far a clock that counts a sleep may run ahead of [`AwakeMark`] before a stretch counts as
-/// having slept: scheduling alone keeps the two readings milliseconds apart.
+/// How much sleep a [`Stretch`] must see before it counts as having slept: scheduling alone keeps
+/// two readings of the clocks milliseconds apart.
 const SLEEP_SEEN: Duration = Duration::from_secs(2);
 
-/// Whether the machine slept since `mark` (Windows, where `Instant` counts a sleep; never
-/// elsewhere, where the two clocks are one).
-pub fn slept_since(mark: &AwakeMark) -> bool {
-    mark.slept() >= SLEEP_SEEN
+/// A stretch of time a budget is judged on, from [`Stretch::now`]: the time the machine was awake
+/// since ([`AwakeMark`]), and whether it slept meanwhile, on every OS. Windows sees a sleep as
+/// `Instant` running ahead of [`AwakeMark`] (its `Instant` counts one); Linux and macOS, whose
+/// `Instant` stops in a suspend, see it on [`SleepMark`] (the clock that keeps counting).
+#[derive(Debug, Clone, Copy)]
+pub struct Stretch {
+    awake: AwakeMark,
+    sleep: SleepMark,
+}
+
+impl Stretch {
+    pub fn now() -> Self {
+        Self {
+            awake: AwakeMark::now(),
+            sleep: SleepMark::now(),
+        }
+    }
+
+    /// Time awake since the start.
+    pub fn awake(&self) -> Duration {
+        self.awake.elapsed()
+    }
+
+    /// Whether the machine slept since the start ([`SLEEP_SEEN`] or more).
+    pub fn slept(&self) -> bool {
+        self.awake.slept().max(self.sleep.slept()) >= SLEEP_SEEN
+    }
 }
 
 /// Whether a time budget of `budget` that ran out in a stretch that `slept`, with only `awake` of it
@@ -208,12 +231,14 @@ mod tests {
         assert!(mark.now_counting_sleep() >= Instant::now() - Duration::from_millis(1));
     }
 
-    /// A stretch with no sleep reads as none.
+    /// A stretch with no sleep reads as none, and its awake time runs with the time that passed.
     #[test]
     fn a_stretch_awake_has_not_slept() {
-        let mark = AwakeMark::now();
+        let stretch = Stretch::now();
         std::thread::sleep(Duration::from_millis(30));
-        assert!(!slept_since(&mark));
+        assert!(!stretch.slept());
+        assert!(stretch.awake() >= Duration::from_millis(10));
+        assert!(stretch.awake() < Duration::from_secs(5));
     }
 
     /// A budget that ran out across a sleep, with less of it spent awake than the budget, ran out

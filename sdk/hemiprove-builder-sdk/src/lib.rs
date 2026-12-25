@@ -62,7 +62,13 @@ pub enum FetchError {
     /// Status 1: the request is outside what the capability allows (or the capability index is
     /// unknown). Permanent for the job.
     Denied,
-    /// Status 2: the data source failed. The run is then transient: the miner may retry once.
+    /// Status 2: the data source failed. Whether a run that then fails is held against the job
+    /// depends on why, which the miner knows and the builder does not: a failure on the miner's
+    /// side (its endpoint or its capacity, or its machine sleeping through the request) is not, and
+    /// the run may be retried; a source that lacked what was asked, with no second endpoint to
+    /// confirm it, is retried a few times; a request that timed out once it was sent, or that two
+    /// independent endpoints agree cannot be answered, is the builder's own, and a run that fails
+    /// on it is final for the job.
     Failed,
     /// Status 3: the job's own fetch budget is spent.
     Exhausted,

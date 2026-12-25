@@ -35,7 +35,7 @@ use alloy_primitives::B256;
 use zkminer_witness::abi::{LOG_CAP_BYTES, W_CHUNK_BYTES};
 use zkminer_witness::envelope::Limits;
 use zkminer_witness::ipc::{decode_summary_pipe, BuilderSummary, SUMMARY_PIPE_MAX_BYTES};
-use zkminer_witness::verdict::{builder_verdict, BuilderOutcome, SkipReason};
+use zkminer_witness::verdict::{a_sleep_can_explain, builder_verdict, BuilderOutcome, SkipReason};
 use zkminer_witness_broker::client::{
     job_socketpair, BrokerClient, JobRegistration, JobStats, RunnerCgroups,
 };
@@ -103,8 +103,10 @@ pub struct BuilderRunResult {
     /// miner's own failure (`RunnerInternal`, never the caller's), but nothing about the job should
     /// be recorded: check this before `verdict`.
     pub aborted: bool,
-    /// (Windows) its wall clock, the runner's own or the miner's, ran out while the machine slept
-    /// through the builder's time: `aborted` too, the host's, retried with nothing recorded.
+    /// The machine slept while it ran, with the builder's time not all spent awake, and the sleep
+    /// can account for how it ended (`zkminer_witness::verdict::a_sleep_can_explain`: a fetch the
+    /// sleep timed out, a channel it broke, or on Windows a deadline that counted it): `aborted`
+    /// too, the host's, retried with nothing recorded.
     pub slept: bool,
     pub log: String,
     pub elapsed: Duration,
@@ -121,7 +123,11 @@ struct Raw {
     memory_peak: Option<u64>,
     wall_clock_hit: bool,
     aborted: bool,
-    slept: bool,
+    /// The run's stretch slept, with the builder's time not all spent awake
+    /// (`slept::spent_asleep`); what the sleep accounts for is judged with the outcome.
+    span_slept: bool,
+    /// (Windows) free commit was at the host's low-water mark at some sample while it ran.
+    host_memory_short: bool,
     summary_bytes: Vec<u8>,
     log: Vec<u8>,
     w_bytes: u64,
@@ -221,7 +227,8 @@ fn run_blocking<S: WitnessSink>(
         memory_peak: None,
         wall_clock_hit: false,
         aborted: false,
-        slept: false,
+        span_slept: false,
+        host_memory_short: false,
         summary_bytes: Vec::new(),
         log: Vec::new(),
         w_bytes: 0,
@@ -302,8 +309,11 @@ fn run_blocking<S: WitnessSink>(
     // already: the broker may have queued a socket on the job socket before it went).
     let registered = runners.add(cgroup.path());
     let start = Instant::now();
-    let deadline =
-        start + Duration::from_secs(u64::from(limits.maxBuilderSeconds)) + OUTER_DEADLINE_GRACE;
+    let budget = Duration::from_secs(u64::from(limits.maxBuilderSeconds));
+    // `Instant` stops in a suspend here, so the deadlines spend no sleep; a suspend can still lose
+    // a fetch's answer, which the broker then times out after the wake.
+    let stretch = zkminer_prover::slept::Stretch::now();
+    let deadline = start + budget + OUTER_DEADLINE_GRACE;
     let summary_t = thread::spawn(move || read_capped(sum_read, SUMMARY_PIPE_MAX_BYTES));
     let log_t = thread::spawn(move || read_capped(log_read, MINER_LOG_CAP));
     let cg_path = cgroup.path().to_path_buf();
@@ -369,6 +379,7 @@ fn run_blocking<S: WitnessSink>(
     raw.log = log_t.join().unwrap_or_default();
     raw.oom_killed = cgroup.oom_killed();
     raw.memory_peak = cgroup.memory_peak();
+    raw.span_slept = zkminer_prover::slept::spent_asleep(budget, stretch.awake(), stretch.slept());
     let _ = cgroup.remove();
     (raw, sink)
 }
@@ -501,8 +512,11 @@ fn run_blocking<S: WitnessSink>(
     // deadline on it fired at the wake, judged the builder's own wall clock (final, and the
     // caller's) for the machine's sleep.
     let budget = Duration::from_secs(u64::from(limits.maxBuilderSeconds));
-    let awake = zkminer_prover::slept::AwakeMark::now();
+    let stretch = zkminer_prover::slept::Stretch::now();
     let outer = budget + OUTER_DEADLINE_GRACE;
+    // The host's free commit while it runs, read as the prove path reads it: a builder whose memory
+    // gave out while the host had none to give is not judged on its own cap.
+    let low_water = zkminer_prover::memory::LowWater::start(None);
     let summary_t = thread::spawn(move || read_capped(sum_read, SUMMARY_PIPE_MAX_BYTES));
     let log_t = thread::spawn(move || read_capped(log_read, MINER_LOG_CAP));
     // The waiter kills the runner at the outer deadline or when the abort token fires (so the W
@@ -518,7 +532,7 @@ fn run_blocking<S: WitnessSink>(
                 match child.wait_timeout(Duration::from_millis(20)) {
                     Ok(Some(code)) => break (code, Killed::No),
                     Ok(None) if abort.is_aborted() => break (kill(&child), Killed::Aborted),
-                    Ok(None) if awake.elapsed() >= outer => break (kill(&child), Killed::Deadline),
+                    Ok(None) if stretch.awake() >= outer => break (kill(&child), Killed::Deadline),
                     Ok(None) => {}
                     Err(_) => break (kill(&child), Killed::Deadline),
                 }
@@ -564,14 +578,10 @@ fn run_blocking<S: WitnessSink>(
     raw.wall_clock_hit = killed == Killed::Deadline;
     raw.aborted = killed == Killed::Aborted;
     (raw.exit, raw.signal) = windows_exit(code);
-    // The runner's own deadline is kept on its `Instant`, which counts a sleep: its wall clock at
-    // the wake, with the builder's time not spent awake, is the machine's sleep, not the builder's.
-    raw.slept = (raw.wall_clock_hit || raw.exit == Some(zkminer_witness::ipc::exit::WALL_CLOCK))
-        && zkminer_prover::slept::spent_asleep(
-            budget,
-            awake.elapsed(),
-            zkminer_prover::slept::slept_since(&awake),
-        );
+    // The runner's own deadline is kept on its `Instant`, which counts a sleep, as do the broker's
+    // fetch bounds: a run that slept with the builder's time not all spent awake may have ended for
+    // the sleep (judged with the outcome).
+    raw.span_slept = zkminer_prover::slept::spent_asleep(budget, stretch.awake(), stretch.slept());
     raw.summary_bytes = summary_t.join().unwrap_or_default();
     raw.log = log_t.join().unwrap_or_default();
     // The job's cap refuses a commit rather than killing (an allocation fails, and the runner then
@@ -584,6 +594,10 @@ fn run_blocking<S: WitnessSink>(
     }
     raw.oom_killed = child.memory_limit_hit() && raw.exit != Some(zkminer_witness::ipc::exit::OK);
     raw.memory_peak = Some(child.peak_memory()).filter(|&p| p > 0);
+    low_water.sample();
+    raw.host_memory_short = low_water
+        .lowest()
+        .is_some_and(|l| l <= zkminer_prover::memory::HOST_SHORT_LOW_WATER_BYTES);
     (raw, sink)
 }
 
@@ -693,9 +707,8 @@ pub async fn run_builder_abortable<S: WitnessSink>(
         || raw.spawn_error.is_some()
         || stats.is_none()
         || raw.aborted
-        || raw.slept
         || raw.broker_gone;
-    let outcome = BuilderOutcome {
+    let mut outcome = BuilderOutcome {
         exit: raw.exit,
         oom_killed: raw.oom_killed,
         wall_clock_hit: raw.wall_clock_hit,
@@ -706,7 +719,15 @@ pub async fn run_builder_abortable<S: WitnessSink>(
         module_started,
         signal: raw.signal,
         miner_side_failure,
+        host_memory_short: raw.host_memory_short,
     };
+    // A sleep of the machine while it ran, with the builder's time not all spent awake, that can
+    // account for how it ended: a fetch the sleep timed out (the broker's bounds count a sleep on
+    // Windows, and an answer a suspend lost comes back late anywhere, the builder then giving up
+    // or trapping), or on Windows a deadline that counted it. The host's: nothing recorded, tried
+    // again. Judged as the builder's, it was final for 8 days and held against the caller.
+    let slept = raw.span_slept && !raw.w_overflow && a_sleep_can_explain(&outcome, cfg!(windows));
+    outcome.miner_side_failure |= slept;
     let verdict = if raw.w_overflow {
         Some(SkipReason::BuilderWitnessTooLarge)
     } else {
@@ -728,14 +749,31 @@ pub async fn run_builder_abortable<S: WitnessSink>(
             stats,
             w_bytes: raw.w_bytes,
             w_overflow: raw.w_overflow,
-            aborted: raw.aborted || raw.slept,
-            slept: raw.slept,
+            aborted: raw.aborted || slept,
+            slept,
             log,
             elapsed: started.elapsed(),
             memory_peak: raw.memory_peak,
         },
         sink,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Both platforms' runs report whether they slept with the builder's time not all spent awake,
+    /// the outcome decides what the sleep accounts for (fetches anywhere, the clock on Windows), and
+    /// a Windows run reads the host's commit while it lasts.
+    #[test]
+    fn a_run_reads_its_sleep_and_the_hosts_commit() {
+        let src = include_str!("builder_run.rs");
+        // The code, not these tests (which name what they look for).
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let set = "raw.span_slept = zkminer_prover::slept::spent_asleep(budget, stretch.awake(), stretch.slept());";
+        assert_eq!(src.matches(set).count(), 2);
+        assert!(src.contains("a_sleep_can_explain(&outcome, cfg!(windows))"));
+        assert!(src.contains("raw.host_memory_short = low_water"));
+    }
 }
 
 #[cfg(all(test, windows))]

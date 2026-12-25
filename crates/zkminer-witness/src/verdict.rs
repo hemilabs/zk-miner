@@ -304,6 +304,11 @@ pub struct BuilderOutcome {
     /// The miner itself saw this job's W pipe or broker channel fail (its own side, not the
     /// module's): an `INTERNAL` exit is then the operator's, even after the marker.
     pub miner_side_failure: bool,
+    /// The host's free commit was at its low-water mark at some point of the run, by the miner's
+    /// own reading, never the runner's (Windows: `zkminer_prover::memory::LowWater` against
+    /// `HOST_SHORT_LOW_WATER_BYTES`; never set elsewhere): a memory failure then may be the host's
+    /// rather than the builder's cap ([`host_memory_failure`]).
+    pub host_memory_short: bool,
 }
 
 /// Classifies a builder run (plan §9.2, §16). `None` means success.
@@ -317,6 +322,9 @@ pub fn builder_verdict(o: &BuilderOutcome) -> Option<SkipReason> {
     }
     if o.exit == Some(exit::INTERNAL) && !o.module_started {
         return Some(RunnerInternal);
+    }
+    if host_memory_failure(o) {
+        return Some(ProveResources);
     }
     let deadline = o.wall_clock_hit || o.exit == Some(exit::WALL_CLOCK);
     if o.operator_failure || (deadline && o.fetch_in_flight_at_end && o.in_flight_operator_wait) {
@@ -332,6 +340,36 @@ pub fn builder_verdict(o: &BuilderOutcome) -> Option<SkipReason> {
         return Some(BuilderSourceLagging);
     }
     Some(own)
+}
+
+/// Whether a failed run's memory gave out for want of the HOST's commit rather than the builder's
+/// cap: the miner read the host at its low-water mark while it ran (`host_memory_short`), the job's
+/// own cap was not hit (`oom_killed` reads that), and it ended as a memory failure would: the
+/// runner's `MEMORY` (a growth wasmtime could not get from the system is one too), or a death (an
+/// allocation of the runner's own failing aborts it). The host's then: looked at again later, never
+/// the caller's. Never on the runner's word alone: its exit code is the module's to choose once the
+/// module started, the reading is the miner's.
+pub fn host_memory_failure(o: &BuilderOutcome) -> bool {
+    o.host_memory_short
+        && !o.oom_killed
+        && !o.wall_clock_hit
+        && (o.exit == Some(exit::MEMORY) || o.exit.is_none())
+}
+
+/// Whether a sleep of the machine during a builder run can account for how it ended: what a builder
+/// makes of a fetch the sleep timed out, or of a channel it broke (a non-zero return, a trap, the
+/// runner's `INTERNAL` once the module started), and, where the runner's own deadline counts a sleep
+/// (`deadline_counts_sleep`: Windows, whose `Instant` does), its wall clock. Never fuel, memory, a
+/// crash, an invalid module, an unknown import or an oversized witness, which no sleep changes. The
+/// caller also requires that the run did not have its whole time awake.
+pub fn a_sleep_can_explain(o: &BuilderOutcome, deadline_counts_sleep: bool) -> bool {
+    if o.oom_killed {
+        return false;
+    }
+    let deadline = o.wall_clock_hit || o.exit == Some(exit::WALL_CLOCK);
+    (deadline && deadline_counts_sleep)
+        || matches!(o.exit, Some(exit::NONZERO_RETURN | exit::TRAP))
+        || (o.exit == Some(exit::INTERNAL) && o.module_started)
 }
 
 /// A failed builder run's own verdict, whatever its fetches met.
@@ -571,6 +609,7 @@ mod tests {
                 module_started: true,
                 signal: None,
                 miner_side_failure: false,
+                host_memory_short: false,
             }
         };
         assert_eq!(
@@ -814,6 +853,127 @@ mod tests {
         for (o, want) in cases {
             assert_eq!(builder_verdict(&o), Some(want), "{o:?}");
             assert!(want.verdict().blames_caller, "{want:?}");
+        }
+    }
+
+    /// A memory failure while the miner read the host's commit at its low-water mark is the host's
+    /// (set aside, never the caller's): the runner's MEMORY, or a death. The job's own cap hit, or
+    /// any other end, is judged as before; and with host room to spare a MEMORY is the builder's.
+    #[test]
+    fn a_memory_failure_while_the_host_is_out_of_commit_is_the_hosts() {
+        let short = BuilderOutcome {
+            exit: Some(exit::MEMORY),
+            module_started: true,
+            host_memory_short: true,
+            ..Default::default()
+        };
+        assert_eq!(builder_verdict(&short), Some(ProveResources));
+        assert!(!ProveResources.verdict().blames_caller);
+        let died = BuilderOutcome {
+            exit: None,
+            signal: Some(0xC000_0409u32 as i32),
+            ..short
+        };
+        assert_eq!(builder_verdict(&died), Some(ProveResources));
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                module_started: false,
+                ..died
+            }),
+            Some(ProveResources)
+        );
+        // Its own cap: the builder's, whatever the host.
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                oom_killed: true,
+                ..short
+            }),
+            Some(BuilderMemoryExhausted)
+        );
+        // Host room to spare: the builder's.
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                host_memory_short: false,
+                ..short
+            }),
+            Some(BuilderMemoryExhausted)
+        );
+        // No memory failure: as before.
+        for (code, want) in [
+            (exit::TRAP, BuilderTrap),
+            (exit::FUEL, BuilderFuelExhausted),
+            (exit::NONZERO_RETURN, BuilderNonZeroReturn),
+        ] {
+            assert_eq!(
+                builder_verdict(&BuilderOutcome {
+                    exit: Some(code),
+                    ..short
+                }),
+                Some(want),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                exit: None,
+                wall_clock_hit: true,
+                ..short
+            }),
+            Some(BuilderWallClock)
+        );
+    }
+
+    /// What a sleep can account for: a builder's answer to a fetch it timed out or a channel it
+    /// broke (a non-zero return, a trap, INTERNAL once the module started), and the wall clock only
+    /// where the runner's deadline counts a sleep. Never an exhaustion, a crash or the module's
+    /// bytes.
+    #[test]
+    fn a_sleep_accounts_for_fetches_and_the_clock_but_no_exhaustion() {
+        let after = |code: Option<i32>| BuilderOutcome {
+            exit: code,
+            module_started: true,
+            ..Default::default()
+        };
+        for windows in [true, false] {
+            for code in [exit::NONZERO_RETURN, exit::TRAP, exit::INTERNAL] {
+                assert!(a_sleep_can_explain(&after(Some(code)), windows), "{code}");
+            }
+            for code in [
+                exit::FUEL,
+                exit::MEMORY,
+                exit::INVALID_MODULE,
+                exit::UNKNOWN_IMPORT,
+                exit::WITNESS_TOO_LARGE,
+                exit::OK,
+            ] {
+                assert!(!a_sleep_can_explain(&after(Some(code)), windows), "{code}");
+            }
+            let crash = BuilderOutcome {
+                signal: Some(11),
+                ..after(None)
+            };
+            assert!(!a_sleep_can_explain(&crash, windows));
+            assert!(!a_sleep_can_explain(
+                &BuilderOutcome {
+                    module_started: false,
+                    ..after(Some(exit::INTERNAL))
+                },
+                windows
+            ));
+            assert!(!a_sleep_can_explain(
+                &BuilderOutcome {
+                    oom_killed: true,
+                    ..after(Some(exit::TRAP))
+                },
+                windows
+            ));
+            let clock = after(Some(exit::WALL_CLOCK));
+            let outer = BuilderOutcome {
+                wall_clock_hit: true,
+                ..after(None)
+            };
+            assert_eq!(a_sleep_can_explain(&clock, windows), windows);
+            assert_eq!(a_sleep_can_explain(&outer, windows), windows);
         }
     }
 

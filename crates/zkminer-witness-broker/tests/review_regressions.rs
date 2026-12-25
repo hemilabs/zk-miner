@@ -315,6 +315,7 @@ async fn a_builder_cannot_make_its_failure_transient() {
         module_started: true,
         signal: None,
         miner_side_failure: false,
+        host_memory_short: false,
     });
     assert_eq!(v, Some(SkipReason::BuilderTrap));
     assert!(SkipReason::BuilderTrap.verdict().blames_caller);
