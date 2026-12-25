@@ -61,6 +61,12 @@ fn a_worker_on_another_risc0_or_protocol_is_refused_at_the_handshake() {
         )
         .expect_err("a risc0 3.0 worker must be refused");
     assert!(format!("{err:#}").contains("risc0-zkvm 3.0.6"), "{err:#}");
+    // A decline, as for another protocol: it fails every start the same way, so its slot must not
+    // stay a healthy one that respawns while jobs are claimed for it.
+    assert!(
+        format!("{err:#}").contains(zkminer_prover_protocol::types::WORKER_DECLINED),
+        "not a decline: {err:#}"
+    );
     // risc0 3.1 (GHSA-2hwm-f3w3-mqh4): its receipts do not verify under 3.2's verifier.
     let err = pool
         .insert_test_worker(
@@ -71,6 +77,10 @@ fn a_worker_on_another_risc0_or_protocol_is_refused_at_the_handshake() {
         )
         .expect_err("a risc0 3.1 worker must be refused");
     assert!(format!("{err:#}").contains("risc0-zkvm 3.1.0"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains(zkminer_prover_protocol::types::WORKER_DECLINED),
+        "not a decline: {err:#}"
+    );
     let old = zkminer_prover_protocol::PROTOCOL_VERSION - 1;
     let err = pool
         .insert_test_worker(

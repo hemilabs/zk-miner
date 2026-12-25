@@ -1910,10 +1910,13 @@ impl WorkerHandle {
                     );
                 }
                 // The host's seal selector is its own risc0's (3.2); a worker on another risc0
-                // makes proofs no such seal verifies.
+                // makes proofs no such seal verifies. A decline too: such a worker fails this
+                // handshake at every start, so a slot left "dead but eligible" would keep its
+                // backend advertised and burn the attempts of every job claimed for it.
                 if let Some(why) = zkminer_prover_protocol::risc0_sdk_mismatch(&sdk_version) {
                     bail!(
-                        "Worker {} ({}): {why}. {}",
+                        "{} Worker {} ({}): {why}. {}",
+                        zkminer_prover_protocol::types::WORKER_DECLINED,
                         self.backend,
                         self.path.display(),
                         stale_worker_hint()
@@ -1950,9 +1953,12 @@ impl WorkerHandle {
                     self.backend
                 );
             }
+            // Any other first answer (a worker of another build, whose decline uses a variant this
+            // one cannot read, decodes to nothing it expects) is the same every start: a decline.
             other => {
                 bail!(
-                    "Expected HelloAck from worker {}, got: {}",
+                    "{} Expected HelloAck from worker {}, got: {}",
+                    zkminer_prover_protocol::types::WORKER_DECLINED,
                     self.backend,
                     other.describe()
                 );
