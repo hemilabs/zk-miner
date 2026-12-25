@@ -24542,6 +24542,16 @@ async fn lock_ownership(
     }
 }
 
+/// Whether `job_id`'s record, read at a block at or after `block`, shows this prover holding it
+/// Locked. `false` when it cannot be read.
+async fn pinned_ours_at(client: &ChainClient, job_id: B256, block: u64) -> bool {
+    matches!(
+        client.read_job_record(job_id, Some(block)).await,
+        Ok((rec, _)) if rec.prover == client.address
+            && rec.status == zkminer_chain::jobs::JOB_STATUS_LOCKED
+    )
+}
+
 /// The journal's evidence of where we last saw our lock on `job_id` (see `release_job_with_nonce`).
 fn lock_seen(journal: &SharedJournal, job_id: B256) -> zkminer_chain::jobs::LockSeen {
     let j = journal.lock().unwrap_or_else(|p| p.into_inner());
@@ -26756,6 +26766,24 @@ async fn recover_claimed_jobs(
             }
         }
     }
+    // A lock the journal lost, found only by the scan (no entry, so no lock block to pin to),
+    // that this unpinned batch shows not ours: the scan found its claim at or below its cursor,
+    // so a read pinned there is the evidence. Ours and Locked there: this read lags, and the lock
+    // is kept (looked at again soon) instead of dropped and forgotten on one lagging answer.
+    let scan_cursor = next_scan.as_ref().map(|sc| sc.cursor);
+    let mut scan_pinned_ours: std::collections::HashSet<B256> = std::collections::HashSet::new();
+    if let Some(cursor) = scan_cursor {
+        for jid in &job_ids {
+            if let Some(v) = views_map.get(jid) {
+                if v.prover != client.address
+                    && !journal_has(journal, *jid)
+                    && pinned_ours_at(client, *jid, cursor).await
+                {
+                    scan_pinned_ours.insert(*jid);
+                }
+            }
+        }
+    }
     let before = job_ids.len();
     // Stashed fulfil nonces of dropped breadcrumbs, settled after the (synchronous) retain.
     let mut stash_drains: Vec<B256> = Vec::new();
@@ -26816,6 +26844,18 @@ async fn recover_claimed_jobs(
             );
             // Look again soon, not at the periodic cadence: if that claim lands, the lock needs a
             // driver well before a short job's window closes.
+            open_intent = true;
+            false
+        }
+        // Found by the scan, not in the journal, and ours and Locked at the scan's cursor: this
+        // read lags (see `scan_pinned_ours`). Kept, not driven this pass; looked at again soon.
+        Some(v) if v.prover != client.address && scan_pinned_ours.contains(jid) => {
+            tracing::warn!(
+                "recover: {} reads {} but a read at the scan's block shows it ours and Locked — \
+                 keeping it (this read lags)",
+                jid,
+                v.prover
+            );
             open_intent = true;
             false
         }
@@ -26943,10 +26983,17 @@ async fn recover_claimed_jobs(
             // unpinned read (see the batch arm above) unless a read pinned at our lock block agrees
             // — keep the breadcrumb while our claim could still be live; a later pass GCs it once it
             // ages out.
-            if live_claim_intent.contains(&jid)
-                && lock_ownership(client, journal, jid, view.reopenCount).await
-                    != LockOwnership::Gone
-            {
+            let lagging = if live_claim_intent.contains(&jid) {
+                lock_ownership(client, journal, jid, view.reopenCount).await != LockOwnership::Gone
+            } else {
+                // A lock the journal lost: pinned at the scan's cursor (see `scan_pinned_ours`).
+                !journal_has(journal, jid)
+                    && match scan_cursor {
+                        Some(cursor) => pinned_ours_at(client, jid, cursor).await,
+                        None => false,
+                    }
+            };
+            if lagging {
                 tracing::warn!(
                     "recover: {} reads prover {} but our claim may still be pending or the read \
                      lags — retaining breadcrumb",
@@ -29739,6 +29786,30 @@ async fn release_and_clean_with_nonce(",
         assert!(body(src, "\nfn spawn_stop_watcher(").contains("spawn_restarting(\"stop watcher\""));
         assert!(src.contains("spawn_restarting(\"watch-only inspector\""));
         assert!(!src.contains(&["tokio::spawn(", "watch_inspector("].concat()));
+    }
+
+    /// A lock the journal lost, found by the scan, is not dropped on one unpinned read naming
+    /// another prover: a read pinned at the scan's cursor decides, in the batch arm and the
+    /// per-job arm alike.
+    #[test]
+    fn a_lock_found_by_the_scan_is_not_dropped_on_one_lagging_read() {
+        let rec = body(include_str!("run.rs"), "\nasync fn recover_claimed_jobs(");
+        let pinned = rec
+            .find("let mut scan_pinned_ours")
+            .expect("the pinned reads");
+        let retain = rec
+            .find("job_ids.retain(|jid| match views_map.get(jid) {")
+            .unwrap();
+        assert!(pinned < retain);
+        let keep = rec
+            .find("Some(v) if v.prover != client.address && scan_pinned_ours.contains(jid) => {")
+            .expect("the keep arm");
+        let drop = rec[retain..]
+            .find("// Present but settled / held by another prover")
+            .unwrap()
+            + retain;
+        assert!(retain < keep && keep < drop);
+        assert!(rec.contains("Some(cursor) => pinned_ours_at(client, jid, cursor).await,"));
     }
 
     /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
