@@ -1156,14 +1156,25 @@ pub(crate) fn low_il_worker_failed(backend: &str, program: &Path, why: &str) {
     if why.contains(zkminer_prover_protocol::types::SEGMENT_DIR_DECLINE) {
         return low_dir_failed(backend, program, why);
     }
+    tracing::error!("{}", low_il_worker_failed_page(backend, program, why));
+}
+
+/// The page of [`low_il_worker_failed`]. It never advises Medium workers: most failed starts are
+/// passing ones (a slow start, a driver update), and that remedy hands a guest that breaks out the
+/// key for good.
+fn low_il_worker_failed_page(backend: &str, program: &Path, why: &str) -> String {
     let name = worker_name(program);
-    tracing::error!(
+    format!(
         "PAGE: LOW-IL-WORKER-FAILED ({backend}, {name}) — a worker at Low integrity did not start: \
          {why}. It is not started at Medium integrity instead (Low-integrity workers fail closed): \
          this {backend} slot proves nothing until a Low worker starts, which is tried again with \
-         back-off. If {name} works on this card only at Medium, {LOW_IL_WORKERS_ENV}=0 runs every \
-         worker at Medium, where a guest that breaks out can read the key"
-    );
+         back-off. Most such failures pass by themselves: a start slower than the handshake's \
+         10 s (a cold or busy disk, an antivirus scanning the worker), a display driver being \
+         updated, an antivirus or Smart App Control block (look at its history). If it fails \
+         at every start, run `zkminer doctor` and report the worker's last words above. Do not \
+         run the workers at Medium for this ({LOW_IL_WORKERS_ENV}=0): there a guest that breaks \
+         out reads the signing key"
+    )
 }
 
 /// A Low worker's warm-up failed (`why`) on slot `key`, run by `program`: where a GPU runtime needs
@@ -1173,9 +1184,9 @@ pub(crate) fn low_il_setup_failed(key: &str, program: &Path, why: &str) {
     let name = worker_name(program);
     tracing::error!(
         "PAGE: LOW-IL-WARMUP-FAILED ({key}, {name}) — a worker at Low integrity failed its \
-         warm-up: {why}. If {name} warms up on this card at Medium ({LOW_IL_WORKERS_ENV}=0, where \
-         a guest that breaks out can read the key), its GPU runtime needs something Low integrity \
-         denies: the call above is the one to report"
+         warm-up: {why}. If it fails at every start, its GPU runtime may need something Low \
+         integrity denies: the call above is the one to report. Do not run the workers at Medium \
+         for this ({LOW_IL_WORKERS_ENV}=0): there a guest that breaks out reads the signing key"
     );
 }
 
@@ -5053,6 +5064,20 @@ mod tests {
             .find("if ResumeThread(thread.as_raw_handle()) == u32::MAX {")
             .unwrap();
         assert!(opt < resume);
+    }
+
+    /// A failed Low start names the usual passing causes and what to do, and warns against Medium
+    /// workers rather than suggesting them.
+    #[test]
+    fn a_failed_low_start_never_advises_medium_workers() {
+        let page = low_il_worker_failed_page(
+            "sp1",
+            Path::new(r"C:\p\zkminer-prove-sp1-cuda.exe"),
+            "no answer within 10 s",
+        );
+        assert!(page.starts_with("PAGE: LOW-IL-WORKER-FAILED (sp1, zkminer-prove-sp1-cuda.exe)"));
+        assert!(page.contains("zkminer doctor") && page.contains("Do not run the workers at Medium"));
+        assert!(!page.contains("runs every worker at Medium"), "{page}");
     }
 
     #[link(name = "kernel32")]

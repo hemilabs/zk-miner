@@ -1732,7 +1732,10 @@ Worth knowing:
   a worker that cannot
   start at Low is never started at Medium instead; its slot proves nothing, with `PAGE:
   LOW-IL-WORKER-FAILED` naming the worker binary and its last words (`PAGE: LOW-IL-WARMUP-FAILED`
-  for one whose warm-up fails), and the miner tries it again at Low with back-off. On an AMD card,
+  for one whose warm-up fails), and the miner tries it again at Low with back-off. Most such
+  failures pass by themselves (a slow start from a cold or busy disk or an antivirus scan, a
+  display driver update); one at every start is worth `zkminer doctor` and a report with the
+  worker's last words, not `ZKMINER_WINDOWS_LOW_IL_WORKERS=0` (below). On an AMD card,
   close the Radeon Developer Service and AMD's profiling tools while the miner runs: the HIP
   runtime obeys whoever serves their pipe and checks nothing, so the miner starts no AMD worker
   (and lists no AMD GPU at its start) while that pipe is served by any program of a user's, yours
@@ -1768,10 +1771,11 @@ Worth knowing:
   a proof whose start is not recorded would never reach that limit. A lock already held waits for
   room, except within about 22 minutes of its cutoff, where waiting could only release it: it is
   proven if its start can still be recorded (a few kilobytes). A proof start whose save fails once
-  the proof is running is saved again every 30 s until it is on disk. If a zkVM
-  works on your card only at Medium, `ZKMINER_WINDOWS_LOW_IL_WORKERS=0` runs every worker at
-  Medium, where a guest that breaks out can read the key: it is paged at every start (`PAGE:
-  MEDIUM-WORKERS`) and `zkminer doctor` warns. The workers hold one rarely granted group of your
+  the proof is running is saved again every 30 s until it is on disk.
+  `ZKMINER_WINDOWS_LOW_IL_WORKERS=0` runs every worker at Medium, where a guest that breaks out
+  reads the key: a last resort for a zkVM shown to fail at Low at every start on your card, never
+  a remedy for a failed start; it is paged at every start (`PAGE: MEDIUM-WORKERS`) and `zkminer
+  doctor` warns. The workers hold one rarely granted group of your
   token deny-only (`This Organization`, else the authentication package's, `LOCAL` or `Local
   account`), which keeps them out of the witness sandboxes' processes as they are created; if a
   worker fails on your host for want of it, `ZKMINER_WORKER_KEEP_MARKER=1` starts them with your
