@@ -1794,6 +1794,68 @@ impl ZkMinerConfig {
         // to the detected proving-GPU count); any positive value pins it explicitly.
         Ok(())
     }
+
+    /// For a run that drives the locks it holds and claims nothing (`zkminer run` with locks on
+    /// record and a config this build refuses): the refusals of [`Self::validate_for_chain`] this
+    /// release added that only bound what is sent or price new claims, set to what this build
+    /// accepts. `fulfill_gas_limit` above the cap is the cap (it is only a floor), a fee ceiling
+    /// outside its range is its nearest bound (or, not a number, the default), and a profit
+    /// threshold or cost that is not a number, or a negative cost, is its default (they only weigh
+    /// new claims). One line per value changed, for the page; nothing else is touched, so a config
+    /// refused for anything else is still refused.
+    pub fn clamp_for_held_locks(&mut self) -> Vec<String> {
+        let mut changed = Vec::new();
+        if let Some(g) = self.chain.fulfill_gas_limit {
+            let max = Self::MAX_FULFILL_GAS_LIMIT;
+            if g > max {
+                self.chain.fulfill_gas_limit = Some(max);
+                changed.push(format!("chain.fulfill_gas_limit {g} -> {max}"));
+            }
+        }
+        if let Some(c) = self.chain.fee_ceiling_gwei {
+            if !c.is_finite() || !(0.02..=10_000.0).contains(&c) {
+                let to = c.is_finite().then(|| c.clamp(0.02, 10_000.0));
+                self.chain.fee_ceiling_gwei = to;
+                changed.push(match to {
+                    Some(to) => format!("chain.fee_ceiling_gwei {c} -> {to}"),
+                    None => format!("chain.fee_ceiling_gwei {c} -> the default"),
+                });
+            }
+        }
+        let defaults = ProverConfig::default();
+        for (key, value, default, is_cost) in [
+            (
+                "min_profit_threshold",
+                &mut self.prover.min_profit_threshold,
+                defaults.min_profit_threshold,
+                false,
+            ),
+            (
+                "electricity_cost_kwh",
+                &mut self.prover.electricity_cost_kwh,
+                defaults.electricity_cost_kwh,
+                true,
+            ),
+            (
+                "system_power_watts",
+                &mut self.prover.system_power_watts,
+                defaults.system_power_watts,
+                true,
+            ),
+            (
+                "gas_cost_usd",
+                &mut self.prover.gas_cost_usd,
+                defaults.gas_cost_usd,
+                true,
+            ),
+        ] {
+            if !value.is_finite() || (is_cost && *value < 0.0) {
+                changed.push(format!("prover.{key} {value} -> {default}"));
+                *value = default;
+            }
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -1842,6 +1904,46 @@ mod validation_tests {
         for good in [0.02, 4.0, 10_000.0] {
             assert_eq!(refusal(good), None, "{good}");
         }
+    }
+
+    /// A run that only drives the locks it holds sets this release's claim-only refusals to what is
+    /// accepted (each named), so none of them is left in the way, and touches nothing else: a
+    /// config refused for another reason stays refused.
+    #[test]
+    fn a_held_locks_run_clamps_the_claim_only_refusals_and_nothing_else() {
+        let refused_for = |c: &ZkMinerConfig, key: &str| {
+            c.validate_for_chain()
+                .err()
+                .is_some_and(|e| e.to_string().contains(key))
+        };
+        let mut c = ZkMinerConfig::default();
+        c.chain.fulfill_gas_limit = Some(40_000_000);
+        c.chain.fee_ceiling_gwei = Some(0.01);
+        c.prover.electricity_cost_kwh = -1.0;
+        c.prover.min_profit_threshold = f64::NAN;
+        assert!(refused_for(&c, "fulfill_gas_limit"));
+        let changed = c.clamp_for_held_locks();
+        assert_eq!(changed.len(), 4, "{changed:?}");
+        assert!(changed[0].contains("-> 30000000") && changed[1].contains("-> 0.02"));
+        for key in [
+            "fulfill_gas_limit",
+            "fee_ceiling_gwei",
+            "electricity_cost_kwh",
+            "min_profit_threshold",
+        ] {
+            assert!(!refused_for(&c, key), "{key} still refused");
+        }
+        let defaults = ProverConfig::default();
+        assert_eq!(c.prover.electricity_cost_kwh, defaults.electricity_cost_kwh);
+        let mut nan = ZkMinerConfig::default();
+        nan.chain.fee_ceiling_gwei = Some(f64::NAN);
+        assert_eq!(nan.clamp_for_held_locks().len(), 1);
+        assert_eq!(nan.chain.fee_ceiling_gwei, None, "the default");
+        // Refused for something else: nothing to clamp, still refused.
+        let mut other = ZkMinerConfig::default();
+        other.prover.max_locked_stake_fraction = 50.0;
+        assert!(other.clamp_for_held_locks().is_empty());
+        assert!(refused_for(&other, "max_locked_stake_fraction"));
     }
 
     /// A positive, finite gwei value can still round to ZERO wei.

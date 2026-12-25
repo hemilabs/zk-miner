@@ -108,8 +108,29 @@ fn held_report(mode: StopMode) -> String {
     )
 }
 
-pub fn run(mode: StopMode, wait: bool, timeout: Option<u64>) -> Result<()> {
+pub fn run(
+    mode: StopMode,
+    wait: bool,
+    timeout: Option<u64>,
+    config_path: Option<&std::path::Path>,
+) -> Result<()> {
     let home = zkminer_home();
+    // A keep-locks stop is for a restart: one whose config would then be refused (a typo made for
+    // that restart, a value this build refuses) would leave the kept locks to nothing. Asked
+    // before the miner is told anything (`start_config::next_start`, as the next start asks).
+    if mode == StopMode::KeepLocks {
+        match super::run::start_config::keep_locks_preflight(config_path) {
+            Ok(None) => {}
+            Ok(Some(fallback)) => {
+                eprintln!("warning: the next start will not use this config as it is: {fallback}")
+            }
+            Err(why) => bail!(
+                "not stopping with the locks kept: the next start would not drive them. {why}\n\
+                 Fix the config (`zkminer doctor` checks it), then stop again; or stop with \
+                 `zkminer stop` (it finishes the proofs in flight and releases the rest)."
+            ),
+        }
+    }
     // Windows: a service that starts the miner again once it exits turns this stop into a restart
     // (review 6 OJ-2).
     #[cfg(windows)]

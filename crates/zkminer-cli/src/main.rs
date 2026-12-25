@@ -1115,7 +1115,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 (_, _, true) => StopMode::Force,
                 _ => StopMode::Drain,
             };
-            commands::stop::run(mode, wait, timeout)
+            commands::stop::run(mode, wait, timeout, config_path)
         }
         Commands::Benchmark { json, calibrate } => {
             commands::benchmark::run(config_path, json, calibrate).await

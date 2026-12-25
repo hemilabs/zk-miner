@@ -70,6 +70,9 @@ use recovery_scan::RecoveryScan;
 /// A start that cannot reach the chain waits for it while the journal holds locks (review r7 D4).
 mod start_reach;
 
+/// A start whose config is refused while the journal holds locks drives them on a fallback.
+pub(crate) mod start_config;
+
 /// The longest the start waits for the GPU hardware probe (driver queries for the dashboard) before
 /// it goes on without it: the brain, which drives the journal's locks, starts only after it.
 const HARDWARE_PROBE_DEADLINE: Duration = Duration::from_secs(60);
@@ -5427,7 +5430,34 @@ pub async fn run(
     headless: bool,
     watch: Option<WatchOnly>,
 ) -> Result<()> {
-    let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
+    // With locks on record a refused config does not end the start: the run drives them, claiming
+    // nothing, on the config clamped or on the last one that started (`start_config`). A
+    // watch-only run holds nothing.
+    let locks = if watch.is_none() {
+        start_config::LocksOnRecord::read()
+    } else {
+        Default::default()
+    };
+    let (config, config_accepted) = match start_config::next_start(config_path, &locks) {
+        start_config::NextStart::Good(config) => (config, true),
+        start_config::NextStart::HeldOnly { config, page } => {
+            HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+            let page = crate::logging::clean_line(&page);
+            tracing::error!("{page}");
+            note_page(page);
+            (config, false)
+        }
+        start_config::NextStart::Refused(e) => {
+            // In the log file, `pages.log` and the event log too, not on stderr alone.
+            tracing::error!(
+                "{}",
+                crate::logging::clean_line(&format!(
+                    "PAGE: CONFIG-REFUSED — the miner did not start: {e:#}"
+                ))
+            );
+            return Err(e);
+        }
+    };
     warn_dangerous_overrides();
     REFUSE_NONACTIVE_CONFIG.store(
         config.prover.refuse_nonactive_programs,
@@ -5445,7 +5475,6 @@ pub async fn run(
     if let Some(why) = zkminer_prover::discovery::sp1_metal_status() {
         tracing::info!("{why}");
     }
-    config.validate_for_chain()?;
     // Windows: nothing is started or sent with a configuration or key file that someone else, or
     // a Low-integrity process of this account, could have replaced (`config_replace_refusal`).
     #[cfg(windows)]
@@ -5629,27 +5658,49 @@ pub async fn run(
         }
         // With locks on record, an endpoint that does not answer yet (a start at boot or logon,
         // before the network is up) is waited for instead of ending the run (`start_reach`).
-        None => match start_reach::connect(
-            &config,
-            load_signer(&config.wallet)?,
-            &loaded_journal,
-            held_locks_only(),
-            Some(&splash),
-        )
-        .await
-        {
-            Ok(client) => client,
-            Err(e) => {
-                if let Some(stopped) = e.downcast_ref::<start_reach::StoppedWaiting>() {
-                    let code = stopped.code;
-                    // The banner erased first, so the report prints on a clean line.
-                    drop(splash);
-                    say_out(&stopped.report);
-                    std::process::exit(code);
+        None => {
+            // A key that cannot be loaded (a variable not set in this session, a file moved) ends
+            // the start, paged with what it leaves undriven (`start_config`).
+            let signer = match load_signer(&config.wallet) {
+                Ok(signer) => signer,
+                Err(e) => {
+                    let page = start_config::refused_page(
+                        &locks,
+                        "the signing key could not be loaded",
+                        &e,
+                    );
+                    tracing::error!("{page}");
+                    return Err(e);
                 }
-                return Err(e);
+            };
+            match start_reach::connect(
+                &config,
+                signer,
+                &loaded_journal,
+                held_locks_only(),
+                Some(&splash),
+            )
+            .await
+            {
+                Ok(client) => client,
+                Err(e) => {
+                    if let Some(stopped) = e.downcast_ref::<start_reach::StoppedWaiting>() {
+                        let code = stopped.code;
+                        // The banner erased first, so the report prints on a clean line.
+                        drop(splash);
+                        say_out(&stopped.report);
+                        std::process::exit(code);
+                    }
+                    let page = start_config::refused_page(
+                        &locks,
+                        "the chain endpoint or its settings were refused",
+                        &e,
+                    );
+                    tracing::error!("{page}");
+                    return Err(e);
+                }
             }
-        },
+        }
     };
     // Review 7 WR-1: a journal whose locks belong to another address (the key changed: a new key
     // file, a config rewritten) is not taken over: recovery would drop each of those locks as
@@ -5677,6 +5728,11 @@ pub async fn run(
             }
         }
         crate::journal::set_owner(client.address);
+        // Kept as the last config that started, for a later start whose config is refused while
+        // it holds locks (`start_config`). Not one this run clamped or fell back to.
+        if config_accepted {
+            start_config::save_last_good(&config);
+        }
     }
     // Before the first state read, which it watches; a watch-only run never writes it.
     slash_latch::init(client.chain_id, client.address, !watch_only());
@@ -5834,7 +5890,11 @@ pub async fn run(
     pool.use_host_peaks(zkminer_prover::host_peaks::default_path());
     // Windows: the directories the Low workers are pointed at to write (`[retention] segment_dir`,
     // `SP1_GROTH16_QUEUE_DIR`) must not let them plant what the miner runs
-    // (`windows_sandbox::low_writable_dir_refusal`). Refused now, not at the first worker.
+    // (`windows_sandbox::low_writable_dir_refusal`). Refused now, not at the first worker. With
+    // locks on record (a build before this one accepted the directory) not an exit, which would
+    // leave them to a slash: paged, and the run claims nothing and starts no prover worker, so
+    // each lock is released at its release point unless the miner is started again with the
+    // directory fixed before then (`start_config`).
     #[cfg(windows)]
     if zkminer_prover::windows_sandbox::low_il_workers() {
         let queue = std::env::var_os("SP1_GROTH16_QUEUE_DIR")
@@ -5861,7 +5921,26 @@ pub async fn run(
                         dir.display()
                     ),
                 };
-                anyhow::bail!("{why}");
+                if !locks.any() {
+                    tracing::error!(
+                        "{}",
+                        crate::logging::clean_line(&format!(
+                            "PAGE: CONFIG-REFUSED — the miner did not start: {why}"
+                        ))
+                    );
+                    anyhow::bail!("{why}");
+                }
+                HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                pool.only_backends(Vec::<String>::new());
+                let page = crate::logging::clean_line(&format!(
+                    "PAGE: CONFIG-REFUSED — {why}. The locks on record are driven but not proven: \
+                     no prover worker is started, nothing is claimed, and each lock is released at \
+                     its release point unless the miner is started again with the directory \
+                     fixed before then"
+                ));
+                tracing::error!("{page}");
+                note_page(page);
+                break;
             }
         }
     }
