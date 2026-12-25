@@ -81,7 +81,6 @@ const HIVE_CHUNK: usize = 1 << 20;
 const VALUE_HEADER: usize = 20;
 
 type Handle = *mut c_void;
-/// A registry key (`HKEY`), as `windows_account` declares it.
 
 #[repr(C)]
 struct UnicodeString {

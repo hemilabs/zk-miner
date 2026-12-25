@@ -2626,6 +2626,36 @@ mod tests {
         assert!(acl_view(&[]).is_err());
     }
 
+    /// What C:\Program Files gives a file made below it (inherited reading for Users and both
+    /// AppContainer groups), and explicit entries for Authenticated Users and ALL RESTRICTED
+    /// APPLICATION PACKAGES: each is an exposure of a secret file (the config), and the remedy takes
+    /// them all away, the inherited ones by turning inheritance off, the file's own by SID.
+    #[cfg(windows)]
+    #[test]
+    fn every_group_program_files_grants_is_an_exposure_and_the_remedy_removes_it() {
+        let user = "S-1-5-21-1-2-3-1001";
+        let path = std::path::Path::new(r"C:\Program Files\zkminer\config.toml");
+        let inherited = format!(
+            "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1200a9;;;BU)(A;ID;0x1200a9;;;AC)\
+             (A;ID;0x1200a9;;;S-1-15-2-2)(A;;FR;;;{user})"
+        );
+        let e = key_file_exposure(&view(&inherited), user, path).expect("open");
+        for sid in ["S-1-5-32-545", "S-1-15-2-1", "S-1-15-2-2"] {
+            assert!(e.why.contains(sid), "{sid}: {}", e.why);
+        }
+        assert!(e.fix.contains("/inheritance:r /grant:r"), "{}", e.fix);
+        let own = format!("O:BAD:P(A;;FA;;;SY)(A;;FR;;;AU)(A;;FR;;;S-1-15-2-2)(A;;FR;;;{user})");
+        let e = key_file_exposure(&view(&own), user, path).expect("open");
+        for sid in ["S-1-5-11", "S-1-15-2-2"] {
+            assert!(e.why.contains(sid), "{sid}: {}", e.why);
+            assert!(
+                e.fix.contains(&format!("/remove:g \"*{sid}\"")),
+                "{}",
+                e.fix
+            );
+        }
+    }
+
     /// A key file other accounts may open (Everyone, Users, another owner: what Linux pages as
     /// KEY-FILE-READABLE) is an exposure; one that only inherits from a folder that grants no one
     /// else is not. The remedy names every account by SID, quoted, removes the file's own entries

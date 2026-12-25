@@ -1823,7 +1823,10 @@ mod key_file_tests {
                 spelling.display()
             );
         }
-        assert_eq!(key_file_refusal(&[provider.clone()], &secrets), None);
+        assert_eq!(
+            key_file_refusal(std::slice::from_ref(&provider), &secrets),
+            None
+        );
         let env = dir.path().join(".env");
         let not_yet = [("the miner's .env file", env.clone())];
         assert!(key_file_refusal(std::slice::from_ref(&env), &not_yet).is_some());
