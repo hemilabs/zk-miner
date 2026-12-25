@@ -1120,13 +1120,16 @@ impl Drop for Admitted {
 }
 
 /// Whether the SP1 ELF `elf` (keccak `elf_keccak`) is the program `program_id`, deriving its key
-/// on a measure worker if this host has not yet and it is `asker`'s turn ([`Budget::admit`]).
+/// on a measure worker if this host has not yet and it is `asker`'s turn ([`Budget::admit`]). What
+/// a derivation cost the measure pool beyond its own time is added to `spent`, for its submitter's
+/// share of the measure workers.
 pub(crate) async fn bind(
     program_id: B256,
     submitter: Address,
     elf_keccak: B256,
     elf: Arc<Vec<u8>>,
     asker: Asker,
+    spent: &super::measure_share::Spent,
 ) -> Binding {
     attach_store().await;
     if let Some(vkey) = binder().vkey_of(program_id, &elf_keccak, Instant::now()) {
@@ -1152,17 +1155,22 @@ pub(crate) async fn bind(
     );
     // Everything after the admission runs on the blocking thread, its end recorded there: a caller
     // that drops this future leaves a derivation running, which keeps its place until it is over.
-    let derived = tokio::task::spawn_blocking(move || {
+    let (derived, cost) = tokio::task::spawn_blocking(move || {
         let mut admitted = Admitted {
             submitter,
             elf: elf_keccak,
             end: Derived::NotRun(NotRun::Busy),
         };
+        let _ = zkminer_prover::dispatcher::take_measure_cost();
         admitted.end = derive(pool, &elf);
-        admitted.end
+        (
+            admitted.end,
+            zkminer_prover::dispatcher::take_measure_cost(),
+        )
     })
     .await
-    .unwrap_or(Derived::NotRun(NotRun::Busy));
+    .unwrap_or((Derived::NotRun(NotRun::Busy), Default::default()));
+    spent.add(cost);
     match derived {
         Derived::Vkey(vkey) => Binding::of(vkey, program_id),
         Derived::Refused => Binding::Deferred(Refusal::Verdict {

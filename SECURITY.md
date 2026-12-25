@@ -815,8 +815,17 @@ such a worker can make the miner believe, on every platform:
   worker is usually ready when the next job arrives. An SP1 measure worker builds its CPU prover
   again each time (about 170 CPU-seconds, 7.4 GB at its peak; charged to the host-memory ledger,
   and given up to a claimed proof that needs the memory), so SP1 jobs are measured no faster than
-  its measure workers are set up: `ZKMINER_SP1_MEASURE_WORKERS` (default 2, 1 on macOS, at most
-  8) raises that on a host with cores and memory to spare.
+  its measure workers are set up: with the default two, at most about three SP1 measurements a
+  minute on an idle host with five or more free cores (a set-up then takes about 40 s), and fewer
+  than one a minute while proofs leave a single core free (about three minutes each). A new SP1
+  program's set-up (its key derived, below) uses up a worker the same way. The submitter whose
+  request used a worker up is charged its replacement, at what this host last took for one, in
+  the share of the measure workers between submitters, so jobs whose guests end at once no
+  longer go ahead of others while they keep the workers being rebuilt; a request that finds a
+  replacement still starting waits for it rather than start a second, and an ELF the SP1 worker
+  would refuse from its program headers alone is refused without a worker.
+  `ZKMINER_SP1_MEASURE_WORKERS` (default 2, 1 on macOS, at most 8) raises the rate on a host with
+  cores and memory to spare.
 - **No prove worker, no claim.** A job is claimed only for a zkVM with a prove worker here that
   is up or may start again. One whose cards were all refused at start, whose worker declined, or
   whose prove workers have each failed 3 times in a row (a guest can make its worker do that;

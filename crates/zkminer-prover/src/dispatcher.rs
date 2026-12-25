@@ -4512,9 +4512,69 @@ pub const SP1_MEASURE_SETUP_BOUND: Duration = Duration::from_secs(600);
 const SP1_MEASURE_SETUP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// How long the replacement of a measure worker waits for its slot: the request that ended the
-/// last worker lets the slot go as it returns, so a slot still held after this is in use by the
-/// next request, which started its own worker.
+/// last worker lets the slot go as it returns, so a slot still held after this is in use (a
+/// request that started its own worker there, as one may when no replacement is under way).
 const MEASURE_REPLACE_SLOT_WAIT: Duration = Duration::from_secs(2);
+
+/// What replacing a used-up measure worker is taken to cost before one has been timed here
+/// ([`WorkerPool::measure_rebuild`]): an SP1 one builds its CPU prover again (38 s with five free
+/// cores, 160-173 s with one, see [`SP1_MEASURE_SETUP_BOUND`]); any other is a process start.
+const SP1_MEASURE_REBUILD_UNTIMED: Duration = Duration::from_secs(60);
+const MEASURE_RESPAWN_UNTIMED: Duration = Duration::from_secs(1);
+
+/// What the requests a thread made to dedicated measure workers cost beyond their own run, as
+/// [`take_measure_cost`] reads it: whose request used a worker up, and who waited for the set-up
+/// of a worker another request had used up. A measurement's submitter is charged the first and
+/// not the second.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeasureCost {
+    /// Dedicated measure workers these requests were sent to. Each answers one request and is
+    /// then replaced, which for SP1 is its CPU prover built again ([`WorkerPool::measure_rebuild`]).
+    pub workers_used: u32,
+    /// Time these requests spent starting or setting up the worker they ran on: the replacement of
+    /// one an earlier request used up, which was not ready in time (no memory for its set-up in
+    /// the background, or no replacement under way).
+    pub set_up_inside: Duration,
+}
+
+impl MeasureCost {
+    /// Both costs added up.
+    pub fn add(&mut self, other: MeasureCost) {
+        self.workers_used = self.workers_used.saturating_add(other.workers_used);
+        self.set_up_inside = self.set_up_inside.saturating_add(other.set_up_inside);
+    }
+}
+
+thread_local! {
+    static MEASURE_COST: std::cell::Cell<MeasureCost> = const {
+        std::cell::Cell::new(MeasureCost {
+            workers_used: 0,
+            set_up_inside: Duration::ZERO,
+        })
+    };
+}
+
+/// The [`MeasureCost`] of the measure requests (`execute_cycles`, `derive_program_id`) this thread
+/// made since the last call, which counts from zero again. Read on the thread that made them,
+/// right after.
+pub fn take_measure_cost() -> MeasureCost {
+    MEASURE_COST.with(|c| c.take())
+}
+
+fn note_measure_cost(f: impl FnOnce(&mut MeasureCost)) {
+    MEASURE_COST.with(|c| {
+        let mut cost = c.get();
+        f(&mut cost);
+        c.set(cost);
+    });
+}
+
+/// Whether the set-up mark `mark` of a measure slot names the worker `pid` that started at
+/// `start` (as recorded at its spawn): a worker that got the pid of the one set up before it is
+/// another process, and is set up again.
+fn set_up_mark_is(mark: Option<&(u32, Option<u64>)>, pid: u32, start: Option<u64>) -> bool {
+    mark.is_some_and(|(p, s)| *p == pid && *s == start)
+}
 
 /// `~/.zkminer/locks` (`sp1_groth16_queue_dir`): on disk, owned by the miner, and the same for
 /// every worker it starts.
@@ -4779,9 +4839,16 @@ pub struct WorkerPool {
     memory_ledger: crate::memory::MemoryLedger,
     /// Backends whose one-time setup has completed on this host; see `warm_up`.
     warmed: Mutex<HashSet<String>>,
-    /// Measure slot key -> the pid of the worker in it whose setup has run; see
-    /// `set_up_measure_slot`. A respawned worker has another pid, so it is set up again.
-    measure_warm_pids: Mutex<HashMap<String, u32>>,
+    /// Measure slot key -> the worker in it whose setup has run, by pid and the start time recorded
+    /// at its spawn; see `set_up_measure_slot`. A respawned worker is another process, so it is set
+    /// up again, even when it got the pid of the last one.
+    measure_warm_pids: Mutex<HashMap<String, (u32, Option<u64>)>>,
+    /// Measure slots whose next worker is being started in the background
+    /// (`replace_measure_worker`): no request starts one of its own there meanwhile.
+    measure_replacing: Mutex<HashSet<String>>,
+    /// Per backend, how long its measure workers last took to start and to set up: what one used
+    /// up costs to replace ([`Self::measure_rebuild`]).
+    measure_rebuild_took: Mutex<HashMap<String, (Duration, Duration)>>,
     /// The bound on that setup inside a sizing request, or `None` for no setup there; see
     /// [`Self::measure_setup_bound`].
     measure_setup_bound: Option<Duration>,
@@ -6299,6 +6366,8 @@ impl WorkerPool {
             memory_ledger: crate::memory::MemoryLedger::default(),
             warmed: Mutex::new(HashSet::new()),
             measure_warm_pids: Mutex::new(HashMap::new()),
+            measure_replacing: Mutex::new(HashSet::new()),
+            measure_rebuild_took: Mutex::new(HashMap::new()),
             measure_setup_bound: Some(SP1_MEASURE_SETUP_BOUND),
             sp1_groth16_helper: AtomicBool::new(false),
             workers: HashMap::new(),
@@ -8195,7 +8264,10 @@ impl WorkerPool {
             .or_else(|| {
                 pool.iter().enumerate().find_map(|(i, e)| {
                     let sl = e.slot.try_lock().ok()?;
-                    (sl.handle.is_none() && Self::slot_dispatchable(&sl)).then_some((i, e, sl))
+                    (sl.handle.is_none()
+                        && Self::slot_dispatchable(&sl)
+                        && !self.measure_replacing(&format!("{backend}:measure:{i}")))
+                    .then_some((i, e, sl))
                 })
             });
         let Some((i, entry, mut slot)) = chosen else {
@@ -8207,11 +8279,11 @@ impl WorkerPool {
             tracing::debug!("{key}: could not start it to set it up: {e:#}");
             return false;
         }
-        let Some(pid) = slot.handle.as_ref().map(|h| h.pid()) else {
+        let Some(handle) = slot.handle.as_ref() else {
             return false;
         };
-        entry.publish_pid(pid);
-        if self.measure_slot_set_up(&key, pid) {
+        entry.publish_pid(handle.pid());
+        if self.measure_slot_set_up(&key, handle) {
             return true;
         }
         let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
@@ -8227,13 +8299,60 @@ impl WorkerPool {
             .is_ok()
     }
 
-    /// Whether the worker `pid` in measure slot `key` has run its setup (`set_up_measure_slot`).
-    fn measure_slot_set_up(&self, key: &str, pid: u32) -> bool {
-        self.measure_warm_pids
+    /// Whether the worker `handle` in measure slot `key` has run its setup (`set_up_measure_slot`).
+    fn measure_slot_set_up(&self, key: &str, handle: &WorkerHandle) -> bool {
+        set_up_mark_is(
+            self.measure_warm_pids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(key),
+            handle.pid(),
+            handle.start_time(),
+        )
+    }
+
+    /// A worker of measure slot `key` took `spawn` to start, or `set_up` to set up: what the next
+    /// one costs ([`Self::measure_rebuild`]).
+    fn note_measure_rebuild(&self, key: &str, spawn: Option<Duration>, set_up: Option<Duration>) {
+        let backend = key.split(':').next().unwrap_or(key);
+        let untimed_set_up = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            SP1_MEASURE_REBUILD_UNTIMED
+        } else {
+            Duration::ZERO
+        };
+        let mut took = self
+            .measure_rebuild_took
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            == Some(&pid)
+            .unwrap_or_else(|e| e.into_inner());
+        let e = took
+            .entry(backend.to_string())
+            .or_insert((MEASURE_RESPAWN_UNTIMED, untimed_set_up));
+        if let Some(spawn) = spawn {
+            e.0 = spawn;
+        }
+        if let Some(set_up) = set_up {
+            e.1 = set_up;
+        }
+    }
+
+    /// What replacing a measure worker of `backend` that a request used up costs this host: how
+    /// long the last one took to start, and (SP1) to build its CPU prover; until one has been timed,
+    /// [`SP1_MEASURE_REBUILD_UNTIMED`] for SP1 and a second otherwise. A measurement's submitter is
+    /// charged this for each worker its requests used up ([`MeasureCost::workers_used`]): the
+    /// replacement runs after the request has returned, on nobody's clock, and a requester whose
+    /// guests end at once otherwise looked free while it kept the workers being rebuilt.
+    pub fn measure_rebuild(&self, backend: &str) -> Duration {
+        let took = self
+            .measure_rebuild_took
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match took.get(backend) {
+            Some((spawn, set_up)) => spawn.saturating_add(*set_up),
+            None if backend == zkminer_prover_protocol::BACKEND_SP1 => {
+                MEASURE_RESPAWN_UNTIMED.saturating_add(SP1_MEASURE_REBUILD_UNTIMED)
+            }
+            None => MEASURE_RESPAWN_UNTIMED,
+        }
     }
 
     /// Runs the one-time setup of the SP1 measure worker in `slot` (`WorkerCommand::Warmup`, which
@@ -8258,16 +8377,21 @@ impl WorkerPool {
         timeout: Duration,
         preempted: Option<&AtomicBool>,
     ) -> Result<(), MeasureSetupError> {
-        let Some(pid) = slot.handle.as_ref().map(|h| h.pid()) else {
+        let Some(identity) = slot.handle.as_ref().map(|h| (h.pid(), h.start_time())) else {
             return Err(MeasureSetupError {
                 gone: true,
                 declined: false,
                 message: "no live worker".to_string(),
             });
         };
-        if self.measure_slot_set_up(key, pid) {
+        if slot
+            .handle
+            .as_ref()
+            .is_some_and(|h| self.measure_slot_set_up(key, h))
+        {
             return Ok(());
         }
+        let started = Instant::now();
         static MEASURE_WARMUP_REQUEST: AtomicU64 = AtomicU64::new(1);
         // Disjoint from the other request ids (execute ids set the top bit, program-id ones the next).
         let request_id =
@@ -8305,7 +8429,8 @@ impl WorkerPool {
                 self.measure_warm_pids
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(key.to_string(), pid);
+                    .insert(key.to_string(), identity);
+                self.note_measure_rebuild(key, None, Some(started.elapsed()));
                 Ok(())
             }
             Ok(other) => {
@@ -8343,6 +8468,25 @@ impl WorkerPool {
                 })
             }
         }
+    }
+
+    /// [`Self::set_up_measure_slot`] inside a request, its time noted as the request's
+    /// [`MeasureCost::set_up_inside`]: setting up a worker that another request used up, whose
+    /// replacement could not be set up in the background, is that request's cost and not this
+    /// one's. (Nothing to do, for a worker set up already.)
+    fn set_up_measure_slot_noting(
+        &self,
+        key: &str,
+        slot: &mut WorkerSlot,
+        entry: &WorkerEntry,
+        timeout: Duration,
+        preempted: &AtomicBool,
+    ) -> Result<(), MeasureSetupError> {
+        let started = Instant::now();
+        let set_up = self.set_up_measure_slot(key, slot, entry, timeout, Some(preempted));
+        let took = started.elapsed();
+        note_measure_cost(|c| c.set_up_inside = c.set_up_inside.saturating_add(took));
+        set_up
     }
 
     /// How many of `backend`'s measure workers are running now (a busy one counts). 0 when it has
@@ -10469,11 +10613,15 @@ impl WorkerPool {
         // `execute_cycles`), so when one exists its liveness — not the prove pool's — is what gates
         // the measure path. Report live-and-idle OR down-but-revivable, matching the prove-pool arm.
         if let Some(pool) = self.measure_workers.get(backend) {
-            // ANY measure worker live-and-idle OR down-but-revivable gates the measure path.
-            return pool.iter().any(|e| {
-                e.slot
-                    .try_lock()
-                    .is_ok_and(|sl| sl.handle.is_some() || Self::slot_dispatchable(&sl))
+            // ANY measure worker live-and-idle OR down-but-revivable gates the measure path. A
+            // slot whose next worker is being started in the background is neither: no request
+            // starts one there meanwhile (`measure_slot`).
+            return pool.iter().enumerate().any(|(i, e)| {
+                e.slot.try_lock().is_ok_and(|sl| {
+                    sl.handle.is_some()
+                        || (Self::slot_dispatchable(&sl)
+                            && !self.measure_replacing(&format!("{backend}:measure:{i}")))
+                })
             });
         }
         self.keys_for_prefix(backend).iter().any(|k| {
@@ -10547,21 +10695,33 @@ impl WorkerPool {
         // proving and a sizing measurement must never queue behind one — but taking only the first
         // meant a rig whose first GPU was busy never measured at all, even with the second one idle.
         // (With a dedicated measure worker there is one candidate; the scan still applies cleanly.)
+        // SP1: a worker that has built its CPU prover first, so a request does not build one while
+        // a worker that has sits idle.
+        let set_up_first = backend == zkminer_prover_protocol::BACKEND_SP1
+            && self.measure_workers.contains_key(backend);
         let (key, entry, slot) = {
             let mut found = None;
+            let mut not_set_up = None;
             for (k, e) in &candidates {
                 let e = *e;
                 // Skip a slot with no live worker rather than fail on it, for the reason given on
                 // `has_idle_worker`: stopping at the first lockable slot failed every measurement
                 // while a recycled `risc0:cuda:0` sorted ahead of a live `risc0:cuda:1`.
                 if let Ok(sl) = e.slot.try_lock() {
-                    if sl.handle.is_some() {
-                        found = Some((k.clone(), e, sl));
-                        break;
+                    let Some(h) = sl.handle.as_ref() else {
+                        continue;
+                    };
+                    if set_up_first && !self.measure_slot_set_up(k, h) {
+                        if not_set_up.is_none() {
+                            not_set_up = Some((k.clone(), e, sl));
+                        }
+                        continue;
                     }
+                    found = Some((k.clone(), e, sl));
+                    break;
                 }
             }
-            match found {
+            match found.or(not_set_up) {
                 Some(f) => f,
                 None => {
                     // No LIVE candidate — but a claim now requires a measurement and a measurement
@@ -10573,14 +10733,33 @@ impl WorkerPool {
                     // VRAM eviction — just a respawn, which `ensure_alive` does with its own
                     // backoff/failure accounting that prevents thrash.
                     let mut revived = None;
+                    let dedicated = self.measure_workers.contains_key(backend);
                     for (k, e) in &candidates {
                         let e = *e;
+                        // Not a measure slot whose next worker is being started in the background:
+                        // a second start there would be thrown away (`replace_measure_worker`).
+                        if dedicated && self.measure_replacing(k) {
+                            continue;
+                        }
                         if let Ok(mut sl) = e.slot.try_lock() {
                             // Only revive a DOWN slot that is actually dispatchable: a declined /
                             // retired / in-backoff slot would just re-decline or bail in `respawn`,
                             // reintroducing the handshake churn `slot_eligible` guards against.
                             if sl.handle.is_none() && Self::slot_dispatchable(&sl) {
-                                match self.ensure_alive(&mut sl, e) {
+                                let started = Instant::now();
+                                let alive = self.ensure_alive(&mut sl, e);
+                                if dedicated {
+                                    // The start of a worker an earlier request used up: not this
+                                    // request's to pay for.
+                                    let took = started.elapsed();
+                                    note_measure_cost(|c| {
+                                        c.set_up_inside = c.set_up_inside.saturating_add(took)
+                                    });
+                                    if alive.is_ok() {
+                                        self.note_measure_rebuild(k, Some(took), None);
+                                    }
+                                }
+                                match alive {
                                     Ok(_) => {
                                         if let Some(h) = sl.handle.as_ref() {
                                             e.publish_pid(h.pid());
@@ -10844,7 +11023,7 @@ impl WorkerPool {
                 let set_up = slot
                     .handle
                     .as_ref()
-                    .is_some_and(|h| self.measure_slot_set_up(key, h.pid()));
+                    .is_some_and(|h| self.measure_slot_set_up(key, h));
                 crate::memory::sp1_measure_charge_bytes(total, set_up)
             } else {
                 crate::memory::RISC0_EXECUTE_PEAK_BYTES
@@ -10956,7 +11135,8 @@ impl WorkerPool {
             .filter(|_| backend == zkminer_prover_protocol::BACKEND_SP1)
             .filter(|_| self.measure_workers.contains_key(backend))
         {
-            if let Err(e) = self.set_up_measure_slot(key, &mut slot, entry, bound, Some(&preempt)) {
+            let set_up = self.set_up_measure_slot_noting(key, &mut slot, entry, bound, &preempt);
+            if let Err(e) = set_up {
                 if preempt.load(Ordering::Acquire) {
                     return Err(anyhow::Error::new(
                         zkminer_prover_protocol::types::MeasurePreempted {
@@ -10986,13 +11166,18 @@ impl WorkerPool {
                 entry.intentional_kill.clone(),
             )
         });
-        if let Err(e) = handle.send(&WorkerCommand::Execute {
+        let sent = handle.send(&WorkerCommand::Execute {
             request_id,
             elf: elf.to_vec(),
             input_data: input_data.to_vec(),
             program_id,
             po2,
-        }) {
+        });
+        if sent.is_ok() && self.measure_workers.contains_key(backend) {
+            // Sent: this worker answers for this guest and no other, and is replaced.
+            note_measure_cost(|c| c.workers_used = c.workers_used.saturating_add(1));
+        }
+        if let Err(e) = sent {
             // The pipe is closed — the worker died (OOM-killed while idle between measurements, a
             // preempt kill that landed before the send, etc.). The live-candidate path selected this
             // slot on `handle.is_some()` WITHOUT a liveness probe, and revival is gated on
@@ -11200,7 +11385,7 @@ impl WorkerPool {
                 let set_up = slot
                     .handle
                     .as_ref()
-                    .is_some_and(|h| self.measure_slot_set_up(key, h.pid()));
+                    .is_some_and(|h| self.measure_slot_set_up(key, h));
                 crate::memory::sp1_measure_charge_bytes(total, set_up)
             } else {
                 crate::memory::RISC0_EXECUTE_PEAK_BYTES
@@ -11283,7 +11468,8 @@ impl WorkerPool {
             .filter(|_| backend == zkminer_prover_protocol::BACKEND_SP1)
             .filter(|_| self.measure_workers.contains_key(backend))
         {
-            if let Err(e) = self.set_up_measure_slot(key, &mut slot, entry, bound, Some(&preempt)) {
+            let set_up = self.set_up_measure_slot_noting(key, &mut slot, entry, bound, &preempt);
+            if let Err(e) = set_up {
                 if let Some(p) = preempted() {
                     return Err(p);
                 }
@@ -11304,10 +11490,15 @@ impl WorkerPool {
                 entry.intentional_kill.clone(),
             )
         });
-        if let Err(e) = handle.send(&WorkerCommand::ProgramId {
+        let sent = handle.send(&WorkerCommand::ProgramId {
             request_id,
             elf: elf.to_vec(),
-        }) {
+        });
+        if sent.is_ok() && self.measure_workers.contains_key(backend) {
+            // Sent: this worker answers for these bytes and no other request, and is replaced.
+            note_measure_cost(|c| c.workers_used = c.workers_used.saturating_add(1));
+        }
+        if let Err(e) = sent {
             // A closed pipe: the worker died while idle. Clear the slot so the next request revives
             // it (see the same arm in `execute_cycles`), and say so typed: nothing ran.
             Self::mark_slot_dead(&mut slot, entry);
@@ -11409,6 +11600,10 @@ impl WorkerPool {
             h.retire();
         }
         slot.handle = None;
+        self.measure_warm_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
         if self.closing.load(Ordering::SeqCst) {
             return;
         }
@@ -11419,14 +11614,38 @@ impl WorkerPool {
             return;
         };
         let backend = backend.to_string();
+        // Before the thread starts: a request that comes meanwhile waits for this worker rather
+        // than start a second one that would be thrown away (`measure_slot`).
+        self.measure_replacing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string());
         let spawned = std::thread::Builder::new()
             .name("measure-replace".into())
             .spawn(move || pool.replace_measure_worker(&backend, idx));
         if let Err(e) = spawned {
+            self.measure_replacement_over(key);
             tracing::debug!(
                 "{key}: no thread to start its next worker on ({e}); the next request does"
             );
         }
+    }
+
+    /// Whether the next worker of measure slot `key` is being started in the background
+    /// ([`Self::end_used_measure_worker`]).
+    fn measure_replacing(&self, key: &str) -> bool {
+        self.measure_replacing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
+    /// The background start of measure slot `key`'s next worker is over, however it ended.
+    fn measure_replacement_over(&self, key: &str) {
+        self.measure_replacing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
     }
 
     /// The background half of [`Self::end_used_measure_worker`]: starts a worker for measure slot
@@ -11434,19 +11653,29 @@ impl WorkerPool {
     /// whose requests set their worker up: [`Self::measure_setup_bound`]) sets it up there, so
     /// the next measurement does not wait for a CPU prover to be built.
     ///
-    /// The worker is started without the slot held, so a request that comes meanwhile is not
-    /// turned away as busy: it starts its own, and this one is dropped. Nothing here is counted
-    /// against the slot: a start that fails is left to the next request (`ensure_alive`), which
-    /// counts it and backs off. The set-up holds the slot, as a request's does; it is charged to
-    /// the host-memory ledger ([`SP1_MEASURE_SETUP_BYTES`]), yields to a claimed proof waiting for
-    /// memory, and is registered as preemptible like a measurement, so a claimed proof that
-    /// cannot otherwise fit ends it. With no memory for it now, the worker waits not set up and
-    /// its first request sets it up inside its own charge.
+    /// The worker is started without the slot held. Until this returns the slot is marked as
+    /// being replaced (`measure_replacing`, set by the caller), so a request that comes meanwhile
+    /// does not start a second worker there, which this one would find in the slot and throw
+    /// away: it takes another slot, or finds none free and asks again later. Nothing here is
+    /// counted against the slot: a start that fails is left to the next request (`ensure_alive`),
+    /// which counts it and backs off. The set-up holds the slot, as a request's does; it is
+    /// charged to the host-memory ledger ([`SP1_MEASURE_SETUP_BYTES`]), yields to a claimed proof
+    /// waiting for memory, and is registered as preemptible like a measurement, so a claimed proof
+    /// that cannot otherwise fit ends it. With no memory for it now, the worker waits not set up
+    /// and its first request sets it up inside its own charge.
     fn replace_measure_worker(&self, backend: &str, idx: usize) {
+        let key = format!("{backend}:measure:{idx}");
+        // However this ends, a panic included, the slot is a request's to revive again.
+        struct Over<'a>(&'a WorkerPool, &'a str);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                self.0.measure_replacement_over(self.1);
+            }
+        }
+        let _over = Over(self, &key);
         let Some(entry) = self.measure_workers.get(backend).and_then(|p| p.get(idx)) else {
             return;
         };
-        let key = format!("{backend}:measure:{idx}");
         // The slot as soon as it is free, or `None` when it stays in use.
         let slot_soon = || {
             let started = Instant::now();
@@ -11478,6 +11707,7 @@ impl WorkerPool {
             }
             (slot.path.clone(), slot.spawn_env.clone())
         };
+        let spawn_started = Instant::now();
         let mut fresh = match WorkerHandle::spawn(backend, &path, &env) {
             Ok(h) => h,
             Err(e) => {
@@ -11487,8 +11717,9 @@ impl WorkerPool {
                 return;
             }
         };
+        self.note_measure_rebuild(&key, Some(spawn_started.elapsed()), None);
         let Some(mut slot) = slot_soon().filter(|slot| wanted(slot)) else {
-            // A request started its own meanwhile, or the miner is closing.
+            // The slot stayed in use, or the miner is closing.
             fresh.retire();
             return;
         };
@@ -19670,6 +19901,29 @@ impl WorkerPool {
         self.replace_measure_worker(backend, idx)
     }
 
+    /// Marks measure slot `idx` of `backend` as having its next worker started in the background,
+    /// as `end_used_measure_worker` does before it starts that thread in the miner's own pool;
+    /// `test_replace_measure_worker` ends the mark.
+    pub fn test_mark_measure_replacing(&self, backend: &str, idx: usize) {
+        self.measure_replacing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(format!("{backend}:measure:{idx}"));
+    }
+
+    /// The worker of measure slot `idx` of `backend` recorded as set up, by pid and start time.
+    pub fn test_measure_set_up_mark(
+        &self,
+        backend: &str,
+        idx: usize,
+    ) -> Option<(u32, Option<u64>)> {
+        self.measure_warm_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format!("{backend}:measure:{idx}"))
+            .copied()
+    }
+
     /// How many pre-claim measurements are registered as in-flight right now (test inspection).
     pub fn test_inflight_measure_count(&self) -> usize {
         self.inflight_measures
@@ -24056,6 +24310,45 @@ mod tests {
             sp1_measure_pool_default(),
             if cfg!(target_os = "macos") { 1 } else { 2 }
         );
+    }
+
+    /// A measure slot's set-up mark names one process: a later worker that got the pid of the
+    /// one set up before it started at another time, and is set up again (its CPU prover built
+    /// outside the request's own time limit, not inside it).
+    #[test]
+    fn a_set_up_mark_is_the_process_not_the_pid() {
+        let mark = (4242, Some(1_000));
+        assert!(set_up_mark_is(Some(&mark), 4242, Some(1_000)));
+        assert!(
+            !set_up_mark_is(Some(&mark), 4242, Some(2_000)),
+            "pid reused"
+        );
+        assert!(!set_up_mark_is(Some(&mark), 4243, Some(1_000)));
+        assert!(!set_up_mark_is(None, 4242, Some(1_000)));
+        // Where no start time is recorded, the pid is all there is, as before.
+        assert!(set_up_mark_is(Some(&(7, None)), 7, None));
+        assert!(!set_up_mark_is(Some(&(7, None)), 7, Some(1)));
+    }
+
+    /// What one used-up measure worker costs to replace: what this host last took, else a
+    /// minute for SP1's CPU prover and a second for a start.
+    #[test]
+    fn a_measure_workers_rebuild_is_what_this_host_last_took() {
+        let pool = pool_with_keys(&[]);
+        assert_eq!(
+            pool.measure_rebuild("sp1"),
+            MEASURE_RESPAWN_UNTIMED + SP1_MEASURE_REBUILD_UNTIMED
+        );
+        assert_eq!(pool.measure_rebuild("risc0"), MEASURE_RESPAWN_UNTIMED);
+        pool.note_measure_rebuild("sp1:measure:1", None, Some(Duration::from_secs(95)));
+        assert_eq!(
+            pool.measure_rebuild("sp1"),
+            MEASURE_RESPAWN_UNTIMED + Duration::from_secs(95)
+        );
+        pool.note_measure_rebuild("sp1:measure:0", Some(Duration::from_millis(400)), None);
+        assert_eq!(pool.measure_rebuild("sp1"), Duration::from_millis(95_400));
+        pool.note_measure_rebuild("risc0:measure:0", Some(Duration::from_millis(300)), None);
+        assert_eq!(pool.measure_rebuild("risc0"), Duration::from_millis(300));
     }
 
     /// ZS13 (F1): every SP1 measurement charge goes through `sp1_measure_charge_bytes` (the cap,

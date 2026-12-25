@@ -2895,9 +2895,16 @@ fn schedule_sp1_setup(
     elf: Vec<u8>,
 ) {
     tokio::spawn(async move {
-        let aside = sp1_bind::Asker::Aside;
-        if let sp1_bind::Binding::Mismatch(vkey) =
-            sp1_bind::bind(program_id, submitter, elf_keccak, Arc::new(elf), aside).await
+        let (aside, spent) = (sp1_bind::Asker::Aside, measure_share::Spent::default());
+        if let sp1_bind::Binding::Mismatch(vkey) = sp1_bind::bind(
+            program_id,
+            submitter,
+            elf_keccak,
+            Arc::new(elf),
+            aside,
+            &spent,
+        )
+        .await
         {
             tracing::warn!(
                 "SP1 program {}: the ELF its registry entry names has verifying key {vkey}, not \
@@ -13999,6 +14006,7 @@ async fn miner_brain(
                     // `inflight_inputs` collapses a concurrent same-input/different-tag
                     // burst to ONE execution per (backend, program, input).
                     let started = std::time::Instant::now();
+                    let spent = measure_share::Spent::default();
                     measure_cycles(
                         &c2,
                         &st2,
@@ -14018,15 +14026,19 @@ async fn miner_brain(
                         &acache,
                         true,
                         sets_up,
+                        &spent,
                     )
                     .await;
                     if sets_up {
                         sp1_bind::turn_over(jid);
                     }
-                    // What it took, for its submitter's place in line for the next free worker.
+                    // What it cost, for its submitter's place in line for the next free worker:
+                    // its time, and the replacement of each measure worker it used up.
+                    let rebuild = zkminer_prover::engine::worker_pool()
+                        .map_or(Duration::ZERO, |p| p.measure_rebuild(backend));
                     measure_share::holds().note_use(
                         submitter,
-                        started.elapsed().as_secs(),
+                        measure_share::charged_secs(started.elapsed(), spent.get(), rebuild),
                         std::time::Instant::now(),
                     );
                     // Clear the per-descriptor in-flight marker so a transient failure can retry.
@@ -15019,7 +15031,9 @@ async fn watch_inspect(
             &c.desc_payload,
             &c.assigned_elsewhere,
             false,
-            true,
+            // The inspector's measurements are outside the brain's line (`paces_claims` false).
+            false,
+            &measure_share::Spent::default(),
         )
         .await;
         if let Ok(mut m) = c.measuring.lock() {
@@ -18952,6 +18966,9 @@ async fn measure_cycles(
     // turn in the line of set-ups (`sp1_bind::line_pass`). One started as a plain measurement
     // starts none: if its program turns out not to be set up, the job joins the line.
     sets_up: bool,
+    // What its requests cost the measure pool beyond their own time (the workers they used up,
+    // the set-ups of others' they waited for), for its submitter's share (`measure_share`).
+    spent: &measure_share::Spent,
 ) {
     // Cheap availability probe FIRST, for THIS backend. The fetches below can hit the chain, and
     // under load most measurement attempts are skipped for a busy worker — doing the RPC work only to
@@ -19592,7 +19609,7 @@ async fn measure_cycles(
         } else {
             sp1_bind::Asker::Aside
         };
-        match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone(), asker).await {
+        match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone(), asker, spent).await {
             sp1_bind::Binding::Bound => {}
             sp1_bind::Binding::Mismatch(vkey) => {
                 // The ELF's verdict, for every job of the program under this backend: none is
@@ -19646,6 +19663,7 @@ async fn measure_cycles(
             let (backend_owned, elf, input) = (backend.to_string(), elf.clone(), input.clone());
             let size = (backend == zkminer_prover_protocol::BACKEND_RISC0).then_some(po2);
             let run = tokio::task::spawn_blocking(move || {
+                let _ = zkminer_prover::dispatcher::take_measure_cost();
                 let out = pool.execute_cycles(
                     &backend_owned,
                     &elf,
@@ -19654,9 +19672,10 @@ async fn measure_cycles(
                     program_id_bytes,
                     size,
                 );
+                let cost = zkminer_prover::dispatcher::take_measure_cost();
                 let elf_keccak = (capture_risc0_keccak && out.is_ok())
                     .then(|| alloy::primitives::keccak256(&elf[..]));
-                (out, elf_keccak)
+                (out, elf_keccak, cost)
             });
             (po2, run)
         })
@@ -19665,7 +19684,10 @@ async fn measure_cycles(
     // Whether an execute did not run at all, for a reason that is this host's.
     let mut not_run = false;
     for (po2, run) in runs {
-        let res = run.await;
+        let res = run.await.map(|(out, elf_keccak, cost)| {
+            spent.add(cost);
+            (out, elf_keccak)
+        });
         // risc0 bytes reach the on-disk cache only once the worker has image-id-verified them: an
         // unverified download (a squatted id, a mirror's error page) cached here would be served to
         // every later measurement of the program, across restarts.
@@ -24099,7 +24121,7 @@ mod tests {
 
         let measure = body(src, "\nasync fn measure_cycles(");
         let bind = measure
-            .find("match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone(), asker).await {")
+            .find("match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone(), asker, spent).await {")
             .expect("the measure path asks for the key");
         let execute = measure.find("pool.execute_cycles(").expect("the execute");
         assert!(

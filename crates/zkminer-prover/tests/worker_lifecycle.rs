@@ -2437,6 +2437,92 @@ fn a_replaced_sp1_measure_worker_is_set_up_before_the_next_request() {
     );
 }
 
+/// What a measurement costs the measure pool beyond its own time is said to its caller, so its
+/// submitter is charged for it: every worker its request was sent to (each is replaced, which for
+/// SP1 is its CPU prover built again, at what this host last took), and not the set-up of a
+/// worker another request used up, which it waited for. A request that comes while a slot's next
+/// worker is being started in the background does not start a second one there, and the set-up
+/// mark of a slot goes with the worker it named.
+#[test]
+fn a_measurement_is_told_what_it_cost_the_measure_pool() {
+    use zkminer_prover::dispatcher::take_measure_cost;
+    use zkminer_prover_protocol::types::MeasureSlotsBusy;
+    let mut env = lies_after_its_first_guest("sp1");
+    env.insert("MOCK_SETUP_SECS".to_string(), "1".to_string());
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.measure_setup_bound(Some(Duration::from_secs(30)));
+    pool.insert_test_measure_worker("sp1", 0, mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+    let bound = Some(Duration::from_secs(30));
+    let execute =
+        |pool: &WorkerPool| pool.execute_cycles("sp1", b"elf", b"input", bound, None, None);
+    let _ = take_measure_cost();
+
+    // A fresh worker is set up inside the first request: a second of it the request waited for.
+    assert_eq!(execute(&pool).expect("measured").cycles, 1000);
+    let first = take_measure_cost();
+    assert_eq!(first.workers_used, 1);
+    assert!(
+        first.set_up_inside >= Duration::from_millis(900),
+        "{first:?}"
+    );
+    assert_eq!(take_measure_cost(), Default::default(), "read once");
+    assert_eq!(
+        pool.test_measure_set_up_mark("sp1", 0),
+        None,
+        "gone with its worker"
+    );
+
+    // Replaced and set up in the background: the next request waits for nothing, and the
+    // replacement's time is what a used-up worker costs here.
+    pool.test_replace_measure_worker("sp1", 0);
+    let (live, pid, _) = pool.test_measure_slot_state("sp1", 0).unwrap();
+    assert!(live);
+    assert_eq!(
+        pool.test_measure_set_up_mark("sp1", 0).map(|(p, _)| p),
+        Some(pid),
+        "the mark names the worker set up"
+    );
+    let rebuild = pool.measure_rebuild("sp1");
+    assert!(
+        rebuild >= Duration::from_millis(900) && rebuild < Duration::from_secs(30),
+        "{rebuild:?}"
+    );
+    let _ = take_measure_cost();
+    pool.derive_program_id("sp1", b"elf", bound)
+        .expect("derived");
+    let second = take_measure_cost();
+    assert_eq!(second.workers_used, 1);
+    assert!(
+        second.set_up_inside < Duration::from_millis(500),
+        "{second:?}"
+    );
+
+    // While the slot's next worker is being started in the background, a request starts none of
+    // its own there: it finds no worker, uses none, and the slot is not offered as revivable.
+    pool.test_mark_measure_replacing("sp1", 0);
+    assert!(!pool.has_idle_or_revivable_worker("sp1"));
+    let busy = execute(&pool).expect_err("no worker to take");
+    assert!(
+        busy.downcast_ref::<MeasureSlotsBusy>().is_some(),
+        "{busy:#}"
+    );
+    assert_eq!(take_measure_cost().workers_used, 0);
+    assert!(
+        !pool.test_measure_slot_state("sp1", 0).unwrap().0,
+        "nothing started"
+    );
+    // The background start puts its worker in the slot, and the next request runs on it.
+    pool.test_replace_measure_worker("sp1", 0);
+    assert!(pool.has_idle_or_revivable_worker("sp1"));
+    let (live, spare, _) = pool.test_measure_slot_state("sp1", 0).unwrap();
+    assert!(live);
+    assert_eq!(execute(&pool).expect("measured").cycles, 1000);
+    assert!(!process_exists(spare), "the request ran on the replacement");
+    assert_eq!(take_measure_cost().workers_used, 1);
+    pool.shutdown_all();
+}
+
 // ---- An SP1 program's set-up makes room as a measurement does ----
 
 /// An SP1 measure worker beside `provers` idle SP1 prove workers (`sp1:cuda:0`, ...) that each

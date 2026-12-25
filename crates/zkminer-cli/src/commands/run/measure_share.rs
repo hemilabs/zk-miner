@@ -16,6 +16,11 @@
 //!   already set up asked for in the pass. Asks that came to nothing in a fraction of a second
 //!   count as no time used, and went ahead of every submitter whose measurements had run: a
 //!   handful of jobs waiting for a set-up, asking every few seconds, took every free worker.
+//! - **The time a measurement costs** ([`charged_secs`]): what it took, plus the replacement of
+//!   each measure worker its requests used up (a worker answers one request and is then started
+//!   and, for SP1, set up again, after the request has returned), less any set-up of a worker an
+//!   earlier request used up that it had to wait for. Counted by its own time alone, a submitter
+//!   whose guests end at once looked free while it kept every worker being rebuilt.
 //! - **A hold after measurements that ran out of time** ([`Holds`]): each one costs a worker its
 //!   whole time limit and its process. A submitter whose jobs did that [`TIMEOUTS_BEFORE_HOLD`]
 //!   times in an hour gets no new measurement for 30 minutes, doubling with each hold up to a
@@ -33,6 +38,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, B256};
+use zkminer_prover::dispatcher::MeasureCost;
 
 /// Measurements of one submitter's jobs, or (from several submitters) of one program, that ran
 /// out of time before new ones are held.
@@ -172,6 +178,31 @@ pub(crate) fn admit(
         }
     }
     admitted
+}
+
+/// What a measurement's requests cost the measure pool beyond their own time, summed over its
+/// executes and its SP1 program's set-up (`zkminer_prover::dispatcher::take_measure_cost`).
+#[derive(Debug, Default)]
+pub(crate) struct Spent(Mutex<MeasureCost>);
+
+impl Spent {
+    pub(crate) fn add(&self, cost: MeasureCost) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).add(cost);
+    }
+
+    pub(crate) fn get(&self) -> MeasureCost {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The seconds of measure time one measurement counts against its submitter ([`Holds::note_use`]):
+/// what it `took`, less the time it waited for the set-up of a worker an earlier request had used
+/// up (that request's cost), plus `rebuild` (what replacing a measure worker takes on this host)
+/// for each worker its own requests used up.
+pub(crate) fn charged_secs(took: Duration, cost: MeasureCost, rebuild: Duration) -> u64 {
+    took.saturating_sub(cost.set_up_inside)
+        .saturating_add(rebuild.saturating_mul(cost.workers_used))
+        .as_secs()
 }
 
 /// The timeouts counted against one program or submitter, and its hold.
@@ -506,6 +537,76 @@ mod tests {
             })
             .collect();
         assert_eq!(admit(&all_measure, &in_flight, &used), vec![(0, 1)]);
+    }
+
+    /// A measurement is charged the replacement of every measure worker its requests used up, and
+    /// not the set-up of a worker an earlier request used up. So a submitter whose guests end in
+    /// a moment, each costing a worker that is then set up again for a minute, no longer goes
+    /// ahead of one whose measurement ran half a minute: before, it was charged nothing.
+    #[test]
+    fn a_measurement_is_charged_the_workers_it_used_up() {
+        let rebuild = Duration::from_secs(61);
+        let used = |n: u32, inside: u64| MeasureCost {
+            workers_used: n,
+            set_up_inside: Duration::from_secs(inside),
+        };
+        assert_eq!(
+            charged_secs(Duration::from_millis(80), used(1, 0), rebuild),
+            61
+        );
+        assert_eq!(
+            charged_secs(Duration::from_secs(30), used(1, 0), rebuild),
+            91
+        );
+        // It waited 50 s for a worker an earlier request used up to be set up: not its cost.
+        assert_eq!(
+            charged_secs(Duration::from_secs(80), used(1, 50), rebuild),
+            91
+        );
+        // A derivation and then the execute: two workers.
+        assert_eq!(
+            charged_secs(Duration::from_secs(200), used(2, 0), rebuild),
+            322
+        );
+        // Nothing reached a worker (no worker free, its fetch failed): what it took.
+        assert_eq!(charged_secs(Duration::from_secs(2), used(0, 0), rebuild), 2);
+        assert_eq!(charged_secs(Duration::ZERO, used(0, 5), rebuild), 0);
+        let spent = Spent::default();
+        spent.add(used(1, 3));
+        spent.add(used(1, 0));
+        assert_eq!(spent.get(), used(2, 3));
+
+        // One submitter's guests end at once, another's ran 30 s; one worker of two is free in
+        // each pass. Each is served in turn by what its measurements cost (the real one about a
+        // third of the time); charged by their own time, the first took every free worker.
+        let (instant, real) = (who(1), who(2));
+        let t0 = Instant::now();
+        let asks = [ask(1, SP1, 1, 2), ask(1, SP1, 1, 2), ask(2, SP1, 1, 2)];
+        let in_flight = [(SP1, who(9), 1)];
+        let served = |charge: &dyn Fn(Address) -> u64| {
+            let mut h = Holds::default();
+            h.note_use(real, charge(real), t0);
+            (1..=6u64)
+                .map(|pass| {
+                    let now = t0 + Duration::from_secs(5 * pass);
+                    let next = admit(&asks, &in_flight, &|s| h.used_secs(s, now));
+                    let submitter = asks[next[0].0].submitter;
+                    h.note_use(submitter, charge(submitter), now);
+                    submitter == real
+                })
+                .collect::<Vec<bool>>()
+        };
+        let took = |s: Address| Duration::from_secs(if s == real { 30 } else { 0 });
+        assert_eq!(
+            served(&|s| charged_secs(took(s), used(1, 0), rebuild)),
+            vec![false, false, true, false, true, false]
+        );
+        assert_eq!(
+            served(&|s| took(s).as_secs()),
+            vec![false; 6],
+            "as it was: always the one whose guests end at once"
+        );
+        let _ = instant;
     }
 
     /// Three timeouts of a submitter's jobs in an hour hold its new measurements for 30 minutes,

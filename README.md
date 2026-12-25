@@ -403,6 +403,13 @@ first start, and after an upgrade that brings a new SP1 worker, the SP1 programs
 one after another before their jobs are claimed (a few minutes each), while RISC Zero jobs and
 SP1 jobs of programs already set up are measured and claimed as usual.
 
+Every SP1 measurement, and every set-up, ends the measure worker it ran on (a guest may have taken
+it over), and the next one builds SP1's CPU prover again: about 40 s with five free cores, three
+minutes with one. So with the default two SP1 measure workers the miner measures at most about
+three SP1 jobs a minute on an idle host, and fewer than one a minute while proofs take the cores;
+each SP1 job is claimed only once its own input has been measured. `ZKMINER_SP1_MEASURE_WORKERS`
+(at most 8) raises that where cores and memory allow: each worker holds about 7.4 GB once set up.
+
 **Intel**: copy `zkminer-intel/` together with `zkminer-prove-risc0-intel`. A release built on a large
 CI runner has the kernels compiled in advance for the Arc B580/B570, the B-series Pro cards and the
 A770/A750/A580; otherwise, and on any other Intel card, they are compiled for the card on first use,
