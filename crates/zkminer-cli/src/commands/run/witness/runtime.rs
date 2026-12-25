@@ -1052,6 +1052,10 @@ pub(crate) struct WitnessRuntime {
     rate_expires: Option<i64>,
     /// When `PAGE: RATE-EXPIRED` was last logged (unix seconds; 0: not yet).
     rate_paged_at: AtomicU64,
+    /// Jobs whose fulfil this runtime saw mined: never driven again, nor released, on a read
+    /// (of a lagging replica) that still shows them locked by us. Bounded as the other per-job
+    /// memories are.
+    fulfilled: Mutex<HashSet<B256>>,
     secret_path: PathBuf,
     store: Mutex<Option<Arc<Store>>>,
     serving: Mutex<Option<Arc<Serving>>>,
@@ -1275,6 +1279,7 @@ impl WitnessRuntime {
                 .as_deref()
                 .and_then(|s| rate_expiry(s).ok()),
             rate_paged_at: AtomicU64::new(0),
+            fulfilled: Mutex::new(HashSet::new()),
             secret_path,
             store: Mutex::new(None),
             serving: Mutex::new(None),
@@ -2344,7 +2349,8 @@ impl WitnessRuntime {
     pub(crate) fn claim_release(self: &Arc<Self>, jid: B256) -> ReleaseClaim {
         let witness = self.is_witness_lock(jid) || known_class(jid) == Some(Class::Witness);
         let mut tasks = lock(&self.tasks);
-        if tasks.contains_key(&jid) {
+        // Fulfilled here (its lock ended with the fulfil): nothing to release.
+        if tasks.contains_key(&jid) || lock(&self.fulfilled).contains(&jid) {
             return ReleaseClaim::Owned;
         }
         if !witness {
@@ -7215,7 +7221,24 @@ impl WitnessRuntime {
             "WITNESS-LOCK {}: fulfilled with fulfillJobHashed",
             short(jid)
         );
-        self.unpin_or_clean(jid, l.bundle, Some(l.lock_block)).await;
+        {
+            let mut f = lock(&self.fulfilled);
+            if f.len() >= PER_JOB_CAP {
+                f.clear();
+            }
+            f.insert(jid);
+        }
+        // Read at or after the head the fulfil was mined by, not the lock's block: a replica behind
+        // the fulfil shows the job still locked by us, and the pin was left to a pass that drove
+        // the job again, proof and fulfil, to a LOCK-LOST (and, behind a replica that still lagged,
+        // a reverted fulfil).
+        let mined_by = self
+            .client
+            .head_block_cached()
+            .await
+            .unwrap_or(0)
+            .max(l.lock_block);
+        self.unpin_or_clean(jid, l.bundle, Some(mined_by)).await;
         Ok(())
     }
 
@@ -7392,6 +7415,14 @@ impl WitnessRuntime {
     /// would race its release). Until its bundle is found and pinned, eviction waits for it (§15.2).
     pub(crate) fn drive_recovered(self: &Arc<Self>, jid: B256) -> bool {
         if self.stopping() {
+            return false;
+        }
+        // Fulfilled here: a read that shows it locked by us is a replica behind the fulfil.
+        if lock(&self.fulfilled).contains(&jid) {
+            tracing::debug!(
+                "witness lock {}: fulfilled here; not driven again on a read that lags it",
+                short(jid)
+            );
             return false;
         }
         {
@@ -10388,6 +10419,23 @@ mod tests {
         }
         assert_eq!(rt.job_backend(live), zkminer_prover_protocol::BACKEND_SP1);
         assert!(lock(&rt.job_systems).len() <= PER_JOB_CAP);
+    }
+
+    /// A job whose fulfil this runtime saw mined is never driven again (nor released) on a read
+    /// that still shows it locked by us: a replica behind the fulfil showed exactly that, and the
+    /// store pass proved and fulfilled the job a second time.
+    #[tokio::test]
+    async fn a_job_fulfilled_here_is_not_driven_again_on_a_lagging_read() {
+        let (rt, _s) = test_runtime(false).await;
+        let jid = B256::repeat_byte(0xe1);
+        lock(&rt.fulfilled).insert(jid);
+        assert!(!rt.drive_recovered(jid));
+        assert!(!lock(&rt.tasks).contains_key(&jid), "no task started");
+        assert!(matches!(rt.claim_release(jid), ReleaseClaim::Owned));
+        let src = include_str!("runtime.rs");
+        let send = &src[src.find("    async fn send_fulfil(").unwrap()..];
+        let send = &send[..send.find("\n    }\n").unwrap()];
+        assert!(send.contains("self.unpin_or_clean(jid, l.bundle, Some(mined_by)).await;"));
     }
 
     /// A held lock whose proof is over frees its card in the runtime's own book at once: kept there
