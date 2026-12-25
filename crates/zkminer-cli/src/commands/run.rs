@@ -90,6 +90,10 @@ mod refused;
 /// Windows: who besides the miner's account can reach the retention store and segment directory.
 #[cfg(any(windows, test))]
 pub(crate) mod store_access;
+/// Windows: the folders the operator names for the workers to write, checked at start, by
+/// `doctor` and before `stop --keep-locks`.
+#[cfg(windows)]
+pub(crate) mod worker_folders;
 
 /// Safety margin (seconds) before lock_deadline beyond which we will not start
 /// or continue work, to leave room for the fulfill tx to land before slashing.
@@ -6162,103 +6166,64 @@ pub async fn run(
     // proved at a smaller size.
     pool.use_sp1_shard_caps(zkminer_prover::sp1_shard_caps::default_path());
     pool.use_host_peaks(zkminer_prover::host_peaks::default_path());
-    // Windows: the directories the Low workers are pointed at to write (`[retention] segment_dir`,
-    // `SP1_GROTH16_QUEUE_DIR`) must not let them plant what the miner runs
-    // (`windows_sandbox::low_writable_dir_refusal`). Refused now, not at the first worker. With
-    // locks on record (a build before this one accepted the directory) not an exit, which would
-    // leave them to a slash: paged, and the run claims nothing and starts no prover worker, so
-    // each lock is released at its release point unless the miner is started again with the
-    // directory fixed before then (`start_config`).
+    // Windows: the folders the operator names for the workers to write (`[retention] segment_dir`,
+    // `SP1_GROTH16_QUEUE_DIR`): not where the Low workers could plant what the miner runs, not in a
+    // cloud-synced folder, and the queue not one another account can write (it could hold a slot
+    // file and stop every SP1 final wrap: the server waits without end). Refused now, not at the
+    // first worker (`run::worker_folders`, which `doctor` and `stop --keep-locks` run too); a
+    // missing queue directory is made this account's alone first, so no other account makes it.
+    // With locks on record the miner does not exit, which would leave each to its deadline: it
+    // drives them, taking no new claim and, when the queue is refused, starting no SP1 worker.
+    // (Merge note: on the branch with `run/start_config.rs`, this is its held-locks-only path.)
     #[cfg(windows)]
-    {
-        let queue = std::env::var_os("SP1_GROTH16_QUEUE_DIR")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from);
-        let segments = config.retention.as_ref().map(|r| {
-            (
-                r.segment_dir.clone(),
-                "the segment directory ([retention] segment_dir)",
-            )
-        });
-        let named = queue.clone().map(|dir| (dir, "SP1_GROTH16_QUEUE_DIR"));
-        for (dir, what) in segments.into_iter().chain(named) {
-            // One in a OneDrive (or other cloud-synced) folder first: it is no link to remove.
-            let why = zkminer_prover::windows_sandbox::cloud_synced_dir_refusal(&dir, what)
-                .or_else(|| zkminer_prover::windows_sandbox::low_writable_dir_refusal(&dir));
-            if let Some(why) = why {
-                // An earlier build labelled what this setting names Low-writable before any
-                // refusal existed; that label is taken off here (`take_back_own_low_label`).
-                let why = match zkminer_prover::windows_sandbox::take_back_own_low_label(&dir) {
-                    Ok(false) => why,
-                    Ok(true) => format!(
-                        "{why}. It carried the Low label an earlier build of the miner put on what \
-                         this setting names, which is now taken off it and everything below it: \
-                         replace the programs in it from the release, since a Low-integrity process \
-                         may have changed them"
-                    ),
-                    Err(e) => format!(
-                        "{why}. It carries the Low label an earlier build of the miner put on what \
-                         this setting names, and it could not be taken off ({e}): `icacls \"{}\" \
-                         /setintegritylevel (OI)(CI)M`, then replace the programs in it from the \
-                         release",
-                        dir.display()
-                    ),
-                };
-                if !locks.any() {
-                    tracing::error!(
-                        "{}",
-                        crate::logging::clean_line(&format!(
-                            "PAGE: CONFIG-REFUSED — the miner did not start: {why}"
-                        ))
-                    );
-                    anyhow::bail!("{why}");
-                }
-                HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
-                pool.only_backends(Vec::<String>::new());
-                let page = crate::logging::clean_line(&format!(
-                    "PAGE: CONFIG-REFUSED — {why}. The locks on record are driven but not proven: \
-                     no prover worker is started, nothing is claimed, and each lock is released at \
-                     its release point unless the miner is started again with the directory \
-                     fixed before then"
-                ));
-                tracing::error!("{page}");
-                note_page(page);
-                break;
-            }
-        }
-        // An operator's SP1 queue directory that another account can write lets that account
-        // hold a slot file and stop every SP1 final wrap (the server waits without end): refused
-        // now, made this account's alone first if it is missing (so no other account makes it).
-        // With locks on record, as above: held-locks-only, not an exit.
-        if let Some(queue) = &queue {
-            if std::fs::symlink_metadata(queue).is_err() {
-                zkminer_config::wallet::create_private_dir(queue).map_err(|e| {
+    let no_sp1 = {
+        if let Some(queue) = worker_folders::queue_dir() {
+            if std::fs::symlink_metadata(&queue).is_err() {
+                zkminer_config::wallet::create_private_dir(&queue).map_err(|e| {
                     anyhow::anyhow!("SP1_GROTH16_QUEUE_DIR {}: {e}", queue.display())
                 })?;
             }
-            if let Some(why) = zkminer_prover::windows_sandbox::queue_dir_exposure(queue) {
-                if !locks.any() {
-                    tracing::error!(
-                        "{}",
-                        crate::logging::clean_line(&format!(
-                            "PAGE: CONFIG-REFUSED — the miner did not start: {why}"
-                        ))
-                    );
-                    anyhow::bail!("{why}");
+        }
+        let refused = worker_folders::refusals(&config);
+        // An earlier build labelled what these settings name Low-writable before any refusal
+        // existed; that label is taken off first (`take_back_own_low_label`), and said.
+        if zkminer_prover::windows_sandbox::low_il_workers() {
+            let named = config.retention.as_ref().map(|r| r.segment_dir.clone());
+            for dir in named.into_iter().chain(worker_folders::queue_dir()) {
+                if zkminer_prover::windows_sandbox::low_writable_dir_refusal(&dir).is_none() {
+                    continue;
                 }
-                HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
-                pool.only_backends(Vec::<String>::new());
-                let page = crate::logging::clean_line(&format!(
-                    "PAGE: CONFIG-REFUSED — {why}. The locks on record are driven but not proven: \
-                     no prover worker is started, nothing is claimed, and each lock is released at \
-                     its release point unless the miner is started again with the directory \
-                     fixed before then"
-                ));
-                tracing::error!("{page}");
-                note_page(page);
+                match zkminer_prover::windows_sandbox::take_back_own_low_label(&dir) {
+                    Ok(false) => {}
+                    Ok(true) => tracing::warn!(
+                        "{} carried the Low label an earlier build of the miner put on it, now taken \
+                         off it and everything below it: replace the programs in it from the release, \
+                         since a Low-integrity process may have changed them",
+                        dir.display()
+                    ),
+                    Err(e) => tracing::warn!(
+                        "{} carries the Low label an earlier build of the miner put on it, and it \
+                         could not be taken off ({e}): `icacls \"{}\" /setintegritylevel (OI)(CI)M`, \
+                         then replace the programs in it from the release",
+                        dir.display(),
+                        dir.display()
+                    ),
+                }
             }
         }
-    }
+        let locks = locks.any() || held_locks_only();
+        let no_sp1 = worker_folders::start_verdict(&refused, locks)
+            .map_err(|why| anyhow::anyhow!("{why}"))?;
+        if !refused.is_empty() {
+            HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+            let msg = worker_folders::held_locks_page(&refused, no_sp1);
+            tracing::error!("{msg}");
+            note_page(msg);
+        }
+        no_sp1
+    };
+    #[cfg(not(windows))]
+    let no_sp1 = false;
     // A risc0 worker confines itself before its first guest, to what it is told of now: for witness
     // proofs, the retention store it reads `W` from and the segment directories it writes.
     if let Some(r) = &config.retention {
@@ -6272,6 +6237,12 @@ pub async fn run(
     // reaps orphaned servers' sockets, beside whatever miner runs on this host).
     if watch_only() {
         pool.only_backends(served_backends());
+    } else if no_sp1 {
+        pool.only_backends(
+            served_backends()
+                .into_iter()
+                .filter(|b| *b != zkminer_prover_protocol::BACKEND_SP1),
+        );
     }
     splash.status("Looking for GPUs and prover workers");
     let status = splash.status_line();

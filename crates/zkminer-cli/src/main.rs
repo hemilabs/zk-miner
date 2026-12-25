@@ -1127,6 +1127,13 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 (_, _, true) => StopMode::Force,
                 _ => StopMode::Drain,
             };
+            // Windows: kept locks are proven by the next start only where it accepts the folders
+            // the workers write; say now, while the drain is still a choice.
+            #[cfg(windows)]
+            if mode == StopMode::KeepLocks {
+                commands::run::worker_folders::keep_locks_preflight(config_path)
+                    .map_err(|why| anyhow::anyhow!("{why}"))?;
+            }
             commands::stop::run(mode, wait, timeout, config_path)
         }
         Commands::Benchmark { json, calibrate } => {

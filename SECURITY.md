@@ -746,7 +746,8 @@ executor:
   directory that is, is in, or holds `/dev/shm` is refused, and SP1 is not offered; on Windows
   `zkminer run` refuses to start with an `SP1_GROTH16_QUEUE_DIR` another account can write, or
   one that is a link, as another account holding a slot file stops every SP1 final wrap, and
-  makes a missing one this account's alone first); stdin is
+  makes a missing one this account's alone first; with locks on record it starts to drive them
+  instead, with no new claim and no SP1 worker, `PAGE: CONFIG-REFUSED`); stdin is
   `/dev/null`. The supervisor kills the server when the
   worker exits, and the server dies with the supervisor. Its socket is
   `zkminer-confined-<name>-<device>.sock` in its worker's private temporary directory

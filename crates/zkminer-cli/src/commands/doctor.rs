@@ -1245,6 +1245,11 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
             let (level, detail) = console_host_finding(sandbox::console_host_status());
             report.say(level, "console host", detail);
         }
+        // The folders the operator names for the workers to write, judged as `zkminer run` judges
+        // them at its start (which, with locks on record, then proves none of that backend's).
+        for refused in super::run::worker_folders::refusals(config) {
+            report.say(Level::Fail, "worker folders", refused.why);
+        }
         // Witness jobs: no cgroups to delegate on Windows; the sandbox the miner requires before it
         // serves them is the AppContainer one, checked as the miner checks it.
         let (level, detail) = witness_sandbox_verdict(config);

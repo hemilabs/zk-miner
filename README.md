@@ -366,7 +366,11 @@ with the `icacls` line that makes it yours alone: whoever can hold a slot file t
 SP1 final wrap. Leave it unset unless you need it; the miner's own `~/.zkminer\locks` is used then.
 Neither it nor `[retention] segment_dir` may be inside a OneDrive (or other cloud-synced) folder:
 what workers write there would be uploaded, so `zkminer run` refuses it at start; choose a local
-folder.
+folder. With locks on record such a start does not exit: it pages `CONFIG-REFUSED`, drives the
+locks it holds and takes no new claim (with the queue refused, it starts no SP1 worker, so held
+SP1 locks are released at their release point). `zkminer doctor` fails on each of these, and
+`zkminer stop --keep-locks` refuses to keep locks while the next start would refuse one (checked
+with this console's `SP1_GROTH16_QUEUE_DIR`; a service's own environment may differ).
 The same holds for the witness broker's `spool_dir`: one other accounts can add to switches
 witness serving off with that line; `%LOCALAPPDATA%\zkminer-broker\spool`, which the miner makes
 yours alone, is a good place. A cache directory you
