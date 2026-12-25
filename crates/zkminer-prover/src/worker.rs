@@ -283,16 +283,36 @@ fn witness_dirs_env(
     }
 }
 
-/// Windows, before the warm-up of a worker at Low integrity: what the warm-up downloads or builds
-/// in the user's profile (`~/.risc0`, `~/.sp1`), installed by the worker binary at `path` run with
-/// `--install-artifacts` at the miner's own (Medium) integrity, as any worker would run, with the
-/// environment its slot's workers get but no Low directory. A Low process cannot write those
-/// directories, and must not be able to: every worker reads what is there. No GPU and no guest in
-/// it, and it reads nothing a Low process can write but the SP1 Groth16 queue's lock files.
-/// `progress` is told each step, as a warm-up's are; ended at `timeout`. Once it succeeded for a
-/// binary (and SP1 server build) it is not run again in this process. What it said it did, or why
-/// it failed, with its last output.
-#[cfg(windows)]
+/// Ends the install process `pid` started at `started` (its start time), if it is still that one.
+fn end_install(pid: u32, started: Option<u64>) -> bool {
+    #[cfg(windows)]
+    {
+        crate::memory::terminate_if_our_worker(pid, started)
+    }
+    #[cfg(unix)]
+    {
+        let ours = started.is_some() && crate::memory::pid_starttime(pid) == started;
+        // SAFETY: a signal to a process this one started and has not reaped (its start time
+        // matches), so the pid cannot have been reused.
+        ours && unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } == 0
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (pid, started);
+        false
+    }
+}
+
+/// Before a warm-up: what it downloads or builds in the user's profile (`~/.risc0`, `~/.sp1`),
+/// installed by the worker binary at `path` run with `--install-artifacts` at the miner's own
+/// integrity (Medium on Windows), with the environment its slot's workers get but no Low
+/// directory. Windows: a worker at Low integrity cannot write those directories, and must not be
+/// able to: every worker reads what is there. Every OS: a warm-up that proves on its card holds the
+/// card's guard, and must not hold it through a download and an unpack (`warm_up_slot`). No GPU and
+/// no guest in it, and it reads nothing a Low process can write but the SP1 Groth16 queue's lock
+/// files. `progress` is told each step, as a warm-up's are; ended at `timeout`. Once it succeeded
+/// for a binary (and SP1 server build) it is not run again in this process. What it said it did, or
+/// why it failed, with its last output.
 pub(crate) fn install_artifacts_at_medium(
     backend: &str,
     path: &Path,
@@ -301,8 +321,6 @@ pub(crate) fn install_artifacts_at_medium(
     progress: &mut dyn FnMut(zkminer_prover_protocol::SetupStep),
 ) -> Result<String> {
     use std::io::Read;
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     static DONE: std::sync::Mutex<std::collections::BTreeSet<(PathBuf, Option<String>)>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     let key = (
@@ -318,13 +336,28 @@ pub(crate) fn install_artifacts_at_medium(
     }
     let env = worker_env(backend, std::env::vars_os(), env_overrides);
     // In its own directory, as a worker starts (`windows_sandbox::medium_command`).
-    let mut child = crate::windows_sandbox::medium_command(path)
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = crate::windows_sandbox::medium_command(path);
+        // Its own hidden console: the miner's Ctrl+C is not for it.
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = std::process::Command::new(path);
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            command.current_dir(dir);
+        }
+        command
+    };
+    let mut child = command
         .arg(zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .env_remove(zkminer_prover_protocol::types::LOW_INTEGRITY_WORKER_ENV)
-        // Its own hidden console: the miner's Ctrl+C is not for it.
-        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -360,7 +393,7 @@ pub(crate) fn install_artifacts_at_medium(
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
-            !done.load(Ordering::Acquire) && crate::memory::terminate_if_our_worker(pid, started)
+            !done.load(Ordering::Acquire) && end_install(pid, started)
         })
     };
     let mut stdout = BufReader::new(child.stdout.take().context("no stdout")?);

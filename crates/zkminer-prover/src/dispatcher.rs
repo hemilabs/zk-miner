@@ -9156,16 +9156,9 @@ impl WorkerPool {
         if_cold: bool,
     ) -> Result<String> {
         let backend = key.split(':').next().unwrap_or(key);
-        // A risc0 GPU worker's warm-up is a proof (see `warm_up_proves_on_card`), so it takes the
-        // card's guard like any other work on it.
-        let gpu_lock = warm_up_proves_on_card(key)
-            .then(|| self.gpu_lock_for(key))
-            .flatten();
-        let _gpu_guard =
-            Self::acquire_gpu_guard(gpu_lock.as_ref(), key, abort_at, Some(timeout), true)?;
-        if if_cold && self.slot_warmed(key) {
-            return Ok("already warmed up".to_string());
-        }
+        let proves = warm_up_proves_on_card(key);
+        // A risc0 warm-up proof (`warm_up_proves_on_card`): every risc0 GPU card's but Metal's.
+        let risc0_proof = proves && backend == zkminer_prover_protocol::BACKEND_RISC0;
         let entry = self
             .workers
             .get(key)
@@ -9173,14 +9166,13 @@ impl WorkerPool {
         // Inside a claimed proof (`ensure_warmed`), bounded like the proof's own take of the slot: a
         // cycle measurement on a prove slot holds it for up to two minutes without the card guard.
         let give_up_at = abort_at.map(|at| at.checked_sub(MIN_ABORT_START_BUDGET).unwrap_or(at));
-        let mut slot = Self::lock_slot_bounded(entry, key, give_up_at, "warm-up")?;
-        // And what is left after the waits for the card and the slot, not what was left before.
-        let timeout = match give_up_at {
-            None => timeout,
-            Some(at) => match at.checked_duration_since(Instant::now()) {
-                Some(left) if !left.is_zero() => left.min(timeout),
-                _ => {
-                    return Err(anyhow::Error::new(
+        // What is left of `timeout` after the waits so far, not what was left before.
+        let left = |timeout: Duration| -> Result<Duration> {
+            match give_up_at {
+                None => Ok(timeout),
+                Some(at) => match at.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => Ok(left.min(timeout)),
+                    _ => Err(anyhow::Error::new(
                         zkminer_prover_protocol::types::ProofDeadlineReached {
                             detail: format!(
                                 "{key} has not warmed up, and too little of the job's time is \
@@ -9188,17 +9180,81 @@ impl WorkerPool {
                             ),
                             before_start: true,
                         },
-                    ))
-                }
-            },
+                    )),
+                },
+            }
+        };
+        // A risc0 warm-up proof's card installs what it proves with first, holding neither the
+        // card's guard nor the slot: the download and the unpack can take most of an hour, and every
+        // proof on that card (SP1's too, which nothing would tell to go elsewhere) waits for the
+        // guard. The worker's own warm-up then finds it installed, and only its proof holds the card.
+        if risc0_proof && !(if_cold && self.slot_warmed(key)) {
+            let (path, spawn_env) = {
+                let slot = Self::lock_slot_bounded(entry, key, give_up_at, "warm-up")?;
+                (slot.path.clone(), slot.spawn_env.clone())
+            };
+            let installed = crate::worker::install_artifacts_at_medium(
+                backend,
+                &path,
+                &spawn_env,
+                left(timeout)?,
+                &mut |step| self.set_setup_status(key, Some(step)),
+            );
+            self.set_setup_status(key, None);
+            let summary = installed.map_err(|e| {
+                e.context(format!("{key}: what its warm-up proves with was not installed"))
+            })?;
+            tracing::info!("{key}: installed before its warm-up: {summary}");
+        }
+        // Then its proof takes the card's guard like any other work on it.
+        let gpu_lock = proves.then(|| self.gpu_lock_for(key)).flatten();
+        let card_wait = left(timeout)?;
+        let _gpu_guard =
+            Self::acquire_gpu_guard(gpu_lock.as_ref(), key, abort_at, Some(card_wait), true)
+                .map_err(|e| match abort_at {
+                    // Not in a claimed proof: no collateral to recover, and the warm-up is run
+                    // again before the card's first proof.
+                    None if e.is::<zkminer_prover_protocol::types::ProofDeadlineReached>() => {
+                        anyhow::anyhow!(
+                            "{key}: its warm-up waited {} min for its card, which other work \
+                             held all that time; it warms up before its first proof instead",
+                            card_wait.as_secs() / 60
+                        )
+                    }
+                    _ => e,
+                })?;
+        if if_cold && self.slot_warmed(key) {
+            return Ok("already warmed up".to_string());
+        }
+        let mut slot = Self::lock_slot_bounded(entry, key, give_up_at, "warm-up")?;
+        let timeout = left(timeout)?;
+        // A risc0 warm-up proof is admitted as a proof of the default job size is: room made for it
+        // on the card (idle siblings recycled, as an SP1 server left from a proof holds most of a
+        // 12 GB card), refused while the card is short rather than run into a spill.
+        let _vram_budget = if risc0_proof {
+            self.check_vram_budget(key, abort_at, Some(zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2))?
+        } else {
+            None
         };
 
         // Building SP1's stripped circuit reads the full one, as much host memory as a proof's
         // wrap, so it is charged like one. No GPU work: no per-card guard or VRAM budget.
-        let _memory_reservation = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        // A risc0 warm-up proof is charged as a proof at the default job size.
+        let want = if backend == zkminer_prover_protocol::BACKEND_SP1 {
             let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
-            let want = crate::memory::SP1_WARMUP_PEAK_BYTES
-                .min(crate::memory::max_admissible_budget(total));
+            Some(
+                crate::memory::SP1_WARMUP_PEAK_BYTES
+                    .min(crate::memory::max_admissible_budget(total)),
+            )
+        } else if risc0_proof {
+            Some(self.expected_host_peak_at_po2(
+                backend,
+                Some(zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2),
+            ))
+        } else {
+            None
+        };
+        let _memory_reservation = if let Some(want) = want {
             match self.reserve_host_memory(want, key) {
                 Some(r) => Some(r),
                 None => {
@@ -9273,6 +9329,21 @@ impl WorkerPool {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Worker not available for {key}"))?;
 
+        // A warm-up proof whose card starts paging its memory out is stopped as a proof is
+        // (`SpillWatch`), and answered as the card's shortage, which is waited out and retried soon.
+        let spill_watch = risc0_proof.then(|| {
+            SpillWatch::new(
+                entry.pid.clone(),
+                entry.pid_starttime.clone(),
+                entry
+                    .pci_bus_id
+                    .as_deref()
+                    .map(crate::discovery::normalize_pci_bus_id),
+                key.to_string(),
+                entry.intentional_kill.clone(),
+                self.gpu_spills.clone(),
+            )
+        });
         static WARMUP_REQUEST: AtomicU64 = AtomicU64::new(1);
         let request_id = WARMUP_REQUEST.fetch_add(1, Ordering::Relaxed);
         // Armed before the command is written, as every request's is.
@@ -9343,6 +9414,9 @@ impl WorkerPool {
             } else {
                 Self::mark_slot_failed(&mut slot, entry);
             }
+        }
+        if let Some(evicted_mib) = spill_watch.as_ref().and_then(SpillWatch::stopped) {
+            return Err(self.spill_shortage(key, evicted_mib));
         }
         match response? {
             WorkerResponse::WarmupDone {
