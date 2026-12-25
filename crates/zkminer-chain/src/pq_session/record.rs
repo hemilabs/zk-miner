@@ -1,9 +1,9 @@
 //! The uploader's crash journal (App. E.2 *Crash safety*): every signed session transaction is
-//! written, and fsynced, before its broadcast, as `<root>/<jobId>/tx-<key>-<nonce>.json` holding
-//! the job, the key, the nonce, what it carries and the raw signed bytes. A replacement at the same
-//! nonce overwrites it, so the file always holds the last transaction signed there. On a restart the
-//! pool reads them back ([`scan`]) and settles every recorded nonce the chain has not consumed
-//! before its key sends anything new.
+//! written, and fsynced (a crash before its rename: see [`scan`]), before its broadcast, as
+//! `<root>/<jobId>/tx-<key>-<nonce>.json` holding the job, the key, the nonce, what it carries and
+//! the raw signed bytes. A replacement at the same nonce overwrites it, so the file always holds
+//! the last transaction signed there. On a restart the pool reads them back ([`scan`]) and settles
+//! every recorded nonce the chain has not consumed before its key sends anything new.
 //!
 //! Files from before the record format (`<jobId>-tx-<nonce>.hex`: a label line, then the raw
 //! transaction) are read too: the key and the nonce come from the signed bytes.
@@ -111,6 +111,13 @@ pub fn write(root: &Path, rec: &TxRecord) -> Result<()> {
 
 /// Every record under `root` (one level of job directories). A file that does not read as a
 /// record is skipped with a warning: it cannot be settled, and the chain's nonce still is.
+///
+/// A record is written to `tx-<key>-<nonce>.tmp`, flushed, then renamed over the `.json` (see
+/// [`super::write_synced`]). Where a power cut or a crash came between the two, the `.tmp` is
+/// whole, and it is the last transaction signed at that nonce, which may have been broadcast: one
+/// that reads as a record (its signed bytes are its key's at its nonce) is that nonce's record, and
+/// its rename is finished. One that does not is what a write cut short leaves, and the `.json`, if
+/// any, stands.
 pub fn scan(root: &Path) -> Vec<TxRecord> {
     let mut out = Vec::new();
     let Ok(dirs) = std::fs::read_dir(root) else {
@@ -131,23 +138,27 @@ pub fn scan(root: &Path) -> Vec<TxRecord> {
         let Ok(files) = std::fs::read_dir(&dir) else {
             continue;
         };
+        let mut found: std::collections::BTreeMap<String, TxRecord> = Default::default();
+        let mut unfinished = Vec::new();
         for f in files.flatten() {
             let path = f.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
             let rec = if name.starts_with("tx-") && name.ends_with(".json") {
-                std::fs::read(&path)
-                    .context("read")
-                    .and_then(|b| serde_json::from_slice::<TxRecord>(&b).context("parse"))
-                    .and_then(|r| r.envelope().map(|_| r))
+                read_record(&path)
+            } else if name.starts_with("tx-") && name.ends_with(".tmp") {
+                unfinished.push(path);
+                continue;
             } else if name.contains("-tx-") && name.ends_with(".hex") {
                 legacy(&path, job)
             } else {
                 continue;
             };
             match rec {
-                Ok(r) => out.push(r),
+                Ok(r) => {
+                    found.insert(name.to_string(), r);
+                }
                 Err(e) => tracing::warn!(
                     "Keccak STARK: the session transaction record {} is unreadable ({e:#}); \
                      skipping it",
@@ -155,9 +166,57 @@ pub fn scan(root: &Path) -> Vec<TxRecord> {
                 ),
             }
         }
+        for tmp in unfinished {
+            let json = tmp.with_extension("json");
+            let Some(name) = json
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            match read_record(&tmp) {
+                Ok(r) if record_path(root, r.job_id, r.key, r.nonce) == json => {
+                    tracing::warn!(
+                        "Keccak STARK: the session transaction record {} was written but not \
+                         renamed (a crash or a power cut): it is the last one signed at its \
+                         nonce, and is taken as {}",
+                        tmp.display(),
+                        json.display()
+                    );
+                    if let Err(e) = std::fs::rename(&tmp, &json) {
+                        tracing::warn!(
+                            "Keccak STARK: renaming {} to {}: {e}; it is read again at the next \
+                             start",
+                            tmp.display(),
+                            json.display()
+                        );
+                    }
+                    found.insert(name, r);
+                }
+                Ok(_) => tracing::warn!(
+                    "Keccak STARK: {} reads as a record of another job, key or nonce than its \
+                     name says; skipping it",
+                    tmp.display()
+                ),
+                Err(e) => tracing::warn!(
+                    "Keccak STARK: {} is a record write that did not finish ({e:#}); skipping it",
+                    tmp.display()
+                ),
+            }
+        }
+        out.extend(found.into_values());
     }
     out.sort_by_key(|r| (r.key, r.nonce));
     out
+}
+
+/// A record file: it parses, and its signed bytes are its key's at its nonce.
+fn read_record(path: &Path) -> Result<TxRecord> {
+    std::fs::read(path)
+        .context("read")
+        .and_then(|b| serde_json::from_slice::<TxRecord>(&b).context("parse"))
+        .and_then(|r| r.envelope().map(|_| r))
 }
 
 /// A record in the format before [`TxRecord`]: a label line, then `0x` and the raw transaction.
@@ -274,6 +333,47 @@ mod tests {
         assert_eq!(got[0].key, key.address());
         assert_eq!(got[0].job_id, job);
         assert_eq!(got[1], rec);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A record whose rename a crash or a power cut lost is left as `tx-<key>-<nonce>.tmp`: whole,
+    /// it is that nonce's record (the last one signed there, newer than a `.json` beside it) and
+    /// its rename is finished; one cut short, or holding another nonce than its name, is skipped.
+    #[test]
+    fn a_record_left_as_its_tmp_file_is_that_nonces_record() {
+        let root = std::env::temp_dir().join(format!("pq-records-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let key = PrivateKeySigner::from_bytes(&B256::repeat_byte(7)).unwrap();
+        let job = B256::repeat_byte(0xcd);
+        let rec = |nonce: u64, input: u8| TxRecord {
+            job_id: job,
+            key: key.address(),
+            nonce,
+            kind: TxKind::Chunk,
+            what: "chunk".into(),
+            mask: 3,
+            session_id: B256::repeat_byte(1),
+            raw: signed(&key, nonce, vec![input]),
+        };
+        let tmp = |nonce: u64| record_path(&root, job, key.address(), nonce).with_extension("tmp");
+        let body = |r: &TxRecord| serde_json::to_vec_pretty(r).unwrap();
+        // Nonce 4: the first rung renamed, the replacement's rename lost.
+        write(&root, &rec(4, 1)).unwrap();
+        std::fs::write(tmp(4), body(&rec(4, 2))).unwrap();
+        // Nonce 5: its only record never renamed.
+        std::fs::write(tmp(5), body(&rec(5, 1))).unwrap();
+        // Nonce 6: a write cut short.
+        let cut = body(&rec(6, 1));
+        std::fs::write(tmp(6), &cut[..cut.len() / 2]).unwrap();
+        // Nonce 7's name, nonce 8's record.
+        std::fs::write(tmp(7), body(&rec(8, 1))).unwrap();
+
+        let got = scan(&root);
+        assert_eq!(got, vec![rec(4, 2), rec(5, 1)]);
+        // Renamed: the next scan reads the same from the `.json` files.
+        assert!(!tmp(4).exists() && !tmp(5).exists());
+        assert_eq!(scan(&root), got);
+        assert!(tmp(6).exists() && tmp(7).exists(), "left as they are");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

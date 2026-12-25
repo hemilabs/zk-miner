@@ -249,6 +249,8 @@ pub(crate) fn short(id: B256) -> String {
 /// Write `body` to `path` and fsync it, replacing it whole with a durable rename
 /// ([`zkminer_config::replace::replace_file`]: the directory flushed on Unix, a write-through move
 /// on Windows, where a directory cannot be flushed; a scanner holding a file there waited out).
+/// A crash between the write and the rename leaves the whole file as `<name>.tmp`, which
+/// [`record::scan`] reads.
 pub fn write_synced(path: &Path, body: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
