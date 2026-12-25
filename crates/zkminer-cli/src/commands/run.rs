@@ -8929,7 +8929,8 @@ fn fastest_benchmarked_device(
 /// should. (Spreading the work at the fastest card's rate assumed every card was that fast: 40% low
 /// for RISC Zero on a 5090 beside a 4070.) Each job also takes its backend's fixed seconds (`fixed`:
 /// setup and wrap, which no rate covers), spread over the cards running them: ten small SP1 jobs
-/// queued ahead are ten wraps, not the few seconds their cycles make.
+/// queued ahead are ten wraps, not the few seconds their cycles make. At the estimates: the claim
+/// gate charges it at the deadline margin ([`queue_wait_at_margin`]).
 fn expected_queue_wait_secs(
     outstanding: &[(u64, &str)],
     backend: &str,
@@ -8962,6 +8963,23 @@ fn expected_queue_wait_secs(
         0.0
     };
     card_wait.max(turn_wait).ceil() as u64
+}
+
+/// What the work ahead of a claim (`wait`, [`expected_queue_wait_secs`]) takes off its window: the
+/// deadline margin (`margin`) times it, as the claim's own proof is charged. The work ahead is an
+/// estimate made the same way, and the card that runs slow runs both slow: charged at its estimate,
+/// a 300 s SP1 job queued behind a 1500 s one at margin 1.5 was covered only to 1.08x. Never less
+/// than `wait`; with a margin that is not a number, the whole window.
+fn queue_wait_at_margin(wait: u64, margin: f64) -> u64 {
+    if wait == 0 {
+        return 0;
+    }
+    let secs = wait as f64 * margin;
+    if secs.is_nan() {
+        return u64::MAX;
+    }
+    // `as` saturates: a wait past what a u64 holds is the whole window.
+    (secs.ceil() as u64).max(wait)
 }
 
 /// The card an attempt tries first: the one an SP1 retry is pinned to (`retry_pin_after`), else the
@@ -12868,6 +12886,8 @@ async fn miner_brain(
             // With the planner, which places jobs on cards as if each card ran its own, only the turn a
             // backend waits for memory (fewer of it side by side than there are cards: one SP1 proof
             // at a time on a ~100 GB Windows host) is added.
+            // The wait is an estimate like the job's own proof, so it is charged at the deadline
+            // margin as that is (`queue_wait_at_margin`).
             // Before any wait: a job admitted on only some cards waits for those (below).
             let unqueued_window = prove_window;
             let outstanding: Vec<(u64, &str)> = inflight_work
@@ -12928,7 +12948,7 @@ async fn miner_brain(
                         |b| fixed_proving_allowance_secs(b) as f64,
                     )
                 };
-                queue_wait = wait.min(prove_window);
+                queue_wait = queue_wait_at_margin(wait, deadline_safety_margin).min(prove_window);
                 prove_window - queue_wait
             };
 
@@ -13091,7 +13111,8 @@ async fn miner_brain(
                         |b| card_rates(b, Some(&on)),
                         |b| fixed_proving_allowance_secs(b) as f64,
                     );
-                    let window = unqueued_window.saturating_sub(wait);
+                    let window = unqueued_window
+                        .saturating_sub(queue_wait_at_margin(wait, deadline_safety_margin));
                     let rows: Vec<(String, f64)> = eligible_rows
                         .into_iter()
                         .filter(|(_, rate)| finishes_within(cycles, *rate, window))
@@ -24941,6 +24962,35 @@ mod tests {
             expected_queue_wait_secs(&both, "risc0", 2, 4, rates, fixed),
             260
         );
+    }
+
+    /// The work ahead of a claim is charged at the deadline margin, as its own proof is: the card
+    /// that runs slow runs both slow. Two cards and one SP1 proof at a time: a 300 s SP1 job with a
+    /// 2000 s window behind a 1500 s one was claimed on 1500 + 1.5 x 300 = 1950 s, and missed once
+    /// the card ran more than 1.11x slow (1800 s of work).
+    #[test]
+    fn a_queued_claim_is_charged_the_work_ahead_at_the_margin() {
+        let rates = |_: &str| vec![13_000_000.0, 13_000_000.0];
+        let ahead = [(19_500_000_000u64, "sp1")]; // 1500 s at 13 Mc/s
+        let wait = expected_queue_wait_secs(&ahead, "sp1", 2, 1, rates, |_| 0.0);
+        assert_eq!(wait, 1500);
+        // The evaluator's test of the job's own proof (300 s) in what the wait leaves.
+        let fits = |window: u64| {
+            zkminer_strategy::timing::can_finish_at_throughput(13e6, 3_900_000_000, window, 1.5).0
+        };
+        assert!(fits(2000 - wait), "the old charge left 500 s for 450");
+        let charged = queue_wait_at_margin(wait, 1.5);
+        assert_eq!(charged, 2250);
+        assert!(!fits(2000u64.saturating_sub(charged)), "not claimed now");
+        // A window that holds 1.5x of all of it, 2250 + 450 s, is claimed.
+        assert!(fits(2701 - charged));
+        // Rounded up; never less than the wait; nothing for no wait; a margin that is no number
+        // (or past a u64) takes the whole window.
+        assert_eq!(queue_wait_at_margin(101, 1.5), 152);
+        assert_eq!(queue_wait_at_margin(100, 0.5), 100);
+        assert_eq!(queue_wait_at_margin(0, f64::NAN), 0);
+        assert_eq!(queue_wait_at_margin(100, f64::NAN), u64::MAX);
+        assert_eq!(queue_wait_at_margin(100, f64::INFINITY), u64::MAX);
     }
 
     /// A shortage the proof did not cause (`ShortageFromOutside`) is read through its marker: the
