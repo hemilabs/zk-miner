@@ -884,6 +884,26 @@ pub(crate) fn caller_tally_key(caller: Address) -> B256 {
     )
 }
 
+/// A caller's post-lock failures that were this host's by the dispatcher's typing (or proofs the
+/// miner refused from its worker) are counted apart, and every this many of them is one of its
+/// post-lock failures: a worker a guest took over can make a failure read so, and with none
+/// counted a caller could have its locks released, at the release penalty, without limit.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) const HOST_FAILURES_PER_STRIKE: u8 = 2;
+
+/// The store key of a caller's tally of failures this host's by the dispatcher's typing
+/// ([`HOST_FAILURES_PER_STRIKE`]).
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn caller_outside_tally_key(caller: Address) -> B256 {
+    keccak256(
+        [
+            b"zkminer/witness/post-lock/caller-outside/v1".as_slice(),
+            caller.as_slice(),
+        ]
+        .concat(),
+    )
+}
+
 /// The store key marking that `job_id`'s witness lock was counted in the post-lock tallies: a lock
 /// counts once, however often it is driven again (its post-lock verdict lasts until the job is
 /// terminal, and no new lock of the job is taken, so one marker per job is one per lock).

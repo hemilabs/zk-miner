@@ -144,16 +144,17 @@ const PROBE_BINARY: &str = zkminer_witness_sandbox::probe::PROBE_BINARY;
 #[cfg(windows)]
 const PROBE_BINARY: &str = paths::PROBE_BINARY;
 use super::policy::{
-    caller_admitted, caller_tally_key, card_room, claim_cards, claims_held_reason, deadline_fits,
-    device_caller_tally_key, device_tally_key, divergence_reusable, elf_image_id_outcome,
-    eligible_cards, estimate_prove_secs, fixed_allowance_secs, fulfils_besides, funds_cover,
-    gate_refusal_reason, held_lock_prove_sizes, host_max_guest_cycles, host_max_guest_cycles_over,
-    is_witness_input, lasts_until_terminal, not_claimable_reason, parse_session_cap, pin_lock_gone,
-    pin_read_needs_time, post_lock_counted_key, proving_cutoff, rate_secs_left, reservation_wei,
-    segment_need, session_cap_admits, short, tally_count, verdict_expires_at, verdict_plan,
-    verdict_set_aside, watchdog_admits, ArtifactBudget, Blame, CardPlan, PinFacts, PinRead,
-    ProgramIdCache, ProvePlan, ReservationInputs, Sp1VkeyBudget, Sp1VkeyEnd,
-    POST_LOCK_CALLER_LIMIT, POST_LOCK_CLASSES, POST_LOCK_DEVICE_LIMIT, POST_LOCK_TALLY_TTL_SECS,
+    caller_admitted, caller_outside_tally_key, caller_tally_key, card_room, claim_cards,
+    claims_held_reason, deadline_fits, device_caller_tally_key, device_tally_key,
+    divergence_reusable, elf_image_id_outcome, eligible_cards, estimate_prove_secs,
+    fixed_allowance_secs, fulfils_besides, funds_cover, gate_refusal_reason, held_lock_prove_sizes,
+    host_max_guest_cycles, host_max_guest_cycles_over, is_witness_input, lasts_until_terminal,
+    not_claimable_reason, parse_session_cap, pin_lock_gone, pin_read_needs_time,
+    post_lock_counted_key, proving_cutoff, rate_secs_left, reservation_wei, segment_need,
+    session_cap_admits, short, tally_count, verdict_expires_at, verdict_plan, verdict_set_aside,
+    watchdog_admits, ArtifactBudget, Blame, CardPlan, PinFacts, PinRead, ProgramIdCache, ProvePlan,
+    ReservationInputs, Sp1VkeyBudget, Sp1VkeyEnd, HOST_FAILURES_PER_STRIKE, POST_LOCK_CALLER_LIMIT,
+    POST_LOCK_CLASSES, POST_LOCK_DEVICE_LIMIT, POST_LOCK_TALLY_TTL_SECS,
     RISC0_CPU_CONSERVATIVE_CPS, SERVING_OFF_SET_ASIDE, UNSERVED_SET_ASIDE, VERDICT_UNTIL_TERMINAL,
 };
 use super::{known_class, note_class, Class, Route};
@@ -974,6 +975,12 @@ struct LockFailure {
     /// had no room left), when the device was quarantined (the device's doing), or when a pending
     /// verifier swap's `readyAt` cut the lock short (governance's).
     caller: bool,
+    /// The dispatcher typed it as this host's (memory another program took, a proof another
+    /// program's VRAM pushed off its card, a worker that declined, a full segment volume), or the
+    /// miner refused what its worker returned: neither the caller's nor the device's. A compromised
+    /// worker can make a failure read so, so the caller's such failures are counted apart, every
+    /// [`HOST_FAILURES_PER_STRIKE`] of them a strike.
+    outside: bool,
 }
 
 impl LockFailure {
@@ -988,6 +995,7 @@ impl LockFailure {
             slot,
             class,
             caller,
+            outside: false,
         }
     }
 
@@ -997,6 +1005,18 @@ impl LockFailure {
             slot: None,
             class,
             caller: false,
+            outside: false,
+        }
+    }
+
+    /// A failure on `slot` that was this host's by the dispatcher's own typing, or a proof the
+    /// miner refused from its worker (see `outside`).
+    fn outside(slot: Option<String>, class: PostLockFailureClass) -> Self {
+        Self {
+            slot,
+            class,
+            caller: false,
+            outside: true,
         }
     }
 
@@ -1007,6 +1027,7 @@ impl LockFailure {
             slot: None,
             class: PostLockFailureClass::GasOrRpc,
             caller: true,
+            outside: false,
         }
     }
 }
@@ -5395,6 +5416,7 @@ impl WitnessRuntime {
                     slot: None,
                     class: failure_class(&e),
                     caller: true,
+                    outside: false,
                 });
                 tracing::error!(
                     "witness lock {} failed after the lock ({msg}); releasing",
@@ -5472,6 +5494,33 @@ impl WitnessRuntime {
                     ""
                 }
             )
+        } else if f.outside {
+            // Counted apart (a worker a guest took over can make a failure read as the host's):
+            // every HOST_FAILURES_PER_STRIKE of them one of the caller's.
+            let (h, _) = self
+                .bump_tally(caller_outside_tally_key(caller), true)
+                .await;
+            if h % HOST_FAILURES_PER_STRIKE == 0 {
+                let (n, until) = self.bump_tally(caller_tally_key(caller), true).await;
+                lock(&self.post_lock_callers).insert(caller, (n, until));
+                format!(
+                    "this host's by the dispatcher's account; the {h}th such of caller {caller}'s \
+                     locks in the last {} days, so counted as one of its failures (now {n}){}",
+                    POST_LOCK_TALLY_TTL_SECS / 86_400,
+                    if n >= POST_LOCK_CALLER_LIMIT {
+                        "; its witness jobs are no longer admitted"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                format!(
+                    "this host's by the dispatcher's account: not counted against caller {caller} \
+                     ({h} such in the last {} days; every {HOST_FAILURES_PER_STRIKE} count as one), \
+                     nor against the device",
+                    POST_LOCK_TALLY_TTL_SECS / 86_400
+                )
+            }
         } else {
             format!("not counted against caller {caller} (this host's, a quarantined device's or governance's)")
         };
@@ -5482,7 +5531,8 @@ impl WitnessRuntime {
                 .as_deref()
                 .map_or(String::new(), |d| format!(" on {d}")),
         );
-        if let Some(d) = device {
+        // A device is not at fault for what the host or another program did to its proof.
+        if let Some(d) = device.filter(|_| !f.outside) {
             // Each caller counts once per device and class: one caller's guest alone never
             // quarantines a device for everyone.
             let marker = device_caller_tally_key(&d, class, caller);
@@ -5867,6 +5917,7 @@ impl WitnessRuntime {
                             && cutoff == l.lock_deadline
                             && !waited_for_gpu_memory
                             && !waiting_for_backend,
+                        outside: false,
                     }));
                     bail!(
                         "abandoning witness lock {} before its {}: only {} s of proving budget left",
@@ -6095,8 +6146,21 @@ impl WitnessRuntime {
             })
             .await
             .map_err(|e| anyhow!("prove task panicked: {e}"))?;
+            // An attempt the dispatcher typed as this host's, or one that a full segment volume
+            // ended (read now, as the inline lifecycle reads it): neither the caller's guest's
+            // doing nor its card's.
+            let outside = res.as_ref().err().is_some_and(|e| {
+                hosts_doing(e)
+                    || (!sp1
+                        && used.is_some()
+                        && run::segment_disk::short_under(
+                            &segment_dir,
+                            jid,
+                            segment_need(l.record.po2_results.iter().map(|r| r.segment_bytes)),
+                        ))
+            });
             ran |= res.as_ref().map_or_else(
-                |e| !refused_before_start(e) && !dispatched_nowhere(e, used.as_ref()),
+                |e| !refused_before_start(e) && !dispatched_nowhere(e, used.as_ref()) && !outside,
                 |_| true,
             );
             let on = |class| Some(LockFailure::on(used.clone(), class, &quarantined));
@@ -6162,7 +6226,7 @@ impl WitnessRuntime {
                     // An attempt refunded below (a kill at a stale cutoff, a wait for GPU memory)
                     // is not the job's failure: it leaves the earlier one as it was.
                     let earlier_failure = guest_failure.clone();
-                    if !refused_before_start(&e) {
+                    if !refused_before_start(&e) && !outside {
                         guest_failure = Some(LockFailure::on(
                             used.clone(),
                             failure_class(&e),
@@ -6346,6 +6410,7 @@ impl WitnessRuntime {
                                     used.clone(),
                                     &quarantined,
                                     guest_failure.take(),
+                                    outside,
                                 ));
                                 bail!(
                                     "releasing witness lock {}: another program held the GPU memory its \
@@ -6400,6 +6465,7 @@ impl WitnessRuntime {
                         used.clone(),
                         &quarantined,
                         guest_failure.take(),
+                        outside,
                     ));
                     bail!(
                         "proving witness lock {} failed after {attempt} attempt(s): {msg}",
@@ -6655,6 +6721,7 @@ impl WitnessRuntime {
             slot: proved_on.clone(),
             class: PostLockFailureClass::Gpu,
             caller: !on_quarantined,
+            outside: false,
         });
         if proof.journal.len() > MAX_JOURNAL_BYTES {
             l.failure = proof_defect;
@@ -8233,12 +8300,29 @@ fn prove_failure(
     used: Option<String>,
     quarantined: &HashSet<String>,
     guest_failure: Option<LockFailure>,
+    outside: bool,
 ) -> LockFailure {
     if refused_for_memory_before_start(e) {
         guest_failure.unwrap_or(LockFailure::host(PostLockFailureClass::ResourceLimit))
+    } else if outside {
+        // This host's by the dispatcher's typing (or its disk): an earlier attempt of the guest that
+        // failed otherwise stands.
+        guest_failure.unwrap_or(LockFailure::outside(used, failure_class(e)))
     } else {
         LockFailure::on(used, failure_class(e), quarantined)
     }
+}
+
+/// Whether the dispatcher typed a failed attempt as this host's, whatever ran: memory another
+/// program took (a proof that stayed within what it was given, `ShortageFromOutside`), a proof
+/// another program's VRAM pushed off its card or that waited for it in vain (`GpuMemoryShortage`,
+/// reported only with evidence of that other program), or a worker that declined. The inline
+/// lifecycle marks no program or submitter for any of these.
+fn hosts_doing(e: &anyhow::Error) -> bool {
+    use zkminer_prover_protocol::types::{GpuMemoryShortage, ShortageFromOutside, WorkerDeclined};
+    e.downcast_ref::<ShortageFromOutside>().is_some()
+        || e.downcast_ref::<GpuMemoryShortage>().is_some()
+        || e.downcast_ref::<WorkerDeclined>().is_some()
 }
 
 /// Whether a job's clock is held (a pause or a Disabled adapter), and the credit still coming to its
@@ -8869,8 +8953,10 @@ mod tests {
 
     /// A proof refused before it started because the card's memory was held elsewhere (or host RAM
     /// the attempt never reached) is this host's: counted against the caller, three such locks in a
-    /// row left a well-behaved caller no longer admitted. One stopped part-way (Windows' eviction) and
-    /// a GPU OOM stay the card's, counted for the caller.
+    /// row left a well-behaved caller no longer admitted. One stopped part-way because another
+    /// program's memory pushed it off the card (Windows' eviction, which the dispatcher reports only
+    /// with evidence of that program) is this host's too, by the dispatcher's typing: on its slot,
+    /// but neither the caller's nor the card's (counted apart). A GPU OOM stays the card's.
     #[test]
     fn a_proof_refused_for_memory_before_it_started_is_not_the_callers() {
         use zkminer_prover_protocol::types::{GpuMemoryShortage, WorkerProofError};
@@ -8887,14 +8973,21 @@ mod tests {
                 evicted_bytes,
             })
         };
-        let refused = prove_failure(&short(0), Some("risc0:cuda:0".into()), &q, None);
+        let refused = prove_failure(
+            &short(0),
+            Some("risc0:cuda:0".into()),
+            &q,
+            None,
+            hosts_doing(&short(0)),
+        );
         assert_eq!(
             refused,
             LockFailure::host(PostLockFailureClass::ResourceLimit)
         );
         assert!(!refused.caller && refused.slot.is_none());
-        let stopped = prove_failure(&short(4 << 30), Some("risc0:cuda:0".into()), &q, None);
-        assert!(stopped.caller);
+        assert!(hosts_doing(&short(4 << 30)));
+        let stopped = prove_failure(&short(4 << 30), Some("risc0:cuda:0".into()), &q, None, true);
+        assert!(!stopped.caller && stopped.outside);
         assert_eq!(stopped.slot.as_deref(), Some("risc0:cuda:0"));
         assert_eq!(stopped.class, PostLockFailureClass::ResourceLimit);
         let crashed = anyhow::Error::new(WorkerProofError {
@@ -8902,8 +8995,9 @@ mod tests {
             slot_key: "risc0:cuda:0".into(),
             message: "boom".into(),
         });
+        assert!(!hosts_doing(&crashed));
         assert_eq!(
-            prove_failure(&crashed, Some("gpu0".into()), &q, None),
+            prove_failure(&crashed, Some("gpu0".into()), &q, None, false),
             LockFailure::on(Some("gpu0".into()), PostLockFailureClass::Gpu, &q)
         );
     }
@@ -9023,20 +9117,31 @@ mod tests {
         };
         let slot = || Some("sp1:cuda:0".to_string());
         assert_eq!(
-            prove_failure(&host(false), slot(), &q, None),
+            prove_failure(&host(false), slot(), &q, None, false),
             LockFailure::host(PostLockFailureClass::ResourceLimit)
         );
         assert!(refused_before_start(&host(false)));
-        let oom = prove_failure(&host(true), slot(), &q, None);
+        let oom = prove_failure(&host(true), slot(), &q, None, hosts_doing(&host(true)));
         assert!(oom.caller);
         assert_eq!(oom.slot, slot());
         assert!(!refused_before_start(&host(true)));
         let reported = host(false).context(WorkerReportedRefusal);
         assert!(!refused_before_start(&reported));
-        assert!(prove_failure(&reported, slot(), &q, None).caller);
+        assert!(prove_failure(&reported, slot(), &q, None, false).caller);
         let earlier = gpu_failure("sp1:cuda:1");
         assert_eq!(
-            prove_failure(&host(false), slot(), &q, Some(earlier.clone())),
+            prove_failure(&host(false), slot(), &q, Some(earlier.clone()), false),
+            earlier
+        );
+        // Killed while it stayed within what it was given, because the host ran short for
+        // another reason (`ShortageFromOutside`): this host's, not the caller's; an earlier
+        // attempt of the guest that failed otherwise stands.
+        let outside = host(true).context(zkminer_prover_protocol::types::ShortageFromOutside);
+        assert!(hosts_doing(&outside));
+        let f = prove_failure(&outside, slot(), &q, None, true);
+        assert!(!f.caller && f.outside && f.slot == slot());
+        assert_eq!(
+            prove_failure(&outside, slot(), &q, Some(earlier.clone()), true),
             earlier
         );
         // A refusal for want of time to start never ran the guest either.
@@ -9609,6 +9714,44 @@ mod tests {
         rt.shutdown();
         assert!(!rt.drive_recovered(B256::repeat_byte(0x61)));
         assert!(rt.owned_jobs().is_empty());
+    }
+
+    /// A failure this host's by the dispatcher's account (memory another program took, a proof
+    /// another program's VRAM pushed off its card, a declined worker, a full segment volume)
+    /// strikes neither the caller nor the card: two callers' such failures on one card quarantine
+    /// nothing, and a caller's are counted apart, every HOST_FAILURES_PER_STRIKE of them a strike
+    /// (a worker a guest took over can make a failure read so).
+    #[tokio::test]
+    async fn host_failures_strike_neither_the_caller_nor_the_card() {
+        let (rt, _s) = test_runtime(true).await;
+        let (a, b) = (Address::repeat_byte(0xa8), Address::repeat_byte(0xb8));
+        let outside =
+            || LockFailure::outside(Some("gpu0".into()), PostLockFailureClass::ResourceLimit);
+        rt.record_post_lock_failure(B256::repeat_byte(0x81), a, &outside())
+            .await;
+        rt.record_post_lock_failure(B256::repeat_byte(0x82), b, &outside())
+            .await;
+        assert_eq!(rt.caller_post_lock_failures_now(a).await, 0);
+        assert_eq!(rt.caller_post_lock_failures_now(b).await, 0);
+        assert!(
+            rt.quarantined(&["gpu0".to_string()]).await.is_empty(),
+            "two callers, and the card is not quarantined"
+        );
+        rt.record_post_lock_failure(B256::repeat_byte(0x83), a, &outside())
+            .await;
+        assert_eq!(
+            rt.caller_post_lock_failures_now(a).await,
+            1,
+            "the second such of a's locks is one strike"
+        );
+        // Its job still gets its final verdict.
+        let v = rt
+            .store()
+            .unwrap()
+            .verdict(B256::repeat_byte(0x81))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.reason, SkipReason::PostLockFailure);
     }
 
     /// The deadline checks before a claim judge this host as it is now (the cards enabled, their

@@ -163,6 +163,13 @@ pub(crate) fn inline_short(jid: B256, cycles: u64) -> bool {
     inline_root().is_some_and(|root| short_in(&existing(root), jid, inline_need(cycles)))
 }
 
+/// [`inline_short`] for a witness proof: whether the segment disk under `dir`, as it reads now, is
+/// short of `need` bytes (its measured segments) beside the other reservations.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn short_under(dir: &Path, jid: B256, need: u64) -> bool {
+    short_in(&existing(dir), jid, need)
+}
+
 /// Whether `need` bytes for `jid` do not fit under `dir` now beside the other reservations.
 fn short_in(dir: &Path, jid: B256, need: u64) -> bool {
     let others: u64 =
