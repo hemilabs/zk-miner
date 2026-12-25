@@ -592,21 +592,49 @@ fn parse_b256(s: &str) -> Option<B256> {
         .flatten()
 }
 
+/// Why the keys' file is not used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unusable {
+    /// It is there and could not be read now (another program has it open without sharing, or a
+    /// byte range of it locked; an I/O error). It is read again later ([`READ_RETRY`]), its keys
+    /// used once it can be, and nothing is written over it meanwhile.
+    Unreadable(String),
+    /// It was read, and it is not a whole, well-formed record of these workers: nothing of it is
+    /// used, every key is derived again, and the next save writes over it.
+    Invalid(String),
+}
+
 /// The keys in `path`'s file as workers of `build` derived them: `Ok(empty)` when there is no
-/// file, `Err` (why) when it is not a whole, well-formed record of that build. Nothing of such a
-/// file is used: every key is then derived again.
-fn read_file(path: &Path, build: &str) -> Result<Vec<(B256, B256)>, String> {
+/// file; `Err` when it cannot be read now, or is not a whole, well-formed record of that build.
+fn read_file(path: &Path, build: &str) -> Result<Vec<(B256, B256)>, Unusable> {
+    let unreadable = |e: std::io::Error| Unusable::Unreadable(e.to_string());
     let len = match std::fs::metadata(path) {
         Ok(m) => m.len(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(unreadable(e)),
     };
     if len > MAX_FILE_BYTES {
-        return Err(format!("{len} bytes, more than a record holds"));
+        return Err(Unusable::Invalid(format!(
+            "{len} bytes, more than a record holds"
+        )));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // Read, and not text.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(Unusable::Invalid(format!("not a record of keys ({e})")))
+        }
+        Err(e) => return Err(unreadable(e)),
+    };
+    parse_file(&text, build).map_err(Unusable::Invalid)
+}
+
+/// The keys in the text of a keys' file of workers of `build`, or why it is not a whole,
+/// well-formed record of them.
+fn parse_file(text: &str, build: &str) -> Result<Vec<(B256, B256)>, String> {
     let file: VkeyFile =
-        serde_json::from_str(&text).map_err(|e| format!("not a record of keys ({e})"))?;
+        serde_json::from_str(text).map_err(|e| format!("not a record of keys ({e})"))?;
     if file.version != FILE_VERSION {
         return Err(format!(
             "format version {}, not {FILE_VERSION}",
@@ -636,8 +664,8 @@ fn read_file(path: &Path, build: &str) -> Result<Vec<(B256, B256)>, String> {
     Ok(keys)
 }
 
-/// Writes `keys` for `build` to `path`: a temporary file, then a rename, so a reader sees the old
-/// file or the new one.
+/// Writes `keys` for `build` to `path`: a temporary file, on disk before it is renamed into place,
+/// so a reader sees the old file or the new one.
 fn write_file(path: &Path, build: &str, keys: &[(B256, B256)]) -> std::io::Result<()> {
     let file = VkeyFile {
         version: FILE_VERSION,
@@ -657,12 +685,20 @@ fn write_file(path: &Path, build: &str, keys: &[(B256, B256)]) -> std::io::Resul
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+    let write = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
+
+/// How long after a failed read the keys' file is read again (see [`Unusable::Unreadable`]).
+const READ_RETRY: Duration = Duration::from_secs(60);
 
 /// Where the keys are kept on disk, and for which workers.
 #[derive(Debug, Clone)]
@@ -671,6 +707,11 @@ struct Store {
     build: String,
     /// False for a watch-only run, which reads the miner's file and never writes it.
     writable: bool,
+    /// While the file could not be read (it may hold keys this run does not): when it was last
+    /// tried. Nothing is written over it then.
+    unread_since: Option<Instant>,
+    /// Keys were derived while it could not be read: written once it has been.
+    unsaved: bool,
 }
 
 /// The keys to write to the store after a derivation: where, for which workers, and all of them.
@@ -684,6 +725,17 @@ pub(crate) struct KeysToWrite {
 impl KeysToWrite {
     fn write(&self) -> std::io::Result<()> {
         write_file(&self.path, &self.build, &self.keys)
+    }
+
+    /// Writes them, and says so when that fails.
+    fn write_or_say(&self) {
+        if let Err(e) = self.write() {
+            tracing::warn!(
+                "{}: could not be written ({e}); SP1 programs set up in this run are set up again \
+                 after a restart",
+                self.path.display()
+            );
+        }
     }
 }
 
@@ -706,40 +758,102 @@ impl Binder {
 
     /// Keeps the keys in `path` from now on, as workers of `build` derive them, starting with the
     /// ones its file held (`loaded`, from [`read_file`]). A file that is not a valid record is said
-    /// and left to be written over.
+    /// and left to be written over; one that could not be read now is read again later
+    /// ([`Self::reread`]) and is not written over meanwhile.
     fn attach(
         &mut self,
         path: PathBuf,
         build: String,
         writable: bool,
-        loaded: Result<Vec<(B256, B256)>, String>,
+        loaded: Result<Vec<(B256, B256)>, Unusable>,
+        now: Instant,
     ) {
-        match loaded {
+        let unread_since = match loaded {
             Ok(keys) => {
-                if !keys.is_empty() {
-                    tracing::info!(
-                        "{} SP1 program set-up(s) read from {}: those programs are not set up again",
-                        keys.len(),
-                        path.display()
-                    );
-                }
-                // Under the keys derived in this run, which are the newer.
-                let derived = self.vkeys.in_order();
-                for (elf, vkey) in keys.into_iter().chain(derived) {
-                    self.vkeys.insert(elf, vkey);
-                }
+                self.take_in(&path, keys);
+                None
             }
-            Err(why) => tracing::warn!(
-                "{}: {why}; its SP1 program set-ups are not used, and each program is set up \
-                 again before its first claim",
-                path.display()
-            ),
-        }
+            Err(Unusable::Invalid(why)) => {
+                Self::say_invalid(&path, &why);
+                None
+            }
+            Err(Unusable::Unreadable(why)) => {
+                tracing::warn!(
+                    "{}: could not be read ({why}); its SP1 program set-ups are used once it can \
+                     be (it is read again every {} s), and it is not written over meanwhile",
+                    path.display(),
+                    READ_RETRY.as_secs()
+                );
+                Some(now)
+            }
+        };
         self.store = Some(Store {
             path,
             build,
             writable,
+            unread_since,
+            unsaved: false,
         });
+    }
+
+    /// The keys a file held, under the ones derived in this run, which are the newer.
+    fn take_in(&mut self, path: &Path, keys: Vec<(B256, B256)>) {
+        if !keys.is_empty() {
+            tracing::info!(
+                "{} SP1 program set-up(s) read from {}: those programs are not set up again",
+                keys.len(),
+                path.display()
+            );
+        }
+        let derived = self.vkeys.in_order();
+        for (elf, vkey) in keys.into_iter().chain(derived) {
+            self.vkeys.insert(elf, vkey);
+        }
+    }
+
+    fn say_invalid(path: &Path, why: &str) {
+        tracing::warn!(
+            "{}: {why}; its SP1 program set-ups are not used, and each program is set up again \
+             before its first claim",
+            path.display()
+        );
+    }
+
+    /// Whether the keys' file, which could not be read, is to be read again now.
+    fn reread_due(&self, now: Instant) -> bool {
+        self.store.as_ref().is_some_and(|s| {
+            s.unread_since
+                .is_some_and(|at| now.saturating_duration_since(at) >= READ_RETRY)
+        })
+    }
+
+    /// The keys' file read again (`loaded`), after it could not be read: its keys are taken in,
+    /// and from now on it is written as keys are derived. Returns the keys derived while it could
+    /// not be read, to write now. Still unreadable: tried again in [`READ_RETRY`].
+    fn reread(
+        &mut self,
+        loaded: Result<Vec<(B256, B256)>, Unusable>,
+        now: Instant,
+    ) -> Option<KeysToWrite> {
+        let path = self.store.as_ref()?.path.clone();
+        match loaded {
+            Ok(keys) => self.take_in(&path, keys),
+            Err(Unusable::Invalid(why)) => Self::say_invalid(&path, &why),
+            Err(Unusable::Unreadable(_)) => {
+                if let Some(s) = self.store.as_mut() {
+                    s.unread_since = Some(now);
+                }
+                return None;
+            }
+        }
+        let keys = self.vkeys.in_order();
+        let store = self.store.as_mut()?;
+        store.unread_since = None;
+        (std::mem::take(&mut store.unsaved) && store.writable).then(|| KeysToWrite {
+            path: store.path.clone(),
+            build: store.build.clone(),
+            keys,
+        })
     }
 
     /// The key of the ELF `elf`, if derived.
@@ -808,7 +922,12 @@ impl Binder {
             return None;
         };
         self.vkeys.insert(elf, vkey);
-        let store = self.store.as_ref().filter(|s| s.writable)?;
+        let store = self.store.as_mut().filter(|s| s.writable)?;
+        if store.unread_since.is_some() {
+            // It may hold keys this run does not have: kept in memory until it can be read.
+            store.unsaved = true;
+            return None;
+        }
         Some(KeysToWrite {
             path: store.path.clone(),
             build: store.build.clone(),
@@ -838,9 +957,33 @@ fn worker_build(pool: &WorkerPool) -> Option<String> {
     (!builds.is_empty()).then(|| builds.join(", "))
 }
 
-/// Reads the keys' file once, as soon as the SP1 workers' build is known.
+/// Reads the keys' file once, as soon as the SP1 workers' build is known; and again, every
+/// [`READ_RETRY`], while it could not be read.
 async fn attach_store() {
-    if binder().store.is_some() {
+    let again = {
+        let mut b = binder();
+        let now = Instant::now();
+        let due = b.reread_due(now);
+        match b.store.as_mut() {
+            Some(store) if due => {
+                // One read at a time: the next caller finds it not due.
+                store.unread_since = Some(now);
+                Some((store.path.clone(), store.build.clone()))
+            }
+            Some(_) => return,
+            None => None,
+        }
+    };
+    // The read is a file of up to 2 MiB: off the async runtime, and not under the lock.
+    if let Some((path, build)) = again {
+        let _ = tokio::task::spawn_blocking(move || {
+            let loaded = read_file(&path, &build);
+            let save = binder().reread(loaded, Instant::now());
+            if let Some(keys) = save {
+                keys.write_or_say();
+            }
+        })
+        .await;
         return;
     }
     let Some(build) = zkminer_prover::engine::worker_pool().and_then(worker_build) else {
@@ -848,19 +991,19 @@ async fn attach_store() {
     };
     let path = zkminer_config::ZkMinerConfig::default_dir().join(FILE_NAME);
     let writable = !super::watch_only();
-    // The read is a file of up to 2 MiB: off the async runtime, and not under the lock.
     let _ = tokio::task::spawn_blocking(move || {
         let loaded = read_file(&path, &build);
         let mut b = binder();
         if b.store.is_none() {
-            b.attach(path, build, writable, loaded);
+            b.attach(path, build, writable, loaded, Instant::now());
         }
     })
     .await;
 }
 
-/// Reads the keys' file, if the SP1 workers' build is known and it has not been read: before the
-/// brain's first [`standing`], which answers from the keys in memory.
+/// Reads the keys' file, if the SP1 workers' build is known and it has not been read (or could
+/// not be, [`READ_RETRY`] ago): before the brain's [`standing`], which answers from the keys in
+/// memory.
 pub(crate) async fn ready() {
     attach_store().await;
 }
@@ -1108,13 +1251,7 @@ impl Drop for Admitted {
     fn drop(&mut self) {
         let save = binder().end(self.submitter, self.elf, self.end, Instant::now());
         if let Some(keys) = save {
-            if let Err(e) = keys.write() {
-                tracing::warn!(
-                    "{}: could not be written ({e}); SP1 programs set up in this run are set up \
-                     again after a restart",
-                    keys.path.display()
-                );
-            }
+            keys.write_or_say();
         }
     }
 }
@@ -1211,6 +1348,7 @@ mod tests {
             build.into(),
             writable,
             read_file(path, build),
+            Instant::now(),
         );
     }
 
@@ -1795,5 +1933,100 @@ mod tests {
         // No file is no keys, and not an error.
         std::fs::remove_file(&path).unwrap();
         assert_eq!(read_file(&path, build), Ok(Vec::new()));
+    }
+
+    /// A keys' file that is there and cannot be read now (another program has it open without
+    /// sharing, or a byte range of it locked) is neither used nor written over: keys derived
+    /// meanwhile are kept in memory, the file is read again a minute later, and once it can be
+    /// its keys are used and everything is saved. One that was read and is not a valid record is
+    /// written over, as before.
+    #[test]
+    fn a_keys_file_that_cannot_be_read_now_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let build = "sp1-sdk v6 / 1.0";
+        let (t0, a) = (Instant::now(), who(1));
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        write_file(&path, build, &[(elf(1), elf(0xA1))]).unwrap();
+        let on_disk = || {
+            let mut keys = read_file(&path, build).unwrap();
+            keys.sort();
+            keys
+        };
+
+        // The read at the start of the run fails (as a byte-range lock makes it on Windows).
+        let locked = || Err(Unusable::Unreadable("locked by another process".into()));
+        let mut b = Binder::new(8);
+        b.attach(path.clone(), build.into(), true, locked(), at(0));
+        assert_eq!(b.vkey(&elf(1)), None, "not read: derived again if needed");
+        b.begin(Asker::Aside, a, elf(2), at(1)).unwrap();
+        assert!(
+            b.end(a, elf(2), Derived::Vkey(elf(0xA2)), at(2)).is_none(),
+            "nothing is written over it"
+        );
+        assert_eq!(
+            on_disk(),
+            vec![(elf(1), elf(0xA1))],
+            "the file is as it was"
+        );
+        assert_eq!(b.vkey(&elf(2)), Some(elf(0xA2)), "kept in memory");
+
+        // Read again a minute later, still locked: tried again a minute after that.
+        assert!(!b.reread_due(at(59)));
+        assert!(b.reread_due(at(60)));
+        assert!(b.reread(locked(), at(60)).is_none());
+        assert!(!b.reread_due(at(119)));
+        assert_eq!(on_disk(), vec![(elf(1), elf(0xA1))]);
+        // Then read: its keys are used, and what was derived meanwhile is saved beside them.
+        b.reread(read_file(&path, build), at(120))
+            .expect("the keys derived meanwhile are written")
+            .write()
+            .unwrap();
+        assert!(!b.reread_due(at(1000)), "read: not read again");
+        assert_eq!(b.vkey(&elf(1)), Some(elf(0xA1)));
+        assert_eq!(
+            on_disk(),
+            vec![(elf(1), elf(0xA1)), (elf(2), elf(0xA2))],
+            "nothing lost"
+        );
+        // From then on as usual.
+        b.begin(Asker::Aside, a, elf(3), at(121)).unwrap();
+        b.end(a, elf(3), Derived::Vkey(elf(0xA3)), at(122))
+            .expect("written")
+            .write()
+            .unwrap();
+        assert_eq!(on_disk().len(), 3);
+
+        // A watch-only run that could not read it writes nothing when it can.
+        let mut watch = Binder::new(8);
+        watch.attach(path.clone(), build.into(), false, locked(), at(0));
+        watch.begin(Asker::Aside, a, elf(4), at(1)).unwrap();
+        assert!(watch
+            .end(a, elf(4), Derived::Vkey(elf(0xA4)), at(1))
+            .is_none());
+        assert!(watch.reread(read_file(&path, build), at(60)).is_none());
+        assert_eq!(watch.vkey(&elf(1)), Some(elf(0xA1)));
+
+        // What the read tells apart: a real read error (portably, a directory where the file
+        // should be) is "cannot be read"; a file that is not a record is invalid.
+        let odd = dir.path().join("a-directory");
+        std::fs::create_dir(&odd).unwrap();
+        assert!(matches!(
+            read_file(&odd, build),
+            Err(Unusable::Unreadable(_))
+        ));
+        std::fs::write(&path, [0xFFu8, 0xFE, 0x00]).unwrap();
+        assert!(matches!(read_file(&path, build), Err(Unusable::Invalid(_))));
+        std::fs::write(&path, "not json").unwrap();
+        assert!(matches!(read_file(&path, build), Err(Unusable::Invalid(_))));
+        // An invalid record is written over by the next derivation, as before.
+        let mut c = Binder::new(8);
+        attach(&mut c, &path, build, true);
+        c.begin(Asker::Aside, a, elf(5), at(0)).unwrap();
+        c.end(a, elf(5), Derived::Vkey(elf(0xA5)), at(0))
+            .expect("written over")
+            .write()
+            .unwrap();
+        assert_eq!(on_disk(), vec![(elf(5), elf(0xA5))]);
     }
 }
