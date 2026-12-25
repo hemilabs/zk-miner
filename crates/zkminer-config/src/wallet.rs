@@ -125,10 +125,10 @@ fn load_from_file(path: Option<&str>) -> Result<PrivateKeySigner> {
     // The same check on Windows, where only `generate` and `import` read the ACL: a key file whose
     // ACL lets other users read it (or inherits a folder's that does) loaded without a word.
     #[cfg(windows)]
-    if let Some(problems) = windows_key_acl_problems(std::path::Path::new(path)) {
+    if let Some((problems, fix)) = windows_key_acl_problems(std::path::Path::new(path)) {
         tracing::warn!(
             "Key file {path} is not private to this user ({}). Fix with, as its owner or an \
-             administrator: icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%\":F SYSTEM:F",
+             administrator, in cmd or PowerShell: {fix}",
             problems.join("; "),
         );
     }
@@ -293,12 +293,12 @@ fn check_private(path: &std::path::Path) -> Result<()> {
         if !problems.is_empty() {
             bail!(
                 "{} is not private to this user ({}), so it is not used as the key. If this key \
-                 is yours, as its owner or an administrator run: icacls \"{}\" /inheritance:r \
-                 /grant:r \"%USERNAME%\":F SYSTEM:F (Administrators as its owner is accepted when \
-                 the ACL is otherwise clean); if you did not put it there, do not use it",
+                 is yours, as its owner or an administrator, in cmd or PowerShell, run: {} \
+                 (Administrators as its owner is accepted when the ACL is otherwise clean); if \
+                 you did not put it there, do not use it",
                 path.display(),
                 problems.join("; "),
-                path.display()
+                private_key_file_fix(&sddl, &user, &win_security::resolve_alias, path)
             );
         }
     }
@@ -346,14 +346,64 @@ pub fn ensure_private_file(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Windows: what makes the key file at `path` not private to this user (`key_acl_problems`), or
-/// `None` when nothing does or its ACL cannot be read (reading the key then reports the error).
+/// Windows: what makes the key file at `path` not private to this user (`key_acl_problems`), with
+/// the commands that make it so ([`private_key_file_fix`]), or `None` when nothing does or its ACL
+/// cannot be read (reading the key then reports the error).
 #[cfg(windows)]
-fn windows_key_acl_problems(path: &std::path::Path) -> Option<Vec<String>> {
+fn windows_key_acl_problems(path: &std::path::Path) -> Option<(Vec<String>, String)> {
     let user = current_user_sid().ok()?;
     let sddl = win_security::sddl(path, win_security::OWNER | win_security::DACL).ok()?;
     let problems = key_acl_problems(&sddl, &user, &win_security::resolve_alias);
-    (!problems.is_empty()).then_some(problems)
+    (!problems.is_empty()).then(|| {
+        let fix = private_key_file_fix(&sddl, &user, &win_security::resolve_alias, path);
+        (problems, fix)
+    })
+}
+
+/// A key file other accounts of this PC may open: who, and the commands that take it from them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyFileExposure {
+    /// [`key_acl_problems`]' reasons, joined.
+    pub why: String,
+    /// [`private_key_file_fix`]'s commands.
+    pub fix: String,
+}
+
+/// Windows: who besides this user, SYSTEM and Administrators may open the key file at `path`
+/// (owner and DACL: [`key_file_exposure`]), or `None` when no one may, or its owner and DACL cannot
+/// be read (reading the key then reports the error). The label the miner sets on the file keeps
+/// only this user's Low-integrity processes out; another account's access is the DACL's.
+#[cfg(windows)]
+pub fn windows_key_file_exposure(path: &std::path::Path) -> Option<KeyFileExposure> {
+    let user = current_user_sid().ok()?;
+    let sddl = win_security::sddl(path, win_security::OWNER | win_security::DACL).ok()?;
+    key_file_exposure(&sddl, &user, &win_security::resolve_alias, path)
+}
+
+/// Windows, a `file` key: the start-up page (`KEY-FILE-READABLE`, as Linux pages a key file other
+/// users may read) when other accounts of this PC may open the key file
+/// ([`windows_key_file_exposure`]). Not a refusal: the key is loaded already, and refusing would
+/// only leave held locks undriven.
+#[cfg(windows)]
+pub fn key_file_readable_page(wallet: &WalletConfig) -> Option<String> {
+    let path = wallet
+        .key_file_path
+        .as_deref()
+        .filter(|_| wallet.key_source == "file")?;
+    let exposure = windows_key_file_exposure(std::path::Path::new(path))?;
+    Some(key_file_readable_text(path, &exposure))
+}
+
+/// The text of [`key_file_readable_page`].
+#[cfg(any(windows, test))]
+fn key_file_readable_text(path: &str, exposure: &KeyFileExposure) -> String {
+    format!(
+        "PAGE: KEY-FILE-READABLE {path} ({}) holds the signing key: other accounts of this PC \
+         could read or change it (its label keeps out only this user's Low-integrity workers). As \
+         its owner or an administrator, in cmd or PowerShell, run `{}`; and if another account \
+         could read it, consider the key exposed and rotate it",
+        exposure.why, exposure.fix
+    )
 }
 
 /// Windows: the owner of the file at `path`, as a SID string, for a report.
@@ -438,7 +488,7 @@ fn key_acl_problems(sddl: &str, user: &str, resolve: &dyn Fn(&str) -> String) ->
         None => problems.push("it has no ACL: anyone may open it".to_string()),
         Some((flags, aces)) => {
             if !flags.contains('P') {
-                problems.push("its ACL inherits from the folder".to_string());
+                problems.push(ACL_INHERITS.to_string());
             }
             for ace in aces {
                 let fields: Vec<&str> = ace.split(';').collect();
@@ -453,12 +503,100 @@ fn key_acl_problems(sddl: &str, user: &str, resolve: &dyn Fn(&str) -> String) ->
                 }
                 let sid = resolve(sid);
                 if *kind != "A" || !allowed(&sid) {
-                    problems.push(format!("an entry ({ace}) for {sid}"));
+                    problems.push(format!("an entry ({ace}) for {}", account_of(&sid)));
                 }
             }
         }
     }
     problems
+}
+
+/// [`key_acl_problems`]' reason for a DACL that is not protected. On its own it lets no one else in
+/// (what is inherited is listed entry by entry), only a later change of the folder's ACL.
+#[cfg(any(windows, test))]
+const ACL_INHERITS: &str = "its ACL inherits from the folder";
+
+/// `sid` with the name of the groups a folder's ACL usually lets in (Everyone, Authenticated
+/// Users, Users...), as an operator reads it; another SID as it is.
+#[cfg(any(windows, test))]
+fn account_of(sid: &str) -> String {
+    let name = match sid {
+        "S-1-1-0" => "Everyone",
+        "S-1-5-11" => "Authenticated Users",
+        "S-1-5-32-545" => "Users",
+        "S-1-5-4" => "INTERACTIVE",
+        "S-1-5-32-546" => "Guests",
+        "S-1-5-7" => "ANONYMOUS LOGON",
+        "S-1-3-4" => "OWNER RIGHTS",
+        _ => return sid.to_string(),
+    };
+    format!("{sid} ({name})")
+}
+
+/// Who besides the user `user` (a SID string), SYSTEM and Administrators may open a key file at
+/// `path` whose owner and DACL are `sddl`: [`key_acl_problems`] without [`ACL_INHERITS`], with the
+/// commands that take it from them ([`private_key_file_fix`]); `None` when no one may.
+#[cfg(any(windows, test))]
+fn key_file_exposure(
+    sddl: &str,
+    user: &str,
+    resolve: &dyn Fn(&str) -> String,
+    path: &std::path::Path,
+) -> Option<KeyFileExposure> {
+    let why: Vec<String> = key_acl_problems(sddl, user, resolve)
+        .into_iter()
+        .filter(|p| p != ACL_INHERITS)
+        .collect();
+    (!why.is_empty()).then(|| KeyFileExposure {
+        why: why.join("; "),
+        fix: private_key_file_fix(sddl, user, resolve, path),
+    })
+}
+
+/// The `icacls` commands that leave the key file at `path` (owner and DACL `sddl`) to the user
+/// `user` and SYSTEM, as [`create_private`] makes one: the user as its owner if it is someone
+/// else's, then no inherited entry, full access for the two, and every other account's entry of the
+/// file's own removed (`/inheritance:r` takes away only the inherited ones; measured). Accounts by
+/// SID (`*S-1-...`) and every argument quoted, so each line works as typed in cmd and in
+/// PowerShell (which expands no `%USERNAME%`, and reads `(R,WO)` unquoted as an expression).
+#[cfg(any(windows, test))]
+fn private_key_file_fix(
+    sddl: &str,
+    user: &str,
+    resolve: &dyn Fn(&str) -> String,
+    path: &std::path::Path,
+) -> String {
+    let sections = sddl_sections(sddl);
+    let p = path.display();
+    let mut lines = Vec::new();
+    if sections
+        .owner
+        .map(resolve)
+        .is_none_or(|o| o != user && o != ADMINISTRATORS_SID)
+    {
+        lines.push(format!("icacls \"{p}\" /setowner \"*{user}\""));
+    }
+    let mut set =
+        format!("icacls \"{p}\" /inheritance:r /grant:r \"*{user}:F\" \"*{SYSTEM_SID}:F\"");
+    let mut removed: Vec<String> = Vec::new();
+    for ace in sections.dacl.map(|(_, aces)| aces).unwrap_or_default() {
+        let fields: Vec<&str> = ace.split(';').collect();
+        let (Some(kind), Some(flags), Some(sid)) = (fields.first(), fields.get(1), fields.get(5))
+        else {
+            continue;
+        };
+        if flags.contains("ID") || matches!(*kind, "D" | "OD" | "XD") {
+            continue;
+        }
+        let sid = resolve(sid);
+        if sid != user && sid != SYSTEM_SID && sid != ADMINISTRATORS_SID && !removed.contains(&sid)
+        {
+            set.push_str(&format!(" /remove:g \"*{sid}\""));
+            removed.push(sid);
+        }
+    }
+    lines.push(set);
+    lines.join(", then ")
 }
 
 /// Windows security descriptors as SDDL, for [`check_private`] and the tests.
@@ -1251,6 +1389,79 @@ mod tests {
         assert!(!ok("D:P(A;;FA;;;SY)").is_empty());
     }
 
+    /// A key file other accounts may open (Everyone, Users, another owner: what Linux pages as
+    /// KEY-FILE-READABLE) is an exposure; one that only inherits from a folder that grants no one
+    /// else is not. The remedy names every account by SID, quoted, removes the file's own entries
+    /// for others (which `/inheritance:r` keeps) and makes the user the owner first when someone
+    /// else is.
+    #[test]
+    fn a_key_file_others_can_open_is_an_exposure_with_a_remedy_for_both_shells() {
+        let user = "S-1-5-21-1-2-3-1001";
+        let resolve = |s: &str| match s {
+            "SY" => SYSTEM_SID.to_string(),
+            "BA" => ADMINISTRATORS_SID.to_string(),
+            "BU" => "S-1-5-32-545".to_string(),
+            "AU" => "S-1-5-11".to_string(),
+            "WD" => "S-1-1-0".to_string(),
+            other => other.to_string(),
+        };
+        let path = std::path::Path::new(r"C:\zk dir\key");
+        let exposure = |sddl: &str| key_file_exposure(sddl, user, &resolve, path);
+        // Private, made by `create_private` or inherited from the profile: no exposure.
+        assert_eq!(
+            exposure(&format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)")),
+            None
+        );
+        assert_eq!(
+            exposure(&format!(
+                "O:{user}D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{user})"
+            )),
+            None
+        );
+        // Everyone may read it, by an entry of its own: removed by name.
+        let e = exposure(&format!("O:{user}D:AI(A;;FR;;;WD)(A;ID;FA;;;{user})")).unwrap();
+        assert!(e.why.contains("S-1-1-0 (Everyone)"), "{e:?}");
+        assert_eq!(
+            e.fix,
+            format!(
+                r#"icacls "C:\zk dir\key" /inheritance:r /grant:r "*{user}:F" "*S-1-5-18:F" /remove:g "*S-1-1-0""#
+            )
+        );
+        // A folder under C:\ lets Authenticated Users and Users in: inherited, so no removal.
+        let e = exposure(&format!(
+            "O:{user}D:AI(A;ID;0x1301bf;;;AU)(A;ID;0x1200a9;;;BU)(A;ID;FA;;;{user})"
+        ))
+        .unwrap();
+        assert!(
+            e.why.contains("Authenticated Users") && e.why.contains("(Users)"),
+            "{e:?}"
+        );
+        assert!(
+            !e.fix.contains("/remove") && !e.fix.contains("%"),
+            "{}",
+            e.fix
+        );
+        // Another owner: made the user's first.
+        let e = exposure(&format!("O:BUD:P(A;;FA;;;{user})")).unwrap();
+        assert!(e.why.contains("owned by S-1-5-32-545"), "{e:?}");
+        assert!(
+            e.fix.starts_with(&format!(
+                r#"icacls "C:\zk dir\key" /setowner "*{user}", then icacls"#
+            )),
+            "{}",
+            e.fix
+        );
+        // Every account is quoted, and none is a name a shell expands.
+        for arg in e.fix.split(' ').filter(|a| a.contains("*S-")) {
+            assert!(
+                arg.starts_with("\"*S-") && arg.trim_end_matches(',').ends_with('"'),
+                "{arg}"
+            );
+        }
+        let text = key_file_readable_text(r"C:\zk dir\key", &e);
+        assert!(text.starts_with("PAGE: KEY-FILE-READABLE "), "{text}");
+    }
+
     #[test]
     fn the_env_key_remedy_imports_and_checks_before_it_deletes() {
         for location in [
@@ -1416,16 +1627,96 @@ mod tests {
             let mut f = create_with_sddl(path, &sddl).unwrap();
             f.write_all(TEST_KEY.as_bytes()).unwrap();
         }
-        let problems = windows_key_acl_problems(&everyone).expect("named");
+        let (problems, fix) = windows_key_acl_problems(&everyone).expect("named");
         assert!(
             problems.iter().any(|p| p.contains("S-1-1-0")),
             "{problems:?}"
+        );
+        assert!(
+            fix.contains("/remove:g \"*S-1-1-0\"") && !fix.contains('%'),
+            "{fix}"
         );
         assert_eq!(windows_key_acl_problems(&private), None);
         assert!(
             load_from_file(everyone.to_str()).is_ok(),
             "a warning, not a refusal"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On real files: a key file Everyone may read, and one in a folder that lets Users in, are
+    /// exposures and their pages say so; the remedy printed, run as typed in cmd and in PowerShell
+    /// (a script line is a typed line), leaves each private ([`check_private`] passes), and a
+    /// private key file is no exposure.
+    #[cfg(windows)]
+    #[test]
+    fn the_key_file_remedy_works_in_cmd_and_powershell() {
+        use std::os::windows::process::CommandExt;
+        let dir = temp_dir("key-remedy");
+        let user = current_user_sid().unwrap();
+        let open_dir = dir.join("open folder");
+        std::fs::create_dir_all(&open_dir).unwrap();
+        let grant = |path: &std::path::Path, ace: &str| {
+            let out = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/grant", ace])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        };
+        // Files made in this folder inherit a grant to Users, as one below C:\ does.
+        grant(&open_dir, "*S-1-5-32-545:(OI)(R)");
+        let made = |name: &str| {
+            let path = open_dir.join(name);
+            std::fs::write(&path, TEST_KEY).unwrap();
+            grant(&path, "*S-1-1-0:(R)");
+            path
+        };
+        let (by_cmd, by_powershell) = (made("cmd key"), made("ps key"));
+        let private = dir.join("private");
+        generate_key_file(&private).unwrap();
+        assert_eq!(windows_key_file_exposure(&private), None);
+        for (path, shell) in [(&by_cmd, "cmd"), (&by_powershell, "powershell")] {
+            let exposure = windows_key_file_exposure(path).expect("an exposure");
+            assert!(
+                exposure.why.contains("Everyone") && exposure.why.contains("(Users)"),
+                "{exposure:?}"
+            );
+            let wallet = WalletConfig {
+                key_source: "file".into(),
+                key_file_path: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let page = key_file_readable_page(&wallet).expect("a page");
+            assert!(page.starts_with("PAGE: KEY-FILE-READABLE "), "{page}");
+            let status = if shell == "cmd" {
+                std::process::Command::new("cmd")
+                    .arg("/c")
+                    .raw_arg(&exposure.fix)
+                    .output()
+                    .unwrap()
+            } else {
+                let script = dir.join("remedy.ps1");
+                std::fs::write(&script, &exposure.fix).unwrap();
+                std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                    .arg(&script)
+                    .output()
+                    .unwrap()
+            };
+            assert!(
+                status.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&status.stdout)
+            );
+            assert_eq!(windows_key_file_exposure(path), None, "{shell}");
+            assert_eq!(key_file_readable_page(&wallet), None, "{shell}");
+            check_private(path).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

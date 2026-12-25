@@ -925,7 +925,13 @@ escape its executor:
   effort: they hold no secret, and no worker is kept from starting for them). A file the account can
   neither label nor, as its owner, open to labelling (one another account owns and made private to
   it without `WO`) is paged (`PAGE: SECRETS-UNLABELLED`), and no Low worker starts until it is
-  fixed. The witness broker's config and the key files it names cannot be labelled: the broker
+  fixed. The label keeps out this user's Low-integrity processes only: what another account of
+  the PC may do with the key file is its DACL's. A key file whose DACL lets another account in (a
+  folder made below `C:\` lets Users and Authenticated Users read what is made in it; a file
+  copied in may keep what it had) is paged at every start (`PAGE: KEY-FILE-READABLE`, with the
+  `icacls` lines that leave it to the account and SYSTEM, which work as typed in cmd and in
+  PowerShell) and fails `zkminer doctor`, as on Linux. The witness broker's config and the key
+  files it names cannot be labelled: the broker
   reads them in its AppContainer, at Low like the workers. They get a protected DACL instead,
   read back after it is set: every right to SYSTEM and to the marker (conditional on the user,
   as above: the miner, the user's own programs and the broker's process), reading to the

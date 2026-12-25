@@ -301,6 +301,23 @@ fn key_env_copy_findings(var: &str, copies: &[(String, bool)]) -> Vec<(Level, St
         .collect()
 }
 
+/// Windows: what to say of a key file other accounts of this PC may open
+/// (`wallet::windows_key_file_exposure`): the miner pages it (`KEY-FILE-READABLE`) at every start,
+/// and its label keeps out only this user's Low-integrity processes.
+#[cfg(any(windows, test))]
+fn key_file_readable_finding(
+    key_file: &str,
+    exposure: &zkminer_config::wallet::KeyFileExposure,
+) -> String {
+    format!(
+        "the key file {key_file} ({}) can be read or changed by other accounts of this PC, whatever \
+         its label (`zkminer run` pages KEY-FILE-READABLE). As its owner or an administrator, in \
+         cmd or PowerShell, run `{}`; if another account could read it, consider the key exposed \
+         and rotate it",
+        exposure.why, exposure.fix
+    )
+}
+
 /// A key file inside a folder a sync client uploads (review 7 HT-1): it has left this PC, and old
 /// versions stay in the service's history and recycle bin.
 fn cloud_key_file_finding(key_file: &str, folder: Option<String>) -> Option<String> {
@@ -342,6 +359,18 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
             let folder = zkminer_config::wallet::cloud_synced_folder(Path::new(key_file));
             if let Some(finding) = cloud_key_file_finding(key_file, folder) {
                 report.say(Level::Fail, "key", finding);
+            }
+            // Windows: other accounts of this PC that may open it (its DACL), which no label
+            // keeps out.
+            #[cfg(windows)]
+            if let Some(exposure) =
+                zkminer_config::wallet::windows_key_file_exposure(Path::new(key_file))
+            {
+                report.say(
+                    Level::Fail,
+                    "key",
+                    key_file_readable_finding(key_file, &exposure),
+                );
             }
         }
     }
@@ -2303,6 +2332,24 @@ mod tests {
                 .contains("other.key it could not be examined: denied"),
             "{}",
             found[2].1
+        );
+    }
+
+    /// Windows: a key file other accounts may open is named with who and the remedy, and says that
+    /// the run pages it.
+    #[test]
+    fn doctor_names_a_key_file_other_accounts_can_open() {
+        let exposure = zkminer_config::wallet::KeyFileExposure {
+            why: "an entry (A;;FR;;;WD) for S-1-1-0 (Everyone)".into(),
+            fix: r#"icacls "C:\k" /inheritance:r /grant:r "*S-1-5-21-1:F" "*S-1-5-18:F""#.into(),
+        };
+        let text = key_file_readable_finding(r"C:\k", &exposure);
+        assert!(
+            text.contains("Everyone")
+                && text.contains("KEY-FILE-READABLE")
+                && text.contains(r#"/grant:r "*S-1-5-21-1:F""#)
+                && text.contains("whatever its label"),
+            "{text}"
         );
     }
 

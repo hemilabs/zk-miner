@@ -5763,6 +5763,13 @@ pub async fn run(
             }
         }
     }
+    // Windows: a key file other accounts of this PC can open (its DACL: the label set on it keeps
+    // out only this user's Low-integrity workers). Paged as on Linux; not a refusal.
+    #[cfg(windows)]
+    if let Some(msg) = zkminer_config::wallet::key_file_readable_page(&config.wallet) {
+        tracing::error!("{msg}");
+        note_page(msg);
+    }
     // Linux: a key file, or the unit's environment file, that other users of the host can read
     // or change (review r6 LS1). Not a refusal, as on Windows.
     #[cfg(target_os = "linux")]
