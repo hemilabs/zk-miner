@@ -701,6 +701,37 @@ fn label_low_writable(dir: &Path) -> io::Result<()> {
     set_dir_label(dir, LOW_WRITABLE_DIR)
 }
 
+/// The label the miner gives back to a directory it made Low-writable: Medium, inherited by what is
+/// in it (what `icacls <dir> /setintegritylevel (OI)(CI)M` sets).
+const MEDIUM_DIR: &str = "S:(ML;OICI;NW;;;ME)";
+
+/// `dir`, named by a setting the miner makes Low-writable for its workers (`[retention]
+/// segment_dir`, `SP1_GROTH16_QUEUE_DIR`) but refused for it ([`low_writable_dir_refusal`]), given
+/// back a Medium label if it carries the one the miner puts on such a directory: exactly
+/// [`LOW_WRITABLE_DIR`]'s entry, as the directory's own (not inherited). That is how the miner
+/// tells the label is its own: builds from 21 November to 22 December put that entry on whatever
+/// those settings named, before any directory was refused, and the setting still names this one.
+/// Through the directory itself, as the label was set, so what below it inherited the Low label
+/// inherits the Medium one (a file with a label of its own keeps it). `Ok(true)` when the label was
+/// taken off; `Ok(false)` for a directory without that label, or none.
+pub fn take_back_own_low_label(dir: &Path) -> io::Result<bool> {
+    use zkminer_prover_protocol::trust::{replacers_of, LowLabel, Place};
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m)) {
+        return Ok(false);
+    }
+    let own = zkminer_prover_protocol::logon::own_user_sid()?;
+    let ours = LowLabel {
+        ace: LOW_WRITABLE_DIR.trim_start_matches("S:").to_string(),
+        inherited: false,
+        for_contents: false,
+    };
+    if replacers_of(dir, &own, Place::Above)?.low_label != Some(ours) {
+        return Ok(false);
+    }
+    set_dir_label(dir, MEDIUM_DIR)?;
+    Ok(true)
+}
+
 /// For tests through the pool: [`label_low_writable`], so a mock worker, which runs at Low like any
 /// other, can write a file the test reads.
 #[cfg(feature = "testing")]
@@ -4152,5 +4183,41 @@ mod tests {
         assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0B=3\0\0");
         assert_eq!(environment_block(&[]).unwrap(), vec![0, 0]);
         assert!(environment_block(&[("A=B".into(), "1".into())]).is_err());
+    }
+
+    /// The Low label the miner itself puts on a directory a setting names is taken off it, and off
+    /// what below it inherited it; a directory without it, or with a Low label of another make,
+    /// is left as it is.
+    #[test]
+    fn a_low_label_the_miner_set_is_taken_back() {
+        use zkminer_prover_protocol::trust::{replacers_of, Place};
+        let own = zkminer_prover_protocol::logon::own_user_sid().unwrap();
+        let low = |path: &Path| replacers_of(path, &own, Place::Above).unwrap().low_label;
+        let base = tempfile::tempdir().unwrap();
+        let labelled = base.path().join("labelled");
+        let worker = labelled.join("provers").join("worker.exe");
+        std::fs::create_dir_all(worker.parent().unwrap()).unwrap();
+        std::fs::write(&worker, b"").unwrap();
+        label_low_writable(&labelled).unwrap();
+        assert!(low(&labelled).is_some() && low(&worker).is_some());
+        assert!(take_back_own_low_label(&labelled).unwrap());
+        assert_eq!(low(&labelled), None);
+        assert_eq!(low(&worker), None, "the file below inherits Medium");
+        assert!(
+            !take_back_own_low_label(&labelled).unwrap(),
+            "nothing left to take"
+        );
+        // Another make of Low label (no inheritance by files): not the miner's, left alone.
+        let other = base.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let out = std::process::Command::new("icacls")
+            .arg(&other)
+            .args(["/setintegritylevel", "(CI)L"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(!take_back_own_low_label(&other).unwrap());
+        assert!(low(&other).is_some());
+        assert!(!take_back_own_low_label(&base.path().join("missing")).unwrap());
     }
 }

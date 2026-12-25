@@ -5265,6 +5265,24 @@ pub async fn run(
         let segments = config.retention.as_ref().map(|r| r.segment_dir.clone());
         for dir in segments.into_iter().chain(queue) {
             if let Some(why) = zkminer_prover::windows_sandbox::low_writable_dir_refusal(&dir) {
+                // An earlier build labelled what this setting names Low-writable before any
+                // refusal existed; that label is taken off here (`take_back_own_low_label`).
+                let why = match zkminer_prover::windows_sandbox::take_back_own_low_label(&dir) {
+                    Ok(false) => why,
+                    Ok(true) => format!(
+                        "{why}. It carried the Low label an earlier build of the miner put on what \
+                         this setting names, which is now taken off it and everything below it: \
+                         replace the programs in it from the release, since a Low-integrity process \
+                         may have changed them"
+                    ),
+                    Err(e) => format!(
+                        "{why}. It carries the Low label an earlier build of the miner put on what \
+                         this setting names, and it could not be taken off ({e}): `icacls \"{}\" \
+                         /setintegritylevel (OI)(CI)M`, then replace the programs in it from the \
+                         release",
+                        dir.display()
+                    ),
+                };
                 anyhow::bail!("{why}");
             }
         }
