@@ -1048,7 +1048,11 @@ escape its executor:
   (stopping it would only cost the lock) and the save is tried again every 30 s while it runs, so
   a crash in that window is not counted.
 - **Other workers.** A Low worker cannot open another's process or first thread (the same
-  label), nor the threads it starts later (each worker narrows its own, as the miner does).
+  label), nor its other threads but to see them: each worker narrows every thread it has first
+  thing in its `main` (the loader's own workers among them, which run no start-up hook) and
+  again every second, and a thread it starts itself narrows itself before it runs. A thread the
+  loader starts before `main` (a few milliseconds) or for a later library load (up to a second)
+  is open to the others until then, and a handle another worker took meanwhile it keeps.
 - **The SP1 server's pipe.** An SP1 worker and the `sp1-gpu-server` it starts talk over a named
   pipe. Pipe names are shared by every process of the PC, any process may create one that does
   not exist yet, and the server must be the first to create its own. The name used to be the same

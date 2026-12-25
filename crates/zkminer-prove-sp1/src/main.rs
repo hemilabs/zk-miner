@@ -617,21 +617,25 @@ fn main() {
         eprintln!("zkminer: this worker cannot drop its capabilities ({e}): it runs no guest");
     }
     // Windows: its threads, those running and those to come, closed to every other process of the
-    // user, another worker included (`zkminer_prover_protocol::threads`).
-    // The sandboxed execute of a witness job also re-locks its threads every second, for the
-    // loader's own workers, which never run the hook (`threads::keep_threads_locked`), as the risc0
-    // CPU worker's does.
+    // user, another worker included (`zkminer_prover_protocol::threads`). Re-locked every second,
+    // for the loader's own workers, which never run the hook (`threads::keep_threads_locked`):
+    // those running before `main`, and those a GPU runtime's `LoadLibrary` starts later, as the
+    // risc0 worker's are.
     let witness_execute = std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(
             zkminer_prover_protocol::WITNESS_EXECUTE_ARG,
         ));
     #[cfg(windows)]
-    if let Err(e) = if witness_execute {
+    if let Err(e) =
         zkminer_prover_protocol::threads::keep_threads_locked(std::time::Duration::from_secs(1))
-            .and_then(|()| zkminer_prover_protocol::logon::narrow_default_dacl().map(|_| ()))
-    } else {
-        zkminer_prover_protocol::threads::lock_threads()
-    } {
+            .and_then(|()| {
+                if witness_execute {
+                    zkminer_prover_protocol::logon::narrow_default_dacl().map(|_| ())
+                } else {
+                    Ok(())
+                }
+            })
+    {
         eprintln!("zkminer: this worker could not close its threads to other processes ({e})");
         // A sandboxed execute does not run a guest open to other processes: the miner reads it as
         // a sandbox failure.

@@ -6065,6 +6065,157 @@ mod tests {
         assert!(out.contains("WAIT_CHILD Some(false)"), "{out}");
     }
 
+    /// The ids of this process's threads that it may open to see, found through its own process
+    /// handle (`NtGetNextThread`): what a Low worker can list of itself, whatever label its process
+    /// object carries. Its first thread, which the miner labels Medium, is not among them.
+    fn own_thread_ids() -> Vec<u32> {
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtGetNextThread(
+                process: Handle,
+                thread: Handle,
+                access: u32,
+                attributes: u32,
+                flags: u32,
+                next: *mut Handle,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetThreadId(thread: Handle) -> u32;
+        }
+        let mut ids = Vec::new();
+        let mut previous: Option<OwnedHandle> = None;
+        loop {
+            let mut next: Handle = std::ptr::null_mut();
+            let from = previous
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |h| h.as_raw_handle());
+            // SAFETY: this process's pseudo-handle and a thread handle of ours (or none); the next
+            // one is owned at once.
+            let status = unsafe {
+                NtGetNextThread(
+                    GetCurrentProcess(),
+                    from,
+                    THREAD_QUERY_LIMITED_INFORMATION,
+                    0,
+                    0,
+                    &mut next,
+                )
+            };
+            if status != 0 {
+                return ids;
+            }
+            // SAFETY: just returned, and ours.
+            let next = unsafe { OwnedHandle::from_raw_handle(next) };
+            // SAFETY: a valid thread handle.
+            ids.push(unsafe { GetThreadId(next.as_raw_handle()) });
+            previous = Some(next);
+        }
+    }
+
+    /// A Low worker with a thread that runs before it closes its threads, as the loader's own
+    /// workers do when `main` starts: it closes them as the workers do
+    /// (`zkminer_prover_protocol::threads::lock_threads`), says that thread's id and every thread
+    /// id it can list of itself, then waits for its stdin to close.
+    #[test]
+    #[ignore = "run by threads_a_low_worker_had_before_it_closed_them_are_closed_to_its_siblings"]
+    fn low_early_thread_helper() {
+        if std::env::var(HELPER).as_deref() != Ok("early") {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+        let early = std::thread::spawn(move || {
+            // SAFETY: plain kernel32 call.
+            tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            let _ = end_rx.recv();
+        });
+        let early_tid = rx.recv().unwrap();
+        zkminer_prover_protocol::threads::lock_threads().unwrap();
+        let ids: Vec<String> = own_thread_ids().iter().map(u32::to_string).collect();
+        println!("READY early={early_tid} threads={}", ids.join(","));
+        let _ = std::io::stdin().read(&mut [0u8; 1]);
+        drop(end_tx);
+        early.join().unwrap();
+    }
+
+    /// The threads a Low worker has before its `main` closes them (the loader's own workers, which
+    /// never run the thread-attach hook) are closed to another Low worker too: no context, no
+    /// suspending. Its own thread list is no help there: the miner's label on its process object
+    /// hides all of its threads from it in a system-wide snapshot.
+    #[test]
+    fn threads_a_low_worker_had_before_it_closed_them_are_closed_to_its_siblings() {
+        let mut worker = low_helper_child(
+            "windows_sandbox::tests::low_early_thread_helper",
+            &[(HELPER, "early".into())],
+        );
+        let mut stdout = std::io::BufReader::new(worker.stdout.take().unwrap());
+        let mut out = String::new();
+        let mut line = String::new();
+        while !line.contains("READY") {
+            line.clear();
+            assert!(
+                stdout.read_line(&mut line).unwrap() > 0,
+                "the helper ended early:\n{out}"
+            );
+            out.push_str(&line);
+        }
+        let field = |name: &str| -> String {
+            line.split_whitespace()
+                .find_map(|w| w.strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("no {name} in {line:?}"))
+                .to_string()
+        };
+        let early: u32 = field("early").parse().unwrap();
+        let threads: Vec<u32> = field("threads")
+            .split(',')
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        assert!(
+            threads.contains(&early),
+            "the worker does not list its own thread {early}: {line:?}"
+        );
+        let mut probe = low_helper_child(
+            "windows_sandbox::tests::low_probing_helper",
+            &[
+                (HELPER, "probe".into()),
+                ("ZKMINER_TEST_TARGET", worker.id().to_string()),
+                (
+                    "ZKMINER_TEST_TARGET_THREADS",
+                    threads
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+            ],
+        );
+        let probed_out = read_all(&mut probe);
+        let probed = probe.wait().unwrap();
+        drop(worker.stdin.take());
+        stdout.read_to_string(&mut out).unwrap();
+        let status = worker.wait().unwrap();
+        assert!(status.success(), "{status:?}\n{out}");
+        assert!(probed.success(), "{probed:?}\n{probed_out}");
+        assert!(
+            probed_out.contains("LEVEL 0x1000"),
+            "the probe is not at Low:\n{probed_out}"
+        );
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        for tid in &threads {
+            for what in ["CONTEXT", "ALL"] {
+                let refused = format!("THREAD {tid} {what} Err({ERROR_ACCESS_DENIED})");
+                // A loader's worker may end meanwhile; the early thread waits for the end.
+                let gone = format!("THREAD {tid} {what} Err({ERROR_INVALID_PARAMETER})");
+                assert!(
+                    probed_out.contains(&refused) || (*tid != early && probed_out.contains(&gone)),
+                    "thread {tid}'s {what} was not refused:\n{probed_out}"
+                );
+            }
+        }
+    }
+
     /// A Low process gets nothing on the locked-down miner: it can neither end it nor wait for
     /// it, read it or touch its threads (a thread running at the lock-down and one started after).
     /// A process of this user at Medium (`zkminer stop`, a process manager) still sees and ends it.
