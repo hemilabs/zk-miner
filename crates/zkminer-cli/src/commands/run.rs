@@ -3777,7 +3777,7 @@ const AWAKE_REASSERT_EVERY: Duration = Duration::from_secs(60);
 
 /// More `Instant` time than awake time by this much between two looks of the keep-awake thread (a
 /// few seconds apart) means the machine slept in between: the request is made again at once.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const AWAKE_RESUME_GAP: Duration = Duration::from_secs(10);
 
 /// What the keep-awake thread asks Windows for on one look, if anything: `Some(true)` makes the
@@ -3804,7 +3804,7 @@ fn awake_step(
 /// How long a claim waits for the keep-awake thread to have acted before its transaction is sent:
 /// the thread is woken at once and its call takes microseconds; a thread that cannot keep up does
 /// not hold the claim longer than this.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const CLAIM_AWAKE_WAIT: Duration = Duration::from_secs(1);
 
 /// What the keep-awake thread is asked for ([`keep_awake`]'s last word, and the claims on their way
