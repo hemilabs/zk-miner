@@ -540,7 +540,8 @@ async fn a_fulfil_never_bids_a_tip_over_the_ceiling() {
 
 /// A fulfil that reaches its tip limit is from then on only re-published as it is (its tip cannot
 /// rise, so no replacement can raise its max fee either): it goes out there with the max fee raised
-/// to half of what the balance admits, so a base fee still rising does not strand it, and keeps it.
+/// to half of what the balance admits once one release at the quote is set aside (the only send of
+/// the key here), so a base fee still rising does not strand it, and keeps it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fulfil_held_at_its_tip_limit_keeps_room_for_a_rising_base_fee() {
     // A suggested tip that puts the first bid at the limit; the base fee rises 1.5 x a read.
@@ -572,10 +573,17 @@ async fn a_fulfil_held_at_its_tip_limit_keeps_room_for_a_rising_base_fee() {
     // What the node admits for the fulfil: nine tenths of the balance over its gas limit.
     let affordable = BALANCE / 10 * 9 / u128::from(sent[0].gas_limit());
     for tx in &sent {
+        // Half of the room after a release's reserve: a little under half of the whole room.
         assert!(
-            tx.max_fee_per_gas() >= affordable / 2,
-            "a fulfil held at its tip limit carries a max fee of {} wei, under half of the {} \
+            tx.max_fee_per_gas() >= affordable / 10 * 4,
+            "a fulfil held at its tip limit carries a max fee of {} wei, far under half of the {} \
              the balance admits: a rising base fee strands it",
+            tx.max_fee_per_gas(),
+            affordable
+        );
+        assert!(
+            tx.max_fee_per_gas() <= affordable / 2,
+            "a held fulfil takes more than half of what the balance admits: {} of {}",
             tx.max_fee_per_gas(),
             affordable
         );
