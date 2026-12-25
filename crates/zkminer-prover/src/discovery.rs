@@ -1034,13 +1034,16 @@ fn detect_intel_gpus() -> Vec<DetectedGpu> {
     }
 }
 
-/// PowerShell that lists the PnP display devices as `name|PNPDeviceID|location|memory` lines:
-/// the location is `DEVPKEY_Device_LocationInfo` ("PCI bus 3, device 0, function 0"), the memory
-/// the adapter's `HardwareInformation.qwMemorySize` from its driver key (bytes; empty if absent).
-/// (WMI's `AdapterRAM` is a 32-bit field, capped at 4 GiB.)
+/// PowerShell that lists the PnP display devices as `name|PNPDeviceID|location|memory|bus|address`
+/// lines: the location is `DEVPKEY_Device_LocationInfo` ("PCI bus 3, device 0, function 0" in
+/// English, in the display language elsewhere: "PCI-Bus 3, Gerät 0, Funktion 0"), the memory the
+/// adapter's `HardwareInformation.qwMemorySize` from its driver key (bytes; empty if absent), and
+/// the bus and address `DEVPKEY_Device_BusNumber` and `DEVPKEY_Device_Address`, numbers in every
+/// language (see `pci_bus_id_from_bus_and_address`). (WMI's `AdapterRAM` is a 32-bit field, capped
+/// at 4 GiB.)
 #[cfg(any(windows, test))]
 #[cfg(windows)]
-const WINDOWS_DISPLAY_DEVICES_PS: &str = r#"Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" | ForEach-Object { $loc = (Get-PnpDeviceProperty -InstanceId $_.PNPDeviceID -KeyName DEVPKEY_Device_LocationInfo -ErrorAction SilentlyContinue).Data; $drv = (Get-PnpDeviceProperty -InstanceId $_.PNPDeviceID -KeyName DEVPKEY_Device_Driver -ErrorAction SilentlyContinue).Data; $mem = ''; if ($drv) { $mem = (Get-ItemProperty ('HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $drv) -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize' }; '{0}|{1}|{2}|{3}' -f $_.Name, $_.PNPDeviceID, $loc, $mem }"#;
+const WINDOWS_DISPLAY_DEVICES_PS: &str = r#"Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" | ForEach-Object { $p = @{}; Get-PnpDeviceProperty -InstanceId $_.PNPDeviceID -KeyName DEVPKEY_Device_LocationInfo,DEVPKEY_Device_Driver,DEVPKEY_Device_BusNumber,DEVPKEY_Device_Address -ErrorAction SilentlyContinue | ForEach-Object { $p[$_.KeyName] = $_.Data }; $mem = ''; if ($p['DEVPKEY_Device_Driver']) { $mem = (Get-ItemProperty ('HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $p['DEVPKEY_Device_Driver']) -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize' }; '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.Name, $_.PNPDeviceID, $p['DEVPKEY_Device_LocationInfo'], $mem, $p['DEVPKEY_Device_BusNumber'], $p['DEVPKEY_Device_Address'] }"#;
 
 /// Detect Intel discrete GPUs on Windows, which has no sysfs: list the PnP display devices
 /// through PowerShell and keep Intel's discrete parts (see `parse_windows_intel_gpus`).
@@ -1131,7 +1134,7 @@ fn parse_windows_intel_gpus_with_vram(output: &str) -> Vec<(DetectedGpu, Option<
     let mut gpus: Vec<(DetectedGpu, Option<u64>)> = output
         .lines()
         .filter_map(|line| {
-            let mut parts = line.trim().splitn(4, '|');
+            let mut parts = line.trim().splitn(6, '|');
             let name = parts.next()?.trim();
             let pnp_id = parts.next()?.trim().to_uppercase();
             let location = parts.next().unwrap_or("").trim();
@@ -1139,12 +1142,22 @@ fn parse_windows_intel_gpus_with_vram(output: &str) -> Vec<(DetectedGpu, Option<
                 .next()
                 .and_then(|m| m.trim().parse::<u64>().ok())
                 .filter(|&m| m > 0);
+            let (bus, address) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
             let ids = pnp_id.strip_prefix("PCI\\VEN_8086&DEV_")?;
             let device_id = u16::from_str_radix(ids.get(..4)?, 16).ok()?;
             if !is_discrete_intel_device_id(device_id) {
                 return None;
             }
-            let pci_bus_id = pci_bus_id_from_location_info(location)?;
+            let Some(pci_bus_id) = display_device_pci_bus_id(bus, address, location) else {
+                // No worker can be pinned to a card without its address: say so, as nothing else
+                // would.
+                tracing::warn!(
+                    "the Intel GPU {name:?} ({pnp_id}) is left out: Windows gave no PCI address for \
+                     it (bus {bus:?}, address {address:?}, location {location:?}), so no worker can \
+                     be pinned to it"
+                );
+                return None;
+            };
             let name = if name.is_empty() {
                 intel_gpu_name_from_id(&format!("0x{device_id:04x}"))
             } else {
@@ -1170,8 +1183,32 @@ fn parse_windows_intel_gpus_with_vram(output: &str) -> Vec<(DetectedGpu, Option<
     gpus
 }
 
+/// A PnP display device's PCI address (`0000:bb:dd.f`): from its bus number and address
+/// (`pci_bus_id_from_bus_and_address`), which are numbers whatever the display language, else from
+/// its location text (`pci_bus_id_from_location_info`, which reads English only).
+#[cfg(any(windows, test))]
+fn display_device_pci_bus_id(bus: &str, address: &str, location: &str) -> Option<String> {
+    pci_bus_id_from_bus_and_address(bus, address)
+        .or_else(|| pci_bus_id_from_location_info(location))
+}
+
+/// `DEVPKEY_Device_BusNumber` and `DEVPKEY_Device_Address` (decimal) -> "0000:03:00.0". A PCI
+/// device's address is its device number in the high 16 bits and its function in the low 16 (the
+/// bus driver's `DEVICE_CAPABILITIES.Address`).
+#[cfg(any(windows, test))]
+fn pci_bus_id_from_bus_and_address(bus: &str, address: &str) -> Option<String> {
+    let bus: u32 = bus.trim().parse().ok()?;
+    let address: u32 = address.trim().parse().ok()?;
+    let (device, function) = (address >> 16, address & 0xffff);
+    if bus > 255 || device > 31 || function > 7 {
+        return None;
+    }
+    Some(format!("0000:{bus:02x}:{device:02x}.{function:x}"))
+}
+
 /// "PCI bus 3, device 0, function 0" (Windows' `DEVPKEY_Device_LocationInfo`, decimal) ->
-/// "0000:03:00.0".
+/// "0000:03:00.0". English only: other display languages word it otherwise, which is why the bus
+/// number and address are read first (`display_device_pci_bus_id`).
 #[cfg(any(windows, test))]
 fn pci_bus_id_from_location_info(location: &str) -> Option<String> {
     let mut nums = location
@@ -2059,13 +2096,18 @@ fn parse_windows_amd_device_ids(output: &str) -> HashMap<String, u16> {
     output
         .lines()
         .filter_map(|line| {
-            let mut parts = line.trim().splitn(4, '|');
+            let mut parts = line.trim().splitn(6, '|');
             let _name = parts.next()?;
             let pnp_id = parts.next()?.trim().to_uppercase();
             let location = parts.next().unwrap_or("").trim();
+            let _memory = parts.next();
+            let (bus, address) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
             let ids = pnp_id.strip_prefix("PCI\\VEN_1002&DEV_")?;
             let device_id = u16::from_str_radix(ids.get(..4)?, 16).ok()?;
-            Some((pci_bus_id_from_location_info(location)?, device_id))
+            Some((
+                display_device_pci_bus_id(bus, address, location)?,
+                device_id,
+            ))
         })
         .collect()
 }
@@ -4870,6 +4912,64 @@ mod tests {
         assert!(is_discrete_intel_device_id(0x0bd5));
         assert!(!is_discrete_intel_device_id(0x7d55));
         assert!(!is_discrete_intel_device_id(0xa7a0));
+    }
+
+    /// Windows words a PCI device's location text in its display language, so on a Windows that
+    /// is not English every Intel card was dropped. Its bus number and address are numbers in every
+    /// language, and are what the card's address is read from; the English text is the fallback
+    /// for a line that lacks them, as one from the older listing did.
+    #[test]
+    fn a_display_device_is_found_whatever_the_display_language() {
+        for location in [
+            "PCI bus 3, device 0, function 0",
+            "PCI-Bus 3, Gerät 0, Funktion 0",
+            "Bus PCI 3, périphérique 0, fonction 0",
+            "PCI バス 3、デバイス 0、機能 0",
+            "",
+        ] {
+            let line = format!(
+                r"Intel(R) Arc(TM) B580 Graphics|PCI\VEN_8086&DEV_E20B&SUBSYS_11001849&REV_00\6&1&0&0|{location}|12884901888|3|0"
+            );
+            let gpus = parse_windows_intel_gpus_with_vram(&line);
+            assert_eq!(gpus.len(), 1, "{location}");
+            assert_eq!(gpus[0].0.pci_bus_id, "0000:03:00.0", "{location}");
+            assert_eq!(gpus[0].1, Some(12884901888), "{location}");
+            let amd = parse_windows_amd_device_ids(&format!(
+                r"AMD Radeon RX 9070 XT|PCI\VEN_1002&DEV_7550&SUBSYS_0E321002&REV_C0\6&2&0&0|{location}||3|0"
+            ));
+            assert_eq!(amd.get("0000:03:00.0"), Some(&0x7550), "{location}");
+        }
+        // Device 2, function 1 is address 0x0002_0001.
+        assert_eq!(
+            pci_bus_id_from_bus_and_address("0", "131073").as_deref(),
+            Some("0000:00:02.1")
+        );
+        assert_eq!(
+            pci_bus_id_from_bus_and_address(" 129 ", "2031623").as_deref(),
+            Some("0000:81:1f.7")
+        );
+        for (bus, address) in [
+            ("256", "0"),
+            ("1", "2097152"),
+            ("1", "8"),
+            ("", "0"),
+            ("x", "0"),
+        ] {
+            assert_eq!(
+                pci_bus_id_from_bus_and_address(bus, address),
+                None,
+                "{bus} {address}"
+            );
+        }
+        // Without the numbers (the older four-field line), the English text still gives the
+        // address; another language's gives none, and the card is left out (with a warning).
+        let older = r"Intel(R) Arc(TM) B580 Graphics|PCI\VEN_8086&DEV_E20B&SUBSYS_11001849&REV_00\6&1&0&0|PCI bus 3, device 0, function 0|12884901888";
+        assert_eq!(parse_windows_intel_gpus_with_vram(older).len(), 1);
+        let older_german = older.replace(
+            "PCI bus 3, device 0, function 0",
+            "PCI-Bus 3, Gerät 0, Funktion 0",
+        );
+        assert!(parse_windows_intel_gpus_with_vram(&older_german).is_empty());
     }
 
     /// An `nvidia-smi` listing whose output did not all arrive is no answer (the caller falls
