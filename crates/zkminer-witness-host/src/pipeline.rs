@@ -101,7 +101,9 @@ use zkminer_witness_broker::client::{
     ArtifactCharge, ArtifactRequest, BrokerClient, JobRegistration,
 };
 use zkminer_witness_broker::egress::sanitize_log;
-use zkminer_witness_store::{BundleMeta, BundleRef, BundleWriter, Reject, Store, StoreError};
+use zkminer_witness_store::{
+    BundleMeta, BundleRef, BundleWriter, Defect, Reject, Store, StoreError,
+};
 
 use crate::abort::{AbortReason, AbortToken};
 use crate::builder_run::{run_builder_abortable, BuilderRun, WitnessSink};
@@ -686,10 +688,22 @@ async fn blocking<T: Send + 'static>(
 
 /// A store error as a verdict: a full store is `RetentionFull`; a witness past the writer's limit is
 /// the builder's; anything else is this host's.
+/// The most of a descriptor's payload (`inputData`, `callbackExtraData`, `extraVerifierData`) a job
+/// may carry: the inline path's cap (a fulfil re-encodes them under a fixed gas limit).
+pub const MAX_DESCRIPTOR_PAYLOAD_BYTES: usize = 96 * 1024;
+
+/// What [`MAX_DESCRIPTOR_PAYLOAD_BYTES`] bounds.
+fn descriptor_payload_bytes(d: &JobDescriptor) -> usize {
+    d.inputData.len() + d.callbackExtraData.len() + d.extraVerifierData.len()
+}
+
 fn store_reason(e: &StoreError) -> SkipReason {
     match e {
         StoreError::RetentionFull(_) => SkipReason::RetentionFull,
         StoreError::Rejected(Reject::WitnessTooLarge { .. }) => SkipReason::BuilderWitnessTooLarge,
+        // A record over the store's cap is the job's own descriptor (the static gates bound it, so
+        // this is defence in depth): the caller's, never a host fault retried eight times.
+        StoreError::Rejected(Reject::Record(Defect::TooLarge)) => SkipReason::EnvelopeOutOfRange,
         _ => SkipReason::HostInternal,
     }
 }
@@ -807,6 +821,19 @@ async fn static_gates(
         return Err(skip(
             SkipReason::HostInternal,
             "the keccak po2 is outside 14..=18",
+        ));
+    }
+    // The requester's own payload, re-encoded into the fulfil under a fixed gas limit and kept in
+    // the bundle record (8 MiB at most): over the inline path's cap it is the job's, for good. Not
+    // bounded, a record the store refused was this host's fault, retried eight times.
+    let payload = descriptor_payload_bytes(d);
+    if payload > MAX_DESCRIPTOR_PAYLOAD_BYTES {
+        return Err(skip(
+            SkipReason::EnvelopeOutOfRange,
+            &format!(
+                "the descriptor's payload (inputData and the extra data) is {payload} bytes, over \
+                 {MAX_DESCRIPTOR_PAYLOAD_BYTES}"
+            ),
         ));
     }
     if compute_descriptor_hash(d) != job.descriptor_hash {
@@ -2458,6 +2485,26 @@ pub async fn simulate_witness_job(
 
 #[cfg(test)]
 mod tests {
+    /// A descriptor over the payload cap is the job's (refused at the static gates, never stored);
+    /// a record the store refuses as too large is the caller's too.
+    #[test]
+    fn an_oversized_descriptor_is_the_callers() {
+        let mut d = descriptor(B256::ZERO, B256::ZERO, Address::ZERO);
+        d.inputData = vec![0u8; MAX_DESCRIPTOR_PAYLOAD_BYTES - 10].into();
+        d.callbackExtraData = vec![0u8; 10].into();
+        d.extraVerifierData = Default::default();
+        assert_eq!(descriptor_payload_bytes(&d), MAX_DESCRIPTOR_PAYLOAD_BYTES);
+        d.extraVerifierData = vec![0u8; 1].into();
+        assert!(descriptor_payload_bytes(&d) > MAX_DESCRIPTOR_PAYLOAD_BYTES);
+        let r = store_reason(&StoreError::Rejected(Reject::Record(Defect::TooLarge)));
+        assert_eq!(r, SkipReason::EnvelopeOutOfRange);
+        assert!(r.verdict().blames_caller);
+        let src = include_str!("pipeline.rs");
+        let gates = &src[src.find("async fn static_gates(").unwrap()..];
+        let gates = &gates[..gates.find("\n}\n").unwrap()];
+        assert!(gates.contains("if payload > MAX_DESCRIPTOR_PAYLOAD_BYTES {"));
+    }
+
     /// Every step's recorded time counts awake time only: a sleep of the PC during the execute
     /// was recorded in the bundle and judged the job too slow for its window.
     #[test]
