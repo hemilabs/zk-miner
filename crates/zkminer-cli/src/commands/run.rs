@@ -2035,14 +2035,45 @@ pub(crate) fn hold_instance_lock(role: &str) -> Result<()> {
 fn open_instance_lock(path: &Path) -> Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    // A program that has the file open with delete access (a sync or backup client moving the
+    // profile's files) makes the open fail for as long as it holds it: waited out a few seconds.
+    let started = std::time::Instant::now();
+    loop {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)
+        {
+            Ok(f) => return Ok(f),
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && started.elapsed() < INSTANCE_LOCK_OPEN_WAIT =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(250))
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "open {}: another program has it open for deleting or renaming it (a \
+                         sync, backup or cleanup program working on this profile's files) and \
+                         did not let go in {} s; stop it, or keep it out of .zkminer, and start \
+                         again",
+                        path.display(),
+                        INSTANCE_LOCK_OPEN_WAIT.as_secs()
+                    )
+                })
+            }
+            Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+        }
+    }
 }
+
+/// Windows: how long a start waits for a program that holds `miner.lock` open with delete access.
+#[cfg(windows)]
+const INSTANCE_LOCK_OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `<home>/.zkminer`, where the instance lock and everything a holder of it writes go; an account
 /// with no home directory is refused rather than given the current folder (other users may be able
@@ -2114,6 +2145,31 @@ mod instance_lock_tests {
         ));
         drop((held, probe, second));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Windows: a program holding the file open with delete access is waited out, and named
+    /// in the error if it does not let go.
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_file_held_for_deleting_is_waited_out() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("miner.lock");
+        std::fs::write(&path, b"").unwrap();
+        // DELETE access, sharing nothing: as a program about to move the file.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .access_mode(0x0001_0000)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            drop(holder);
+        });
+        let opened = open_instance_lock(&path);
+        release.join().unwrap();
+        assert!(opened.is_ok(), "{:?}", opened.err());
     }
 }
 
