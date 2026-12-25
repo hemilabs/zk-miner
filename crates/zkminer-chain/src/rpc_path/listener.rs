@@ -10,9 +10,10 @@
 //!
 //! So before each request to such an endpoint the miner reads the system's table of listening TCP
 //! sockets (`GetExtendedTcpTable`, which needs no administrator), takes every socket a connection
-//! to the endpoint can reach (on its address, or its family's wildcard, at its port; for an IPv4
-//! endpoint an IPv6 wildcard too, which a dual-stack socket listens on) and judges the process that
-//! owns each one ([`judge`]):
+//! to the endpoint can be given (Windows gives it to the most specific binding: those on its address
+//! at its port, else its family's wildcard there; a dual-stack IPv6 socket is listed in the IPv4
+//! table too) and judges the process that owns each one ([`judge`]). A wildcard socket beside one
+//! on the address never gets the connection, so it cannot cut the miner off a working node:
 //! - never one of this miner's workers (a process in a worker's job);
 //! - never one below Medium integrity (the workers are Low, as are other programs' sandboxes);
 //! - one of this account, of SYSTEM, LOCAL SERVICE or NETWORK SERVICE (a node run as a service),
@@ -317,23 +318,29 @@ pub fn loopback_target(url: &str) -> Option<SocketAddr> {
 }
 
 /// Of the listening sockets `listening` (local address, owning pid), those a connection to `target`
-/// can reach: on its address or its family's wildcard, at its port; for an IPv4 target also an
-/// IPv6 wildcard (a dual-stack socket takes IPv4 connections) or the IPv4-mapped address.
+/// can be given: Windows gives it to the most specific binding, so the sockets on `target`'s own
+/// address at its port when there is one (every one of them), else its family's wildcard at the
+/// port. A row of the other family never: an IPv6 socket that takes IPv4 connections (dual-stack)
+/// is listed in the IPv4 table too, and one that does not cannot take them. A wildcard beside a
+/// socket on the address gets nothing, so it is not judged.
 pub fn reaching(target: SocketAddr, listening: &[(SocketAddr, u32)]) -> Vec<(SocketAddr, u32)> {
+    let at_port = |(local, _): &&(SocketAddr, u32)| {
+        local.port() == target.port() && local.is_ipv4() == target.is_ipv4()
+    };
+    let exact: Vec<_> = listening
+        .iter()
+        .filter(at_port)
+        .filter(|(local, _)| local.ip() == target.ip())
+        .copied()
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
     listening
         .iter()
+        .filter(at_port)
+        .filter(|(local, _)| local.ip().is_unspecified())
         .copied()
-        .filter(|(local, _)| {
-            local.port() == target.port()
-                && match (target.ip(), local.ip()) {
-                    (IpAddr::V4(t), IpAddr::V4(l)) => l == t || l.is_unspecified(),
-                    (IpAddr::V4(t), IpAddr::V6(l)) => {
-                        l.is_unspecified() || l.to_ipv4_mapped() == Some(t)
-                    }
-                    (IpAddr::V6(t), IpAddr::V6(l)) => l == t || l.is_unspecified(),
-                    (IpAddr::V6(_), IpAddr::V4(_)) => false,
-                }
-        })
         .collect()
 }
 
@@ -1483,20 +1490,22 @@ mod tests {
             Some(("node".to_string(), sid("S-1-5-18")))
         };
         let token_of = |pid| (pid == 1).then(|| (sid(ME), 0x2000));
-        let three = Ok(vec![
-            (a("127.0.0.1:8545"), 1),
-            (a("0.0.0.0:8545"), 2),
-            (a("[::]:8545"), 3),
-        ]);
-        match g.look_with(three, &[], token_of, service_of) {
+        // A readable token: the service manager is not asked.
+        let readable = Ok(vec![(a("127.0.0.1:8545"), 1)]);
+        match g.look_with(readable, &[], token_of, service_of) {
+            Look::Trusted(l) => assert_eq!(l[0].service, None),
+            other => panic!("{other:?}"),
+        }
+        assert!(asked.borrow().is_empty());
+        // An unread one: asked, and judged as the service's account.
+        let unread = Ok(vec![(a("0.0.0.0:8545"), 2)]);
+        match g.look_with(unread, &[], token_of, service_of) {
             Look::Trusted(l) => {
-                assert_eq!(l.len(), 3);
-                assert_eq!(l[1].service, Some(("node".into(), sid("S-1-5-18"))));
-                assert_eq!(l[0].service, None);
+                assert_eq!(l[0].service, Some(("node".into(), sid("S-1-5-18"))))
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(*asked.borrow(), [2, 3]);
+        assert_eq!(*asked.borrow(), [2]);
         asked.borrow_mut().clear();
         let one = Ok(vec![(a("127.0.0.1:8545"), 7)]);
         assert!(matches!(
@@ -1596,10 +1605,31 @@ mod tests {
                 .map(|(_, p)| p)
                 .collect()
         };
-        assert_eq!(pids("127.0.0.1:8545"), [1, 2, 3, 7]);
-        assert_eq!(pids("[::1]:8545"), [3, 4]);
-        assert_eq!(pids("127.0.0.2:8545"), [2, 3, 5]);
+        // A socket on the address itself takes the connection (Windows gives it to the most
+        // specific binding): a wildcard of either family beside it never does.
+        assert_eq!(pids("127.0.0.1:8545"), [1]);
+        assert_eq!(pids("[::1]:8545"), [4]);
+        assert_eq!(pids("127.0.0.2:8545"), [5]);
         assert_eq!(pids("127.0.0.1:9999"), Vec::<u32>::new());
+        // With none there, the family's wildcard does: an IPv4 one for an IPv4 target (a
+        // dual-stack `[::]` socket is listed there too), never an IPv6 row; and the reverse.
+        let wildcards = [
+            (a("0.0.0.0:8545"), 2),
+            (a("[::]:8545"), 3),
+            (a("[::ffff:127.0.0.1]:8545"), 7),
+        ];
+        let pids_of = |target: &str| -> Vec<u32> {
+            reaching(a(target), &wildcards)
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect()
+        };
+        assert_eq!(pids_of("127.0.0.1:8545"), [2]);
+        assert_eq!(pids_of("[::1]:8545"), [3]);
+        assert_eq!(
+            reaching(a("127.0.0.1:8545"), &[(a("[::]:8545"), 3)]),
+            Vec::new()
+        );
     }
 
     /// Rows as `GetExtendedTcpTable` writes them: addresses and ports in network order.
@@ -1649,18 +1679,25 @@ mod tests {
         let g = guard("127.0.0.1:8545", false, ListenerPolicy::default());
         let me = |_| Some((sid(ME), 0x2000));
         let no_service = |_| None;
-        // The node, and an IPv6 wildcard of this account's at the port: both trusted.
-        let both = Ok(vec![(a("127.0.0.1:8545"), 1), (a("[::]:8545"), 2)]);
-        match g.look_with(both, &[], me, no_service) {
-            Look::Trusted(l) => assert_eq!(l.iter().map(|l| l.pid).collect::<Vec<_>>(), [1, 2]),
+        // The node on the address, and Low wildcards of both families beside it, which never
+        // get the connection: the node alone is judged.
+        let low = |pid| Some((sid(ME), if pid == 1 { 0x2000 } else { 0x1000 }));
+        let beside = || {
+            Ok(vec![
+                (a("127.0.0.1:8545"), 1),
+                (a("[::]:8545"), 2),
+                (a("0.0.0.0:8545"), 3),
+            ])
+        };
+        match g.look_with(beside(), &[], low, no_service) {
+            Look::Trusted(l) => assert_eq!(l.iter().map(|l| l.pid).collect::<Vec<_>>(), [1]),
             other => panic!("{other:?}"),
         }
-        // The same with one at Low integrity: refused, whichever it is.
-        let low = |pid| Some((sid(ME), if pid == 2 { 0x1000 } else { 0x2000 }));
-        let both = Ok(vec![(a("127.0.0.1:8545"), 1), (a("[::]:8545"), 2)]);
+        // A Low wildcard with nothing on the address gets the connection: refused.
+        let wildcard_only = Ok(vec![(a("0.0.0.0:8545"), 3), (a("[::]:8545"), 2)]);
         assert!(matches!(
-            g.look_with(both, &[], low, no_service),
-            Look::Untrusted(l, Untrusted::LowIntegrity(0x1000)) if l.pid == 2
+            g.look_with(wildcard_only, &[], low, no_service),
+            Look::Untrusted(l, Untrusted::LowIntegrity(0x1000)) if l.pid == 3
         ));
         // A worker's, whatever its token says.
         let one = || Ok(vec![(a("127.0.0.1:8545"), 1)]);
@@ -1747,6 +1784,8 @@ mod windows_tests {
 
     /// Set in the child's environment: [`low_listener_child`] then listens.
     const CHILD_ENV: &str = "ZKMINER_TEST_RPC_LOW_LISTENER";
+    /// The address the child binds (`[::1]:0` when unset).
+    const CHILD_BIND_ENV: &str = "ZKMINER_TEST_RPC_LOW_LISTENER_BIND";
 
     #[repr(C)]
     struct ThreadEntry32 {
@@ -1851,7 +1890,8 @@ mod windows_tests {
         if std::env::var_os(CHILD_ENV).is_none() {
             return;
         }
-        let listener = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let bind = std::env::var(CHILD_BIND_ENV).unwrap_or_else(|_| "[::1]:0".into());
+        let listener = std::net::TcpListener::bind(bind.as_str()).unwrap();
         println!("\nLISTENING {}", listener.local_addr().unwrap().port());
         std::thread::spawn(|| {
             let _ = std::io::stdin().read(&mut [0u8; 1]);
@@ -1892,10 +1932,9 @@ mod windows_tests {
         }
     }
 
-    /// A Low-integrity process listening at the endpoint gets no request: the guard refuses it, and
-    /// so do both RPC clients, before sending anything.
-    #[tokio::test]
-    async fn a_low_integrity_listener_is_refused_by_both_clients() {
+    /// [`low_listener_child`] started at Low integrity, bound to `bind`: the child, and the port it
+    /// listens on (`None` if it did not).
+    fn low_child(bind: &str) -> (std::process::Child, Option<u16>) {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1904,6 +1943,7 @@ mod windows_tests {
                 "--test-threads=1",
             ])
             .env(CHILD_ENV, "1")
+            .env(CHILD_BIND_ENV, bind)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1929,6 +1969,53 @@ mod windows_tests {
             .recv_timeout(std::time::Duration::from_secs(60))
             .ok()
             .flatten();
+        (child, port)
+    }
+
+    /// Low wildcard listeners of both families beside a node on `127.0.0.1:P` never get its
+    /// connections (Windows gives them to the most specific binding): the node is judged alone and
+    /// trusted, and it is the one that answers.
+    #[test]
+    fn low_wildcards_beside_the_node_do_not_cut_it_off() {
+        let node = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = node.local_addr().unwrap().port();
+        let mut children = Vec::new();
+        for bind in [format!("[::]:{port}"), format!("0.0.0.0:{port}")] {
+            let (child, listening) = low_child(&bind);
+            children.push(child);
+            assert_eq!(
+                listening,
+                Some(port),
+                "the Low child did not listen on {bind}"
+            );
+        }
+        let url = format!("http://127.0.0.1:{port}");
+        let guard = ListenerGuard::for_url("[chain] rpc_url", &url, &[])
+            .unwrap()
+            .unwrap();
+        let look = guard.look();
+        // A connection made now reaches the node, not a child.
+        node.set_nonblocking(false).unwrap();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (accepted, _) = node.accept().unwrap();
+        assert_eq!(accepted.peer_addr().unwrap(), client.local_addr().unwrap());
+        for mut c in children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        match look {
+            Look::Trusted(ls) => {
+                assert!(ls.iter().all(|l| l.pid == std::process::id()), "{ls:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A Low-integrity process listening at the endpoint gets no request: the guard refuses it, and
+    /// so do both RPC clients, before sending anything.
+    #[tokio::test]
+    async fn a_low_integrity_listener_is_refused_by_both_clients() {
+        let (mut child, port) = low_child("[::1]:0");
         let result = async {
             let port = port.ok_or("the child did not listen")?;
             let url = format!("http://[::1]:{port}");
