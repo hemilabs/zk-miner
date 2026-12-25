@@ -801,7 +801,8 @@ max_locked_stake_fraction = 0.5     # every held lock together: at most this sha
 # with witness serving off: a pair that fails the check holds every hash claim, PAGE: RATE-INVALID):
 # pq_gas_headroom = 3               # a hash job's price: this x its modelled gas (claim, session, fulfil)
 # pq_uploader_keys = 3              # session uploader keys from the staked key; unset = GPUs + 1
-# pq_upload_tip_wei = 100000000     # a session transaction's starting tip (testnet RPC floor)
+# pq_upload_tip_wei = 100000000     # a session transaction's starting tip (testnet RPC floor);
+#                                   # never above [chain] fee_ceiling_gwei (held to it, said at start)
 # pq_uploader_top_up_wei = 10000000000000000   # the staked key tops a key up to this (0.01 ETH);
 #                                   # at most 4x it per transfer and 24x it per key in 24 h
 

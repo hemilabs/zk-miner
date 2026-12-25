@@ -124,8 +124,10 @@ impl UploadPolicy {
         let level = top_up_wei.max(floor_wei);
         Self {
             keys: c.uploader_keys(gpus),
-            start_tip_wei: u128::from(c.upload_tip_wei()),
-            fixed_tip_wei: u128::from(c.upload_fixed_tip_wei()),
+            // Never above the ceiling, the most tip any transaction of the key carries (the miner
+            // warns at start of a tip set above it).
+            start_tip_wei: u128::from(c.upload_tip_wei()).min(tip_cap_wei),
+            fixed_tip_wei: u128::from(c.upload_fixed_tip_wei()).min(tip_cap_wei),
             tip_cap_wei,
             floor_wei,
             top_up_wei,
@@ -1873,20 +1875,25 @@ impl UploaderPool {
                 let urgent = have_wei < one;
                 if self.say_now(i, if urgent { "PQ-TOPUP-CAPPED" } else { "capped" }) {
                     if urgent {
+                        // What one session costs is the live base fee and the sessions' own tip,
+                        // which the operator sets: both are named, as either may be what is high.
+                        let session_tip = self.policy.fixed_tip_wei.max(self.policy.start_tip_wei);
                         tracing::error!(
-                            "PAGE: PQ-TOPUP-CAPPED: fees are high: one Keccak STARK session may \
-                             cost up to {} at the live base fee ({base} wei), and uploader key {i} \
-                             ({key}) holds {}, the most a top-up brings a key to ({} x the larger \
-                             of [prover] pq_uploader_top_up_wei and pq_uploader_floor_wei). Its \
-                             sessions go on with that; a transaction it cannot pay for ends the \
-                             session and its lock is released at the penalty. No Keccak STARK job \
-                             is claimed while no key holds a session's worth. If the base fee is \
-                             real and you want sessions funded at it, raise \
+                            "PAGE: PQ-TOPUP-CAPPED: one Keccak STARK session may cost up to {} at \
+                             the live base fee ({base} wei) and the session tip ({session_tip} \
+                             wei, from [prover] pq_upload_tip_wei and pq_upload_fixed_tip_wei), \
+                             and uploader key {i} ({key}) holds {}, the most a top-up brings a key \
+                             to ({} x the larger of [prover] pq_uploader_top_up_wei and \
+                             pq_uploader_floor_wei). Its sessions go on with that; a transaction \
+                             it cannot pay for ends the session and its lock is released at the \
+                             penalty. No Keccak STARK job is claimed while no key holds a \
+                             session's worth. If the tip is what makes it, lower those two; if the \
+                             base fee is real and you want sessions funded at it, raise \
                              pq_uploader_top_up_wei or send ETH to {key}; if it is not, check \
                              [chain] rpc_url",
                             fmt(one, true),
                             eth(have),
-                            rules::TOP_UP_CAP_MULTIPLE
+                            rules::TOP_UP_CAP_MULTIPLE,
                         );
                     } else {
                         tracing::warn!(
@@ -3062,6 +3069,38 @@ mod stub_chain_tests {
 
     const CHAIN_ID: u64 = 743111;
     const FACTS: Address = Address::repeat_byte(0xFA);
+
+    /// The operator's session tips are held to the fee ceiling they are given with, for the ladder
+    /// and for what a key is funded at: a tip with zeros too many used to lift the ladder's cap over
+    /// the ceiling and every session's funding with it.
+    #[test]
+    fn the_session_tips_are_held_to_the_fee_ceiling() {
+        let knobs = zkminer_config::pq::PqConfig {
+            pq_upload_tip_wei: Some(10_000_000_000),
+            pq_upload_fixed_tip_wei: Some(20_000_000_000),
+            ..Default::default()
+        };
+        let backlog =
+            BacklogSource::Fixed(crate::da::BacklogReading::fixed(Backlog::Known(0), Some(0)));
+        let p = UploadPolicy::from_config(&knobs, 1, 4_000_000_000, 330, 30, backlog);
+        assert_eq!(
+            (p.start_tip_wei, p.fixed_tip_wei, p.tip_cap_wei),
+            (4_000_000_000, 4_000_000_000, 4_000_000_000)
+        );
+        let defaults = UploadPolicy::from_config(
+            &Default::default(),
+            1,
+            4_000_000_000,
+            330,
+            30,
+            BacklogSource::Fixed(crate::da::BacklogReading::fixed(Backlog::Known(0), Some(0))),
+        );
+        assert_eq!(
+            (defaults.start_tip_wei, defaults.fixed_tip_wei),
+            (100_000_000, 10_000_000)
+        );
+    }
+
     /// Milliseconds a block lasts.
     const BLOCK_MS: u128 = 200;
     const ONE_ETH: u128 = 1_000_000_000_000_000_000;

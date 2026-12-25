@@ -38,10 +38,13 @@ pub struct PqConfig {
     pub pq_uploader_keys: Option<u32>,
     /// The tip a session transaction starts at (wei). The plan's mainnet start is 10^5; the default
     /// here is 10^8 (0.1 gwei), the lowest tip the Hemi testnet's public RPC accepts. At least 1.
+    /// Never above `[chain] fee_ceiling_gwei`, the most tip any transaction of the key carries: a
+    /// larger value is held to it (said at start), and hash jobs are priced at the tip used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_upload_tip_wei: Option<u64>,
     /// The fixed rung a session transaction moves to on its first escalation trigger, before the
-    /// 12.5% replacements (wei; default the plan's 10^7). Never below `pq_upload_tip_wei`.
+    /// 12.5% replacements (wei; default the plan's 10^7). Never below `pq_upload_tip_wei`, and,
+    /// like it, never above the fee ceiling.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_upload_fixed_tip_wei: Option<u64>,
     /// The least an uploader key is topped up at (wei). The floor in force is the larger of this

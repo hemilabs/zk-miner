@@ -9,8 +9,9 @@
 //!   (or unreadable) or the safe head lags by more than 600 s.
 //! - **Price.** `cost = l1_headroom × Σ getL1FeeUpperBound(len_i) + gas_headroom × gas × P_L2` over
 //!   the claim, the session and the fulfil (uploader gas at the staked key's P_L2, as until the
-//!   cheaper uploader tip is shown to land), in HEMI at `hemi_per_eth`. It replaces the flat
-//!   `gas_cost_usd` for these jobs. A job whose claim already has a fact pays no session.
+//!   cheaper uploader tip is shown to land, or at the uploader's own tip where that is higher), in
+//!   HEMI at `hemi_per_eth`. It replaces the flat `gas_cost_usd` for these jobs. A job whose claim
+//!   already has a fact pays no session.
 //! - **Time.** The claim gate needs proving + the post-proof reserve + one more upload budget in the
 //!   window, and the window to hold the upload-capacity term; the prove path's attempt budget gives
 //!   up the reserve (never the watchdog or the fulfil's budget). The reserve: `pq_wrap_secs` (the
@@ -347,18 +348,24 @@ pub(super) struct Cost {
     pub hemi_wei: u128,
 }
 
-/// `l1_headroom × Σ L1 fee + gas_headroom × Σ gas × p_l2`, in ETH wei, and that × `hemi_per_eth`.
+/// `l1_headroom × Σ L1 fee + gas_headroom × Σ gas × p`, in ETH wei, and that × `hemi_per_eth`, with
+/// `p` = `p_upload_wei` for a transaction an uploader key sends, else `p_l2_wei`.
 pub(super) fn cost(
     txs: &[Tx],
     l1: &L1FeeLine,
     p_l2_wei: u128,
+    p_upload_wei: u128,
     gas_headroom: f64,
     l1_headroom: f64,
     hemi_per_eth: f64,
 ) -> Cost {
     let gas: u64 = txs.iter().map(|t| t.gas).sum();
     let l1_fee_wei: u128 = txs.iter().map(|t| l1.fee(t.bytes)).sum();
-    let eth = l1_headroom * l1_fee_wei as f64 + gas_headroom * gas as f64 * p_l2_wei as f64;
+    let gas_wei: f64 = txs
+        .iter()
+        .map(|t| t.gas as f64 * if t.uploader { p_upload_wei } else { p_l2_wei } as f64)
+        .sum();
+    let eth = l1_headroom * l1_fee_wei as f64 + gas_headroom * gas_wei;
     let sat = |v: f64| {
         if !v.is_finite() || v <= 0.0 {
             0
@@ -400,6 +407,10 @@ pub(super) struct GateConfig {
     /// Why the configured rate pair cannot price hash jobs (`zkminer_config::witness::rate_pair`,
     /// checked at start): every hash claim is held with it.
     pub rate_error: Option<String>,
+    /// The tip the session's transactions go out at (wei): `[prover] pq_upload_tip_wei` or
+    /// `pq_upload_fixed_tip_wei`, whichever is more, held to the fee ceiling as the uploader holds
+    /// it. A session is priced at no less than it.
+    pub upload_tip_wei: u128,
     pub gas_headroom: f64,
     pub l1_headroom: f64,
     pub claim_hold_bytes: u64,
@@ -424,10 +435,19 @@ impl GateConfig {
                 Ok(None) => (None, None, None),
                 Err(e) => (None, None, Some(e)),
             };
+        // The ceiling as the chain client computes it (`ChainClient::fee_ceiling`), from the same
+        // two settings.
+        let ceiling = zkminer_chain::client::fee_ceiling_wei(
+            c.chain.fee_ceiling_gwei,
+            c.chain.gas_price_gwei.map(|g| (g * 1e9).round() as u128),
+        );
+        let pq = &c.prover.pq;
         Self {
             hemi_per_eth,
             rate_expires,
             rate_error,
+            upload_tip_wei: u128::from(pq.upload_tip_wei().max(pq.upload_fixed_tip_wei()))
+                .min(ceiling),
             gas_headroom: c.prover.pq.gas_headroom(),
             l1_headroom: c.prover.pq.l1_fee_headroom(),
             claim_hold_bytes: c.prover.pq.claim_hold_bytes(),
@@ -949,10 +969,25 @@ pub(super) fn claim_terms(
         },
     ];
     if !job.fact_exists {
-        txs.extend(session.iter().copied());
+        // Every session transaction goes from an uploader key (the withheld final chunk too), at
+        // its tip.
+        txs.extend(session.iter().map(|t| Tx {
+            uploader: true,
+            ..*t
+        }));
     }
     let p_l2 = base.saturating_add(readings.tip);
-    let cost = cost(&txs, &l1, p_l2, cfg.gas_headroom, cfg.l1_headroom, rate);
+    // The uploader's tip where it is above the staked key's: what the session pays.
+    let p_upload = base.saturating_add(readings.tip.max(cfg.upload_tip_wei));
+    let cost = cost(
+        &txs,
+        &l1,
+        p_l2,
+        p_upload,
+        cfg.gas_headroom,
+        cfg.l1_headroom,
+        rate,
+    );
     if job.fact_exists {
         return Ok(ClaimTerms {
             cost,
@@ -1283,7 +1318,7 @@ mod tests {
             small: (1_000, 5_000),
             large: (40_000, 50_000),
         };
-        let c = cost(&txs, &l1, 100, 3.0, 2.0, 30_000.0);
+        let c = cost(&txs, &l1, 100, 100, 3.0, 2.0, 30_000.0);
         assert_eq!(c.gas, 3_000_000);
         assert_eq!(c.l1_fee_wei, 10_000);
         assert_eq!(c.eth_wei, 2 * 10_000 + 3 * 3_000_000 * 100);
@@ -1301,7 +1336,7 @@ mod tests {
             small: (1_000, 0),
             large: (40_000, 0),
         };
-        let c = cost(&all, &zero, 100_000_000, 3.0, 3.0, 1.0);
+        let c = cost(&all, &zero, 100_000_000, 100_000_000, 3.0, 3.0, 1.0);
         assert!(
             (2.1e15..2.3e15).contains(&(c.eth_wei as f64)),
             "{}",
@@ -1325,6 +1360,8 @@ mod tests {
             hemi_per_eth: Some(10.0),
             rate_expires: Some(2_000_000_000),
             rate_error: None,
+            // At or under the staked key's quote (`readings`): the session is priced at that.
+            upload_tip_wei: 0,
             gas_headroom: 3.0,
             l1_headroom: 3.0,
             claim_hold_bytes: 1_500_000,
@@ -1429,6 +1466,57 @@ mod tests {
         let why = held(&fine, now + 8 * 86_400);
         assert!(why.contains("expired at 2030-03-24"), "{why}");
         assert!(held(&gate(None, None), now).contains("unset"));
+    }
+
+    /// A session is priced at the uploader's own tip where it is above the staked key's quote (it
+    /// was always priced at the staked key's), held to the fee ceiling as the uploader holds it;
+    /// at or under the quote nothing changes.
+    #[test]
+    fn a_session_is_priced_at_the_tip_it_goes_out_at() {
+        let now = 1_900_000_000;
+        let price = |c: &GateConfig| {
+            claim_terms(
+                job(),
+                &readings(Backlog::Known(0)),
+                c,
+                &Seen::default(),
+                now,
+                16,
+                1,
+            )
+            .unwrap()
+            .cost
+        };
+        let quoted = price(&cfg());
+        let same = price(&GateConfig {
+            upload_tip_wei: readings(Backlog::Known(0)).tip,
+            ..cfg()
+        });
+        assert_eq!(same, quoted);
+        // 100x the staked key's tip on the session's ~6.4M gas.
+        let high = price(&GateConfig {
+            upload_tip_wei: 100 * readings(Backlog::Known(0)).tip,
+            ..cfg()
+        });
+        assert!(high.eth_wei > quoted.eth_wei + 3 * 6_000_000 * 99 * 10_000_000);
+        // From the config: the larger of the two tips, never above the ceiling.
+        let mut c = zkminer_config::ZkMinerConfig::default();
+        c.prover.pq.pq_upload_tip_wei = Some(10_000_000_000);
+        assert_eq!(
+            GateConfig::from_config_at(&c, now).upload_tip_wei,
+            4_000_000_000,
+            "the default 4-gwei ceiling"
+        );
+        c.chain.fee_ceiling_gwei = Some(20.0);
+        assert_eq!(
+            GateConfig::from_config_at(&c, now).upload_tip_wei,
+            10_000_000_000
+        );
+        c.prover.pq.pq_upload_tip_wei = None;
+        assert_eq!(
+            GateConfig::from_config_at(&c, now).upload_tip_wei,
+            u128::from(zkminer_config::pq::DEFAULT_PQ_UPLOAD_TIP_WEI)
+        );
     }
 
     /// The callback gas the requester set is priced on the fulfil: a larger limit costs more.

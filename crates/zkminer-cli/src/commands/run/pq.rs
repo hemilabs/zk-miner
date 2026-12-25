@@ -74,6 +74,9 @@ pub(super) fn init_uploaders(
     if super::watch_only() || UPLOADERS.get().is_some() {
         return;
     }
+    for w in tip_warnings(&config.prover.pq, client.fee_ceiling) {
+        tracing::warn!("Keccak STARK: {w}");
+    }
     let backlog = match config.dev_da_backlog_bytes() {
         Some(b) => zkminer_chain::da::BacklogSource::Fixed(
             zkminer_chain::da::BacklogReading::fixed(zkminer_chain::da::Backlog::Known(b), Some(0)),
@@ -113,6 +116,26 @@ pub(super) fn init_uploaders(
         }
         Err(e) => tracing::error!("Keccak STARK: the session uploader keys: {e:#}"),
     }
+}
+
+/// The operator's `[prover]` session tips above the fee ceiling (`ceiling` wei): the uploader holds
+/// every session transaction to the ceiling (the most tip any transaction of the key carries), and
+/// the claim gate prices sessions at it, so such a tip is not what is paid. Said at start.
+fn tip_warnings(knobs: &zkminer_config::pq::PqConfig, ceiling: u128) -> Vec<String> {
+    [
+        ("pq_upload_tip_wei", knobs.upload_tip_wei()),
+        ("pq_upload_fixed_tip_wei", knobs.upload_fixed_tip_wei()),
+    ]
+    .into_iter()
+    .filter(|(_, v)| u128::from(*v) > ceiling)
+    .map(|(key, v)| {
+        format!(
+            "[prover] {key} = {v} wei is above the fee ceiling ({ceiling} wei, [chain] \
+             fee_ceiling_gwei): session transactions go out at the ceiling at most, and hash jobs \
+             are priced at it. Lower {key}, or raise the ceiling if that tip is meant"
+        )
+    })
+    .collect()
 }
 
 fn new_pool(
@@ -1039,6 +1062,26 @@ mod tests {
         let upload =
             anyhow::anyhow!("the session's transaction reverted").context("the Keccak STARK stage");
         assert!(!is_receipt_defect(&upload));
+    }
+
+    /// A session tip set above the fee ceiling is said at start (the uploader holds it to the
+    /// ceiling); the defaults, and a tip at the ceiling, are not.
+    #[test]
+    fn a_session_tip_above_the_fee_ceiling_is_said() {
+        let ceiling = 4_000_000_000;
+        assert!(tip_warnings(&Default::default(), ceiling).is_empty());
+        let typo = zkminer_config::pq::PqConfig {
+            pq_upload_tip_wei: Some(10_000_000_000),
+            pq_upload_fixed_tip_wei: Some(4_000_000_000),
+            ..Default::default()
+        };
+        let w = tip_warnings(&typo, ceiling);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("pq_upload_tip_wei = 10000000000") && w[0].contains("fee ceiling"),
+            "{}",
+            w[0]
+        );
     }
 
     /// A unit's refusal, or a receipt of the unit's failing the host check twice, is the proof's

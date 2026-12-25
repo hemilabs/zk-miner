@@ -79,11 +79,13 @@ pub struct TipLadder {
 
 impl TipLadder {
     /// `escalated`: the keys are in a floor escalation, so it starts at the fixed rung. The fixed
-    /// rung is never below the start, and the cap never below the fixed rung.
+    /// rung is never below the start, and neither is above the cap: the cap is the most tip the
+    /// transaction may carry (the key's fee ceiling, or below it), whatever the uploader's tips are
+    /// set to.
     pub fn new(start: u128, fixed: u128, cap: u128, escalated: bool) -> Self {
-        let start = start.max(1);
-        let fixed = fixed.max(start);
-        let cap = cap.max(fixed);
+        let cap = cap.max(1);
+        let start = start.max(1).min(cap);
+        let fixed = fixed.max(start).min(cap);
         Self {
             fixed,
             cap,
@@ -492,8 +494,13 @@ mod tests {
         // A start above the fixed rung (the testnet default): the first trigger replaces.
         let mut t = TipLadder::new(100_000_000, 10_000_000, 4_000_000_000, false);
         assert_eq!(t.escalate(), Some(112_500_000));
-        // A cap below the fixed rung is the fixed rung.
-        assert_eq!(TipLadder::new(1, 50, 10, false).cap(), 50);
+        // Tips set above the cap are held to it (the cap used to rise to them instead, over the
+        // key's fee ceiling): it starts at the cap and holds there.
+        let mut over = TipLadder::new(10_000_000_000, 0, 4_000_000_000, false);
+        assert_eq!((over.tip(), over.cap()), (4_000_000_000, 4_000_000_000));
+        assert_eq!(over.escalate(), None);
+        assert_eq!(TipLadder::new(1, 50, 10, false).cap(), 10);
+        assert_eq!(TipLadder::new(1, 50, 10, true).tip(), 10);
     }
 
     #[test]
