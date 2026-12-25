@@ -283,17 +283,24 @@ fn broker_file_findings(exposed: &[(PathBuf, Result<bool, String>)]) -> Vec<(Lev
         .collect()
 }
 
-/// Windows, an `env` key source: what to say of each copy of the key's variable `var` kept in the
-/// registry (`zkminer_config::wallet_win`), given as (where, readable by every user of this PC).
+/// Windows, whatever the key source: what to say of each copy, kept in the registry
+/// (`zkminer_config::wallet_win`), of the variable `var`, one the key is or was given as
+/// (`wallet::key_env_names` of `wallet`), given as (where, readable by every user of this PC).
 /// Both fail: a machine-wide copy is readable by every user, and with a copy in the user's own
 /// environment no Low worker starts (`windows_sandbox::other_key_copies`). Each gives the steps
-/// that keep the key: import, check the address, then delete (`wallet::key_env_move_steps`).
+/// that keep the key (`wallet::key_env_copy_steps`): for the variable an `env` key is read from,
+/// import, check the address, then delete; for another (the key moved to a key file), check the
+/// address, then delete.
 #[cfg(any(windows, test))]
-fn key_env_copy_findings(var: &str, copies: &[(String, bool)]) -> Vec<(Level, String)> {
+fn key_env_copy_findings(
+    wallet: &zkminer_config::config::WalletConfig,
+    var: &str,
+    copies: &[(String, bool)],
+) -> Vec<(Level, String)> {
     copies
         .iter()
         .map(|(place, machine_wide)| {
-            let steps = zkminer_config::wallet::key_env_move_steps(var, place);
+            let steps = zkminer_config::wallet::key_env_copy_steps(wallet, var, place);
             let what = if *machine_wide {
                 "every user of this PC can read it there, and so can any process of theirs, \
                  Low-integrity ones included"
@@ -303,7 +310,7 @@ fn key_env_copy_findings(var: &str, copies: &[(String, bool)]) -> Vec<(Level, St
             };
             (
                 Level::Fail,
-                format!("{place} holds the key's variable: {what}. Move the key: {steps}"),
+                format!("{place} holds a copy of the key's variable: {what}. {steps}"),
             )
         })
         .collect()
@@ -350,15 +357,16 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
         report.say(Level::Warn, "fees", warning);
     }
     // Before the key is loaded: a copy kept in the registry is there whether or not this
-    // process was given the variable.
+    // process was given the variable, under any name the key is or was given as, whatever the key
+    // source (a copy outlives a move of the key to a key file).
     #[cfg(windows)]
-    if config.wallet.key_source == "env" {
+    for var in zkminer_config::wallet::key_env_names(&config.wallet) {
         let copies: Vec<(String, bool)> =
-            zkminer_config::wallet_win::persisted_key_env_copies(&config.wallet.key_env_var)
+            zkminer_config::wallet_win::persisted_key_env_copies(&var)
                 .into_iter()
                 .map(|c| (c.location, c.machine_wide))
                 .collect();
-        for (level, finding) in key_env_copy_findings(&config.wallet.key_env_var, &copies) {
+        for (level, finding) in key_env_copy_findings(&config.wallet, &var, &copies) {
             report.say(level, "key", finding);
         }
     }
@@ -434,7 +442,7 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
         // exposure (SECRETS-IN-SNAPSHOT), and only warns of what it could not check.
         let snapshots = zkminer_prover::windows_snapshots::inspect(
             key_file,
-            (config.wallet.key_source == "env").then_some(config.wallet.key_env_var.as_str()),
+            &zkminer_config::wallet::key_env_names(&config.wallet),
             Some(&home),
             dirs::config_dir().as_deref(),
         );
@@ -1986,6 +1994,9 @@ pub async fn run(config_path: Option<&Path>) -> Result<()> {
             None
         }
     };
+    // Before its probes start anything: no copy of the key in what they inherit (an `env` key's
+    // value is kept for the key check below).
+    super::run::take_key_env(&config.clone().unwrap_or_default());
     dangerous_overrides_check(&mut report, |name| std::env::var(name).ok());
     if let Some(c) = &config {
         match c.validate_for_chain() {
@@ -2399,8 +2410,10 @@ mod tests {
     /// before delete.
     #[test]
     fn doctor_flags_a_key_kept_in_a_readable_environment() {
-        assert!(key_env_copy_findings("ZKMINER_PRIVATE_KEY", &[]).is_empty());
+        let env_key = zkminer_config::config::WalletConfig::default();
+        assert!(key_env_copy_findings(&env_key, "ZKMINER_PRIVATE_KEY", &[]).is_empty());
         let found = key_env_copy_findings(
+            &env_key,
             "ZKMINER_PRIVATE_KEY",
             &[
                 (
@@ -2436,6 +2449,30 @@ mod tests {
             assert!(import < delete, "{text}");
             assert!(!text.contains("--generate-key"), "{text}");
         }
+        // The key moved to a key file (`init --import-env-key`): a copy left behind fails too, and
+        // the remedy is to delete it once the address is checked, not to import it again.
+        let file_key = zkminer_config::config::WalletConfig {
+            key_source: "file".into(),
+            key_file_path: Some(r"C:\k".into()),
+            imported_key_env_var: Some("MINER_KEY".into()),
+            ..Default::default()
+        };
+        let found = key_env_copy_findings(
+            &file_key,
+            "MINER_KEY",
+            &[(r"HKCU\Environment (MINER_KEY)".into(), false)],
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, Level::Fail);
+        assert!(
+            found[0].1.contains(r"the key file C:\k")
+                && found[0]
+                    .1
+                    .contains("SetEnvironmentVariable('MINER_KEY', $null, 'User')")
+                && !found[0].1.contains("--import-env-key"),
+            "{}",
+            found[0].1
+        );
     }
 
     /// HT-1: a key file in a cloud-synced folder fails, naming the folder; elsewhere nothing.

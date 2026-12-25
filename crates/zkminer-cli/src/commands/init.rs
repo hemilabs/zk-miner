@@ -368,6 +368,8 @@ pub fn run(
             let made = zkminer_config::wallet::import_key_file(&key_path, &value)?;
             config.wallet.key_source = "file".to_string();
             config.wallet.key_file_path = Some(key_path.to_string_lossy().into_owned());
+            // Its copies outlive the import: the miner keeps looking for them by this name.
+            config.wallet.imported_key_env_var = Some(key_env_var.clone());
             imported_from = Some(place);
             Some(made)
         }
@@ -435,14 +437,18 @@ pub fn run(
                 println!("  1. The key was copied into {}.", key_path.display());
             }
             println!("     It holds {a:?}, the same address as {place}.");
-            println!("     Check that `zkminer status` shows this address, the one your stake and");
-            println!("     payouts belong to. Only then delete the copy:");
-            println!(
-                "     {}.",
-                zkminer_config::wallet::key_env_delete_step(&key_env_var, place)
-            );
-            println!("     That copy was readable to more than the miner: plan to rotate the key");
-            println!("     (unstake --all, withdraw 7 days on, move the funds to a new key).");
+            #[cfg(windows)]
+            let copies: Vec<(String, bool)> =
+                zkminer_config::wallet_win::persisted_key_env_copies(&key_env_var)
+                    .into_iter()
+                    .map(|c| (c.location, c.machine_wide))
+                    .collect();
+            #[cfg(not(windows))]
+            let copies: Vec<(String, bool)> = Vec::new();
+            let in_process = std::env::var_os(&key_env_var).is_some();
+            for line in import_followup(&key_env_var, &copies, in_process) {
+                println!("     {line}");
+            }
             for line in zkminer_config::wallet::KEY_BACKUP_ADVICE {
                 println!("     {line}");
             }
@@ -497,6 +503,59 @@ pub fn run(
     println!("                        then zkminer withdraw 7 days on");
 
     Ok(())
+}
+
+/// What `init --import-env-key` says after copying the key out of the variable `var`: check the
+/// address first, then delete every copy of the variable, each a full copy of the key (`copies`:
+/// where the registry keeps one, and whether every user of the PC reads it; `in_process`: this
+/// shell has it too), with the one command that deletes each; that the miner refuses its Low
+/// workers while a copy in the user's own environment exists; and that the key is to be rotated.
+/// Nothing is deleted here: the address must be checked against the stake first.
+fn import_followup(var: &str, copies: &[(String, bool)], in_process: bool) -> Vec<String> {
+    let mut lines = vec![
+        "Check that `zkminer status` shows this address, the one your stake and".to_string(),
+        format!("payouts belong to. Only then delete every copy of {var}: each is a full"),
+        "copy of the key:".to_string(),
+    ];
+    for (place, _) in copies {
+        lines.push(format!("  - {place}: {}", key_env_delete_step(var, place)));
+    }
+    if in_process {
+        lines.push(format!(
+            "  - this shell's environment: in PowerShell `Remove-Item Env:{var}`, in cmd `set {var}=`;"
+        ));
+        lines.push(
+            "    and remove it from what sets it (a profile script, a service's environment)"
+                .to_string(),
+        );
+    }
+    if copies.is_empty() && !in_process {
+        lines.push(format!(
+            "  - {}",
+            key_env_delete_step(var, "the place it was set")
+        ));
+    }
+    if copies.iter().any(|(_, machine_wide)| !machine_wide) {
+        lines.push(
+            "While the copy in your user environment exists, `zkminer run` starts no prover"
+                .to_string(),
+        );
+        lines.push(
+            "worker (a Low-integrity worker could read it) and `zkminer doctor` fails.".to_string(),
+        );
+    }
+    if copies.iter().any(|(_, machine_wide)| *machine_wide) {
+        lines.push(
+            "Every user of this PC can read a machine-wide or service copy until then.".into(),
+        );
+    }
+    lines.push("Those copies were readable to more than the miner: plan to rotate the key".into());
+    lines.push("(unstake --all, withdraw 7 days on, move the funds to a new key).".into());
+    lines
+}
+
+fn key_env_delete_step(var: &str, place: &str) -> String {
+    zkminer_config::wallet::key_env_delete_step(var, place)
 }
 
 /// What `init` prints after writing the config: the network it targets (on testnet the built-in
@@ -779,6 +838,46 @@ mod tests {
         let mut unread = JobJournal::default();
         unread.unparsed.insert("x".into(), serde_json::Value::Null);
         assert!(network_switch_refusal(Some(&testnet), &mainnet, &Ok(unread), now).is_some());
+    }
+
+    /// After an import: check the address first, then delete every copy of the variable, each a
+    /// full copy of the key, with the command for each place; a copy in the user's environment
+    /// keeps `run` from starting workers until it is gone; rotate.
+    #[test]
+    fn an_import_says_how_to_delete_every_copy_and_why() {
+        let copies = [
+            (r"HKCU\Environment (PK)".to_string(), false),
+            (
+                r"HKLM\SYSTEM\CurrentControlSet\Services\zk\Parameters (AppEnvironmentExtra)"
+                    .to_string(),
+                true,
+            ),
+        ];
+        let text = import_followup("PK", &copies, true).join("\n");
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("no {needle:?} in {text}"))
+        };
+        assert!(
+            at("zkminer status") < at("delete every copy of PK"),
+            "{text}"
+        );
+        assert!(text.contains("full\ncopy of the key"), "{text}");
+        assert!(
+            text.contains("SetEnvironmentVariable('PK', $null, 'User')"),
+            "{text}"
+        );
+        assert!(text.contains("nssm edit"), "{text}");
+        assert!(text.contains("Remove-Item Env:PK"), "{text}");
+        assert!(text.contains("starts no prover"), "{text}");
+        assert!(text.contains("Every user of this PC"), "{text}");
+        assert!(text.contains("rotate"), "{text}");
+        // Only in this process's environment (or nowhere this account can see): where to look.
+        let text = import_followup("PK", &[], false).join("\n");
+        assert!(
+            text.contains("wherever it is set") && !text.contains("starts no prover"),
+            "{text}"
+        );
     }
 
     #[test]

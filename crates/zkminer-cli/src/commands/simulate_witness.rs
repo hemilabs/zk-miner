@@ -1903,10 +1903,9 @@ fn prepare(config_path: Option<&Path>, opts: &WitnessSimOptions) -> Result<Prepa
     if let Some(banner) = config.dev_mode_banner() {
         tracing::warn!("{banner}");
     }
-    if config.wallet.key_source == "env" {
-        // No key is used; none must reach a sandbox either.
-        zkminer_config::wallet::scrub_env_var(&config.wallet.key_env_var);
-    }
+    // No key is used; none must reach a sandbox or a worker either, and none is kept.
+    super::run::take_key_env(&config);
+    zkminer_config::wallet::forget_taken_key();
     let file = DescriptorFile::load(&opts.descriptor)?;
     let descriptor = file.descriptor();
     let descriptor_hash = zkminer_chain::descriptor::compute_descriptor_hash(&descriptor);

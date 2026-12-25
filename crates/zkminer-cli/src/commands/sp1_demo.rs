@@ -69,6 +69,8 @@ pub async fn run(config_path: Option<&Path>, n: u32) -> Result<()> {
     // It signs and sends transactions: refused without a config, or with a key it does not read,
     // as `zkminer run` and `stake` are.
     let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
+    // Before a worker starts: no copy of the key in what it inherits.
+    super::run::take_key_env(&config);
     config.validate_for_chain()?;
     let signer = load_signer(&config.wallet)?;
     let client = ChainClient::new(&config, signer).await?;

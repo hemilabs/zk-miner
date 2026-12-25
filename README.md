@@ -755,6 +755,7 @@ chain_id = 743111                   # Hemi testnet (43111 is mainnet)
 [wallet]
 key_source  = "env"                 # reads $ZKMINER_PRIVATE_KEY
 key_env_var = "ZKMINER_PRIVATE_KEY"
+# imported_key_env_var = "..."      # written by `init --import-env-key`: copies of it are looked for
 
 [prover]
 max_concurrent_proofs = 0           # 0 = one proof per detected GPU
@@ -1474,10 +1475,16 @@ Worth knowing:
   an ACL for that account and SYSTEM only, labelled unreadable to Low-integrity processes from
   its creation. A key you already give as the variable is kept with `zkminer init
   --import-env-key` (it reads the variable from its own environment or the registry, writes the
-  key file, prints its address, and deletes nothing); a plain `zkminer init` refuses while such a
-  variable is set, rather than make a new key, and `--generate-key` makes one only when asked.
-  Delete the variable only after `zkminer status` shows the same address, and consider the key
-  exposed (plan to rotate it). `init` keeps an existing key file only if it is owned by the
+  key file, prints its address and the command that deletes each copy of the variable, and
+  deletes nothing); a plain `zkminer init` refuses while such a variable is set, rather than make
+  a new key, and `--generate-key` makes one only when asked. Delete every copy only after `zkminer
+  status` shows the same address, and consider the key exposed (plan to rotate it): each is a
+  full copy of the key. The config remembers the variable's name (`imported_key_env_var`), and
+  the miner looks for copies under it, under `key_env_var` and under `ZKMINER_PRIVATE_KEY`
+  whatever the key source: one kept in your user environment (`setx`) keeps the Low-integrity
+  workers from starting until it is deleted, one in the machine's or a service's environment is
+  paged at every start, and each fails `zkminer doctor`. Every command that starts a process
+  removes those variables from its own environment first, so no worker inherits one. `init` keeps an existing key file only if it is owned by the
   account (or Administrators) and its ACL grants no one but the account, SYSTEM and
   Administrators. For a key file made another way, `icacls "<file>"
   /inheritance:r /grant:r "zkminer:(R,WO)" "SYSTEM:F"` leaves only the account and SYSTEM on it
@@ -1497,9 +1504,10 @@ Worth knowing:
   journal, the config file (whose RPC URLs may carry a provider's key) nor PowerShell's command
   histories (which the miner labels too: a key typed at a prompt stays in them), nor the witness
   broker's config and key files (given a DACL that grants them to the miner and the broker's
-  AppContainer only: the broker runs at Low too, so a label would keep it out); an `env` key's variable kept in your registry environment (`setx`),
-  which they could read, keeps them from starting (`PAGE: SECRETS-UNLABELLED`, with the command
-  that deletes it). `~/.zkminer` itself is labelled too: a worker can neither list it nor hold it
+  AppContainer only: the broker runs at Low too, so a label would keep it out); a copy of the
+  key's variable kept in your registry environment (`setx`), which they could read, keeps them
+  from starting, whatever the key source (`PAGE: SECRETS-UNLABELLED`, with the command that
+  deletes it). `~/.zkminer` itself is labelled too: a worker can neither list it nor hold it
   open (which would keep the miner from saving its journal), and every file made directly in it
   later (a `.env`, a config an editor rewrote, a restored key file) is born closed to them; its
   `provers` keeps a label of its own that lets the workers load their libraries, so keep no

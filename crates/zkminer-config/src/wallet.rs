@@ -22,7 +22,95 @@ pub fn load_signer(config: &WalletConfig) -> Result<PrivateKeySigner> {
     }
 }
 
+/// The key variable's name when the configuration names none (`key_env_var`'s default).
+pub const DEFAULT_KEY_ENV_VAR: &str = "ZKMINER_PRIVATE_KEY";
+
+/// Every name the key may be given, or have been given, as in the environment: the configured
+/// `key_env_var`, the one `zkminer init --import-env-key` copied it from (`imported_key_env_var`),
+/// and the default, whatever the key source (a copy of the variable outlives a move of the key to a
+/// file). Each once, compared without case, as Windows compares variables' names.
+pub fn key_env_names(wallet: &WalletConfig) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in [
+        Some(wallet.key_env_var.as_str()),
+        wallet.imported_key_env_var.as_deref(),
+        Some(DEFAULT_KEY_ENV_VAR),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|n| !n.is_empty() && !n.contains('=') && !n.contains('\0'))
+    {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// The name of the variable an `env` key is read from, if the key comes from one.
+fn env_key_name(wallet: &WalletConfig) -> Option<&str> {
+    (wallet.key_source == "env").then_some(wallet.key_env_var.as_str())
+}
+
+/// What [`take_key_env`] took out of this process's environment for [`load_signer`]: the variable
+/// an `env` key is read from, and its value (`None`: it was not Unicode), in memory zeroed on drop.
+type TakenKey = (String, Option<Zeroizing<String>>);
+static TAKEN_KEY: std::sync::Mutex<Option<TakenKey>> = std::sync::Mutex::new(None);
+
+/// At the start of every command that starts another process (a worker, a probe, `nvidia-smi`,
+/// PowerShell), before it starts one: take every name of [`key_env_names`] out of this process's
+/// environment ([`scrub_env_var`]), so that no process it starts inherits a copy of the key, whatever
+/// the variable is named and whatever the key source. The value of the one an `env` key is read
+/// from is kept here, in memory zeroed on drop, for [`load_signer`]. The names that were set besides
+/// that one (a copy left from before the key moved to a key file): for the caller to say so.
+pub fn take_key_env(wallet: &WalletConfig) -> Vec<String> {
+    let read_from = env_key_name(wallet);
+    let mut left = Vec::new();
+    for name in key_env_names(wallet) {
+        let present = std::env::var_os(&name).is_some();
+        if read_from.is_some_and(|r| r.eq_ignore_ascii_case(&name)) {
+            // A second call finds the variable gone and keeps what the first took.
+            match std::env::var(&name) {
+                Ok(value) => set_taken(&name, Some(Zeroizing::new(value))),
+                Err(std::env::VarError::NotUnicode(_)) => set_taken(&name, None),
+                Err(std::env::VarError::NotPresent) => {}
+            }
+        } else if present {
+            left.push(name.clone());
+        }
+        if present {
+            scrub_env_var(&name);
+        }
+    }
+    left
+}
+
+/// Drop what [`take_key_env`] kept (zeroed): for a command that reads no key.
+pub fn forget_taken_key() {
+    *TAKEN_KEY.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+fn set_taken(name: &str, value: Option<Zeroizing<String>>) {
+    *TAKEN_KEY.lock().unwrap_or_else(|p| p.into_inner()) = Some((name.to_string(), value));
+}
+
+/// What [`take_key_env`] took for the variable `name`: `None` if it took nothing of that name, else
+/// its value (`None` inside: not Unicode).
+fn taken_key_env(name: &str) -> Option<Option<Zeroizing<String>>> {
+    let taken = TAKEN_KEY.lock().unwrap_or_else(|p| p.into_inner());
+    let (taken_name, value) = taken.as_ref()?;
+    taken_name.eq_ignore_ascii_case(name).then(|| value.clone())
+}
+
 fn load_from_env(env_var: &str) -> Result<PrivateKeySigner> {
+    // Taken out of this process's environment at the command's start (`take_key_env`).
+    if let Some(taken) = taken_key_env(env_var) {
+        let Some(key_hex) = taken else {
+            bail!("Environment variable '{env_var}' is not valid Unicode (its value is not shown)")
+        };
+        return parse_private_key(&key_hex);
+    }
     // Not `with_context` on `env::var`'s error: `VarError::NotUnicode` displays the value, which
     // would put the key in the error a caller prints.
     let key_hex = Zeroizing::new(match std::env::var(env_var) {
@@ -747,6 +835,29 @@ pub fn key_env_move_steps(var: &str, location: &str) -> String {
     )
 }
 
+/// What to do about a copy of the variable `var` kept at `location` (as
+/// `wallet_win::persisted_key_env_copies` names it) for a miner whose key is configured as `wallet`:
+/// for the variable an `env` key is read from, [`key_env_move_steps`]; for any other of
+/// [`key_env_names`] (the key moved to a key file, or another variable named since), delete it once
+/// the key the miner uses holds the same address, and plan a rotation: it is a full copy of a key.
+pub fn key_env_copy_steps(wallet: &WalletConfig, var: &str, location: &str) -> String {
+    if env_key_name(wallet).is_some_and(|r| r.eq_ignore_ascii_case(var)) {
+        return key_env_move_steps(var, location);
+    }
+    let source = match (wallet.key_source.as_str(), wallet.key_file_path.as_deref()) {
+        ("file", Some(file)) => format!("the key file {file}"),
+        ("env", _) => format!("the variable {}", wallet.key_env_var),
+        (other, _) => format!("its {other} key source"),
+    };
+    format!(
+        "the miner takes its key from {source} now, and this copy is a full copy of a key: 1) \
+         check that `zkminer status` shows the address your stake and payouts belong to; 2) only \
+         then delete the copy ({}); 3) consider that key exposed and plan to rotate it (`zkminer \
+         unstake --all`, `zkminer withdraw` 7 days on, the funds moved to a new key)",
+        key_env_delete_step(var, location)
+    )
+}
+
 /// How to delete the copy of the variable `var` at `location` (as
 /// `wallet_win::persisted_key_env_copies` names it; anything else is the process environment).
 pub fn key_env_delete_step(var: &str, location: &str) -> String {
@@ -1211,6 +1322,69 @@ mod tests {
     }
 
     use super::*;
+
+    /// The names a copy of the key is looked for under: the configured one, the one imported from,
+    /// and the default, each once (without case), whatever the key source.
+    #[test]
+    fn every_name_the_key_is_or_was_given_as_is_looked_for() {
+        let mut w = WalletConfig::default();
+        assert_eq!(key_env_names(&w), vec!["ZKMINER_PRIVATE_KEY"]);
+        w.key_source = "file".into();
+        w.key_env_var = "PK".into();
+        w.imported_key_env_var = Some("pk".into());
+        assert_eq!(key_env_names(&w), vec!["PK", "ZKMINER_PRIVATE_KEY"]);
+        w.imported_key_env_var = Some("OLD_KEY".into());
+        assert_eq!(
+            key_env_names(&w),
+            vec!["PK", "OLD_KEY", "ZKMINER_PRIVATE_KEY"]
+        );
+        // Nothing that could not be a variable's name.
+        w.imported_key_env_var = Some(" ".into());
+        w.key_env_var = "A=B".into();
+        assert_eq!(key_env_names(&w), vec!["ZKMINER_PRIVATE_KEY"]);
+    }
+
+    /// `take_key_env` takes every name out of the environment, so no process started afterwards
+    /// inherits a copy of the key, and keeps an `env` key's value: the key still loads, again too;
+    /// once forgotten it does not. A name set besides it is returned, for the caller to say.
+    #[test]
+    fn the_key_variables_leave_the_environment_and_an_env_key_still_loads() {
+        let var = format!("ZKMINER_TEST_TAKEN_KEY_{}", std::process::id());
+        let old = format!("ZKMINER_TEST_TAKEN_OLD_{}", std::process::id());
+        std::env::set_var(&var, TEST_KEY);
+        std::env::set_var(&old, "not a key");
+        let wallet = WalletConfig {
+            key_source: "env".into(),
+            key_env_var: var.clone(),
+            imported_key_env_var: Some(old.clone()),
+            ..WalletConfig::default()
+        };
+        let left = take_key_env(&wallet);
+        assert!(left.contains(&old) && !left.contains(&var), "{left:?}");
+        let names: Vec<String> = std::env::vars_os()
+            .map(|(k, _)| k.to_string_lossy().to_uppercase())
+            .collect();
+        assert!(
+            !names.contains(&var.to_uppercase()) && !names.contains(&old.to_uppercase()),
+            "a variable stayed in the environment a child inherits"
+        );
+        let address = address_of_key(TEST_KEY).unwrap();
+        assert_eq!(load_signer(&wallet).unwrap().address(), address);
+        assert!(take_key_env(&wallet).is_empty());
+        assert_eq!(load_signer(&wallet).unwrap().address(), address);
+        forget_taken_key();
+        assert!(load_signer(&wallet).is_err());
+        // A key file source: its configured variable leaves the environment too.
+        std::env::set_var(&var, TEST_KEY);
+        let file = WalletConfig {
+            key_source: "file".into(),
+            key_env_var: var.clone(),
+            ..WalletConfig::default()
+        };
+        assert!(take_key_env(&file).contains(&var));
+        assert!(std::env::var_os(&var).is_none());
+        assert!(taken_key_env(&var).is_none());
+    }
 
     /// A key variable that is not valid Unicode is refused without its value in the error (which
     /// `VarError::NotUnicode` displays), and removed from the environment as a read one is.

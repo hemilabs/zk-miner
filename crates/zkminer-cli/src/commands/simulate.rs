@@ -1638,6 +1638,10 @@ pub async fn run(config_path: Option<&Path>, opts: SimulateOptions) -> Result<()
     );
     anyhow::ensure!(opts.max_cycles > 0, "--max-cycles must be at least 1");
     let config = ZkMinerConfig::load(config_path)?;
+    // No key is read (the client signs with a throwaway one), so none must reach a worker either,
+    // whatever the variable is named, and none is kept.
+    super::run::take_key_env(&config);
+    zkminer_config::wallet::forget_taken_key();
     // SP1 on Metal's kill switch from the config (SP1 Metal port KS1), before any worker is found.
     zkminer_prover::discovery::set_sp1_metal_config(config.prover.sp1_metal);
     config.validate_for_chain()?;
@@ -1655,10 +1659,6 @@ pub async fn run(config_path: Option<&Path>, opts: SimulateOptions) -> Result<()
     {
         zkminer_prover::windows_sandbox::page_account_risk();
         zkminer_prover::windows_account::log_startup_strip();
-    }
-    // No key is read (the client signs with a throwaway one), so none must reach a worker either.
-    if config.wallet.key_source == "env" {
-        zkminer_config::wallet::scrub_env_var(&config.wallet.key_env_var);
     }
     let root = cache_root(&opts.cache_dir)?;
     // An ELF cache of its own, like watch-only's: pruning the shared one could cost a miner on this

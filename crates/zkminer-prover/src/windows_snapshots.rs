@@ -51,7 +51,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 /// The key variable's name when the configuration names none (`key_env_var`'s default), searched
 /// for whatever the key source: a key moved to a file may have been in that variable before.
-const DEFAULT_KEY_ENV_VAR: &str = "ZKMINER_PRIVATE_KEY";
+const DEFAULT_KEY_ENV_VAR: &str = zkminer_config::wallet::DEFAULT_KEY_ENV_VAR;
 
 /// The object manager's name of a snapshot device, before its number.
 const SHADOW_COPY_DEVICE: &str = "HarddiskVolumeShadowCopy";
@@ -213,10 +213,10 @@ impl SnapshotReport {
 /// [`inspect`] for the miner's start, with the account's home and roaming application data: pages
 /// `SECRETS-IN-SNAPSHOT` (and returns it, so that no Low worker starts) on an exposure, and
 /// `SNAPSHOT-UNCHECKED` on what could not be checked.
-pub(crate) fn protect(key_file: Option<&Path>, key_env_var: Option<&str>) -> Result<(), String> {
+pub(crate) fn protect(key_file: Option<&Path>, key_env_vars: &[String]) -> Result<(), String> {
     let report = inspect(
         key_file,
-        key_env_var,
+        key_env_vars,
         dirs::home_dir().as_deref(),
         dirs::config_dir().as_deref(),
     );
@@ -257,7 +257,7 @@ enum Target {
 /// the module docs; never a live file's contents.
 pub fn inspect(
     key_file: Option<&Path>,
-    key_env_var: Option<&str>,
+    key_env_vars: &[String],
     home: Option<&Path>,
     appdata: Option<&Path>,
 ) -> SnapshotReport {
@@ -274,7 +274,7 @@ pub fn inspect(
     if devices.is_empty() {
         return report;
     }
-    let names = key_var_names(key_env_var);
+    let names = key_var_names(key_env_vars);
     let mut targets: Vec<Target> = Vec::new();
     if let Some(key) = key_file {
         targets.push(Target::File(key.to_path_buf(), Kind::KeyFile));
@@ -361,10 +361,11 @@ pub fn inspect(
     report
 }
 
-/// The variable names searched for: the configured one, and the default.
-fn key_var_names(key_env_var: Option<&str>) -> Vec<String> {
+/// The variable names searched for: the default, and `key_env_vars` (every name the key is or was
+/// given as: `wallet::key_env_names`), each once.
+fn key_var_names(key_env_vars: &[String]) -> Vec<String> {
     let mut names = vec![DEFAULT_KEY_ENV_VAR.to_string()];
-    if let Some(var) = key_env_var.filter(|v| !v.is_empty()) {
+    for var in key_env_vars.iter().filter(|v| !v.is_empty()) {
         if !names.iter().any(|n| n.eq_ignore_ascii_case(var)) {
             names.push(var.to_string());
         }
@@ -1156,14 +1157,18 @@ mod tests {
                 String::from_utf8_lossy(text)
             );
         }
-        assert_eq!(key_var_names(None), vec![DEFAULT_KEY_ENV_VAR.to_string()]);
+        assert_eq!(key_var_names(&[]), vec![DEFAULT_KEY_ENV_VAR.to_string()]);
         assert_eq!(
-            key_var_names(Some("zkminer_private_key")),
+            key_var_names(&["zkminer_private_key".into()]),
             vec![DEFAULT_KEY_ENV_VAR.to_string()]
         );
         assert_eq!(
-            key_var_names(Some("MY_KEY")),
-            vec![DEFAULT_KEY_ENV_VAR.to_string(), "MY_KEY".to_string()]
+            key_var_names(&["MY_KEY".into(), "OLD_KEY".into(), "my_key".into()]),
+            vec![
+                DEFAULT_KEY_ENV_VAR.to_string(),
+                "MY_KEY".to_string(),
+                "OLD_KEY".to_string()
+            ]
         );
     }
 
@@ -1227,7 +1232,7 @@ mod tests {
     #[test]
     fn a_utf16_copy_is_searched_by_name() {
         let dir = tempfile::tempdir().unwrap();
-        let names = key_var_names(None);
+        let names = key_var_names(&[]);
         for (file, little) in [("le.env", true), ("be.env", false)] {
             let with = dir.path().join(file);
             std::fs::write(&with, utf16("ZKMINER_PRIVATE_KEY=0xnot-a-key\r\n", little)).unwrap();
@@ -1244,7 +1249,7 @@ mod tests {
         let (with, without) = (dir.path().join("a_history.txt"), dir.path().join("b.txt"));
         std::fs::write(&with, "ls\n$env:MY_KEY = 'not-a-key'\n").unwrap();
         std::fs::write(&without, "ls\n").unwrap();
-        let names = key_var_names(Some("MY_KEY"));
+        let names = key_var_names(&["MY_KEY".into()]);
         assert_eq!(search_file(&with, &names), Content::Hit);
         assert_eq!(search_file(&without, &names), Content::Miss);
         assert!(matches!(
@@ -1377,7 +1382,7 @@ mod tests {
         let (with, without) = (dir.path().join("with.dat"), dir.path().join("without.dat"));
         make(&with, Some("MY_KEY"));
         make(&without, Some("OTHER"));
-        let names = key_var_names(Some("MY_KEY"));
+        let names = key_var_names(&["MY_KEY".into()]);
         // The hives are let go when their keys close; retry briefly.
         let check = |hive: &Path| {
             for _ in 0..20 {

@@ -5561,10 +5561,7 @@ mod refused_account_tests {
 #[cfg(windows)]
 pub(crate) fn protect_secrets(config: &ZkMinerConfig) {
     zkminer_prover::windows_sandbox::protect_secrets(
-        (config.wallet.key_source == "file")
-            .then(|| config.wallet.key_file_path.as_deref().map(Path::new))
-            .flatten(),
-        (config.wallet.key_source == "env").then_some(config.wallet.key_env_var.as_str()),
+        &config.wallet,
         &JobJournal::default_path(),
         config.source.as_deref(),
         &broker_files(config),
@@ -5617,6 +5614,23 @@ pub(crate) fn config_replace_refusal(
             )
         ))
     })
+}
+
+/// Every command that starts another process (a worker, a probe, `nvidia-smi`, PowerShell) calls
+/// this as soon as it has its config, before it starts one: the key's variables, by every name the
+/// key is or was given as, leave this process's environment (`wallet::take_key_env`; an `env` key's
+/// value is kept for `load_signer`), so nothing it starts inherits a copy of the key. A name set
+/// besides the one an `env` key is read from (a copy left from before the key moved to a key file)
+/// is said: what started the miner still has it.
+pub(crate) fn take_key_env(config: &ZkMinerConfig) {
+    for name in zkminer_config::wallet::take_key_env(&config.wallet) {
+        tracing::warn!(
+            "{name} was set in this process's environment, which holds a copy of a key: it is \
+             removed from the miner's own environment, so no process it starts inherits it. Remove \
+             it from what started the miner (a profile script, a service's environment), and \
+             consider that key exposed if anything else could read that"
+        );
+    }
 }
 
 /// Windows: the witness broker's config file (`[broker] config`) and every key file it names
@@ -5686,6 +5700,8 @@ pub async fn run(
             return Err(e);
         }
     };
+    // Before any process is started: no copy of the key in what they inherit.
+    take_key_env(&config);
     warn_dangerous_overrides();
     REFUSE_NONACTIVE_CONFIG.store(
         config.prover.refuse_nonactive_programs,
@@ -5735,29 +5751,27 @@ pub async fn run(
     // Windows: a crash of an earlier run, which its crash handler recorded.
     #[cfg(windows)]
     page_previous_crashes();
-    // Windows, an `env` key: a copy of its variable kept in the registry outlives its removal from
-    // this process, readable there by every user of this PC (the machine's or a service's
-    // environment) or by every process of this one (`setx`). Not a refusal: the key is out
-    // already, and refusing would only leave held locks undriven.
+    // Windows: a copy of the key's variable kept in the registry outlives its removal from this
+    // process, readable there by every user of this PC (the machine's or a service's environment)
+    // or by every process of this one (`setx`), under any name the key is or was given as, whatever
+    // the key source (a copy outlives a move of the key to a key file). Not a refusal: the key is
+    // out already, and refusing would only leave held locks undriven.
     #[cfg(windows)]
-    if config.wallet.key_source == "env" {
-        for copy in zkminer_config::wallet_win::persisted_key_env_copies(&config.wallet.key_env_var)
-        {
-            let steps = zkminer_config::wallet::key_env_move_steps(
-                &config.wallet.key_env_var,
-                &copy.location,
-            );
+    for var in zkminer_config::wallet::key_env_names(&config.wallet) {
+        for copy in zkminer_config::wallet_win::persisted_key_env_copies(&var) {
+            let steps =
+                zkminer_config::wallet::key_env_copy_steps(&config.wallet, &var, &copy.location);
             if copy.machine_wide {
                 tracing::error!(
-                    "PAGE: KEY-IN-MACHINE-ENVIRONMENT — {} holds the signing key's variable, \
-                     which every user of this PC can read; move the key to a key file only the \
+                    "PAGE: KEY-IN-MACHINE-ENVIRONMENT — {} holds a copy of the key's variable, \
+                     which every user of this PC can read. The key belongs in a key file only the \
                      miner's account can read: {steps}",
                     copy.location
                 );
             } else {
                 tracing::warn!(
-                    "{} holds the signing key's variable, which every process of this user can \
-                     read, Low-integrity workers included; move the key to a key file: {steps}",
+                    "{} holds a copy of the key's variable, which every process of this user can \
+                     read, Low-integrity workers included. The key belongs in a key file: {steps}",
                     copy.location
                 );
             }
@@ -5878,11 +5892,9 @@ pub async fn run(
             // client signs with a throwaway key behind a transport that refuses every send.
             let address = match w.address {
                 Some(a) => {
-                    // No key is read, so `load_signer` does not scrub its variable: do it here, so
-                    // no worker (whatever the variable is named) inherits it.
-                    if config.wallet.key_source == "env" {
-                        zkminer_config::wallet::scrub_env_var(&config.wallet.key_env_var);
-                    }
+                    // No key is read: what `take_key_env` kept of it at the start is dropped (the
+                    // variable left the environment there, so no worker inherits it).
+                    zkminer_config::wallet::forget_taken_key();
                     a
                 }
                 None => load_signer(&config.wallet)?.address(),

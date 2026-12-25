@@ -98,6 +98,9 @@ pub async fn run(config_path: Option<&std::path::Path>, headless: bool) -> Resul
             zkminer_config::ConfigUse::Quiet
         },
     )?;
+    // No copy of the key in what the workers inherit; no key is read here, so none is kept.
+    super::run::take_key_env(&config);
+    zkminer_config::wallet::forget_taken_key();
     // Its workers are real and take the cards: not beside a running miner (or a benchmark), whose
     // proofs and measurements they would slow and skew.
     super::run::hold_instance_lock("mock").map_err(|e| {

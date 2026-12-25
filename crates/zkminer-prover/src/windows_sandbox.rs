@@ -1725,13 +1725,15 @@ fn command_histories(appdata: &Path) -> Vec<PathBuf> {
 
 /// What else may hold the key where a Low worker can read it, beside the files [`label_secrets`]
 /// labels: PowerShell's command histories below `appdata`, labelled like them (labelled, never
-/// read: one may hold an `env` key typed at a prompt); and, for an `env` key whose variable is
-/// `key_env_var`, a copy of the variable kept in this user's registry environment (`setx`), which
-/// every process of this user can read and no label can close. `copies` lists the variable's
-/// copies in the registry (`wallet_win::persisted_key_env_copies`). What is wrong, with the
-/// remedy, if anything.
+/// read: one may hold an `env` key typed at a prompt); and, with the wallet configuration
+/// `wallet`, a copy kept in this user's registry environment (`setx`) of any variable the key is or
+/// was given as (`wallet::key_env_names`: the configured one, the one `init` imported from, the
+/// default; whatever the key source, as a copy outlives a move of the key to a key file), which
+/// every process of this user can read and no label can close. `copies` lists a variable's copies
+/// in the registry (`wallet_win::persisted_key_env_copies`). What is wrong, with the remedy, if
+/// anything.
 fn other_key_copies(
-    key_env_var: Option<&str>,
+    wallet: Option<&zkminer_config::config::WalletConfig>,
     appdata: Option<&Path>,
     copies: impl Fn(&str) -> Vec<zkminer_config::wallet_win::KeyEnvCopy>,
 ) -> Result<(), String> {
@@ -1758,13 +1760,17 @@ fn other_key_copies(
             unlabelled.join(", ")
         ));
     }
-    if let Some(var) = key_env_var {
-        for copy in copies(var).into_iter().filter(|c| !c.machine_wide) {
+    for (wallet, var) in wallet.iter().flat_map(|w| {
+        zkminer_config::wallet::key_env_names(w)
+            .into_iter()
+            .map(move |n| (*w, n))
+    }) {
+        for copy in copies(&var).into_iter().filter(|c| !c.machine_wide) {
             wrong.push(format!(
-                "{} holds a copy of the key's variable, which every process of this user can \
-                 read, Low-integrity workers included. Move the key, in this order: {}",
+                "{} holds a copy of the key's variable, a full copy of a key, which every process \
+                 of this user can read, Low-integrity workers included. In this order: {}",
                 copy.location,
-                zkminer_config::wallet::key_env_move_steps(var, &copy.location)
+                zkminer_config::wallet::key_env_copy_steps(wallet, &var, &copy.location)
             ));
         }
     }
@@ -1796,7 +1802,7 @@ const RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(120);
 #[derive(Debug, Clone)]
 struct Protected {
     key_file: Option<PathBuf>,
-    key_env_var: Option<String>,
+    wallet: zkminer_config::config::WalletConfig,
     journal: PathBuf,
     config: Option<PathBuf>,
     broker_files: Vec<PathBuf>,
@@ -1925,7 +1931,7 @@ fn recheck(
         protected
     };
     // This user's registry environment only: one value per name, and the copy Low workers read.
-    let copies = other_key_copies(protected.key_env_var.as_deref(), None, user_copies);
+    let copies = other_key_copies(Some(&protected.wallet), None, user_copies);
     (reopened, both(both(files, brokers), copies))
 }
 
@@ -1959,10 +1965,11 @@ fn secret_was_open(path: &Path) -> String {
 /// command that starts workers calls it first; a process that starts a Low worker without (a test)
 /// has `.env` and the journal labelled before its first.
 ///
-/// PowerShell's command histories are labelled too, and with an `env` key (its variable
-/// `key_env_var`) a copy of the variable in this user's registry environment refuses Low workers
-/// the same way ([`other_key_copies`]), and so does an unlabelled copy of the key kept in a Volume
-/// Shadow Copy (`SECRETS-IN-SNAPSHOT`, [`crate::windows_snapshots`]).
+/// PowerShell's command histories are labelled too, and a copy in this user's registry environment
+/// of any variable the key is or was given as (`wallet`: `wallet::key_env_names`, whatever the key
+/// source) refuses Low workers the same way ([`other_key_copies`]), and so does a copy of the key
+/// a Low process can read kept in a Volume Shadow Copy (`SECRETS-IN-SNAPSHOT`,
+/// [`crate::windows_snapshots`]). The key file is the one `wallet` names if the key comes from one.
 ///
 /// The miner's config file (`config`) is labelled like the key file. The witness broker's config
 /// and key files (`broker_files`) cannot be: the broker reads them in its AppContainer, which runs
@@ -1970,8 +1977,7 @@ fn secret_was_open(path: &Path) -> String {
 /// grants them to the miner and the broker and to no Low worker instead
 /// ([`protect_broker_files`]); one that cannot be given it refuses Low workers the same way.
 pub fn protect_secrets(
-    key_file: Option<&Path>,
-    key_env_var: Option<&str>,
+    wallet: &zkminer_config::config::WalletConfig,
     journal: &Path,
     config: Option<&Path>,
     broker_files: &[PathBuf],
@@ -1980,13 +1986,19 @@ pub fn protect_secrets(
         page_medium_workers();
         return;
     }
+    let key_file = wallet
+        .key_file_path
+        .as_deref()
+        .filter(|_| wallet.key_source == "file")
+        .map(Path::new);
+    let names = zkminer_config::wallet::key_env_names(wallet);
     let labelled = both(
         both(
             label_secrets(key_file, dirs::home_dir().as_deref(), journal, config),
             protect_broker_files(broker_files),
         ),
         other_key_copies(
-            key_env_var,
+            Some(wallet),
             dirs::config_dir().as_deref(),
             zkminer_config::wallet_win::persisted_key_env_copies,
         ),
@@ -1995,10 +2007,10 @@ pub fn protect_secrets(
         tracing::error!("PAGE: SECRETS-UNLABELLED — {why}");
     }
     // Old unlabelled copies in restore points refuse Low workers too (pages its own).
-    let snapshots = crate::windows_snapshots::protect(key_file, key_env_var);
+    let snapshots = crate::windows_snapshots::protect(key_file, &names);
     *PROTECTED.lock().unwrap_or_else(|p| p.into_inner()) = Some(Protected {
         key_file: key_file.map(Path::to_path_buf),
-        key_env_var: key_env_var.map(str::to_string),
+        wallet: wallet.clone(),
         journal: journal.to_path_buf(),
         config: config.map(Path::to_path_buf),
         broker_files: broker_files.to_vec(),
@@ -2053,7 +2065,7 @@ fn secrets_labelled() -> Result<(), String> {
         if let Err(why) = &labelled {
             tracing::error!("PAGE: SECRETS-UNLABELLED — {why}");
         }
-        let labelled = both(labelled, crate::windows_snapshots::protect(None, None));
+        let labelled = both(labelled, crate::windows_snapshots::protect(None, &[]));
         *state = Some(labelled);
     }
     state.clone().unwrap_or(Ok(()))
@@ -4089,7 +4101,7 @@ mod tests {
         }
         let protected = Protected {
             key_file: Some(key.clone()),
-            key_env_var: Some("ZKMINER_PRIVATE_KEY".into()),
+            wallet: zkminer_config::config::WalletConfig::default(),
             journal: journal.clone(),
             config: Some(config.clone()),
             broker_files: Vec::new(),
@@ -4408,10 +4420,20 @@ mod tests {
 
     /// PowerShell's command histories are labelled unreadable to Low processes (never read), and a
     /// copy of an `env` key's variable in this user's registry environment refuses Low workers; a
-    /// machine-wide copy is paged elsewhere, and a file key has no variable to look for.
+    /// machine-wide copy is paged elsewhere. So does a copy left behind once the key moved to a key
+    /// file (`init --import-env-key`), under the configured name or the one imported from: the
+    /// remedy is then to delete it, the key being in the key file already.
     #[test]
     fn command_histories_are_labelled_and_a_user_registry_copy_refuses() {
+        use zkminer_config::config::WalletConfig;
         use zkminer_config::wallet_win::KeyEnvCopy;
+        let env_key = WalletConfig::default();
+        let file_key = WalletConfig {
+            key_source: "file".into(),
+            key_file_path: Some(r"C:\Users\u\.zkminer\key".into()),
+            imported_key_env_var: Some("MINER_KEY".into()),
+            ..WalletConfig::default()
+        };
         let dir = std::env::temp_dir().join(format!("zkminer-history-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let histories = dir
@@ -4428,10 +4450,7 @@ mod tests {
         }
         assert_eq!(command_histories(&dir), vec![console.clone(), code.clone()]);
         let none = |_: &str| Vec::new();
-        assert_eq!(
-            other_key_copies(Some("ZKMINER_PRIVATE_KEY"), Some(&dir), none),
-            Ok(())
-        );
+        assert_eq!(other_key_copies(Some(&env_key), Some(&dir), none), Ok(()));
         let labelled = [&console, &code].map(|f| has_no_read_up_label(f).unwrap());
         let other_labelled = has_no_read_up_label(&other).unwrap();
         // A history PowerShell starts later is born labelled: the directory hands it its label.
@@ -4451,15 +4470,16 @@ mod tests {
                 },
             ]
         };
-        let refused = other_key_copies(Some("ZKMINER_PRIVATE_KEY"), None, user).unwrap_err();
+        let refused = other_key_copies(Some(&env_key), None, user).unwrap_err();
         let machine = |name: &str| {
             vec![KeyEnvCopy {
                 location: format!("HKLM ({name})"),
                 machine_wide: true,
             }]
         };
-        let machine_only = other_key_copies(Some("ZKMINER_PRIVATE_KEY"), None, machine);
-        let file_key = other_key_copies(None, None, user);
+        let machine_only = other_key_copies(Some(&env_key), None, machine);
+        let left_behind = other_key_copies(Some(&file_key), None, user).unwrap_err();
+        let no_config = other_key_copies(None, None, user);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(labelled, [true, true]);
         assert!(later_labelled, "a history made later is born labelled");
@@ -4481,7 +4501,17 @@ mod tests {
         assert!(import < delete, "{refused}");
         assert!(!refused.contains("--generate-key"), "{refused}");
         assert_eq!(machine_only, Ok(()));
-        assert_eq!(file_key, Ok(()));
+        // The key in a key file now: both names' copies refuse, and the remedy deletes them.
+        assert!(
+            left_behind.contains(r"HKCU\Environment (ZKMINER_PRIVATE_KEY)")
+                && left_behind.contains(r"HKCU\Environment (MINER_KEY)")
+                && left_behind.contains(r"the key file C:\Users\u\.zkminer\key")
+                && left_behind.contains("SetEnvironmentVariable('MINER_KEY', $null, 'User')")
+                && left_behind.contains("a full copy of a key")
+                && !left_behind.contains("--import-env-key"),
+            "{left_behind}"
+        );
+        assert_eq!(no_config, Ok(()));
         assert!(both(Err("a".into()), Err("b".into())).unwrap_err() == "a; b");
     }
 

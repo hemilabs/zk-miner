@@ -569,6 +569,14 @@ pub struct WalletConfig {
     /// Path to plaintext key file (when key_source = "file")
     #[serde(default)]
     pub key_file_path: Option<String>,
+    /// The variable `zkminer init --import-env-key` copied the key from into the key file. Copies
+    /// of it outlive the move (a `setx` copy in the registry, a service's environment), so the
+    /// miner keeps looking for them by this name, as by `key_env_var`'s, whatever the key source:
+    /// on Windows a copy Low-integrity workers could read keeps them from starting until it is
+    /// deleted. Unset in a config `init` did not import into (`key_env_var` and the default name
+    /// are looked for all the same).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_key_env_var: Option<String>,
     /// Keys of `[wallet]` no field reads: see [`ZkMinerConfig::key_issues`].
     #[serde(flatten, skip_serializing)]
     pub unknown: BTreeMap<String, toml::Value>,
@@ -589,6 +597,7 @@ impl Default for WalletConfig {
             key_env_var: default_key_env_var(),
             keystore_path: None,
             key_file_path: None,
+            imported_key_env_var: None,
             unknown: BTreeMap::new(),
         }
     }
@@ -958,6 +967,7 @@ const WALLET_KEYS: &[&str] = &[
     "key_env_var",
     "keystore_path",
     "key_file_path",
+    "imported_key_env_var",
 ];
 
 /// `[prover]`'s own keys (the `pq_*` ones come from [`crate::pq::PqConfig`]).

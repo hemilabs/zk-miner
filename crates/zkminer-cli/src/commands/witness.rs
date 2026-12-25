@@ -41,6 +41,8 @@ pub fn init_store(
     allow_any_filesystem: bool,
 ) -> Result<()> {
     let config = ZkMinerConfig::load(config_path)?;
+    // Before a sandbox starts: no copy of the key in what it inherits.
+    super::run::take_key_env(&config);
     config.validate_network()?;
     let dir = match dir.or_else(|| config.retention.as_ref().map(|r| r.dir.clone())) {
         Some(d) => d,
@@ -130,6 +132,8 @@ pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Re
     use zkminer_config::witness::SandboxModeConfig;
     use zkminer_witness_host::{paths, spawner::Spawner};
     let config = ZkMinerConfig::load(config_path)?;
+    // Before a sandbox starts: no copy of the key in what it inherits.
+    super::run::take_key_env(&config);
     config.validate_network()?;
     let secret = config_path
         .map(PathBuf::from)
@@ -186,6 +190,8 @@ pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Re
 pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Result<()> {
     use zkminer_witness_host::{paths, spawner::Spawner};
     let config = ZkMinerConfig::load(config_path)?;
+    // Before a sandbox starts: no copy of the key in what it inherits.
+    super::run::take_key_env(&config);
     config.validate_network()?;
     let probe = match probe {
         Some(p) => p,
