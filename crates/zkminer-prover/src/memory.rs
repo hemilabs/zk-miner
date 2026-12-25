@@ -2850,6 +2850,22 @@ pub fn admissible_unmeasured_peak_for(backend: &str, host_total: u64) -> u64 {
     unmeasured_peak_for(backend).min(max_admissible_budget(host_total))
 }
 
+/// A card's raw learned figure (`LearnedPeaks`) after a proof ran the host short of it
+/// (`WorkerPool::raise_learned_after_shortage`): an eighth above `old`, and no less than
+/// `published`, but never past what charges `ceiling` (`learned_host_peak` charges a raw figure an
+/// eighth more): a shortage alone must not take a figure to where the host can never admit the
+/// proof (`ram_never_admitted`, `commit_never_admitted`). A shortage says the figure fell short; it
+/// does not say the host is too small, and with no proof admitted nothing would lower it again.
+/// Never below `old`, which settled proofs taught.
+pub fn raised_after_shortage(old: u64, published: u64, ceiling: u64) -> u64 {
+    let raised = (old / 8)
+        .saturating_mul(LEARNED_PEAK_MARGIN_EIGHTHS)
+        .max(published);
+    raised
+        .min(ceiling / LEARNED_PEAK_MARGIN_EIGHTHS * 8)
+        .max(old)
+}
+
 /// Why a proof can never be admitted on this host (`WorkerPool::host_never_holds`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostTooSmall {
@@ -2859,6 +2875,8 @@ pub struct HostTooSmall {
     pub need: u64,
     /// The most of it this host has: its RAM, or what it can ever commit (`CommitFigures::total`).
     pub total: u64,
+    /// Whether `need` is a figure this card learned here (`host_peaks.json`), not the default.
+    pub learned: bool,
 }
 
 /// Windows: whether a proof that takes `need` bytes of RAM at its peak is past what a host with
@@ -5560,6 +5578,18 @@ mod windows_commit_tests {
     /// A RAM figure past what the host can admit for one proof, or a commit figure past what it can
     /// ever commit with the reserve, is never admitted; the page file named holds the proof beside
     /// what else is committed.
+    /// A raise after a shortage rises by an eighth, no less than the published figure, never past
+    /// what charges the ceiling, and never below what settled proofs taught.
+    #[test]
+    fn a_shortage_raise_stays_under_the_hosts_ceiling() {
+        assert_eq!(raised_after_shortage(16 * GIB, 0, u64::MAX), 18 * GIB);
+        assert_eq!(raised_after_shortage(0, 40 * GIB, u64::MAX), 40 * GIB);
+        let ceiling = 45 * GIB;
+        let raised = raised_after_shortage(0, 40 * GIB, ceiling - GIB);
+        assert!(raised / 8 * 9 <= ceiling - GIB, "{raised}");
+        assert_eq!(raised_after_shortage(60 * GIB, 0, ceiling), 60 * GIB);
+    }
+
     #[test]
     fn a_proof_too_large_for_the_host_is_never_admitted() {
         let reserve = DEFAULT_HOST_RESERVE_BYTES;

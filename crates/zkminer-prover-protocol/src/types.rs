@@ -2604,6 +2604,24 @@ impl std::fmt::Display for HostMemoryShortage {
 
 impl std::error::Error for HostMemoryShortage {}
 
+/// Context on an attempted `HostMemoryShortage` (Windows): by the miner's own reading the host ran
+/// short of commit for something other than its processes, and the proof's own job stayed within
+/// what it was charged. The attempt still counts (a worker can hold commit where the miner does not
+/// see it), but it marks no one: the host's trouble is not the requester's or the program's. Only
+/// the dispatcher constructs it.
+#[derive(Debug, Clone, Copy)]
+pub struct ShortageOutsideTheJob;
+
+impl std::fmt::Display for ShortageOutsideTheJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the host ran short of commit for something other than the miner, with this proof \
+             within what it was charged"
+        )
+    }
+}
+
 /// Context on a `HostMemoryShortage` refused only to keep memory for a job that has waited longer
 /// for it (the dispatcher's memory line): the memory is there, but taking it would hold that job up.
 #[derive(Debug, Clone, Copy)]

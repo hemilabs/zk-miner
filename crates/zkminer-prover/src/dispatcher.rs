@@ -547,6 +547,15 @@ fn note_host_too_small(backend: &str, short: &crate::memory::HostTooSmall) {
     drop(pages);
     let held = "its jobs are not claimed here, and one already held waits, not counted against \
                 its attempts, until its release point";
+    // A learned figure is this card's own: if the PC ran the zkVM before, the figure is what
+    // changed, and the remedy is to start it from the default again.
+    let learned = if short.learned {
+        " The figure was learned from this card's proofs here: if this PC proved it before, stop the \
+         miner and remove the card's entry from ~/.zkminer/host_peaks.json to start it from the \
+         default."
+    } else {
+        ""
+    };
     match short.kind {
         HostMemoryKind::Commit => {
             // What the PC's other programs commit now, for the page file that would hold a proof
@@ -570,7 +579,7 @@ fn note_host_too_small(backend: &str, short: &crate::memory::HostTooSmall) {
                  can ever commit ({:.0} GiB, keeping {:.0} GiB for Windows): {held}. A page file of \
                  at least {:.0} GB lets it run beside what this PC commits now (System Properties, \
                  Advanced, Performance, Virtual memory: system managed on a disk with that much \
-                 free, or a custom size). (Paged at most once an hour.)",
+                 free, or a custom size).{learned} (Paged at most once an hour.)",
                 gib(short.need),
                 gib(short.total),
                 gib(crate::memory::DEFAULT_HOST_RESERVE_BYTES),
@@ -581,7 +590,7 @@ fn note_host_too_small(backend: &str, short: &crate::memory::HostTooSmall) {
             "PAGE: HOST-RAM-TOO-SMALL — a {backend} proof takes about {:.0} GiB of RAM at once \
              here, more than this {:.0} GiB PC can give one proof beside Windows and its programs \
              ({:.0} GiB): on Windows such a proof would page the whole PC rather than fail, so \
-             {held}. Mine another zkVM here, or add RAM. (Paged at most once an hour.)",
+             {held}. Mine another zkVM here, or add RAM.{learned} (Paged at most once an hour.)",
             gib(short.need),
             gib(short.total),
             gib(crate::memory::max_admissible_budget(short.total)),
@@ -14389,16 +14398,36 @@ impl WorkerPool {
                     kind: zkminer_prover_protocol::types::HostMemoryKind::Ram,
                     need,
                     total,
+                    learned: self.has_learned(&self.learned_peaks, key, po2),
                 });
             }
         }
         let total = crate::memory::commit_figures()?.total;
         let need = self.slot_commit_peak(key, po2);
-        crate::memory::commit_never_admitted(need, total).then_some(crate::memory::HostTooSmall {
+        crate::memory::commit_never_admitted(need, total).then(|| crate::memory::HostTooSmall {
             kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
             need,
             total,
+            learned: self.has_learned(&self.learned_commit, key, po2),
         })
+    }
+
+    /// Whether `key`'s card has a figure in `learned` that charges a proof at `po2`.
+    fn has_learned(
+        &self,
+        learned: &Mutex<HashMap<String, crate::memory::LearnedPeaks>>,
+        key: &str,
+        po2: Option<u8>,
+    ) -> bool {
+        learned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.learn_key(key))
+            .is_some_and(|l| {
+                l.range(po2.unwrap_or(crate::memory::BASELINE_PO2)..)
+                    .next()
+                    .is_some()
+            })
     }
 
     /// Windows: why no card of `backend` here can ever be admitted for its proofs (at the size each
@@ -14458,28 +14487,57 @@ impl WorkerPool {
     /// not cover it: raise the figure, never lower it. Each measure goes to the larger of an eighth
     /// above what was learned and the published figure. Dropping it instead charged an SP1 card
     /// that had just run short its 40 GiB default, below the 41.6 GiB it had learned.
-    fn raise_learned_after_shortage(&self, key: &str, po2: Option<u8>) {
+    fn raise_learned_after_shortage(
+        &self,
+        key: &str,
+        po2: Option<u8>,
+        kind: zkminer_prover_protocol::types::HostMemoryKind,
+    ) {
+        use zkminer_prover_protocol::types::HostMemoryKind;
+        // What the host can admit of it at most, which a raise from shortages alone never passes.
+        let ceiling = match kind {
+            HostMemoryKind::Ram => crate::memory::max_admissible_budget(
+                crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
+            ),
+            HostMemoryKind::Commit => crate::memory::commit_figures().map_or(u64::MAX, |c| {
+                c.total
+                    .saturating_sub(crate::memory::DEFAULT_HOST_RESERVE_BYTES)
+            }),
+        };
+        self.raise_learned_within(key, po2, kind, ceiling);
+    }
+
+    /// `raise_learned_after_shortage` against a `ceiling` already read: only the figure of the
+    /// memory that ran short (a commit shortage says nothing of RAM), by
+    /// `memory::raised_after_shortage`.
+    fn raise_learned_within(
+        &self,
+        key: &str,
+        po2: Option<u8>,
+        kind: zkminer_prover_protocol::types::HostMemoryKind,
+        ceiling: u64,
+    ) {
         let backend = key.split(':').next().unwrap_or(key);
         let card = self.learn_key(key);
         let at = po2.unwrap_or(crate::memory::BASELINE_PO2);
-        let commit_published = {
-            let base = crate::memory::unmeasured_commit_for(backend);
-            po2.map_or(base, |p| crate::memory::peak_for_po2(base, p))
-        };
-        for (learned, published) in [
-            (
+        let (learned, published) = match kind {
+            zkminer_prover_protocol::types::HostMemoryKind::Ram => (
                 &self.learned_peaks,
                 self.published_host_peak_at_po2(backend, po2),
             ),
-            (&self.learned_commit, commit_published),
-        ] {
+            zkminer_prover_protocol::types::HostMemoryKind::Commit => (&self.learned_commit, {
+                let base = crate::memory::unmeasured_commit_for(backend);
+                po2.map_or(base, |p| crate::memory::peak_for_po2(base, p))
+            }),
+        };
+        {
             let mut learned = learned.lock().unwrap_or_else(|e| e.into_inner());
-            let card_peaks = learned.entry(card.clone()).or_default();
+            let card_peaks = learned.entry(card).or_default();
             // From what the card is charged at `at` now: a figure learned at a larger po2 charges
             // this one too (`memory::learned_host_peak`), and a new entry seeded from 0 would hide it.
             let charged = card_peaks.range(at..).next().map_or(0, |(_, &p)| p);
             let peak = card_peaks.entry(at).or_insert(charged);
-            *peak = (*peak / 8 * 9).max(published);
+            *peak = crate::memory::raised_after_shortage(*peak, published, ceiling);
         }
         self.save_host_peaks();
     }
@@ -19522,6 +19580,8 @@ impl WorkerPool {
                     h.await_exit_visible(Duration::from_secs(1));
                 }
             }
+            // A host shortage the proof's own job stayed within (set below): it marks no one.
+            let mut outside_the_job = false;
             // Not a decline, whatever status it exited with (`WorkerHandle::exited_declined`): it
             // was sent this job's guest, which may have chosen that status. A death like any other.
             #[cfg(unix)]
@@ -19649,9 +19709,15 @@ impl WorkerPool {
                     || low_water
                         .lowest()
                         .is_some_and(|l| l <= crate::memory::HOST_SHORT_LOW_WATER_BYTES);
-                if seen_short && !(foreign && self.stayed_within_charge(key, po2, want, &low_water))
-                {
-                    self.raise_learned_after_shortage(key, po2);
+                let within = foreign && self.stayed_within_charge(key, po2, want, &low_water);
+                // Marks no one (`ShortageOutsideTheJob`), though it costs the attempt.
+                outside_the_job = cfg!(windows) && within;
+                if seen_short && !within {
+                    self.raise_learned_after_shortage(
+                        key,
+                        po2,
+                        zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
+                    );
                 }
                 Self::mark_slot_dead(&mut slot, entry);
             } else {
@@ -19663,16 +19729,20 @@ impl WorkerPool {
             // a prover failure, so the retry loop does not exclude a healthy slot. It counts the
             // attempt: whether the worker's own processes took the commit cannot be told for sure.
             if host_oom {
-                return Err(anyhow::Error::new(
-                    zkminer_prover_protocol::types::HostMemoryShortage {
+                let shortage =
+                    anyhow::Error::new(zkminer_prover_protocol::types::HostMemoryShortage {
                         kind: zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
                         attempted: true,
                         slot_key: key.to_string(),
                         needed: want,
                         reserved: self.reserved_host_memory(),
                         available: crate::memory::mem_available_bytes().unwrap_or(0),
-                    },
-                ));
+                    });
+                return Err(if outside_the_job {
+                    shortage.context(zkminer_prover_protocol::types::ShortageOutsideTheJob)
+                } else {
+                    shortage
+                });
             }
 
             // Stopped because Windows was paging the proof off its card for another program's memory:
@@ -19918,25 +19988,35 @@ impl WorkerPool {
                         low_water.lowest().unwrap_or(0) as f64 / 1024.0 / 1024.0 / 1024.0,
                     );
                     note_host_commit_short(key, low_water.lowest());
-                    // The card's figure covered this job if the proof stayed within it.
-                    if !self.stayed_within_charge(key, po2, want, &low_water) {
-                        self.raise_learned_after_shortage(key, po2);
+                    // The card's figure covered this job if the proof stayed within it, and then the
+                    // shortage marks no one.
+                    let within = self.stayed_within_charge(key, po2, want, &low_water);
+                    if !within {
+                        self.raise_learned_after_shortage(
+                            key,
+                            po2,
+                            zkminer_prover_protocol::types::HostMemoryKind::Commit,
+                        );
                     }
                     entry.clear_pid();
                     if let Some(h) = slot.handle.as_mut() {
                         h.kill();
                     }
                     Self::mark_slot_dead(&mut slot, entry);
-                    return Err(anyhow::Error::new(
-                        zkminer_prover_protocol::types::HostMemoryShortage {
+                    let shortage =
+                        anyhow::Error::new(zkminer_prover_protocol::types::HostMemoryShortage {
                             kind: zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
                             attempted: true,
                             slot_key: key.to_string(),
                             needed: want,
                             reserved: self.reserved_host_memory(),
                             available: crate::memory::mem_available_bytes().unwrap_or(0),
-                        },
-                    ));
+                        });
+                    return Err(if within {
+                        shortage.context(zkminer_prover_protocol::types::ShortageOutsideTheJob)
+                    } else {
+                        shortage
+                    });
                 }
                 if matches!(kind, ErrorKind::ResourceExhausted) {
                     tracing::warn!("Worker {key} OOM — killing for respawn with clean GPU state");
@@ -30559,11 +30639,21 @@ mod learned_host_peak_tests {
         // A proof that ran the host short raises the card's charge, never lowers it: an eighth above
         // what was learned, and no less than the published figure.
         let before = pool.slot_commit_peak("risc0:cuda:1", Some(19));
-        pool.raise_learned_after_shortage("risc0:cuda:1", Some(19));
+        pool.raise_learned_within(
+            "risc0:cuda:1",
+            Some(19),
+            zkminer_prover_protocol::types::HostMemoryKind::Commit,
+            u64::MAX,
+        );
         let after = pool.slot_commit_peak("risc0:cuda:1", Some(19));
         assert!(after >= default(Some(19)), "{after} < the published figure");
         assert!(after > before, "{after} did not rise from {before}");
-        pool.raise_learned_after_shortage("risc0:cuda:1", Some(19));
+        pool.raise_learned_within(
+            "risc0:cuda:1",
+            Some(19),
+            zkminer_prover_protocol::types::HostMemoryKind::Commit,
+            u64::MAX,
+        );
         assert!(pool.slot_commit_peak("risc0:cuda:1", Some(19)) > after);
         // A card whose only figure is at a larger po2 is charged that figure at a smaller one; a
         // shortage there raises from it, not from nothing (which hid it behind the published one).
@@ -30577,7 +30667,12 @@ mod learned_host_peak_tests {
             40 * GIB,
         );
         let before = pool.slot_commit_peak("risc0:cuda:0", Some(20));
-        pool.raise_learned_after_shortage("risc0:cuda:0", Some(20));
+        pool.raise_learned_within(
+            "risc0:cuda:0",
+            Some(20),
+            zkminer_prover_protocol::types::HostMemoryKind::Commit,
+            u64::MAX,
+        );
         let after = pool.slot_commit_peak("risc0:cuda:0", Some(20));
         assert!(
             after > before,
@@ -30595,13 +30690,10 @@ mod learned_host_peak_tests {
         let src = &src[..src
             .find("fn a_shortage_from_outside_does_not_raise_the_cards_figure")
             .unwrap()];
-        let raise = "self.raise_learned_after_shortage(key, po2);";
+        let raise = "self.raise_learned_after_shortage(\n";
         let calls: Vec<usize> = src.match_indices(raise).map(|(i, _)| i).collect();
         assert_eq!(calls.len(), 2, "one raise per shortage path");
-        let gates = [
-            "if seen_short && !(foreign && self.stayed_within_charge(key, po2, want, &low_water))",
-            "if !self.stayed_within_charge(key, po2, want, &low_water) {",
-        ];
+        let gates = ["if seen_short && !within {", "if !within {"];
         for (at, gate) in calls.into_iter().zip(gates) {
             let before = &src[..at];
             let start = before.rfind(gate).expect("each raise is gated");
@@ -30609,6 +30701,66 @@ mod learned_host_peak_tests {
                 !before[start..].contains('}'),
                 "the raise at byte {at} is not inside `{gate}`"
             );
+        }
+        // Each gate's `within` is the miner's reading that the shortage was not the proof's.
+        assert!(src.contains(
+            "let within = foreign && self.stayed_within_charge(key, po2, want, &low_water);"
+        ));
+        assert!(src.contains("let within = self.stayed_within_charge(key, po2, want, &low_water);"));
+    }
+
+    /// A measure worker's death is the host's only when the miner's own reading puts the shortage
+    /// outside its processes (this measurement's sections among them) and its job, sections
+    /// counted, stayed within its charge; the slot still counts it, which throttles a storm.
+    #[test]
+    fn a_measurement_that_took_commit_itself_is_never_the_hosts() {
+        let src = include_str!("dispatcher.rs");
+        let exec = &src[src.find("    pub fn execute_cycles(").unwrap()..];
+        let exec = &exec[..exec.find("\n    pub fn ").unwrap_or(exec.len())];
+        let death = exec
+            .find("&& crate::memory::measure_death_is_the_hosts(")
+            .expect("a death is judged");
+        let before = &exec[..death];
+        assert!(before[before.rfind("if limit_hit.is_none()").unwrap()..]
+            .contains("&& low_water.foreign_shortage()"));
+        let after = &exec[death..];
+        let verdict = &after[..after.find("return Err(").unwrap()];
+        assert!(verdict.contains("Self::mark_slot_failed(&mut slot, entry);"));
+        assert!(!verdict.contains("mark_slot_dead"));
+    }
+
+    /// One shortage on an unlearned SP1 card of an ordinary 64 GB PC raises only the figure that
+    /// ran short, and never to where the PC could no longer admit SP1 at all: it stays claimable.
+    #[test]
+    fn one_shortage_does_not_switch_a_backend_off() {
+        use zkminer_prover_protocol::types::HostMemoryKind;
+        let pool = pool(&["sp1:cuda:0"]);
+        let key = "sp1:cuda:0";
+        // A "64 GB" PC: 63.8 GiB of RAM; with no page file it commits about as much.
+        let ram = 63 * GIB + 4 * GIB / 5;
+        let commit_total = ram;
+        let ram_ceiling = crate::memory::max_admissible_budget(ram);
+        let commit_ceiling = commit_total - crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let ram_before = pool.slot_host_need(key, None);
+        // A commit shortage: the commit figure rises, within what the PC can commit; RAM untouched.
+        pool.raise_learned_within(key, None, HostMemoryKind::Commit, commit_ceiling);
+        assert_eq!(pool.slot_host_need(key, None), ram_before);
+        assert!(pool
+            .learned_peaks
+            .lock()
+            .unwrap()
+            .get(&pool.learn_key(key))
+            .is_none());
+        assert!(!crate::memory::commit_never_admitted(
+            pool.slot_commit_peak(key, None),
+            commit_total
+        ));
+        // RAM shortages, as many as it takes: the RAM figure rises, never past what the PC admits.
+        for _ in 0..5 {
+            pool.raise_learned_within(key, None, HostMemoryKind::Ram, ram_ceiling);
+            let need = pool.slot_host_need(key, None);
+            assert!(need <= ram_ceiling, "{need} > {ram_ceiling}");
+            assert!(!crate::memory::ram_never_admitted(need, ram));
         }
     }
 

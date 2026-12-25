@@ -1206,9 +1206,16 @@ escape its executor:
   that card grew while the proof ran, or they held 1 GiB or more of it when it started; otherwise
   the proof's own memory did not fit, and the attempt counts as failed. A worker chooses its exit
   code and how much memory it asks for, so neither is taken as its word that the fault lies
-  elsewhere. A measurement whose worker dies while the host is out of commit, its job never
-  holding more than at the start plus what the measurement was charged and no limit refusing it,
-  is struck as any death is, but three such set its input aside for half an hour, as timeouts do,
+  elsewhere. A proof that dies in a shortage the miner reads as another program's, its own job
+  within what it was charged, still costs the attempt, but marks neither its submitter nor its
+  program, at its last attempt or at its budget's end: another account's program, or the
+  operator's own, can cost a job its attempts and a penalised release, never the requester's
+  standing. A shortage raises a card's figure only for the memory that ran short, and never past
+  what the host can admit, so a shortage alone never takes a zkVM off the PC. A measurement whose
+  worker dies while the host is out of commit, its job (the pagefile-backed sections its processes
+  hold counted, which no job limit is) never holding more than at the start plus what the
+  measurement was charged, no limit refusing it, and the shortage not explained by the miner's own
+  processes, is struck as any death is, but three such set its input aside for half an hour, as timeouts do,
   not for good: a guest that runs the host short beside it (with commit its job's limit does not
   cover) can delay another job's measurement that long, and no more. One that took more than its
   charge failed by its own doing.

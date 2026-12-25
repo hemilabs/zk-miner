@@ -20265,6 +20265,10 @@ async fn process_job_lifecycle(
         // proof on this host (`WorkerPool::backend_never_held`): it waits for the host to change,
         // not counted, and a budget that runs out meanwhile is the host's (see the wait below).
         let mut waiting_for_host = false;
+        // Whether a proof of it died in a host shortage the miner read as another's, with the
+        // proof's own job within its charge (`ShortageOutsideTheJob`): a release that follows marks
+        // no one.
+        let mut host_short_outside = false;
         // The job clock as this pass read it: held, and the credit still coming (a hold's grace,
         // a running grace's tail), for the GPU-memory wait's bound as for the loop's own.
         let mut clock_held = false;
@@ -20357,6 +20361,7 @@ async fn process_job_lifecycle(
                             && !disk_short
                             && !warned_page_file_disk
                             && !waiting_for_host
+                            && !host_short_outside
                         {
                             note_post_claim_divergence(
                                 program_id,
@@ -21257,6 +21262,11 @@ async fn process_job_lifecycle(
                         let kept_for_another = e
                             .downcast_ref::<zkminer_prover_protocol::types::MemoryKeptForWaiter>()
                             .is_some();
+                        if e.downcast_ref::<zkminer_prover_protocol::types::ShortageOutsideTheJob>()
+                            .is_some()
+                        {
+                            host_short_outside = true;
+                        }
                         let waited = memory_wait_since
                             .get_or_insert_with(std::time::Instant::now)
                             .elapsed();
@@ -21409,7 +21419,10 @@ async fn process_job_lifecycle(
                         // A proof OOM-killed mid-run is a failure after a clean measurement like any
                         // other (a guest can balloon host memory on purpose, or take it where the
                         // miner does not look). Only an admission refusal — nothing ran — is exempt.
-                        if rode_measurement && shortage.attempted {
+                        // Never for a shortage the miner read as the host's, with the proof's own
+                        // job within its charge (`ShortageOutsideTheJob`): the attempts it cost are
+                        // the host's trouble, not the requester's or the program's.
+                        if rode_measurement && shortage.attempted && !host_short_outside {
                             note_post_claim_divergence(
                                 program_id,
                                 backend,
@@ -30442,7 +30455,13 @@ mod tests {",
             "                            behind_ours || host_too_small,\n",
             "                            hopeless_next == Some(GpuMemoryWait::Wait),\n",
         )));
-        assert!(code.contains("if rode_measurement && shortage.attempted {"));
+        assert!(code.contains("if rode_measurement && shortage.attempted && !host_short_outside {"));
+        // The miner's reading that the host ran short around a job within its charge marks no one,
+        // at the last attempt or at the budget's end.
+        assert!(code.contains(
+            "if e.downcast_ref::<zkminer_prover_protocol::types::ShortageOutsideTheJob>()"
+        ));
+        assert!(code.contains("&& !host_short_outside\n                        {"));
         // A lock no card of its backend can ever be admitted for here waits, free, for the host to
         // change, never given up as hopeless, and a budget that runs out meanwhile marks nobody.
         assert!(code.contains(
