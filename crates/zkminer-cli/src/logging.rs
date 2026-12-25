@@ -399,6 +399,23 @@ impl Unwritten {
     }
 }
 
+/// [`page_stamp`]'s time, in unix seconds (the dashboard's copy of a page carries it too).
+pub fn page_time(dir: &Path, now: i64) -> i64 {
+    now.max(read_ack(dir).saturating_add(1))
+}
+
+/// The time a page logged at `now` (unix seconds) is stamped with in `dir`'s `pages.log`: `now`, but
+/// always after the acknowledgement in `pages.ack`. An acknowledgement is a time, and every page
+/// stamped at or before it counts as acknowledged: after the clock is set back (a clock that ran
+/// ahead, corrected), the pages of the next stretch would otherwise be stamped before an earlier
+/// acknowledgement and never shown as new, by `zkminer status` or the dashboard.
+pub fn page_stamp(dir: &Path, now: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(page_time(dir, now), 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
 /// A `tracing` layer that sends each WARN or ERROR event whose message starts with `PAGE` (and
 /// that is not worker output) to `pages.log` and, on Windows, the event log.
 ///
@@ -467,7 +484,7 @@ impl PageSink {
 
     /// Record one page (already cleaned).
     fn page(&self, text: &str) {
-        let stamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let stamp = page_stamp(&self.dir, chrono::Utc::now().timestamp());
         {
             let mut unwritten = self.unwritten.lock().unwrap_or_else(|p| p.into_inner());
             let line = format!("{stamp} {text}");
@@ -1449,6 +1466,26 @@ mod tests {
         assert!(pages[0].1.contains("PAGES-LOST — 1 page(s)"), "{pages:?}");
         assert!(pages[1].1.ends_with("PAGE: LOCK-LATE — two"), "{pages:?}");
         assert_eq!(sink.unwritten.lock().unwrap().count, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page is stamped after the acknowledgement, whatever the clock says: after the clock is
+    /// set back below an acknowledgement, a new page is still unacknowledged (and new).
+    #[test]
+    fn a_page_is_stamped_after_the_acknowledgement() {
+        let dir = temp_dir("stamp-after-ack");
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        // No acknowledgement: the clock's time.
+        assert_eq!(page_stamp(&dir, at("2026-12-24T10:00:00Z")), "2026-12-24T10:00:00Z");
+        write_ack(&dir, at("2026-12-24T12:00:00Z")).unwrap();
+        // The clock set back two hours: stamped one second after the acknowledgement.
+        let stamp = page_stamp(&dir, at("2026-12-24T10:00:05Z"));
+        assert_eq!(stamp, "2026-12-24T12:00:01Z");
+        append_page(&dir, &format!("{stamp} PAGE: LOCK-AT-RISK 0x1 — x"), PAGES_CAP).unwrap();
+        let pages = read_pages(&dir);
+        assert!(pages.iter().all(|(t, _)| *t > read_ack(&dir)), "{pages:?}");
+        // Later than the acknowledgement: the clock's time again.
+        assert_eq!(page_stamp(&dir, at("2026-12-24T13:00:00Z")), "2026-12-24T13:00:00Z");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

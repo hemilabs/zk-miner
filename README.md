@@ -1926,11 +1926,14 @@ Worth knowing:
   source `zkminer` (a Task Scheduler task "On an event", log Application, source zkminer, no event
   id; or a monitoring agent's rule), not on a list of ids: a new code is not on your list. `zkminer status` prints the last ten
   pages and exits 2 while one is unacknowledged or locks are held with no miner running to drive
-  them (0 otherwise, 1 when it cannot run); `zkminer status --ack` acknowledges every page up to the latest,
+  them, also once their cutoffs have passed (they are being slashed unless settled: start the
+  miner, which clears what was settled) (0 otherwise, 1 when it cannot run); `zkminer status --ack` acknowledges every page up to the latest,
   and first prints, beside the last ten, each earlier one not acknowledged yet (the latest of each
   code, with how many more of it there were).
   The dashboard keeps each page of the run as a red line on every tab until `A` acknowledges it,
   in the same `pages.ack` (so `zkminer status` then counts it acknowledged too, and the reverse).
+  A page is stamped after the last acknowledgement even when the PC clock was set back since, so
+  a corrected clock never makes a new page count as acknowledged.
   The NSSM recipe above keeps the service's own stdout and stderr in the account's
   `.zkminer\logs\service.log` (a start-up error or a refusal is said there only), rotated at 10
   MB while the miner runs too (without `AppRotateOnline 1` NSSM rotates only when the service

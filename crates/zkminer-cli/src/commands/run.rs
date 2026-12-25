@@ -4818,7 +4818,8 @@ static PAGES: std::sync::Mutex<std::collections::VecDeque<(i64, String)>> =
 
 /// Queue a PAGE line for the dashboard's log and banner.
 pub(crate) fn note_page(msg: String) {
-    let at = chrono::Utc::now().timestamp();
+    // As `pages.log` stamps it: after the acknowledgement, whatever the clock says.
+    let at = crate::logging::page_time(&crate::logging::logs_dir(), chrono::Utc::now().timestamp());
     let mut q = PAGES.lock().unwrap_or_else(|p| p.into_inner());
     if q.len() >= 64 {
         q.pop_front();
