@@ -15982,6 +15982,10 @@ async fn process_job_lifecycle(
         proving_timeout
     };
 
+    // What the miner checks itself of the seal each attempt returns, before anything is built on it
+    // (`fulfil::check_worker_proof`).
+    let seal_kind = fulfil::WorkerSeal::of(backend, descriptor.proofSystemId);
+
     // Which worker slot actually produced the proof — captured on success so
     // the miner log ties a job to the physical GPU that proved it.
     let proved_on: Option<String>;
@@ -16512,6 +16516,32 @@ async fn process_job_lifecycle(
                 Err(e) => return Err(anyhow::anyhow!("prove task panicked: {e}")),
             };
 
+            // The miner's own check of what the worker returned, before anything is built on it
+            // (the Keccak STARK stage, the fulfil): a worker ran the requester's guest, and its word
+            // for its proof is not taken. A RISC Zero Groth16 proof is verified here for the job's
+            // programId and the journal it came with; an SP1 seal is held to its size and prefix.
+            // One that fails is a failed attempt of its card, so the next goes to another: it is
+            // never fulfilled, and what would have been the fulfil's revert costs no gas.
+            let proof_result = match proof_result {
+                Ok(p) => {
+                    match fulfil::check_worker_proof(seal_kind, descriptor.programId, p).await {
+                        Ok(p) => Ok(p),
+                        Err(defect) => {
+                            // The worker that returned it is not given another proof: it is ended
+                            // (off this task: the call waits for the slot), and the slot's next
+                            // proof starts a fresh one.
+                            if let Some(k) = used_slot.clone() {
+                                tokio::task::spawn_blocking(move || pool.recycle_slot(&k));
+                            }
+                            Err(anyhow::Error::new(fulfil::SealRejected {
+                                slot: used_slot.clone(),
+                                defect,
+                            }))
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            };
             retry_card = retry_pin_after(
                 retry_card,
                 used_slot.as_deref(),

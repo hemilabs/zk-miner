@@ -6434,23 +6434,26 @@ impl WitnessRuntime {
         } else {
             Vec::new()
         };
-        if let Some(ps) = keccak {
-            // The hybrid's Groth16 leg goes on chain as the inline one does: any other length or
-            // prefix would revert after the fulfil's gas.
-            let selector = run::risc0_seal_selector();
-            if ps.carries_risc0_groth16()
-                && (seal.len() != run::RISC0_GROTH16_SEAL_LEN || seal[..4] != selector)
-            {
+        // A Groth16 seal (`risczero.groth16.v1`, and the hybrid's leg) goes on chain as the inline
+        // one does: any other length or prefix, or a proof that does not verify for the job's
+        // programId and this journal, would revert after the fulfil's gas. Held to all three here,
+        // in the miner, before the Keccak stage and the fulfil.
+        if keccak.is_none_or(|p| p.carries_risc0_groth16()) {
+            let defect = run::fulfil::risc0_onchain_seal_defect(
+                l.descriptor.programId,
+                &proof.journal,
+                &seal,
+            )
+            .await;
+            if let Some(why) = defect {
                 l.failure = proof_defect;
                 bail!(
-                    "the hybrid's Groth16 seal is {} bytes prefixed 0x{}, not {} bytes prefixed 0x{}; \
-                     releasing instead of publishing it",
-                    seal.len(),
-                    hex::encode(&seal[..seal.len().min(4)]),
-                    run::RISC0_GROTH16_SEAL_LEN,
-                    hex::encode(selector)
+                    "the proof's Groth16 seal would not settle the job ({why}); releasing instead \
+                     of publishing it"
                 );
             }
+        }
+        if let Some(ps) = keccak {
             // The verifier refusing the fulfil while the registry holds no fact for the claim (an
             // endpoint that answered for a fact not there, a reorg of the fact's block) is no fault
             // of the proof: the session is staged again, once, and the fulfil retried.

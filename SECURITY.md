@@ -1185,6 +1185,18 @@ no second one):
   proof's worker can read every bundle in the retention store, other requesters' included.
   Its results go back to the miner over its pipe, and a guest controls its journal, so anything it
   can read it can publish: keep secrets out of the readable paths.
+- **An SP1 seal is not verified by the miner.** What a worker returns as a proof is checked in the
+  miner's own process before anything is built on it. A RISC Zero Groth16 proof (inline and
+  witness, and the Groth16 leg of the hybrid id) is verified there for the job's `programId` and
+  the journal it came with, under the linked risc0's verifier parameters, which is what the
+  chain's verifier decides. One that fails is never sent: an inline job's is a failed attempt of
+  its card (the worker is ended and the job proven again on another), a witness lock is
+  released. This build links no SP1 verifier, so an SP1 seal is held to its size and its
+  circuit's 4-byte prefix only (and its journal to the job's binding). An SP1 worker under an
+  escaped guest's control can therefore still return a seal the chain's verifier refuses: that
+  costs one reverted fulfil's gas and the release penalty of that lock. A single-leg Keccak STARK
+  proof carries no Groth16 seal; its receipt is re-proven by the CPU unit and that result is
+  verified.
 - **SP1's shared memory.** SP1's executor shares the guest's memory and trace ring with its runner
   process through memfds, which have no name. That hides them from confined processes only: an
   unconfined process of the same uid (the miner, a worker before it confines itself, `rocm-smi`, or

@@ -1,8 +1,466 @@
 //! The inline fulfil (`process_job_lifecycle`, from the moment a proof returns): what the miner
 //! checks itself before it publishes a proof, and what its fulfil loop is held to.
+//!
+//! A worker ran the requester's guest, so what it returns as a proof is its word and no more. Before
+//! anything is built on it (the Keccak STARK stage, the fulfil) the miner checks it here, in its own
+//! process: a RISC Zero Groth16 proof is verified for the job's `programId` and the proof's journal
+//! under the linked risc0's verifier parameters, which is what the chain's verifier will decide. An
+//! SP1 seal is held to its size and its circuit's prefix only: this build links no SP1 verifier.
+
+use alloy::primitives::B256;
+use zkminer_chain::auction::ProofSystem;
+use zkminer_prover::engine::ProofOutput;
+
+/// The bare RISC Zero Groth16 proof a worker returns: the on-chain seal less its 4-byte selector.
+const RISC0_GROTH16_PROOF_LEN: usize = super::RISC0_GROTH16_SEAL_LEN - 4;
+
+/// What the miner can check of the seal a worker returned for a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkerSeal {
+    /// A RISC Zero Groth16 proof (`risczero.groth16.v1`, and the hybrid's Groth16 leg): verified.
+    Risc0Groth16,
+    /// An SP1 circuit v6.1.0 Groth16 seal: its size and prefix.
+    Sp1Groth16,
+    /// Nothing here: a single-leg Keccak STARK proof carries no Groth16 seal (its receipt is
+    /// re-proven by the CPU unit, and that one is checked: `pq::host_check`).
+    Unchecked,
+}
+
+impl WorkerSeal {
+    /// What `backend`'s proof for a `proof_system_id` job carries.
+    pub(super) fn of(backend: &str, proof_system_id: B256) -> Self {
+        if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            return WorkerSeal::Sp1Groth16;
+        }
+        if backend != zkminer_prover_protocol::BACKEND_RISC0 {
+            return WorkerSeal::Unchecked;
+        }
+        match ProofSystem::from_id(proof_system_id).filter(|p| p.needs_keccak_stark()) {
+            Some(p) if !p.carries_risc0_groth16() => WorkerSeal::Unchecked,
+            _ => WorkerSeal::Risc0Groth16,
+        }
+    }
+}
+
+/// Why the miner will not build on what a worker returned as a proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SealDefect {
+    /// Not the size of the proof system's seal.
+    Length { got: usize, want: usize },
+    /// (SP1) not prefixed with the pinned circuit's verifier hash.
+    Prefix { got: [u8; 4], want: [u8; 4] },
+    /// (RISC Zero) the Groth16 proof does not verify for the job's `programId` and the journal
+    /// it came with.
+    Unverified,
+    /// The check did not finish (it panicked on what it was given).
+    CheckDied,
+}
+
+impl std::fmt::Display for SealDefect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SealDefect::Length { got, want } => {
+                write!(f, "it is {got} bytes, not the {want} of this proof system")
+            }
+            SealDefect::Prefix { got, want } => write!(
+                f,
+                "it is prefixed 0x{}, not 0x{} (the pinned circuit's)",
+                alloy::hex::encode(got),
+                alloy::hex::encode(want)
+            ),
+            SealDefect::Unverified => f.write_str(
+                "it does not verify here for the job's programId and the journal it came with",
+            ),
+            SealDefect::CheckDied => f.write_str("the check of it did not finish"),
+        }
+    }
+}
+
+/// A proof attempt whose result the miner's own check refused: a failed attempt of the card that
+/// returned it (the next goes to another), never a fulfil. The text is the miner's own, with
+/// nothing of the worker's in it.
+#[derive(Debug)]
+pub(super) struct SealRejected {
+    pub slot: Option<String>,
+    pub defect: SealDefect,
+}
+
+impl std::fmt::Display for SealRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the seal {} returned was refused by the miner's own check: {}",
+            self.slot.as_deref().unwrap_or("the worker"),
+            self.defect
+        )
+    }
+}
+
+impl std::error::Error for SealRejected {}
+
+/// Verify a worker's bare RISC Zero Groth16 `proof` for `image_id` and `journal` under the linked
+/// risc0's verifier parameters: what the chain's `RiscZeroGroth16Verifier` of this release decides
+/// for `selector ++ proof`, the job's `programId` and `sha256(journal)`. A pairing check: a few
+/// milliseconds.
+pub(super) fn verify_risc0_groth16(
+    image_id: B256,
+    journal: &[u8],
+    proof: &[u8],
+) -> Result<(), String> {
+    use risc0_zkvm::sha::{Digest, Digestible};
+    let image = Digest::from_bytes(image_id.0);
+    let claim = risc0_zkvm::ReceiptClaim::ok(image, journal.to_vec());
+    let params = risc0_zkvm::Groth16ReceiptVerifierParameters::default().digest();
+    risc0_zkvm::Receipt::new(
+        risc0_zkvm::InnerReceipt::Groth16(risc0_zkvm::Groth16Receipt::new(
+            proof.to_vec(),
+            claim.into(),
+            params,
+        )),
+        journal.to_vec(),
+    )
+    .verify(image)
+    .map_err(|e| e.to_string())
+}
+
+/// What is wrong with the `seal` a worker returned with `journal` for a `program_id` job, if
+/// anything the miner can tell.
+pub(super) fn worker_seal_defect(
+    kind: WorkerSeal,
+    program_id: B256,
+    journal: &[u8],
+    seal: &[u8],
+) -> Option<SealDefect> {
+    match kind {
+        WorkerSeal::Risc0Groth16 => {
+            if seal.len() != RISC0_GROTH16_PROOF_LEN {
+                return Some(SealDefect::Length {
+                    got: seal.len(),
+                    want: RISC0_GROTH16_PROOF_LEN,
+                });
+            }
+            verify_risc0_groth16(program_id, journal, seal)
+                .err()
+                .map(|why| {
+                    tracing::debug!("a worker's Groth16 proof for {program_id}: {why}");
+                    SealDefect::Unverified
+                })
+        }
+        WorkerSeal::Sp1Groth16 => {
+            if seal.len() != super::SP1_GROTH16_SEAL_LEN {
+                return Some(SealDefect::Length {
+                    got: seal.len(),
+                    want: super::SP1_GROTH16_SEAL_LEN,
+                });
+            }
+            let want = super::sp1_seal_prefix();
+            let got = [seal[0], seal[1], seal[2], seal[3]];
+            (got != want).then_some(SealDefect::Prefix { got, want })
+        }
+        WorkerSeal::Unchecked => None,
+    }
+}
+
+/// [`worker_seal_defect`] for the proof an attempt returned, which comes back when nothing is
+/// wrong with it. Run off the async threads: the check is a moment's CPU work, and one that panics
+/// on what a worker sent ends its own thread and reads as a defect, not as the lifecycle's end.
+pub(super) async fn check_worker_proof(
+    kind: WorkerSeal,
+    program_id: B256,
+    proof: ProofOutput,
+) -> Result<ProofOutput, SealDefect> {
+    if kind == WorkerSeal::Unchecked {
+        return Ok(proof);
+    }
+    let checked = tokio::task::spawn_blocking(move || {
+        let defect = worker_seal_defect(kind, program_id, &proof.journal, &proof.seal);
+        (proof, defect)
+    })
+    .await;
+    match checked {
+        Ok((proof, None)) => Ok(proof),
+        Ok((_, Some(defect))) => Err(defect),
+        Err(_) => Err(SealDefect::CheckDied),
+    }
+}
+
+/// A RISC Zero Groth16 seal in its on-chain form (`selector ++ proof`), held to what the chain
+/// will hold it to: its length, this run's selector, and the proof itself for `program_id` and
+/// `journal`. `None`: it would settle. For a path that builds the on-chain seal before it checks
+/// it (the witness fulfil).
+pub(super) async fn risc0_onchain_seal_defect(
+    program_id: B256,
+    journal: &[u8],
+    seal: &[u8],
+) -> Option<String> {
+    let selector = super::risc0_seal_selector();
+    if seal.len() != super::RISC0_GROTH16_SEAL_LEN || seal[..4] != selector {
+        return Some(format!(
+            "it is {} bytes prefixed 0x{}, not {} bytes prefixed 0x{}",
+            seal.len(),
+            alloy::hex::encode(&seal[..seal.len().min(4)]),
+            super::RISC0_GROTH16_SEAL_LEN,
+            alloy::hex::encode(selector)
+        ));
+    }
+    let (journal, proof) = (journal.to_vec(), seal[4..].to_vec());
+    let defect = tokio::task::spawn_blocking(move || {
+        worker_seal_defect(WorkerSeal::Risc0Groth16, program_id, &journal, &proof)
+    })
+    .await
+    .unwrap_or(Some(SealDefect::CheckDied));
+    defect.map(|d| d.to_string())
+}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use zkminer_chain::deployment::risc0_preflight as pf;
+
+    /// The contract suite's preflight receipt: a real RISC Zero Groth16 proof of the linked
+    /// release, its image id and its journal.
+    fn real() -> (B256, Vec<u8>, Vec<u8>) {
+        let seal = pf::seal();
+        assert_eq!(seal.len(), super::super::RISC0_GROTH16_SEAL_LEN);
+        (pf::IMAGE_ID, pf::JOURNAL.to_vec(), seal[4..].to_vec())
+    }
+
+    fn risc0_proof(journal: Vec<u8>, seal: Vec<u8>) -> ProofOutput {
+        ProofOutput {
+            journal,
+            seal,
+            duration: std::time::Duration::from_secs(1),
+            cycles: 1 << 20,
+            succinct: None,
+        }
+    }
+
+    /// A real proof verifies for its own image id and journal, and for nothing else: another
+    /// program, another journal, a proof with one bit changed, 256 bytes of anything.
+    #[test]
+    fn a_groth16_proof_verifies_only_for_its_program_and_journal() {
+        let (image, journal, proof) = real();
+        let kind = WorkerSeal::Risc0Groth16;
+        assert_eq!(worker_seal_defect(kind, image, &journal, &proof), None);
+
+        let other = B256::repeat_byte(7);
+        assert_eq!(
+            worker_seal_defect(kind, other, &journal, &proof),
+            Some(SealDefect::Unverified),
+            "a proof of another program"
+        );
+        let mut longer = journal.clone();
+        longer.push(0);
+        assert_eq!(
+            worker_seal_defect(kind, image, &longer, &proof),
+            Some(SealDefect::Unverified),
+            "a journal the proof does not commit to"
+        );
+        assert_eq!(
+            worker_seal_defect(kind, image, &[], &proof),
+            Some(SealDefect::Unverified)
+        );
+        for bit in [0usize, 100 * 8 + 3, 255 * 8 + 7] {
+            let mut bad = proof.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(
+                worker_seal_defect(kind, image, &journal, &bad),
+                Some(SealDefect::Unverified),
+                "bit {bit} changed"
+            );
+        }
+        // What passed the length and prefix checks before: any 256 bytes.
+        for filler in [0u8, 1, 0xff] {
+            assert_eq!(
+                worker_seal_defect(kind, image, &journal, &[filler; 256]),
+                Some(SealDefect::Unverified),
+                "256 bytes of {filler:#x}"
+            );
+        }
+        for len in [0usize, 255, 257, 260, 4096] {
+            assert_eq!(
+                worker_seal_defect(kind, image, &journal, &vec![0u8; len]),
+                Some(SealDefect::Length {
+                    got: len,
+                    want: 256
+                })
+            );
+        }
+    }
+
+    /// An SP1 seal is held to its size and prefix (no SP1 verifier is linked), and a proof with
+    /// no Groth16 seal to nothing.
+    #[test]
+    fn an_sp1_seal_is_held_to_its_size_and_prefix() {
+        let kind = WorkerSeal::Sp1Groth16;
+        let id = B256::repeat_byte(1);
+        let want = super::super::sp1_seal_prefix();
+        let mut seal = vec![0u8; super::super::SP1_GROTH16_SEAL_LEN];
+        seal[..4].copy_from_slice(&want);
+        assert_eq!(worker_seal_defect(kind, id, b"journal", &seal), None);
+        seal[0] ^= 1;
+        let got = [seal[0], seal[1], seal[2], seal[3]];
+        assert_eq!(
+            worker_seal_defect(kind, id, b"journal", &seal),
+            Some(SealDefect::Prefix { got, want })
+        );
+        assert_eq!(
+            worker_seal_defect(kind, id, b"journal", &seal[..300]),
+            Some(SealDefect::Length {
+                got: 300,
+                want: super::super::SP1_GROTH16_SEAL_LEN
+            })
+        );
+        assert!(worker_seal_defect(kind, id, b"journal", &[]).is_some());
+        assert_eq!(
+            worker_seal_defect(WorkerSeal::Unchecked, id, b"journal", &[]),
+            None
+        );
+    }
+
+    /// Which check a job's proof gets: the Groth16 one for `risczero.groth16.v1` and the hybrid,
+    /// none for the single-leg Keccak STARK id (it carries no Groth16 seal), SP1's for SP1.
+    #[test]
+    fn the_check_follows_the_proof_system() {
+        use zkminer_prover_protocol::{BACKEND_RISC0, BACKEND_SP1};
+        let of = WorkerSeal::of;
+        assert_eq!(
+            of(BACKEND_RISC0, ProofSystem::Risc0Groth16.id()),
+            WorkerSeal::Risc0Groth16
+        );
+        assert_eq!(
+            of(BACKEND_RISC0, ProofSystem::Risc0Hybrid.id()),
+            WorkerSeal::Risc0Groth16
+        );
+        assert_eq!(
+            of(BACKEND_RISC0, ProofSystem::Risc0KeccakStark.id()),
+            WorkerSeal::Unchecked
+        );
+        // An id this build does not know is fulfilled as a plain Groth16 job, so it is checked
+        // as one.
+        assert_eq!(
+            of(BACKEND_RISC0, B256::repeat_byte(9)),
+            WorkerSeal::Risc0Groth16
+        );
+        assert_eq!(
+            of(BACKEND_SP1, ProofSystem::Sp1Groth16.id()),
+            WorkerSeal::Sp1Groth16
+        );
+        assert_eq!(of("openvm", B256::ZERO), WorkerSeal::Unchecked);
+    }
+
+    /// The attempt's proof comes back untouched when it verifies, and a refusal carries nothing of
+    /// the worker's text: it must not read as the worker's own "invalid proof" or "out of memory"
+    /// (those are retried on the same card, or on a larger one), but as a failure of the card.
+    #[tokio::test]
+    async fn a_refused_proof_is_the_cards_failure() {
+        let (image, journal, proof) = real();
+        let kind = WorkerSeal::Risc0Groth16;
+        let ok = check_worker_proof(kind, image, risc0_proof(journal.clone(), proof.clone()))
+            .await
+            .expect("the real proof");
+        assert_eq!((ok.journal, ok.seal), (journal.clone(), proof));
+
+        let zeros = check_worker_proof(kind, image, risc0_proof(journal, vec![0u8; 256])).await;
+        assert_eq!(zeros.err(), Some(SealDefect::Unverified));
+
+        for defect in [
+            SealDefect::Length { got: 1, want: 256 },
+            SealDefect::Prefix {
+                got: [1, 2, 3, 4],
+                want: [5, 6, 7, 8],
+            },
+            SealDefect::Unverified,
+            SealDefect::CheckDied,
+        ] {
+            let e = anyhow::Error::new(SealRejected {
+                slot: Some("risc0:cuda:0".to_string()),
+                defect,
+            });
+            let msg = format!("{e:#}");
+            assert!(
+                !super::super::is_invalid_proof(&msg),
+                "read as the worker's invalid proof: {msg}"
+            );
+            assert!(
+                !zkminer_prover_protocol::types::is_gpu_oom(&msg),
+                "read as an out-of-memory: {msg}"
+            );
+            assert!(e.downcast_ref::<SealRejected>().is_some());
+            // So the card that returned it is left for another.
+            let mut excluded = Vec::new();
+            let (mut pin, mut floor) = (None, None);
+            super::super::steer_after_failure(
+                &mut excluded,
+                &mut pin,
+                &mut floor,
+                Some("risc0:cuda:0"),
+                super::super::is_invalid_proof(&msg),
+                zkminer_prover_protocol::types::is_gpu_oom(&msg),
+                None,
+                |_| None,
+            );
+            assert_eq!(excluded, vec!["risc0:cuda:0".to_string()]);
+            assert_eq!((pin, floor), (None, None));
+        }
+    }
+
+    /// The on-chain form: the selector first, then the same check.
+    #[tokio::test]
+    async fn an_onchain_seal_is_held_to_its_selector_and_its_proof() {
+        let (image, journal, _) = real();
+        let seal = pf::seal().to_vec();
+        assert_eq!(
+            risc0_onchain_seal_defect(image, &journal, &seal).await,
+            None
+        );
+        let other = B256::repeat_byte(7);
+        assert!(risc0_onchain_seal_defect(other, &journal, &seal)
+            .await
+            .is_some());
+        let mut wrong_selector = seal.clone();
+        wrong_selector[0] ^= 1;
+        assert!(risc0_onchain_seal_defect(image, &journal, &wrong_selector)
+            .await
+            .is_some_and(|w| w.contains("prefixed")));
+        // As long as the node allows: the witness path sent a seal of any length.
+        assert!(
+            risc0_onchain_seal_defect(image, &journal, &vec![0u8; 100_000])
+                .await
+                .is_some_and(|w| w.contains("100000 bytes"))
+        );
+        assert!(risc0_onchain_seal_defect(image, &journal, &[])
+            .await
+            .is_some());
+    }
+
+    /// In the lifecycle: every attempt's proof goes through the check before the loop can end
+    /// with it, a refusal becomes the attempt's error (so the retry and its steering apply), and
+    /// the Keccak stage and the fulfil come after.
+    #[test]
+    fn the_lifecycle_checks_each_attempts_proof_before_it_builds_on_it() {
+        let src = include_str!("../run.rs");
+        let job = src
+            .split_once("\nasync fn process_job_lifecycle(")
+            .expect("process_job_lifecycle moved; move this with it")
+            .1;
+        let check = job
+            .find("fulfil::check_worker_proof(seal_kind, descriptor.programId, p).await")
+            .expect("the check of the attempt's proof");
+        let rejected = job
+            .find("Err(anyhow::Error::new(fulfil::SealRejected {")
+            .expect("a refusal is the attempt's error");
+        let accept = job
+            .find("break p;")
+            .expect("the loop's only way out with a proof");
+        let stage = job
+            .find("pq_share::keccak_stark_stage(")
+            .expect("the Keccak stage");
+        let send = job.find(".fulfill_job").expect("the fulfil");
+        assert!(check < rejected && rejected < accept && accept < stage && stage < send);
+        assert_eq!(job.matches("break p;").count(), 1);
+    }
+
     /// The inline lifecycle's fulfil loop, as written in `run.rs`.
     fn fulfil_loop() -> &'static str {
         let src = include_str!("../run.rs");

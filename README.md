@@ -1457,6 +1457,11 @@ Worth knowing:
   floors. An endpoint that lies, or anyone on the path of a plain `http://` one, can therefore
   cost the whole stake and the key's ETH, not the capped share of one round. Use an endpoint you
   run or a provider you trust, over `https://` (SECURITY.md, "Known limits").
+- **The miner checks a proof before it uses it.** A RISC Zero Groth16 proof is verified in the
+  miner's own process, for the job's program and the journal it came with. One that fails is a
+  failed attempt of its card ("refused by the miner's own check" in the log): that card's worker
+  is restarted, the job is proven again on another card, and nothing is sent for it. An SP1 seal
+  is held to its size and prefix only (SECURITY.md, "Known limits").
 - **SP1 jobs are sized by gas** (protocol 15): SP1's measured cost weights precompiles (keccak,
   sha, bigint) by what they cost to prove, where the instruction count counted each as one.
   Benchmarks saved by an older miner count SP1 instructions per second, which is close for code
