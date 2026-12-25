@@ -868,12 +868,12 @@ pub(crate) fn force_exit() -> ! {
     // The operator's force exit is not a crash either (`ProveStart`).
     end_counted_prove_starts();
     let now = zkminer_chain::client::chain_now_floor();
-    let journal = crate::journal::JobJournal::peek();
-    let live: Vec<u64> = journal
-        .iter()
-        .filter(|e| e.lock_deadline == 0 || e.lock_deadline > now)
-        .map(|e| e.lock_deadline)
-        .collect();
+    // A held-locks-only run's own side file, when it writes one.
+    let held = crate::journal::JobJournal::report();
+    let live = held.live(now);
+    if let Some(caveat) = held.caveat() {
+        let _ = writeln_err(&format!("\n{caveat}"));
+    }
     let _ = writeln_err(&format!(
         "\nForce exit — in-flight jobs left locked on-chain{}.",
         if live.is_empty() {

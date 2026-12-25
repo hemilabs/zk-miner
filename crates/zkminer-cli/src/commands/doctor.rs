@@ -1136,18 +1136,20 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
             ),
         );
     }
-    let journal = crate::journal::JobJournal::peek();
+    // Read where a held-locks-only miner writes it when the journal cannot be used; one that
+    // cannot be read is said, never taken for none.
+    let held = crate::journal::JobJournal::report();
+    if let Some(caveat) = held.caveat() {
+        report.say(Level::Fail, "journal", caveat);
+    }
     // Only locks a start can still finish or release: a breadcrumb past its cutoff is kept until a
-    // keeper slashes it, and nothing the operator does changes it.
+    // keeper slashes it, and nothing the operator does changes it. (An entry this build cannot
+    // read counts, its cutoff unknown.)
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let live: Vec<u64> = journal
-        .iter()
-        .filter(|e| e.lock_deadline == 0 || e.lock_deadline > now)
-        .map(|e| e.lock_deadline)
-        .collect();
+    let live = held.live(now);
     if !live.is_empty() {
         report.say(
             if running { Level::Info } else { Level::Warn },

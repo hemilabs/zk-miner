@@ -36,7 +36,8 @@ pub(crate) fn held_locks(
         Err(e) => {
             return Local {
                 lines: vec![format!(
-                    "Held locks:     unknown: the job journal could not be read ({e})"
+                    "Held locks:     unknown: the job journal could not be read ({e}); locks may \
+                     be held"
                 )],
                 harmful: false,
                 live: 0,
@@ -46,12 +47,14 @@ pub(crate) fn held_locks(
             }
         }
     };
+    // An entry this build cannot read counts as held, its cutoff unknown.
     let live: Vec<u64> = journal
         .iter()
         .filter(|e| e.lock_deadline == 0 || e.lock_deadline > now)
         .map(|e| e.lock_deadline)
+        .chain(std::iter::repeat_n(0, journal.unparsed.len()))
         .collect();
-    let past = journal.iter().count() - live.len();
+    let past = journal.iter().count() + journal.unparsed.len() - live.len();
     let mut lines = Vec::new();
     if live.is_empty() && past == 0 {
         lines.push("Held locks:     none".to_string());
@@ -207,16 +210,44 @@ fn saved_benchmark_timestamp() -> Option<String> {
     v.get("timestamp")?.as_str().map(str::to_string)
 }
 
+/// The journal a report counts (`report`): the default file, or the side file a held-locks-only run
+/// writes when that cannot be used; `Err` with why when neither can be read.
+fn journal_of(
+    report: &crate::journal::HeldReport,
+) -> std::result::Result<crate::journal::JobJournal, String> {
+    match (&report.unusable, &report.side_file) {
+        (Some(why), None) => Err(why.clone()),
+        _ => Ok(report.journal.clone()),
+    }
+}
+
 /// [`Local`] for this home now.
 pub(crate) fn local() -> Local {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    held_locks(
-        &crate::journal::JobJournal::peek_checked(),
+    local_of(
+        &crate::journal::JobJournal::report(),
         now,
         super::stop::instance_running().ok(),
     )
+}
+
+/// [`Local`] for `report` (see [`held_locks`]), saying when it comes from a side file.
+fn local_of(report: &crate::journal::HeldReport, now: u64, running: Option<bool>) -> Local {
+    let mut local = held_locks(&journal_of(report), now, running);
+    if let (Some(why), Some(side)) = (&report.unusable, &report.side_file) {
+        local.lines.insert(
+            1.min(local.lines.len()),
+            format!(
+                "                from the side file {} of a miner that drives held locks only: the \
+                 job journal cannot be used ({why})",
+                side.display()
+            ),
+        );
+        local.journal_error = Some(why.clone());
+    }
+    local
 }
 
 /// The recent pages (`pages.log`, review 6 D1), and how many are unacknowledged.
@@ -339,7 +370,7 @@ pub async fn run(
     for line in &local.lines {
         say(line);
     }
-    let journal = locks.then(crate::journal::JobJournal::peek_checked);
+    let journal = locks.then(|| journal_of(&crate::journal::JobJournal::report()));
     if let Some(journal) = &journal {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -900,6 +931,40 @@ mod tests {
         );
         let unread = held_locks(&Err("denied".into()), now, Some(false));
         assert!(unread.lines[0].contains("unknown") && !unread.harmful);
+    }
+
+    /// W6-XS-3: `status` reads the side file a held-locks-only miner writes and says so, counts
+    /// the entries this build cannot read, and says locks may be held when nothing can be read.
+    #[test]
+    fn status_reads_the_side_file_of_a_held_locks_only_miner() {
+        let now = 1_900_000_000;
+        let mut j = JobJournal::default();
+        j.record_claim_intent(B256::repeat_byte(1), now + 7_200, None);
+        j.unparsed.insert("x".into(), serde_json::Value::Null);
+        let report = crate::journal::HeldReport {
+            path: "job_journal.json".into(),
+            journal: j,
+            side_file: Some("job_journal.json.aside-1".into()),
+            unusable: Some("denied".into()),
+        };
+        let local = local_of(&report, now, Some(true));
+        assert!(
+            local.lines[0].contains("2 in the job journal"),
+            "{:?}",
+            local.lines
+        );
+        assert!(
+            local.lines[1].contains("job_journal.json.aside-1")
+                && local.lines[1].contains("denied"),
+            "{:?}",
+            local.lines
+        );
+        assert_eq!(local.journal_error.as_deref(), Some("denied"));
+        let unread = crate::journal::HeldReport {
+            unusable: Some("denied".into()),
+            ..Default::default()
+        };
+        assert!(local_of(&unread, now, Some(false)).lines[0].contains("may be held"));
     }
 
     /// `status --locks`: one line per journal lock, soonest deadline first, with its state; nothing

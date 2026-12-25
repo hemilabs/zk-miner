@@ -26,6 +26,13 @@
 //! start would leave every lock it holds undriven until slashed, while the chain scan (and the
 //! retention store, for witness locks) still finds each of them. The journal is not the
 //! authoritative index of witness locks (the retention store's pins are).
+//!
+//! The version is read before anything else, so a newer format is refused whatever its shape. A
+//! journal is missing only when nothing is at its path and its folder is there ([`absent`]):
+//! through a junction or link whose target is gone it is out of reach, and treated as unreadable.
+//! The reports (`zkminer stop`, a forced exit, `doctor`, `status`) read the side file a run that
+//! could not load the journal writes, and never take a journal that cannot be used for an empty
+//! one ([`JobJournal::report`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -267,6 +274,95 @@ pub(crate) fn absent(path: &Path) -> bool {
     }
 }
 
+/// The error of a read of `path` that failed with `e`, saying so when `NotFound` means a folder out
+/// of reach rather than no file ([`absent`]).
+fn out_of_reach(path: &Path, e: std::io::Error) -> std::io::Error {
+    if e.kind() == std::io::ErrorKind::NotFound && !absent(path) {
+        return std::io::Error::new(
+            e.kind(),
+            format!(
+                "{e}: its folder is out of reach (a junction or link whose target is gone, or a \
+                 drive that is not there)"
+            ),
+        );
+    }
+    e
+}
+
+/// The newest `<path>.aside-<stamp>` beside `path` ([`aside_path`]): the journal of the last run that
+/// could not load `path`.
+fn newest_side_file(path: &Path) -> Option<PathBuf> {
+    let prefix = format!("{}.aside-", path.file_name()?.to_str()?);
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let stamp: i64 = e
+                .file_name()
+                .to_str()?
+                .strip_prefix(&prefix)?
+                .parse()
+                .ok()?;
+            Some((stamp, e.path()))
+        })
+        .max_by_key(|(stamp, _)| *stamp)
+        .map(|(_, p)| p)
+}
+
+/// What the journal says is held, for a report ([`JobJournal::report`]).
+#[derive(Debug, Default)]
+pub struct HeldReport {
+    /// The journal file looked at.
+    pub path: PathBuf,
+    /// The journal read: that file, or the side file of a run that could not load it; empty when
+    /// neither could be read.
+    pub journal: JobJournal,
+    /// The side file read in place of the default one, if one was.
+    pub side_file: Option<PathBuf>,
+    /// Why the default file cannot be used (unreadable, newer, does not parse), if it cannot.
+    pub unusable: Option<String>,
+}
+
+impl HeldReport {
+    /// The recorded cutoff (unix seconds, 0 when not known) of each lock not past it at `now`: one
+    /// per entry, and a 0 per entry kept as written (a lock this build cannot date).
+    pub fn live(&self, now: u64) -> Vec<u64> {
+        self.journal
+            .iter()
+            .filter(|e| e.lock_deadline == 0 || e.lock_deadline > now)
+            .map(|e| e.lock_deadline)
+            .chain(std::iter::repeat_n(0, self.journal.unparsed.len()))
+            .collect()
+    }
+
+    /// What to say before any count when the default file cannot be used: why, and where the
+    /// figures come from. A miner started on such a journal drives only the locks it finds on chain
+    /// and in the retention store, claims nothing new, and writes its journal to a side file.
+    pub fn caveat(&self) -> Option<String> {
+        let why = self.unusable.as_ref()?;
+        Some(match &self.side_file {
+            Some(side) => format!(
+                "The job journal {} cannot be used ({why}): the miner drives only the locks it \
+                 holds and claims nothing new (held-locks-only), with its journal in the side file \
+                 {}, which these figures are from.",
+                self.path.display(),
+                side.display()
+            ),
+            None => format!(
+                "The job journal {} cannot be used ({why}), so the locks it records cannot be \
+                 listed: locks may be held. A miner started on it drives only the locks it finds \
+                 on chain and claims nothing new (held-locks-only); start it again soon, and read \
+                 its log.",
+                self.path.display()
+            ),
+        })
+    }
+}
+
 /// `<path>.aside-<stamp>`: where a run that could not load `path` writes its journal.
 fn aside_path(path: &Path, stamp: i64) -> PathBuf {
     let mut aside = path.as_os_str().to_owned();
@@ -315,7 +411,9 @@ pub struct LoadReport {
 }
 
 /// Parses journal text. `Err` with the parse error when the text is not a journal at all; an entry
-/// that does not parse lands in `unparsed`.
+/// that does not parse lands in `unparsed`. A newer format is told by its version alone, read
+/// before anything else (a later format may change the shape too): it comes back with nothing else
+/// read, and the caller refuses it.
 fn parse_journal(content: &str) -> std::result::Result<(JobJournal, Vec<String>), String> {
     let v: serde_json::Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
     let obj = v.as_object().ok_or("not a JSON object")?;
@@ -323,13 +421,16 @@ fn parse_journal(content: &str) -> std::result::Result<(JobJournal, Vec<String>)
         None => format_v1(),
         Some(f) => f
             .as_u64()
-            .and_then(|f| u32::try_from(f).ok())
+            .map(|f| u32::try_from(f).unwrap_or(u32::MAX))
             .ok_or("format_version is not a number")?,
     };
     let mut j = JobJournal {
         format_version,
         ..JobJournal::default()
     };
+    if format_version > JOURNAL_FORMAT_VERSION {
+        return Ok((j, Vec::new()));
+    }
     match obj.get("entries") {
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::Object(entries)) => {
@@ -415,24 +516,72 @@ impl JobJournal {
         Ok(j)
     }
 
-    /// The journal at the default path as it is, for a report (`zkminer doctor`, `zkminer stop`, a
-    /// forced exit): empty when it is missing, unreadable or does not parse, and never moved aside,
-    /// which only a run that takes the journal over does ([`Self::load_checked`]).
-    pub fn peek() -> Self {
-        std::fs::read_to_string(Self::default_path())
-            .ok()
-            .and_then(|content| parse_journal(&content).ok())
-            .map(|(j, _)| j)
-            .unwrap_or_default()
+    /// The journal at the default path as it is (`zkminer stake`), saying why one that is there
+    /// cannot be used: an empty journal must never be reported for one that could not be read, does
+    /// not parse or is of a newer format. Never moved aside, which only a run that takes the journal
+    /// over does ([`Self::load_checked`]).
+    pub fn peek_checked() -> std::result::Result<Self, String> {
+        Self::read_only(&Self::default_path())
     }
 
-    /// As [`Self::peek`], but saying why a journal that is there could not be read (`zkminer
-    /// status`): an empty journal must not be reported for one that did not parse.
-    pub fn peek_checked() -> std::result::Result<Self, String> {
-        match std::fs::read_to_string(Self::default_path()) {
-            Ok(content) => parse_journal(&content).map(|(j, _)| j),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.to_string()),
+    /// [`Self::peek_checked`] at `path`: `Ok` empty only when there is no file ([`absent`]).
+    fn read_only(path: &Path) -> std::result::Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(content) => match parse_journal(&content) {
+                Ok((j, _)) if j.format_version > JOURNAL_FORMAT_VERSION => Err(format!(
+                    "it is format {}, newer than this build's {JOURNAL_FORMAT_VERSION}: a newer \
+                     zkminer wrote it",
+                    j.format_version
+                )),
+                Ok((j, _)) => Ok(j),
+                Err(e) => Err(format!("it does not parse ({e})")),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && absent(path) => {
+                Ok(Self::default())
+            }
+            Err(e) => Err(out_of_reach(path, e).to_string()),
+        }
+    }
+
+    /// What is held, for a report ([`HeldReport`]: `zkminer stop`, a forced exit, `doctor`,
+    /// `status`): the side file this process writes, when it writes one ([`Self::write_aside`]), else
+    /// the default file; when that cannot be used, the newest side file a held-locks-only run left
+    /// beside it. Read only: nothing is moved or written.
+    pub fn report() -> HeldReport {
+        Self::report_at(
+            &Self::default_path(),
+            SAVE_PATH_OVERRIDE.get().map(PathBuf::as_path),
+        )
+    }
+
+    /// [`Self::report`] for the journal at `path`, with this process's side file `own_side`.
+    fn report_at(path: &Path, own_side: Option<&Path>) -> HeldReport {
+        let unusable = match (Self::read_only(path), own_side) {
+            (Ok(journal), None) => {
+                return HeldReport {
+                    path: path.to_path_buf(),
+                    journal,
+                    ..HeldReport::default()
+                }
+            }
+            (Ok(_), Some(_)) => "it could not be loaded when this run started".to_string(),
+            (Err(why), _) => why,
+        };
+        let side = own_side
+            .map(Path::to_path_buf)
+            .or_else(|| newest_side_file(path));
+        match side.as_deref().map(Self::read_only) {
+            Some(Ok(journal)) => HeldReport {
+                path: path.to_path_buf(),
+                journal,
+                side_file: side,
+                unusable: Some(unusable),
+            },
+            _ => HeldReport {
+                path: path.to_path_buf(),
+                unusable: Some(unusable),
+                ..HeldReport::default()
+            },
         }
     }
 
@@ -442,13 +591,15 @@ impl JobJournal {
     ) -> std::result::Result<(Self, LoadReport), JournalLoadError> {
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Only a true "no file" is no locks: one behind a junction whose target is gone is
+            // a journal out of reach, and the run holds what it finds on chain.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && absent(path) => {
                 return Ok((Self::default(), LoadReport::default()))
             }
             Err(error) => {
                 return Err(JournalLoadError::Unreadable {
                     path: path.to_path_buf(),
-                    error,
+                    error: out_of_reach(path, error),
                 })
             }
         };
@@ -1116,6 +1267,127 @@ mod tests {
         let j = JobJournal::load_checked_from(&path).unwrap();
         assert!(j.entries.is_empty());
         assert_eq!(j.format_version, JOURNAL_FORMAT_VERSION);
+    }
+
+    /// W7-PS-I1: a newer format is refused by its version, whatever shape the rest has (read
+    /// before anything else), and left in place; never taken as corrupt and moved aside.
+    #[test]
+    fn a_newer_format_of_another_shape_is_refused_not_moved_aside() {
+        let path = tmp_path("newer-shape");
+        for text in [
+            r#"{"format_version":3,"entries":[]}"#,
+            r#"{"format_version":3,"entries":{"0x01":7},"unparsed":5}"#,
+            r#"{"format_version":99999999999,"entries":"x"}"#,
+        ] {
+            std::fs::write(&path, text).unwrap();
+            match JobJournal::load_reporting(&path) {
+                Err(JournalLoadError::NewerFormat { found, .. }) => assert!(found > 2),
+                other => panic!("{text}: {other:?}"),
+            }
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                text,
+                "left in place"
+            );
+            let why = JobJournal::read_only(&path).unwrap_err();
+            assert!(why.contains("newer"), "{why}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// `cmd /c mklink /J` (Windows) or a symlink: `link` names the directory `target`.
+    fn dir_link(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd")
+                .arg("/c")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "mklink /J {}", link.display());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// W1-CC-3 (junction): a journal read through a junction or link whose target is gone (a data
+    /// folder moved to a volume that is not mounted yet) is out of reach, not missing: the run
+    /// starts held-locks-only, and no report says "none". A file truly not there, in a folder
+    /// that is there or not yet made, is no journal.
+    #[test]
+    fn a_journal_behind_a_dangling_junction_is_out_of_reach_not_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("data");
+        std::fs::create_dir(&target).unwrap();
+        let home = dir.path().join("home");
+        dir_link(&home, &target);
+        let path = home.join("job_journal.json");
+        assert!(absent(&path), "an empty folder behind a live junction");
+        std::fs::remove_dir(&target).unwrap();
+        assert!(!absent(&path));
+        match JobJournal::load_reporting(&path) {
+            Err(JournalLoadError::Unreadable { error, .. }) => {
+                assert!(error.to_string().contains("out of reach"), "{error}")
+            }
+            other => panic!("{other:?}"),
+        }
+        let held = JobJournal::report_at(&path, None);
+        assert!(held.unusable.is_some());
+        assert!(held.caveat().unwrap().contains("locks may be held"));
+        // Truly missing: in a folder that is there, or one not made yet.
+        assert!(absent(&dir.path().join("job_journal.json")));
+        assert!(absent(&dir.path().join("new").join("job_journal.json")));
+        assert!(JobJournal::load_reporting(&dir.path().join("new").join("x.json")).is_ok());
+    }
+
+    /// W6-XS-3: the reports (`zkminer stop`, a forced exit, `doctor`, `status`) read the side file a
+    /// held-locks-only run writes when the journal cannot be used, count the entries this build
+    /// cannot read, and never say "none" for a journal that cannot be read.
+    #[test]
+    fn reports_read_the_side_file_and_never_say_none_for_an_unreadable_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job_journal.json");
+        let (a, b) = (B256::repeat_byte(0x61), B256::repeat_byte(0x62));
+        // Not UTF-8: unreadable, not corrupt (a load leaves it in place and writes beside it).
+        std::fs::write(&path, [0xff, 0xfe, b'{']).unwrap();
+        assert!(matches!(
+            JobJournal::load_reporting(&path),
+            Err(JournalLoadError::Unreadable { .. })
+        ));
+        let none = JobJournal::report_at(&path, None);
+        assert!(none.live(0).is_empty() && none.side_file.is_none());
+        assert!(none.caveat().unwrap().contains("cannot be used"));
+        // The run's side files: the newest is read.
+        let mut j = JobJournal::default();
+        j.record_claim_intent(a, 2_000, None);
+        j.save_to(&aside_path(&path, 100)).unwrap();
+        j.record_claim_intent(b, 3_000, None);
+        j.save_to(&aside_path(&path, 200)).unwrap();
+        let side = JobJournal::report_at(&path, None);
+        assert_eq!(side.side_file, Some(aside_path(&path, 200)));
+        assert_eq!(side.live(1_000).len(), 2);
+        assert!(side.caveat().unwrap().contains("held-locks-only"));
+        // In the run itself: its own side file, even before the default file is fixed.
+        let own = aside_path(&path, 100);
+        assert_eq!(
+            JobJournal::report_at(&path, Some(&own)).side_file,
+            Some(own.clone())
+        );
+        std::fs::write(&path, "{}").unwrap();
+        assert!(JobJournal::report_at(&path, Some(&own)).caveat().is_some());
+        assert!(JobJournal::report_at(&path, None).caveat().is_none());
+        // Entries this build cannot read count, their cutoffs unknown.
+        std::fs::write(
+            &path,
+            format!(r#"{{"format_version":2,"entries":{{"{a}":{{"state":"Teleported"}}}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(JobJournal::report_at(&path, None).live(0), vec![0]);
     }
 
     /// A journal this build cannot load is never written over: the run's journal goes beside it.

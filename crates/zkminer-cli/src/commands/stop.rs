@@ -76,20 +76,26 @@ fn what_it_does(mode: StopMode) -> &'static str {
     }
 }
 
-/// What the job journal says is still held, for the report after the miner exited.
+/// What the job journal says is still held, for the report after the miner exited: read where a
+/// held-locks-only miner writes it when the journal cannot be used, and never "none" for a journal
+/// that could not be read.
 fn held_report(mode: StopMode) -> String {
-    let journal = crate::journal::JobJournal::peek();
+    held_report_of(&crate::journal::JobJournal::report(), mode)
+}
+
+/// [`held_report`] for `report`.
+fn held_report_of(report: &crate::journal::HeldReport, mode: StopMode) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let live: Vec<u64> = journal
-        .iter()
-        .filter(|e| e.lock_deadline == 0 || e.lock_deadline > now)
-        .map(|e| e.lock_deadline)
-        .collect();
+    let live = report.live(now);
+    let caveat = report.caveat().map(|c| c + "\n").unwrap_or_default();
     if live.is_empty() {
-        return "No locks are recorded as held.".to_string();
+        if report.unusable.is_some() && report.side_file.is_none() {
+            return caveat.trim_end().to_string();
+        }
+        return format!("{caveat}No locks are recorded as held.");
     }
     let by = super::run::start_by(live.iter().copied())
         .map(|t| {
@@ -101,9 +107,13 @@ fn held_report(mode: StopMode) -> String {
     } else {
         "still recorded as held"
     };
+    let unread = match report.journal.unparsed.len() {
+        0 => String::new(),
+        n => format!(" ({n} of them entries this build cannot read, kept as written)"),
+    };
     format!(
-        "{} lock(s) {what}. Start the miner again{by}: it re-proves each one there is still time \
-         for and releases the rest; a lock left past its deadline is slashed.",
+        "{caveat}{} lock(s) {what}{unread}. Start the miner again{by}: it re-proves each one there \
+         is still time for and releases the rest; a lock left past its deadline is slashed.",
         live.len()
     )
 }
@@ -297,5 +307,48 @@ mod tests {
             );
         }
         assert_eq!(super::super::run::parse_stop_mode("restart"), None);
+    }
+
+    /// W6-XS-3: the report after a stop never says "No locks" for a journal that cannot be read,
+    /// reads the side file a held-locks-only miner writes, and counts entries this build cannot
+    /// read.
+    #[test]
+    fn the_report_after_a_stop_never_says_none_for_a_journal_that_cannot_be_read() {
+        use crate::journal::{HeldReport, JobJournal};
+        let unreadable = HeldReport {
+            path: "job_journal.json".into(),
+            unusable: Some("access denied".into()),
+            ..HeldReport::default()
+        };
+        let text = held_report_of(&unreadable, StopMode::KeepLocks);
+        assert!(
+            !text.contains("No locks") && text.contains("locks may be held"),
+            "{text}"
+        );
+        let soon = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 7_200;
+        let mut j = JobJournal::default();
+        j.record_claim_intent(alloy::primitives::B256::repeat_byte(1), soon, None);
+        j.unparsed.insert("x".into(), serde_json::Value::Null);
+        let side = HeldReport {
+            path: "job_journal.json".into(),
+            journal: j,
+            side_file: Some("job_journal.json.aside-1".into()),
+            unusable: Some("access denied".into()),
+        };
+        let text = held_report_of(&side, StopMode::KeepLocks);
+        assert!(
+            text.contains("job_journal.json.aside-1")
+                && text.contains("2 lock(s) kept for the next start")
+                && text.contains("1 of them entries this build cannot read"),
+            "{text}"
+        );
+        assert_eq!(
+            held_report_of(&HeldReport::default(), StopMode::Drain),
+            "No locks are recorded as held."
+        );
     }
 }
