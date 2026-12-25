@@ -288,12 +288,63 @@ mod windows {
             .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
+    /// What the ACE of type `kind` and `size` bytes at `at` in `acl` grants: `Some((mask, SID))`
+    /// for an allow ACE of a kind the file system weighs, `None` for a deny ACE (it never grants),
+    /// `Err` for any other kind, which this check cannot read and so cannot say is harmless.
+    ///
+    /// The allow kinds: the plain one and the callback one (mask, then the SID; a callback ACE's
+    /// condition follows the SID and is not weighed: it may hold), and the object and
+    /// callback-object ones, which NTFS stores and honours on a file as well (mask, a flags word,
+    /// then the object type GUID and the inherited object type GUID each where its flag says, then
+    /// the SID; the GUIDs are not weighed either).
+    fn ace_grant(
+        acl: &[u8],
+        at: usize,
+        kind: u8,
+        size: usize,
+    ) -> Result<Option<(u32, &[u8])>, &'static str> {
+        const ACCESS_ALLOWED_ACE: u8 = 0x0;
+        const ACCESS_DENIED_ACE: u8 = 0x1;
+        const ACCESS_ALLOWED_OBJECT_ACE: u8 = 0x5;
+        const ACCESS_DENIED_OBJECT_ACE: u8 = 0x6;
+        const ACCESS_ALLOWED_CALLBACK_ACE: u8 = 0x9;
+        const ACCESS_DENIED_CALLBACK_ACE: u8 = 0xA;
+        const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE: u8 = 0xB;
+        const ACCESS_DENIED_CALLBACK_OBJECT_ACE: u8 = 0xC;
+        const ACE_OBJECT_TYPE_PRESENT: u32 = 0x1;
+        const ACE_INHERITED_OBJECT_TYPE_PRESENT: u32 = 0x2;
+        let end = at + size;
+        let sid_at = match kind {
+            ACCESS_ALLOWED_ACE | ACCESS_ALLOWED_CALLBACK_ACE => at + 8,
+            ACCESS_ALLOWED_OBJECT_ACE | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE => {
+                let flags = u32_at(acl, at + 8)
+                    .filter(|_| at + 12 <= end)
+                    .ok_or("ACE out of bounds")?;
+                let guids = [ACE_OBJECT_TYPE_PRESENT, ACE_INHERITED_OBJECT_TYPE_PRESENT]
+                    .iter()
+                    .filter(|flag| flags & **flag != 0)
+                    .count();
+                at + 12 + 16 * guids
+            }
+            ACCESS_DENIED_ACE
+            | ACCESS_DENIED_OBJECT_ACE
+            | ACCESS_DENIED_CALLBACK_ACE
+            | ACCESS_DENIED_CALLBACK_OBJECT_ACE => return Ok(None),
+            _ => return Err("an ACE of a kind this check does not read"),
+        };
+        let mask = u32_at(acl, at + 4).ok_or("ACE out of bounds")?;
+        let sid = acl.get(sid_at..end).ok_or("ACE out of bounds")?;
+        Ok(Some((mask, sid)))
+    }
+
     /// The SIDs the DACL of the self-relative security descriptor `descriptor` grants any of
     /// `rights` on the object itself or, with `below`, on what is made inside it too (an ACE
     /// inherited by files or subdirectories counts, inherit-only or not): for a directory whose
-    /// whole tree matters, as the retention store's. Deny ACEs are not weighed: a SID listed here
-    /// may in fact be denied. `Err` for a descriptor that cannot be read, `Ok(["S-1-1-0"])`
-    /// (Everyone) for one with no DACL.
+    /// whole tree matters, as the retention store's. Every allow ACE the file system weighs is read
+    /// ([`ace_grant`]: plain, callback, object, callback-object); deny ACEs are not weighed, so a
+    /// SID listed here may in fact be denied. `Err` for a descriptor that cannot be read or holds
+    /// an ACE of another kind (who that one lets in cannot be told), `Ok(["S-1-1-0"])` (Everyone)
+    /// for one with no DACL.
     pub fn dacl_grantees(
         descriptor: &[u8],
         rights: u32,
@@ -301,8 +352,6 @@ mod windows {
     ) -> Result<Vec<String>, &'static str> {
         const SE_DACL_PRESENT: u16 = 0x4;
         const SE_SELF_RELATIVE: u16 = 0x8000;
-        const ACCESS_ALLOWED_ACE: u8 = 0;
-        const ACCESS_ALLOWED_CALLBACK_ACE: u8 = 9;
         const OBJECT_INHERIT_ACE: u8 = 0x1;
         const CONTAINER_INHERIT_ACE: u8 = 0x2;
         const INHERIT_ONLY_ACE: u8 = 0x8;
@@ -327,13 +376,12 @@ mod windows {
             }
             let applies = flags & INHERIT_ONLY_ACE == 0
                 || (below && flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) != 0);
-            if matches!(kind, ACCESS_ALLOWED_ACE | ACCESS_ALLOWED_CALLBACK_ACE)
-                && applies
-                && u32_at(acl, at + 4).ok_or("ACE out of bounds")? & rights != 0
-            {
-                let sid = sid_string(&acl[at + 8..at + size]).ok_or("an ACE with a bad SID")?;
-                if !grantees.contains(&sid) {
-                    grantees.push(sid);
+            if let Some((mask, sid)) = ace_grant(acl, at, kind, size)? {
+                if applies && mask & rights != 0 {
+                    let sid = sid_string(sid).ok_or("an ACE with a bad SID")?;
+                    if !grantees.contains(&sid) {
+                        grantees.push(sid);
+                    }
                 }
             }
             at += size;
@@ -791,6 +839,204 @@ mod tests {
             );
             assert!(replacers(&descriptor(dacl), OWN, Place::Target).is_err());
             assert!(replacers(&[1, 0], OWN, Place::Target).is_err());
+        }
+
+        /// `S-1-1-0` and `S-1-5-11` as binary SIDs.
+        const EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        const AUTHENTICATED: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0];
+
+        /// An ACE of type `kind` granting (or denying) `mask` to `sid`: the plain layout, or with
+        /// the object kinds' flags word and the GUIDs it names; `tail` after the SID (a callback
+        /// ACE's condition).
+        fn ace(kind: u8, mask: u32, object_flags: Option<u32>, sid: &[u8], tail: &[u8]) -> Vec<u8> {
+            let mut body = mask.to_le_bytes().to_vec();
+            if let Some(flags) = object_flags {
+                body.extend(flags.to_le_bytes());
+                for bit in [1, 2] {
+                    if flags & bit != 0 {
+                        body.extend([0xab; 16]);
+                    }
+                }
+            }
+            body.extend(sid);
+            body.extend(tail);
+            let size = (4 + body.len()) as u16;
+            let mut out = vec![kind, 0];
+            out.extend(size.to_le_bytes());
+            out.extend(body);
+            out
+        }
+
+        /// An ACL (revision 4, which object ACEs need) holding `aces`.
+        fn acl(aces: &[Vec<u8>]) -> Vec<u8> {
+            let body: Vec<u8> = aces.concat();
+            let mut out = vec![4, 0];
+            out.extend(((8 + body.len()) as u16).to_le_bytes());
+            out.extend((aces.len() as u16).to_le_bytes());
+            out.extend([0, 0]);
+            out.extend(body);
+            out
+        }
+
+        /// A self-relative descriptor with no owner and `acl` as its DACL.
+        fn with_dacl(acl: &[u8]) -> Vec<u8> {
+            let mut out = vec![1, 0];
+            out.extend((0x8004u16).to_le_bytes());
+            out.extend([0u8; 12]);
+            out.extend(20u32.to_le_bytes());
+            out.extend(acl);
+            out
+        }
+
+        /// Every kind of allow ACE the file system weighs grants its mask to its SID, whatever
+        /// sits around the SID (object GUIDs, a callback's condition); deny ACEs grant nothing;
+        /// an ACE of any other kind makes the answer "cannot tell", never "nobody".
+        #[test]
+        fn allow_aces_of_every_kind_are_read() {
+            let write = 0x2;
+            let read =
+                |aces: &[Vec<u8>]| dacl_grantees(&with_dacl(&acl(aces)), REPLACE_RIGHTS, false);
+            let everyone = Ok(vec!["S-1-1-0".to_string()]);
+            assert_eq!(read(&[ace(0, write, None, &EVERYONE, &[])]), everyone);
+            assert_eq!(
+                read(&[ace(9, write, None, &EVERYONE, &[1, 2, 3, 4])]),
+                everyone
+            );
+            for flags in [0, 1, 2, 3] {
+                assert_eq!(
+                    read(&[ace(5, write, Some(flags), &EVERYONE, &[])]),
+                    everyone,
+                    "{flags}"
+                );
+                assert_eq!(
+                    read(&[ace(0xB, write, Some(flags), &EVERYONE, &[9, 9, 9, 9])]),
+                    everyone,
+                    "{flags}"
+                );
+            }
+            // Behind a plain ACE for someone else, in order.
+            assert_eq!(
+                read(&[
+                    ace(0, write, None, &AUTHENTICATED, &[]),
+                    ace(5, write, Some(0), &EVERYONE, &[]),
+                ]),
+                Ok(vec!["S-1-5-11".to_string(), "S-1-1-0".to_string()])
+            );
+            // Read and run only: no one.
+            assert_eq!(
+                read(&[ace(5, 0x1200a9, Some(0), &EVERYONE, &[])]),
+                Ok(vec![])
+            );
+            // Denies never grant.
+            for kind in [1, 6, 0xA, 0xC] {
+                let flags = matches!(kind, 6 | 0xC).then_some(0);
+                assert_eq!(read(&[ace(kind, write, flags, &EVERYONE, &[])]), Ok(vec![]));
+            }
+            // A compound ACE, an audit ACE out of place: not "nobody".
+            for kind in [4, 2, 0x11, 0x13] {
+                assert!(
+                    read(&[ace(kind, write, None, &EVERYONE, &[])]).is_err(),
+                    "{kind}"
+                );
+            }
+            // An object ACE whose flags name a GUID it has no room for.
+            let mut short = ace(5, write, Some(3), &EVERYONE, &[]);
+            short.truncate(12 + 16);
+            let size = short.len() as u16;
+            short[2..4].copy_from_slice(&size.to_le_bytes());
+            assert!(read(&[short]).is_err());
+        }
+
+        /// On this host's file system: a file whose DACL lets Everyone write it through an object
+        /// ACE (which `icacls` and SDDL never make, but the API stores and NTFS honours) is one
+        /// Everyone can write.
+        #[test]
+        fn an_object_ace_on_a_real_file_is_seen() {
+            #[link(name = "advapi32")]
+            extern "system" {
+                fn InitializeSecurityDescriptor(descriptor: *mut c_void, revision: u32) -> i32;
+                fn SetSecurityDescriptorDacl(
+                    descriptor: *mut c_void,
+                    present: i32,
+                    dacl: *const c_void,
+                    defaulted: i32,
+                ) -> i32;
+                fn SetFileSecurityW(
+                    name: *const u16,
+                    information: u32,
+                    descriptor: *const c_void,
+                ) -> i32;
+            }
+            const DACL_SECURITY_INFORMATION: u32 = 0x4;
+            const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+            let set_dacl = |path: &Path, acl: &[u8]| {
+                // Both aligned as the structures they hold.
+                let mut acl_words = vec![0u32; acl.len().div_ceil(4)];
+                // SAFETY: copies `acl.len()` bytes into a buffer at least that long.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        acl.as_ptr(),
+                        acl_words.as_mut_ptr().cast::<u8>(),
+                        acl.len(),
+                    )
+                };
+                let mut sd = [0u64; 8];
+                let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+                // SAFETY: an absolute descriptor in a 64-byte buffer (it needs 40), a DACL that
+                // outlives the call, a NUL-terminated name.
+                unsafe {
+                    assert!(InitializeSecurityDescriptor(sd.as_mut_ptr().cast(), 1) != 0);
+                    assert!(
+                        SetSecurityDescriptorDacl(
+                            sd.as_mut_ptr().cast(),
+                            1,
+                            acl_words.as_ptr().cast(),
+                            0
+                        ) != 0
+                    );
+                    SetFileSecurityW(
+                        name.as_ptr(),
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        sd.as_ptr().cast(),
+                    ) != 0
+                }
+            };
+            let base = Scratch::new("object-ace");
+            let file = base.path().join("worker.exe");
+            std::fs::write(&file, b"MZ").unwrap();
+            let own = crate::logon::own_user_sid().unwrap();
+            let owned = descriptor(&format!("O:{own}"));
+            let at = u32::from_le_bytes(owned[4..8].try_into().unwrap()) as usize;
+            let own_sid = &owned[at..at + 8 + 4 * usize::from(owned[at + 1])];
+            // This account may read and run it and change its DACL; Everyone may write it, through
+            // an object ACE.
+            let aces = [
+                ace(0, 0x1200a9 | 0x4_0000, None, own_sid, &[]),
+                ace(5, 0x2 | 0x10_0000, Some(0), &EVERYONE, &[]),
+            ];
+            assert!(
+                set_dacl(&file, &acl(&aces)),
+                "{}",
+                io::Error::last_os_error()
+            );
+            // The system lets this account (one of Everyone) write it only through that ACE.
+            let opened = {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new().access_mode(0x2).open(&file)
+            };
+            let found = replacers_of(&file, &own, Place::Target);
+            // Back to this account's alone, so the scratch directory can go.
+            assert!(set_dacl(
+                &file,
+                &acl(&[ace(0, 0x1F_01FF, None, own_sid, &[])])
+            ));
+            assert!(
+                opened.is_ok(),
+                "the object ACE was not honoured: {opened:?}"
+            );
+            let found = found.unwrap();
+            assert_eq!(found.writers, ["S-1-1-0"], "{found:?}");
+            assert!(found.describe().unwrap().contains("Everyone (S-1-1-0)"));
         }
 
         /// What an access list must not give someone else depends on where the path stands: next
