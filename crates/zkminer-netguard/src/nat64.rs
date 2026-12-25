@@ -1379,7 +1379,9 @@ fn next_on(d: &mut OnUplink, up: Uplink, now: Instant) -> Next {
 /// `all`; when the host routes one family only, that family's servers alone (a server of an
 /// unrouted family cannot be reached), so on a host with IPv6 and no IPv4 route a DNS64 that
 /// answers only over IPv6 is never left behind IPv4 servers that cannot answer. At most
-/// [`MAX_SERVERS`], cut after this ordering.
+/// [`MAX_SERVERS`], cut after this ordering. An active server that is not in `all`, the host's
+/// own list, is not asked at all: `active` only orders, and a server only it names (one read
+/// from a file planted for it, say) must not crowd the host's servers out of the round.
 pub(crate) fn order_servers<A: Copy + PartialEq>(
     active: &[A],
     all: &[A],
@@ -1388,7 +1390,7 @@ pub(crate) fn order_servers<A: Copy + PartialEq>(
 ) -> Vec<A> {
     let reachable = |a: &A| routed == [false, false] || routed[usize::from(is_v6(a))];
     let mut out: Vec<A> = Vec::new();
-    for a in active.iter().chain(all) {
+    for a in active.iter().filter(|a| all.contains(a)).chain(all) {
         if reachable(a) && !out.contains(a) {
             out.push(*a);
         }
@@ -1497,13 +1499,25 @@ fn active_servers() -> io::Result<Vec<IpAddr>> {
 }
 
 /// See the macOS one.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn active_servers() -> io::Result<Vec<IpAddr>> {
     Ok(crate::facts::RESOLV_CONF_PATHS
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
         .flat_map(|t| crate::facts::parse_nameservers(&t))
         .collect())
+}
+
+/// Windows: none first, so a round asks the adapters' servers ([`facts::read_system_resolvers`]),
+/// as it always did there. The resolv.conf files are not read: on Windows a path rooted at `/` is
+/// relative to the current drive, whose root any local account may create folders in, and the
+/// servers such a file named would be asked first, crowding the adapters' out of the
+/// [`MAX_SERVERS`] asked.
+///
+/// [`facts::read_system_resolvers`]: crate::facts::read_system_resolvers
+#[cfg(windows)]
+fn active_servers() -> io::Result<Vec<IpAddr>> {
+    Ok(Vec::new())
 }
 
 /// Linux: the PREF64 option (RFC 8781) of router advertisements, as the kernel hands them to
@@ -2530,9 +2544,38 @@ mod tests {
         );
     }
 
-    /// Off macOS the servers asked first are every `nameserver` line of the resolv.conf files,
-    /// in file order, `/etc/resolv.conf` first.
-    #[cfg(not(target_os = "macos"))]
+    /// An active server the host itself does not report is not asked, first or at all: `active`
+    /// only orders the host's servers, so a list of servers that fills every place with others
+    /// (a file planted for it) cannot crowd them out of the round.
+    #[test]
+    fn an_active_server_the_host_does_not_report_is_not_asked() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let all = vec![ip("192.0.2.53"), ip("2001:db8::53")];
+        let planted: Vec<IpAddr> = (1..=MAX_SERVERS as u8)
+            .map(|i| IpAddr::from([203, 0, 113, i]))
+            .collect();
+        let ordered = order_servers(&planted, &all, [true, true], IpAddr::is_ipv6);
+        assert_eq!(ordered, all);
+        // One the host reports is still asked first.
+        let ordered = order_servers(&[ip("2001:db8::53")], &all, [true, true], IpAddr::is_ipv6);
+        assert_eq!(ordered, vec![ip("2001:db8::53"), ip("192.0.2.53")]);
+        // And with a planted one before it.
+        let mixed = [planted[0], ip("2001:db8::53")];
+        let ordered = order_servers(&mixed, &all, [true, true], IpAddr::is_ipv6);
+        assert_eq!(ordered, vec![ip("2001:db8::53"), ip("192.0.2.53")]);
+    }
+
+    /// Windows asks no server first: the resolv.conf paths would name files at the current
+    /// drive's root, which any local account may create.
+    #[cfg(windows)]
+    #[test]
+    fn windows_asks_no_resolv_conf_server_first() {
+        assert_eq!(active_servers().unwrap(), Vec::<IpAddr>::new());
+    }
+
+    /// Off macOS and Windows the servers asked first are every `nameserver` line of the
+    /// resolv.conf files, in file order, `/etc/resolv.conf` first.
+    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn the_active_servers_are_the_resolv_conf_files_in_order() {
         let want: Vec<IpAddr> = crate::facts::RESOLV_CONF_PATHS

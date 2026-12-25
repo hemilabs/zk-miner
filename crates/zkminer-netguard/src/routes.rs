@@ -1028,10 +1028,19 @@ pub(crate) fn read_nexthops() -> std::io::Result<Vec<Nexthop>> {
 
 /// How many PPPoE sessions this host has (`/proc/net/pppoe`, 0 when it does not exist: on
 /// Windows every `ppp` uplink then counts as a VPN, [`windows_link_kind`]).
+#[cfg(not(windows))]
 pub(crate) fn pppoe_sessions() -> usize {
     std::fs::read_to_string("/proc/net/pppoe")
         .map(|t| count_pppoe_sessions(&t))
         .unwrap_or(0)
+}
+
+/// Windows: 0, so every `ppp` uplink counts as a VPN (the stricter reading, as before). Not read:
+/// there `/proc/net/pppoe` is a file at the current drive's root, which any local account may
+/// create, and its lines would make a VPN's `ppp` link pass for a PPPoE uplink.
+#[cfg(windows)]
+pub(crate) fn pppoe_sessions() -> usize {
+    0
 }
 
 /// The sessions listed in a `/proc/net/pppoe` text: every line after the header.

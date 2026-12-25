@@ -58,9 +58,12 @@ they can be, so their tests run on every platform.
    signature starts a round at once, an IPv6-only host that found nothing asks again every 15 s,
    one round runs at a time. Until the round for a new signature has finished, a host with IPv6
    and no IPv4 route refuses every IPv6 destination (`Denied::Nat64Unsettled`, now on every
-   platform). The servers in use are asked first (macOS: configd's global resolvers; elsewhere
-   the `resolv.conf` files' `nameserver` lines in file order, `/etc/resolv.conf` first), servers
-   of an unrouted family are skipped, and the list is cut to 8 only after ordering. Linux also
+   platform). The servers in use are asked first (macOS: configd's global resolvers; Windows:
+   none, as it has no such list, and `/etc/resolv.conf` there would be a file at the current
+   drive's root that any local account may create; elsewhere the `resolv.conf` files'
+   `nameserver` lines in file order, `/etc/resolv.conf` first), but only those the host's own
+   list holds (a server only that list names is not asked), servers of an unrouted family are
+   skipped, and the list is cut to 8 only after ordering. Linux also
    reads PREF64 (RFC 8781), below. Before, Linux learned at startup and every 300 s from the
    first 8 of the sorted list, IPv4 first. Since review round 4 the registry is per uplink and
    per source, configured prefixes always in force (below).
