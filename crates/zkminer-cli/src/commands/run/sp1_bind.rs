@@ -914,11 +914,34 @@ pub(crate) struct KeysToWrite {
     path: PathBuf,
     build: String,
     keys: Vec<(B256, B256)>,
+    /// When this set was taken, among all of them ([`next_save`]): a later one holds every key
+    /// an earlier one does.
+    taken: u64,
+}
+
+/// The order key sets are taken to be written in ([`KeysToWrite::taken`]).
+fn next_save() -> u64 {
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl KeysToWrite {
+    /// Writes them, one write at a time per file, and never an older set over a newer one: a
+    /// set-up's save and the save after a re-read can be made at once, and whichever rename came
+    /// last won, the older keys included.
     fn write(&self) -> std::io::Result<()> {
-        write_file(&self.path, &self.build, &self.keys)
+        static WRITTEN: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if written
+            .get(&self.path)
+            .is_some_and(|last| *last >= self.taken)
+        {
+            return Ok(());
+        }
+        write_file(&self.path, &self.build, &self.keys)?;
+        written.insert(self.path.clone(), self.taken);
+        Ok(())
     }
 
     /// Writes them, and says so when that fails.
@@ -1047,6 +1070,7 @@ impl Binder {
             path: store.path.clone(),
             build: store.build.clone(),
             keys,
+            taken: next_save(),
         })
     }
 
@@ -1127,6 +1151,7 @@ impl Binder {
             path: store.path.clone(),
             build: store.build.clone(),
             keys: self.vkeys.in_order(),
+            taken: next_save(),
         })
     }
 }
@@ -2310,6 +2335,30 @@ mod tests {
         let derive = &derive[..derive.find("\n}\n").unwrap()];
         let check = derive.find("refused_from_headers(elf)").expect("checked");
         assert!(check < derive.find("pool.derive_program_id(").unwrap());
+    }
+
+    /// Two saves of one file made at once land in the order their key sets were taken: an older
+    /// set written last no longer takes the newer keys away.
+    #[test]
+    fn an_older_key_set_is_never_written_over_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let build = "sp1-sdk v6 / 1.0";
+        let set = |keys: Vec<(B256, B256)>| KeysToWrite {
+            path: path.clone(),
+            build: build.into(),
+            keys,
+            taken: next_save(),
+        };
+        let older = set(vec![(elf(1), elf(0xA1))]);
+        let newer = set(vec![(elf(1), elf(0xA1)), (elf(2), elf(0xA2))]);
+        newer.write().unwrap();
+        older.write().unwrap();
+        assert_eq!(
+            read_file(&path, build).unwrap().len(),
+            2,
+            "the newer set stands"
+        );
     }
 
     /// The least recently used key goes first, and a key in use stays.
