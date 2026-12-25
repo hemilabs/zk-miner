@@ -41,6 +41,16 @@ pub const KEPT_PRIVILEGES: [&str; 3] = [
     "SeCreateGlobalPrivilege",
 ];
 
+/// The privileges a worker's token keeps: [`KEPT_PRIVILEGES`] less `SeIncreaseWorkingSetPrivilege`,
+/// which lets a process raise its minimum working set and make it hard
+/// (`SetProcessWorkingSetSizeEx` with `QUOTA_LIMITS_HARDWS_MIN_ENABLE`), so a compromised worker
+/// could keep a large share of RAM resident against the miner's (w7-q-procs L3). No GPU runtime
+/// asks for it: none of the CUDA, HIP, Level Zero or SYCL runtime DLLs installed here names
+/// `SetProcessWorkingSetSize`, `VirtualLock` or the privilege, nor does any fork's source (pinned
+/// memory is locked by the kernel drivers); not yet proven on each vendor's card.
+pub const WORKER_KEPT_PRIVILEGES: [&str; 2] =
+    ["SeChangeNotifyPrivilege", "SeCreateGlobalPrivilege"];
+
 /// Privileges that make a process as good as an administrator or SYSTEM (impersonating a client
 /// that connects, reading or writing any file, opening any process, loading a driver, ...). Said
 /// by `zkminer doctor`, and a worker whose token still holds one is not started.
@@ -267,14 +277,15 @@ fn token_privileges(token: Handle) -> io::Result<Vec<Privilege>> {
         .collect())
 }
 
-/// Remove every privilege but [`KEPT_PRIVILEGES`] from `token` (opened with `TOKEN_QUERY` and
+/// Remove every privilege but `kept` ([`KEPT_PRIVILEGES`], or a worker's
+/// [`WORKER_KEPT_PRIVILEGES`]) from `token` (opened with `TOKEN_QUERY` and
 /// `TOKEN_ADJUST_PRIVILEGES`), then read it back: an error if one was not removed or a
 /// [`DANGEROUS_PRIVILEGES`] one is still there. The names removed.
-fn strip_token(token: Handle) -> io::Result<Vec<String>> {
+fn strip_token(token: Handle, kept: &[&str]) -> io::Result<Vec<String>> {
     let held = token_privileges(token)?;
     let remove: Vec<&Privilege> = held
         .iter()
-        .filter(|p| !KEPT_PRIVILEGES.contains(&p.name.as_str()))
+        .filter(|p| !kept.contains(&p.name.as_str()))
         .collect();
     if !remove.is_empty() {
         // TOKEN_PRIVILEGES, as above, each one marked removed.
@@ -341,7 +352,7 @@ pub fn strip_this_process() -> io::Result<Vec<String>> {
         unsafe { GetCurrentProcess() },
         TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
     )?;
-    let result = strip_token(token.as_raw_handle());
+    let result = strip_token(token.as_raw_handle(), &KEPT_PRIVILEGES);
     let _ = STARTUP_STRIP.set(
         result
             .as_ref()
@@ -380,12 +391,12 @@ pub fn log_startup_strip() {
     }
 }
 
-/// Remove every privilege but [`KEPT_PRIVILEGES`] from the token of `process`, a worker created
+/// Remove every privilege but [`WORKER_KEPT_PRIVILEGES`] from the token of `process`, a worker created
 /// suspended that has not run yet, and check that none of [`DANGEROUS_PRIVILEGES`] is left. After
 /// [`strip_this_process`] there is nothing left to remove: this holds whatever started the miner.
 pub(crate) fn strip_worker(process: Handle) -> io::Result<()> {
     let token = process_token(process, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES)?;
-    strip_token(token.as_raw_handle()).map(drop)
+    strip_token(token.as_raw_handle(), &WORKER_KEPT_PRIVILEGES).map(drop)
 }
 
 /// A worker's privileges could not be removed (`why`): it is not started, unless `allowed`
@@ -450,7 +461,7 @@ pub fn strip_check() -> io::Result<Vec<String>> {
     }
     // SAFETY: a handle just opened, owned by nothing else.
     let copy = unsafe { OwnedHandle::from_raw_handle(copy) };
-    strip_token(copy.as_raw_handle())
+    strip_token(copy.as_raw_handle(), &KEPT_PRIVILEGES)
 }
 
 /// Whether a token is an administrator's, by its Administrators group (S-1-5-32-544).
@@ -1073,6 +1084,12 @@ mod tests {
         worker.kill().unwrap();
         assert!(to_remove(&held).is_empty(), "{held:?}");
         assert!(dangerous(&held).is_empty(), "{held:?}");
+        // Nor the working-set one the miner keeps (w7-q-procs L3).
+        assert!(
+            held.iter()
+                .all(|p| WORKER_KEPT_PRIVILEGES.contains(&p.as_str())),
+            "{held:?}"
+        );
     }
 
     /// A self-relative descriptor from SDDL, as `GetFileSecurityW` gives one.
