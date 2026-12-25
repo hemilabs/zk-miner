@@ -6833,6 +6833,27 @@ impl WorkerPool {
     /// Keep the learned host-memory figures in `path` (`host_peaks`): loaded now, so a restart
     /// charges each card what its proofs took, and written whenever one changes.
     pub fn use_host_peaks(&mut self, path: PathBuf) {
+        let (ram, commit) = Self::host_ceilings();
+        self.use_host_peaks_within(path, ram, commit);
+    }
+
+    /// What the host can admit of one proof: RAM (`memory::max_admissible_budget`) and commit (what
+    /// it can ever commit less the reserve), `u64::MAX` where not read. The bound learned figures
+    /// keep to (`raise_learned_after_shortage`, `use_host_peaks`).
+    fn host_ceilings() -> (u64, u64) {
+        let ram =
+            crate::memory::mem_total_bytes().map_or(u64::MAX, crate::memory::max_admissible_budget);
+        let commit = crate::memory::commit_figures().map_or(u64::MAX, |c| {
+            c.total
+                .saturating_sub(crate::memory::DEFAULT_HOST_RESERVE_BYTES)
+        });
+        (ram, commit)
+    }
+
+    /// `use_host_peaks` against host ceilings already read: a figure on record past what the host
+    /// can admit of one proof (an older build raised them without a bound) is capped there, said,
+    /// and the file rewritten, so it does not refuse its zkVM here for good.
+    fn use_host_peaks_within(&mut self, path: PathBuf, ram_ceiling: u64, commit_ceiling: u64) {
         // Each card's model now, by key: read before any proof holds a slot.
         let models: HashMap<String, String> = self
             .workers
@@ -6866,13 +6887,25 @@ impl WorkerPool {
             false
         });
         *self.card_models.lock().unwrap_or_else(|e| e.into_inner()) = models;
+        let mut capped = false;
         {
             let mut ram = self.learned_peaks.lock().unwrap_or_else(|e| e.into_inner());
             let mut commit = self
                 .learned_commit
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for (card, figures) in cards {
+            for (card, mut figures) in cards {
+                let ram_capped = crate::memory::cap_learned(&mut figures.ram, ram_ceiling);
+                let commit_capped = crate::memory::cap_learned(&mut figures.commit, commit_ceiling);
+                if ram_capped || commit_capped {
+                    capped = true;
+                    tracing::info!(
+                        "{card}: host-memory figures on record were past what this host can give \
+                         one proof ({:.1} GiB of RAM, {:.1} GiB of commit): capped there",
+                        ram_ceiling as f64 / (1u64 << 30) as f64,
+                        commit_ceiling as f64 / (1u64 << 30) as f64,
+                    );
+                }
                 if !figures.ram.is_empty() {
                     ram.insert(card.clone(), figures.ram);
                 }
@@ -6882,6 +6915,9 @@ impl WorkerPool {
             }
         }
         self.host_peaks_path = Some(path);
+        if capped {
+            self.save_host_peaks();
+        }
     }
 
     /// The key a slot's learned figures are kept under: its zkVM and its card's PCI bus id
@@ -14495,14 +14531,10 @@ impl WorkerPool {
     ) {
         use zkminer_prover_protocol::types::HostMemoryKind;
         // What the host can admit of it at most, which a raise from shortages alone never passes.
+        let (ram, commit) = Self::host_ceilings();
         let ceiling = match kind {
-            HostMemoryKind::Ram => crate::memory::max_admissible_budget(
-                crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
-            ),
-            HostMemoryKind::Commit => crate::memory::commit_figures().map_or(u64::MAX, |c| {
-                c.total
-                    .saturating_sub(crate::memory::DEFAULT_HOST_RESERVE_BYTES)
-            }),
+            HostMemoryKind::Ram => ram,
+            HostMemoryKind::Commit => commit,
         };
         self.raise_learned_within(key, po2, kind, ceiling);
     }
@@ -30335,6 +30367,46 @@ mod learned_host_peak_tests {
             back["sp1@0000:03:00.0"].model.as_deref(),
             Some("AMD Radeon RX 9070 XT")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A figure on record past what this host can give one proof (an older build raised them
+    /// without a bound) is capped there when it is read, and the file is rewritten with the cap.
+    #[test]
+    fn a_figure_on_record_past_the_host_is_capped_when_read() {
+        let dir = std::env::temp_dir().join(format!("zkminer-peaks-cap-{}", std::process::id()));
+        let path = dir.join(crate::host_peaks::FILE_NAME);
+        let card = "sp1@0000:01:00.0";
+        let cards = HashMap::from([(
+            card.to_string(),
+            crate::host_peaks::Card {
+                card: card.to_string(),
+                model: Some("NVIDIA GeForce RTX 5090".to_string()),
+                ram: std::collections::BTreeMap::from([(20, 80 * GIB)]),
+                commit: std::collections::BTreeMap::from([(20, 120 * GIB)]),
+            },
+        )]);
+        crate::host_peaks::save(&path, &cards).unwrap();
+        let mut pool = pool(&["sp1:cuda:0"]);
+        let entry = pool.workers.get_mut("sp1:cuda:0").unwrap();
+        entry.pci_bus_id = Some("0000:01:00.0".to_string());
+        entry.slot.get_mut().unwrap().gpu_name = Some("NVIDIA GeForce RTX 5090".to_string());
+        // A 64 GB PC with no page file.
+        let ram_ceiling = crate::memory::max_admissible_budget(63 * GIB + 4 * GIB / 5);
+        let commit_ceiling = 60 * GIB;
+        pool.use_host_peaks_within(path.clone(), ram_ceiling, commit_ceiling);
+        let ram = pool.learned_peaks.lock().unwrap()[card][&20];
+        let commit = pool.learned_commit.lock().unwrap()[card][&20];
+        assert!(ram / 8 * 9 <= ram_ceiling && ram > 0, "{ram}");
+        assert!(commit / 8 * 9 <= commit_ceiling && commit > 0, "{commit}");
+        assert!(!crate::memory::ram_never_admitted(
+            pool.slot_host_need("sp1:cuda:0", Some(20)),
+            63 * GIB + 4 * GIB / 5
+        ));
+        // And the file now holds the capped figures.
+        let back = crate::host_peaks::load(&path);
+        assert_eq!(back[card].ram[&20], ram);
+        assert_eq!(back[card].commit[&20], commit);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

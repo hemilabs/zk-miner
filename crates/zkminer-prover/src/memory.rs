@@ -2866,6 +2866,23 @@ pub fn raised_after_shortage(old: u64, published: u64, ceiling: u64) -> u64 {
         .max(old)
 }
 
+/// Cap every raw figure in `learned` so that what it charges (an eighth more, `learned_host_peak`)
+/// is no more than `ceiling`, the same bound a raise after a shortage keeps to
+/// (`raised_after_shortage`); whether any was lowered. For figures read from disk: an older build
+/// raised them without a bound, and one past what the host can admit would refuse its zkVM here
+/// for good (`WorkerPool::host_never_holds`).
+pub fn cap_learned(learned: &mut LearnedPeaks, ceiling: u64) -> bool {
+    let cap = ceiling / LEARNED_PEAK_MARGIN_EIGHTHS * 8;
+    let mut lowered = false;
+    for figure in learned.values_mut() {
+        if *figure > cap {
+            *figure = cap;
+            lowered = true;
+        }
+    }
+    lowered
+}
+
 /// Why a proof can never be admitted on this host (`WorkerPool::host_never_holds`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostTooSmall {
@@ -5580,6 +5597,15 @@ mod windows_commit_tests {
     /// what else is committed.
     /// A raise after a shortage rises by an eighth, no less than the published figure, never past
     /// what charges the ceiling, and never below what settled proofs taught.
+    #[test]
+    fn a_figure_on_record_is_capped_at_the_hosts_ceiling() {
+        let mut learned = LearnedPeaks::from([(19, 10 * GIB), (20, 60 * GIB)]);
+        assert!(cap_learned(&mut learned, 45 * GIB));
+        assert_eq!(learned[&19], 10 * GIB);
+        assert!(learned[&20] / 8 * 9 <= 45 * GIB);
+        assert!(!cap_learned(&mut learned, 45 * GIB));
+    }
+
     #[test]
     fn a_shortage_raise_stays_under_the_hosts_ceiling() {
         assert_eq!(raised_after_shortage(16 * GIB, 0, u64::MAX), 18 * GIB);
