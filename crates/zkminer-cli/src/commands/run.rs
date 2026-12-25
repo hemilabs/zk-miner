@@ -9011,6 +9011,14 @@ fn risc0_prove_sizes(cards: &[Risc0Card], measured: &[u8]) -> (HashMap<String, V
     )
 }
 
+/// The measurements the brain has in flight, by descriptor hash: the backend's tag, the executes
+/// admitted for it, and the job's submitter.
+type MeasuringJobs = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<alloy::primitives::B256, (u8, usize, alloy::primitives::Address)>,
+    >,
+>;
+
 /// A job the candidate loop found unmeasured and worth measuring: what its measurement task is
 /// started with, and its ask for the pass's share-out (`measure_share::admit`).
 struct MeasureAsk {
@@ -9574,14 +9582,8 @@ async fn miner_brain(
     // measurement must not consume the slot the other backend needs) in executes, and shared between
     // submitters (`measure_share::admit`); dedup is still global by descriptor hash (a dh is unique to
     // one job).
-    let measuring: std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<
-                alloy::primitives::B256,
-                (u8, usize, alloy::primitives::Address),
-            >,
-        >,
-    > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let measuring: MeasuringJobs =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     // (backend, program, input) triples with an execution IN FLIGHT. The `measuring` set
     // above dedups by DESCRIPTOR hash, but the measured cache keys by (backend, program, input): a
     // concurrent burst of the SAME input under many distinct tags is many distinct descriptor hashes,
@@ -13243,10 +13245,10 @@ async fn miner_brain(
                             .is_ok_and(|m| m.contains_key(&snapshot.descriptor_hash));
                         if running {
                             "measuring its cycles"
-                        } else if let Some(held) = measure_held {
-                            held
                         } else {
-                            "waiting to be measured"
+                            // Held (its submitter's or program's measurements kept running out
+                            // of time), or in line for a worker.
+                            measure_held.unwrap_or("waiting to be measured")
                         }
                     } else {
                         "its cycles cannot be measured here"
@@ -23340,9 +23342,7 @@ mod tests {
         assert!(share < start, "only what the share-out admitted is started");
         assert_eq!(brain.matches("measure_cycles(\n").count(), 1);
         // What the row says while it is held.
-        assert!(brain.contains(
-            "} else if let Some(held) = measure_held {\n                            held"
-        ));
+        assert!(brain.contains("measure_held.unwrap_or(\"waiting to be measured\")"));
 
         let measure = body(src, "\nasync fn measure_cycles(");
         let counted = measure
