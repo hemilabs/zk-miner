@@ -246,23 +246,22 @@ pub(crate) fn short(id: B256) -> String {
     format!("0x{}", &h[..8])
 }
 
-/// Write `body` to `path` and fsync it (and its directory).
+/// Write `body` to `path` and fsync it (and its directory), replacing it whole
+/// ([`crate::replace::replace_file`], which on Windows waits out a scanner holding a file).
 pub fn write_synced(path: &Path, body: &[u8]) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
-    {
-        let mut f =
-            std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    crate::replace::replace_file(path, &tmp, |tmp| {
+        let mut f = std::fs::File::create(tmp)?;
         f.write_all(body)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
-    if let Some(dir) = path.parent() {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    Ok(())
+        f.sync_all()
+    })
+    .map_err(|e| {
+        e.context(
+            || format!("create {}", tmp.display()),
+            || format!("rename to {}", path.display()),
+        )
+    })
 }
 
 /// The Facts registry's level-16 code table (65,536 digests, 2 MiB), read from the chain:

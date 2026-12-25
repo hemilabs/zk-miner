@@ -533,28 +533,25 @@ pub(crate) fn save(path: &Path, file: &LatchFile) -> Result<()> {
     }
     let tmp = path.with_extension("json.tmp");
     let content = serde_json::to_string_pretty(file).context("serialize the slash latch")?;
-    #[cfg(windows)]
-    let written = zkminer_prover::windows_sandbox::write_secret_file(&tmp, content.as_bytes());
     // Flushed before the rename, and the rename after it: a power loss (a laptop's battery) leaves
-    // the old file or the new one, never an empty one. On macOS `sync_all` is `F_FULLFSYNC`, which a
-    // network or FUSE volume may refuse: best effort, so a volume without it never stops a save.
-    #[cfg(not(windows))]
-    let written = (|| {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        let _ = f.sync_all();
-        Ok::<(), std::io::Error>(())
-    })();
-    written.with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} to {}", tmp.display(), path.display()))?;
-    // And the rename itself (best effort: the file is already complete either way).
-    #[cfg(unix)]
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
-    }
-    Ok(())
+    // the old file or the new one, never an empty one. On Windows a scanner or indexer holding either
+    // file for a moment is waited out (`replace_file`).
+    zkminer_chain::replace::replace_file(path, &tmp, |tmp| {
+        #[cfg(windows)]
+        {
+            zkminer_prover::windows_sandbox::write_secret_file(tmp, content.as_bytes())
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::write(tmp, content.as_bytes())
+        }
+    })
+    .map_err(|e| {
+        e.context(
+            || format!("write {}", tmp.display()),
+            || format!("rename {} to {}", tmp.display(), path.display()),
+        )
+    })
 }
 
 /// The trip an unreadable file stands for: claims stay stopped until a human looks.

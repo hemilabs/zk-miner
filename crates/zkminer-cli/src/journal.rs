@@ -542,29 +542,27 @@ impl JobJournal {
         let tmp = path.with_extension("json.tmp");
         let out = self.stamped(OWNER.get().copied());
         let content = serde_json::to_string_pretty(&out).context("Failed to serialize journal")?;
-        // Windows, with Low-integrity workers: unreadable to them from its creation.
-        #[cfg(windows)]
-        let written = zkminer_prover::windows_sandbox::write_secret_file(&tmp, content.as_bytes());
-        // Flushed before the rename, and the rename after it: a power loss (a laptop's battery) leaves
-        // the old file or the new one, never an empty one. On macOS `sync_all` is `F_FULLFSYNC`, which a
-        // network or FUSE volume may refuse: best effort, so a volume without it never stops a save.
-        #[cfg(not(windows))]
-        let written = (|| {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(content.as_bytes())?;
-            let _ = f.sync_all();
-            Ok::<(), std::io::Error>(())
-        })();
-        written.with_context(|| format!("Failed to write journal tmp {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("Failed to rename journal tmp to {}", path.display()))?;
-        // And the rename itself (best effort: the file is already complete either way).
-        #[cfg(unix)]
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
-        }
-        Ok(())
+        // Flushed before the rename, and the rename after it: a power loss (a laptop's battery) or a
+        // shutdown that ends the miner leaves the old file or the new one, never an empty one. On
+        // Windows a scanner or indexer that holds either file for a moment is waited out
+        // (`replace_file`); a hold that lasts fails the save, as before.
+        zkminer_chain::replace::replace_file(path, &tmp, |tmp| {
+            // Windows, with Low-integrity workers: unreadable to them from its creation.
+            #[cfg(windows)]
+            {
+                zkminer_prover::windows_sandbox::write_secret_file(tmp, content.as_bytes())
+            }
+            #[cfg(not(windows))]
+            {
+                std::fs::write(tmp, content.as_bytes())
+            }
+        })
+        .map_err(|e| {
+            e.context(
+                || format!("Failed to write journal tmp {}", tmp.display()),
+                || format!("Failed to rename journal tmp to {}", path.display()),
+            )
+        })
     }
 
     /// Record that a claim is about to be sent. An EXISTING entry is kept as is: it may track an
@@ -926,6 +924,40 @@ mod tests {
         assert_eq!(e.lock_deadline, 12345);
         assert_eq!(e.claim_tx, Some(B256::repeat_byte(0xCD)));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Windows: a scanner or indexer that holds the journal open for a moment without delete sharing
+    /// refused its one rename, and the save failed (a proof start handed back, a false
+    /// JOURNAL-UNWRITABLE page). The save now waits it out; the new entry is on disk.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_waits_out_a_reader_that_holds_the_journal() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let path = tmp_path("held");
+        let _ = std::fs::remove_file(&path);
+        let mut j = JobJournal::default();
+        j.record_claim_intent(B256::repeat_byte(1), 1_900_000_000, None);
+        j.save_to(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = path.clone();
+        let holder = std::thread::spawn(move || {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&held)
+                .unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(f);
+        });
+        rx.recv().unwrap();
+        j.record_claim_intent(B256::repeat_byte(2), 1_900_000_000, None);
+        j.save_to(&path).unwrap();
+        holder.join().unwrap();
+        let loaded = JobJournal::load_checked_from(&path).unwrap();
+        assert_eq!(loaded.entries.len(), 2);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub mod monitor;
 pub mod nonce;
 pub mod pq_session;
 pub mod programs;
+pub mod replace;
 pub mod revert;
 pub mod rpc_meter;
 pub mod send_guard;
