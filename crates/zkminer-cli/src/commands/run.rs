@@ -32037,6 +32037,26 @@ mod r2_sizing_tests {
         ));
     }
 
+    /// Every backend's lifecycle re-reads the switched-off cards each attempt, and an SP1 (or other
+    /// non-risc0) lock whose cards are all switched off waits, refunding the attempt, as a risc0 one
+    /// does: it does not burn its attempts in seconds and mark its submitter.
+    #[test]
+    fn a_lock_whose_cards_are_all_switched_off_waits_whatever_its_backend() {
+        let src = include_str!("run.rs");
+        let at = src
+            .find("            disabled_slots = operator_disabled_slots(state).await;\n            if !risc0_job\n                && zkminer_prover::engine::worker_pool()\n                    .is_some_and(|p| p.every_slot_disabled(backend, &disabled_slots))")
+            .expect("re-read every attempt, for every backend");
+        let arm = &src[at..];
+        let arm = &arm[..arm.find("let job_sizes").unwrap()];
+        assert!(
+            arm.contains("waiting_for_card = false;"),
+            "and not after a card is back"
+        );
+        assert!(arm.contains("waiting_for_card = true;"));
+        assert!(arm.contains("attempt = attempt.saturating_sub(1);"));
+        assert!(arm.contains("continue;"));
+    }
+
     /// The breaker's marks, its failures and its hold come back after a restart (kept in the slash
     /// latch's record): a restart no longer clears them. "Proven" does not come back.
     #[test]
