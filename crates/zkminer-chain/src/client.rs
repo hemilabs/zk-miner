@@ -673,7 +673,8 @@ impl ChainClient {
         // every call at the transport layer, beneath every caller, so a stalled
         // endpoint fails fast (Err, handled by the existing retry/poll paths) instead
         // of blocking forever. 45s is well above a healthy call yet finite.
-        let http_client = alloy::transports::http::reqwest::Client::builder()
+        // `localhost` is connected to as 127.0.0.1 (`crate::rpc_path`).
+        let http_client = crate::rpc_path::client_builder(&config.chain.rpc_url)
             // An explicit User-Agent: the public Hemi RPC answers HTTP 403 to some client UAs (a
             // blocklist, e.g. Python-urllib); identify ourselves rather than ride a library default.
             .user_agent(concat!("zkminer/", env!("CARGO_PKG_VERSION")))
@@ -782,10 +783,14 @@ impl ChainClient {
         // Its failure is typed: a start with locks on record waits for the endpoint to answer
         // (`ChainUnreachableAtStart`), where every error above, and a chain id that differs, is
         // the configuration's and ends the start.
-        let rpc_chain_id = provider
-            .get_chain_id()
-            .await
-            .map_err(|e| anyhow::Error::new(ChainUnreachableAtStart(e)))?;
+        let rpc_chain_id = provider.get_chain_id().await.map_err(|e| {
+            // The note on `localhost` keeps the typed error below it (anyhow downcasts through
+            // context), so a start with locks on record still waits for the endpoint.
+            anyhow::Error::new(ChainUnreachableAtStart(e)).context(format!(
+                "Failed to query RPC chain_id at startup{}",
+                crate::rpc_path::localhost_note(&config.chain.rpc_url)
+            ))
+        })?;
         if rpc_chain_id != config.chain.chain_id {
             anyhow::bail!(
                 "Chain ID mismatch: config says {}, RPC reports {}. \

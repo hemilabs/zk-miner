@@ -736,6 +736,8 @@ Copy or write `~/.zkminer/config.toml`:
 # The endpoint's own https:// URL, or a node on this machine. The miner follows no redirect, and it
 # warns at start when the URL is plain http to another host (anyone on the path can read it, key
 # included, and answer in the endpoint's place) or when a proxy variable carries the requests.
+# `localhost` is 127.0.0.1 to the miner, never ::1: a node that listens on ::1 alone is written
+# http://[::1]:<port>.
 rpc_url  = "https://testnet.rpc.hemi.network/rpc"
 chain_id = 743111                   # Hemi testnet (43111 is mainnet)
 

@@ -388,7 +388,8 @@ impl HemiCodeReader {
             .host_str()
             .context("[artifacts] rpc_url has no host")?
             .to_string();
-        let http = reqwest::Client::builder()
+        // `localhost` is connected to as 127.0.0.1 (`crate::rpc_path`).
+        let http = crate::rpc_path::client_builder(url)
             .user_agent(concat!("zkminer/", env!("CARGO_PKG_VERSION")))
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(Duration::from_secs(10))
@@ -986,6 +987,23 @@ mod tests {
         assert_eq!(r.host(), "artifacts.example");
         assert!(!format!("{r:?}").contains("s3cr3t"));
         assert!(!r.endpoint_error("x").to_string().contains("s3cr3t"));
+    }
+
+    /// An endpoint named `localhost` is read on `127.0.0.1`, never from a listener on `[::1]` at
+    /// its port (`crate::rpc_path`).
+    #[tokio::test]
+    async fn localhost_is_read_on_ipv4_whoever_listens_on_ipv6() {
+        use crate::rpc_path::stub::{chain_id_stub, twin_listeners};
+        let Some((v4, v6, port)) = twin_listeners().await else {
+            eprintln!("no IPv6 loopback on this host: nothing to tell apart");
+            return;
+        };
+        chain_id_stub(v4, 743111);
+        chain_id_stub(v6, 1);
+        let r =
+            HemiCodeReader::new(&format!("http://localhost:{port}"), 743111, 100, 1 << 20).unwrap();
+        let id = r.call_str("eth_chainId", json!([]), 4096).await.unwrap();
+        assert_eq!(id.as_deref(), Some("0xb56c7"));
     }
 }
 

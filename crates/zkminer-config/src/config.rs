@@ -293,7 +293,8 @@ pub const DEPLOYED_CHAIN_IDS: &[u64] = &[43111, 743111];
 
 /// Whether `url`'s host is a loopback address written as one (`127.0.0.0/8`, `::1`, an
 /// IPv4-mapped loopback) or `localhost`: the address every connection to it is pinned to is this
-/// host's own. A name that merely resolves to loopback today is not enough.
+/// host's own (the miner's RPC clients connect to `localhost` as `127.0.0.1`, see
+/// [`rpc_localhost_name`]). A name that merely resolves to loopback today is not enough.
 pub fn rpc_on_loopback(url: &str) -> bool {
     let Ok(u) = zkminer_netguard::Url::parse(url) else {
         return false;
@@ -310,8 +311,24 @@ pub fn rpc_on_loopback(url: &str) -> bool {
         Ok(std::net::IpAddr::V6(a)) => {
             a.is_loopback() || a.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
-        Err(_) => bare.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        Err(_) => is_localhost_name(bare),
     }
+}
+
+/// `localhost`, in any case, with or without trailing dots.
+fn is_localhost_name(host: &str) -> bool {
+    host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+}
+
+/// `url`'s host as the URL parser leaves it, when that is the name `localhost` ([`rpc_on_loopback`]
+/// takes it for this host's own). The system resolver answers it with `::1` first on Windows and on
+/// most Linux hosts, and an HTTP client tries that first: a node listening on `127.0.0.1` alone
+/// leaves `[::1]` at its port to whoever listens there. So the miner's RPC clients never resolve
+/// it: they connect to `127.0.0.1`.
+pub fn rpc_localhost_name(url: &str) -> Option<String> {
+    let u = zkminer_netguard::Url::parse(url).ok()?;
+    let host = u.host_str()?;
+    is_localhost_name(host).then(|| host.to_string())
 }
 
 /// The host of `url` when it is plain `http://` to a host other than this machine
@@ -2634,6 +2651,29 @@ mod validation_tests {
             "",
         ] {
             assert!(!rpc_on_loopback(url), "{url}");
+        }
+    }
+
+    /// The name `localhost` is recognised as the URL parser leaves it (the RPC clients pin that
+    /// exact host to 127.0.0.1); loopback literals and other names are not it.
+    #[test]
+    fn localhost_is_recognised_by_name_only() {
+        assert_eq!(
+            rpc_localhost_name("http://localhost:8545").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            rpc_localhost_name("http://LocalHost.:8545/rpc").as_deref(),
+            Some("localhost.")
+        );
+        for url in [
+            "http://127.0.0.1:8545",
+            "http://[::1]:8545",
+            "http://localhost.example.com",
+            "http://foo.localhost:8545",
+            "not a url",
+        ] {
+            assert_eq!(rpc_localhost_name(url), None, "{url}");
         }
     }
 
