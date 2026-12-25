@@ -1326,8 +1326,8 @@ mod windows {
     /// someone else or a Low-integrity process of this account could change, or that a Low process
     /// may have put there: each library (`.dll`), which the program loads from there, held as the
     /// program is ([`Place::Target`] on its own descriptor; a link among them to the whole rule),
-    /// and any other entry that carries a Low label (a `.local` folder, a manifest, what a Low
-    /// process made). The directory's own rule keeps others from adding or removing an entry, not
+    /// and any other file, or `.local` folder, that carries a Low label (a manifest, what a Low
+    /// process made; not another directory, which nothing loads from). The directory's own rule keeps others from adding or removing an entry, not
     /// from writing one whose own access list or label lets them. A directory that cannot be listed
     /// refuses: what it holds cannot be told.
     fn library_refusal(program: &Path, own: &str) -> Option<Refusal> {
@@ -1353,6 +1353,19 @@ mod windows {
                 .is_some_and(|e| e.eq_ignore_ascii_case("dll"));
             if library && is_link(&entry) {
                 return refusal_with(&entry, |path, place| replacers_of(path, own, place));
+            }
+            // Of the directories beside it, only a `.local` folder is read by the loader (a DLL there
+            // is taken before System32's, for a program without a manifest). Others are nothing the
+            // program loads from, the miner's own Low-writable ones among them (`~/.zkminer/locks`,
+            // `risc0-segments`, `%LOCALAPPDATA%\zkminer\worker`, a configured segment directory).
+            let local_folder = entry
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("local"));
+            if !library
+                && !local_folder
+                && std::fs::symlink_metadata(&entry).is_ok_and(|m| m.is_dir())
+            {
+                return None;
             }
             let found = match replacers_of(&entry, own, Place::Target) {
                 Ok(found) if library => found,
@@ -2375,6 +2388,26 @@ mod tests {
             if start_refusal(&program).is_some() {
                 return;
             }
+            // A Low-writable directory beside it (the miner's own `locks` and `risc0-segments` sit
+            // beside a program in `~/.zkminer`) is nothing the program loads from.
+            let locks = bin.join("locks");
+            std::fs::create_dir(&locks).unwrap();
+            icacls(&locks, &["/setintegritylevel", "(OI)(CI)L"]);
+            let beside_locks = bin.join("worker-locks.exe");
+            std::fs::write(&beside_locks, b"MZ").unwrap();
+            assert_eq!(start_refusal(&beside_locks), None);
+            // A `.local` folder is: the loader takes a DLL there before System32's.
+            let local = bin.join("worker-local.exe.local");
+            std::fs::create_dir(&local).unwrap();
+            icacls(&local, &["/setintegritylevel", "L"]);
+            let redirected = bin.join("worker-local.exe");
+            std::fs::write(&redirected, b"MZ").unwrap();
+            let why = start_refusal(&redirected).unwrap();
+            assert!(
+                why.contains("worker-local.exe.local carries a Low integrity label"),
+                "{why}"
+            );
+            std::fs::remove_dir(&local).unwrap();
             let planted = bin.join("worker.exe.manifest");
             std::fs::write(&planted, b"<assembly/>").unwrap();
             icacls(&planted, &["/setintegritylevel", "L"]);
