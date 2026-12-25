@@ -2846,12 +2846,13 @@ pub struct MemoryLedger {
 }
 
 /// One tracked admission: on `slot`, `increment` bytes beyond the `resident_at` its worker held
-/// when admitted.
+/// when admitted, of a reservation of `bytes`.
 #[derive(Debug, Clone)]
 struct Tracked {
     slot: String,
     increment: u64,
     resident_at: u64,
+    bytes: u64,
 }
 
 /// What admitted proofs have still to allocate: each one's increment, less what its worker has grown
@@ -3006,6 +3007,15 @@ impl MemoryLedger {
         self.tracked.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// What the tracked admissions reserve in all, in bytes: on Windows, the proofs in flight.
+    pub fn tracked_bytes(&self) -> u64 {
+        self.tracked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .fold(0u64, |sum, t| sum.saturating_add(t.bytes))
+    }
+
     /// What the tracked admissions have still to allocate (`pending_growth`), with `holding` reading
     /// what a slot's worker holds now.
     pub fn pending_growth(&self, holding: impl Fn(&str) -> Option<u64>) -> u64 {
@@ -3054,6 +3064,7 @@ impl MemoryLedger {
                 slot: slot.to_string(),
                 increment: bytes.saturating_sub(resident),
                 resident_at: resident,
+                bytes,
             },
         );
         reservation.tracked = Some(id);

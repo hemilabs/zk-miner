@@ -14597,10 +14597,15 @@ impl WorkerPool {
         // Windows: a proof's commit grows as it goes, so one admitted a moment ago has not shown in
         // free commit yet. Its growth still to come is held back from the next admission
         // (`MemoryLedger::try_reserve_tracked`): without it, two proofs admitted back to back each
-        // saw the other's share as free. Only where the slot's worker can be read: a reservation
-        // whose growth cannot be seen (a measurement, a warm-up) would be held back in full while
-        // free commit already shows what it allocated, counting it twice.
-        if cfg!(windows) && self.current_host_bytes_for_slot(slot_key).is_some() {
+        // saw the other's share as free. Every admission on a prove slot is tracked, its worker
+        // read or not: one that starts on a worker not running yet (after a recycle, a failed
+        // attempt, an eviction) holds nothing, and all of its charge is still to come
+        // (`pending_growth` reads a worker it cannot read so). Tracking only readable workers left
+        // every cold start's RAM to come counted as free, and its whole charge as coming back to
+        // the claim gate. Work on no prove slot (a measurement, a measure worker's set-up, the
+        // Keccak unit), whose growth no slot shows, is not tracked, but is admitted against free
+        // memory net of what the tracked proofs have still to take, as they are.
+        if cfg!(windows) && self.workers.contains_key(slot_key) {
             return self.memory_ledger.try_reserve_tracked(
                 expected_peak,
                 resident,
@@ -14611,6 +14616,14 @@ impl WorkerPool {
                 |slot| self.current_host_bytes_for_slot(slot),
             );
         }
+        let available = if cfg!(windows) {
+            available.saturating_sub(
+                self.memory_ledger
+                    .pending_growth(|slot| self.current_host_bytes_for_slot(slot)),
+            )
+        } else {
+            available
+        };
         self.memory_ledger.try_reserve(
             expected_peak,
             resident,
@@ -15369,15 +15382,23 @@ impl WorkerPool {
             .idle_measure_holdings()
             .iter()
             .fold(0u64, |sum, (_, held)| sum.saturating_add(*held));
-        crate::memory::returning_from_proofs(
-            reserved.saturating_sub(charged),
-            proofs_hold,
-            net_of_growth,
-        )
-        .saturating_add(holding)
-        .saturating_add(resident)
-        .saturating_add(idle)
-        .saturating_add(idle_measures)
+        // Where free memory is taken net of the proofs' growth to come (Windows), their whole
+        // charges come back, and those are the tracked admissions: every proof's
+        // (`reserve_host_memory`). Not the other charges the ledger holds that no measurement
+        // registered (a measure worker's set-up, the Keccak unit), whose growth free memory is not
+        // net of: counted as a proof's, their whole charge read as coming back.
+        let proofs = if net_of_growth {
+            self.memory_ledger
+                .tracked_bytes()
+                .min(reserved.saturating_sub(charged))
+        } else {
+            reserved.saturating_sub(charged)
+        };
+        crate::memory::returning_from_proofs(proofs, proofs_hold, net_of_growth)
+            .saturating_add(holding)
+            .saturating_add(resident)
+            .saturating_add(idle)
+            .saturating_add(idle_measures)
     }
 
     /// What the workers of the proofs running now hold in host RAM, as admission reads a worker
@@ -28097,10 +28118,11 @@ mod preemption_tests {
         const GIB: u64 = 1024 * 1024 * 1024;
         let pool = empty_pool();
         assert_eq!(pool.returning_host_memory(0, 0, 0), 0);
-        // A proof's reservation of 13 GiB: it finishes, and its memory comes back.
+        // A proof's reservation of 13 GiB (tracked, as every proof's is): it finishes, and its
+        // memory comes back.
         let _proof = pool
             .memory_ledger
-            .try_reserve(13 * GIB, 0, u64::MAX, u64::MAX, 0)
+            .try_reserve_tracked(13 * GIB, 0, u64::MAX, u64::MAX, 0, "risc0:cuda:0", |_| None)
             .expect("an unbounded ledger takes it");
         let reserved = pool.reserved_host_memory();
         // Holding all it is charged, all of it comes back; holding 5 GiB of it, 5 GiB does, but
@@ -28495,6 +28517,44 @@ mod spill_and_cap_tests {
         pool
     }
 
+    /// Windows: a proof that starts on a worker not running yet (its slot's pid 0, as after a
+    /// recycle or a failed attempt) is tracked like any other: all of its charge is still to come,
+    /// held back from what the next admission sees as free, and it comes back to a queued claim as
+    /// a proof's. A measurement admitted after it sees free memory net of it, so one that fits only
+    /// in memory the proof is about to take is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_proof_on_a_worker_not_running_yet_is_tracked() {
+        const GIB: u64 = 1 << 30;
+        let pool = pool(&["sp1:cuda:0"]);
+        let charge = 8 * GIB;
+        let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+        let free = crate::memory::mem_available_bytes().unwrap();
+        if free < charge + reserve + 2 * GIB {
+            eprintln!("skipped: {free} bytes of RAM free");
+            return;
+        }
+        let _proof = pool
+            .reserve_host_memory(charge, "sp1:cuda:0")
+            .expect("room for the proof");
+        assert_eq!(pool.memory_ledger.tracked_count(), 1);
+        assert_eq!(pool.memory_ledger.tracked_bytes(), charge);
+        assert_eq!(
+            pool.memory_ledger
+                .pending_growth(|slot| pool.current_host_bytes_for_slot(slot)),
+            charge
+        );
+        // Fits the free RAM, not the free RAM net of the proof's charge still to come.
+        let measurement = free - reserve - charge / 2;
+        assert!(pool
+            .reserve_host_memory(measurement, "sp1:measure:0")
+            .is_none());
+        assert_eq!(
+            pool.returning_host_memory_given(pool.reserved_host_memory(), 0, 0, 0, true),
+            charge
+        );
+    }
+
     /// The 4070 with `foreign_mib` held by another program and `margin_mib` kept back for it.
     fn card(foreign_mib: u64, margin_mib: u64) -> TestCard {
         TestCard {
@@ -28801,8 +28861,13 @@ mod spill_and_cap_tests {
             .unwrap()
             .insert("sp1:measure:0".to_string(), measure(None));
         assert_eq!(pool.measures_charged_and_holding(), (32 << 30, 0));
-        // Reserved 34 GiB: the two charges and a proof's 2 GiB. Only the proof's comes back: the
-        // charges leave the reserved term, and nothing of theirs is added to the free one.
+        // Reserved 34 GiB: the two charges and a proof's 2 GiB (tracked, as every proof's is). Only
+        // the proof's comes back: the charges leave the reserved term, and nothing of theirs is
+        // added to the free one.
+        let _proof = pool
+            .memory_ledger
+            .try_reserve_tracked(2 << 30, 0, u64::MAX, u64::MAX, 0, "sp1:cuda:0", |_| None)
+            .expect("an unbounded ledger takes it");
         for net_of_growth in [false, true] {
             assert_eq!(
                 pool.returning_host_memory_given(34 << 30, 0, 0, 2 << 30, net_of_growth),
