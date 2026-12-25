@@ -632,6 +632,45 @@ fn account_finding(
     }
 }
 
+/// Windows, Low-integrity workers on: what to say of the console host of the terminal this runs in
+/// (`windows_sandbox::console_host_status`), which `zkminer run` started there labels closed to
+/// them (`windows_sandbox::protect_console_host`). One this account cannot label warns, as `run`
+/// does, which starts all the same.
+#[cfg(windows)]
+fn console_host_finding(host: zkminer_prover::windows_sandbox::ConsoleHost) -> (Level, String) {
+    use zkminer_prover::windows_sandbox::ConsoleHost;
+    match host {
+        ConsoleHost::None => (
+            Level::Info,
+            "none: this runs without a console, and a miner started so has no terminal to lose"
+                .to_string(),
+        ),
+        ConsoleHost::Labelled(pid) => (
+            Level::Pass,
+            format!(
+                "this terminal's (pid {pid}) is closed to Low-integrity workers: a miner started \
+                 here labelled it"
+            ),
+        ),
+        ConsoleHost::Unlabelled(pid) => (
+            Level::Info,
+            format!(
+                "this terminal's (pid {pid}) is not labelled yet: `zkminer run` started here labels \
+                 it closed to Low-integrity workers, so that none can end it and the terminal with it"
+            ),
+        ),
+        ConsoleHost::Unprotected(pid, why) => (
+            Level::Warn,
+            format!(
+                "this terminal's{} cannot be closed to Low-integrity workers: {why}. A requester's \
+                 guest that broke out of a worker could end it, and the terminal with it. Start the \
+                 miner from a terminal this account opened itself, not elevated",
+                pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
+            ),
+        ),
+    }
+}
+
 /// Windows: what to say of the privileges this account's token holds (`held`), and of a dry run of
 /// the strip `run` does at start-up (`strip`: the names it removes, or why it failed).
 #[cfg(windows)]
@@ -1139,6 +1178,11 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
             low_il_findings(on, sandbox::low_il_workers_misset().as_deref(), &tampered)
         {
             report.say(level, "Low-integrity workers", detail);
+        }
+        // The console host of this terminal, which `run` started here labels closed to them.
+        if on {
+            let (level, detail) = console_host_finding(sandbox::console_host_status());
+            report.say(level, "console host", detail);
         }
         // Witness jobs: no cgroups to delegate on Windows; the sandbox the miner requires before it
         // serves them is the AppContainer one, checked as the miner checks it.
@@ -2350,6 +2394,44 @@ mod tests {
         let (level, text) = account_finding(None, false);
         assert_eq!(level, Level::Pass);
         assert!(text.contains("not an administrator"), "{text}");
+    }
+
+    /// Windows: a console host a miner labelled passes, one it can label is said to be labelled at
+    /// the next start, one it cannot warns with why and what to do; no console is only noted.
+    #[cfg(windows)]
+    #[test]
+    fn doctor_reports_the_console_host() {
+        use zkminer_prover::windows_sandbox::ConsoleHost;
+        let (level, text) = console_host_finding(ConsoleHost::Labelled(1234));
+        assert_eq!(level, Level::Pass);
+        assert!(
+            text.contains("pid 1234") && text.contains("closed"),
+            "{text}"
+        );
+        let (level, text) = console_host_finding(ConsoleHost::Unlabelled(1234));
+        assert_eq!(level, Level::Info);
+        assert!(
+            text.contains("`zkminer run`") && text.contains("labels"),
+            "{text}"
+        );
+        let (level, text) = console_host_finding(ConsoleHost::Unprotected(
+            Some(1234),
+            "this account may not change its label (Access is denied.)".into(),
+        ));
+        assert_eq!(level, Level::Warn);
+        assert!(
+            text.contains("pid 1234")
+                && text.contains("Access is denied")
+                && text.contains("Start"),
+            "{text}"
+        );
+        let (level, text) = console_host_finding(ConsoleHost::Unprotected(
+            None,
+            "it could not be found".into(),
+        ));
+        assert_eq!(level, Level::Warn);
+        assert!(!text.contains("pid"), "{text}");
+        assert_eq!(console_host_finding(ConsoleHost::None).0, Level::Info);
     }
 
     /// Windows: SeImpersonate (a service logon's) warns, naming `sc privs`; a strip that fails
