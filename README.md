@@ -1362,7 +1362,8 @@ Worth knowing:
   as a service, the miner turns Ctrl+C back on at start. Closing the console window gives the
   miner only seconds, so it stops as keep-locks: the locks stay held for the next start (the locks
   too close to their deadline are released first, at once, before it waits for any proof being
-  submitted), and its workers end with it. Nothing starts an interactive miner again after that,
+  submitted, also when the window closes during a stop already under way), and its workers end
+  with it. Nothing starts an interactive miner again after that,
   so an unattended Windows miner belongs in the service set-up (below), not in a terminal window:
   a terminal can be closed, by you or by a program, and the locks then wait for you. A dashboard
   that can no longer draw (its console's host process was ended, which sends no event, or it

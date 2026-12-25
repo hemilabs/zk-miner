@@ -665,6 +665,13 @@ pub(crate) const KEEP_SIGNAL_MSG: &str =
     "A stop signal arrived during a keep-locks stop: it goes on keeping the locks. `zkminer stop \
      --abandon` (or [a] on the dashboard) releases them instead; one more signal forces an exit.";
 
+/// What a closing window (or Windows shutting down) says during a keep-locks stop.
+#[cfg(windows)]
+pub(crate) const KEEP_CLOSE_MSG: &str =
+    "\nWINDOW CLOSING / SHUTDOWN during a keep-locks stop — the locks too close to their deadline \
+     to keep are released first, at once; the rest stay for the next start (Windows ends the \
+     process within seconds). Start the miner again soon.";
+
 /// How long a keep-locks stop waits for proofs already being submitted: their fulfil is on its way
 /// to the chain, and cutting it off would leave the job for the next start to sort out.
 const KEEP_LOCKS_SUBMIT_GRACE: std::time::Duration = std::time::Duration::from_secs(180);
@@ -701,14 +708,20 @@ enum KeepWait {
     Done,
     /// The stop was escalated to an abandon meanwhile.
     Abandoned,
+    /// A close (or a supervisor's signal) arrived during the wait of a keep the operator began:
+    /// go on as a keep a close began, the locks too close to keep released first, at once
+    /// (Windows ends a closing console's process seconds later).
+    Closing,
 }
 
 /// One look of a keep-locks stop's wait, at `now`: how it ends, or `Err(what it waits for)`. In
 /// `phase`, with `submitting` proofs being submitted (waited for until `grace_end`), the console
 /// ladder's `hold` ([`CONSOLE_KEEP_HOLD`]) and whether a close or a supervisor's signal arrived
-/// (`closing`), which leaves no time to hold for.
+/// (`closing`), which leaves no time to hold for and ends the wait of a keep the operator began
+/// (`operators`).
 fn keep_wait_step(
     phase: u8,
+    operators: bool,
     submitting: usize,
     now: std::time::Instant,
     grace_end: std::time::Instant,
@@ -717,6 +730,9 @@ fn keep_wait_step(
 ) -> Result<KeepWait, String> {
     if phase == PHASE_ABANDONING {
         return Ok(KeepWait::Abandoned);
+    }
+    if operators && closing {
+        return Ok(KeepWait::Closing);
     }
     if submitting > 0 && now < grace_end {
         return Err(format!(
@@ -1348,34 +1364,42 @@ mod stop_ladder_tests {
         let grace = t0 + s(180);
         let hold = Some(t0 + s(31));
         // Nothing submitting, a hold: wait until it passes, then go on.
-        assert!(keep_wait_step(PHASE_KEEPING, 0, t0 + s(5), grace, hold, false).is_err());
+        assert!(keep_wait_step(PHASE_KEEPING, true, 0, t0 + s(5), grace, hold, false).is_err());
         assert_eq!(
-            keep_wait_step(PHASE_KEEPING, 0, t0 + s(31), grace, hold, false),
+            keep_wait_step(PHASE_KEEPING, true, 0, t0 + s(31), grace, hold, false),
             Ok(KeepWait::Done)
         );
         // No hold (a `zkminer stop --keep-locks`, `k`): at once.
         assert_eq!(
-            keep_wait_step(PHASE_KEEPING, 0, t0, grace, None, false),
+            keep_wait_step(PHASE_KEEPING, true, 0, t0, grace, None, false),
             Ok(KeepWait::Done)
         );
         // The releasing press: abandoned, hold or not.
         assert_eq!(
-            keep_wait_step(PHASE_ABANDONING, 0, t0 + s(5), grace, hold, false),
+            keep_wait_step(PHASE_ABANDONING, true, 0, t0 + s(5), grace, hold, false),
             Ok(KeepWait::Abandoned)
         );
-        // A close: no hold.
+        // A close: no hold. The operator's wait ends at once, for the close's path (W8 F2:
+        // too-close locks first); the wait that path makes after its releases goes on.
         assert_eq!(
-            keep_wait_step(PHASE_KEEPING, 0, t0 + s(5), grace, hold, true),
+            keep_wait_step(PHASE_KEEPING, true, 2, t0 + s(5), grace, hold, true),
+            Ok(KeepWait::Closing)
+        );
+        assert_eq!(
+            keep_wait_step(PHASE_KEEPING, false, 0, t0 + s(5), grace, hold, true),
             Ok(KeepWait::Done)
         );
+        assert!(keep_wait_step(PHASE_KEEPING, false, 1, t0 + s(5), grace, hold, true).is_err());
         // Proofs being submitted are waited for within the grace, a hold after them.
-        let why = keep_wait_step(PHASE_KEEPING, 2, t0 + s(40), grace, hold, false).unwrap_err();
+        let why =
+            keep_wait_step(PHASE_KEEPING, true, 2, t0 + s(40), grace, hold, false).unwrap_err();
         assert!(why.contains("2 proof(s) being submitted"), "{why}");
         assert_eq!(
-            keep_wait_step(PHASE_KEEPING, 2, t0 + s(181), grace, hold, false),
+            keep_wait_step(PHASE_KEEPING, true, 2, t0 + s(181), grace, hold, false),
             Ok(KeepWait::Done)
         );
-        let why = keep_wait_step(PHASE_KEEPING, 0, t0 + s(20), grace, hold, false).unwrap_err();
+        let why =
+            keep_wait_step(PHASE_KEEPING, true, 0, t0 + s(20), grace, hold, false).unwrap_err();
         assert!(why.contains("exiting in 11 s"), "{why}");
     }
 
@@ -8366,42 +8390,29 @@ pub async fn run(
         std::time::Instant,
         std::collections::HashSet<B256>,
     )> = None;
-    if kept && (supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst)) {
+    // When the keep began: a close during the operator's wait below waits for the proofs being
+    // submitted only with what is left of the grace from here.
+    let keep_began = std::time::Instant::now();
+    let mut supervised_keep =
+        kept && (supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst));
+    if kept && !supervised_keep {
         shutdown_stage(&state, zkminer_tui::state::ShutdownStage::KeepingLocks).await;
-        // As the wait below finds them after it: those within the horizon, and those exempted
-        // already that are still held.
-        let mut too_close = keep_too_close(&journal, &client);
-        {
-            let exempt = KEEP_LOCKS_EXEMPT.lock().unwrap_or_else(|p| p.into_inner());
-            let j = journal.lock().unwrap_or_else(|e| e.into_inner());
-            too_close.extend(
-                exempt
-                    .iter()
-                    .flatten()
-                    .filter(|id| j.entries.contains_key(*id))
-                    .copied(),
-            );
-        }
-        if !too_close.is_empty() {
-            exempt_from_keep(too_close.iter().copied());
-            let msg = format!(
-                "Releasing {} lock(s) too close to their deadline for a restart to save them, \
-                 first (the window is closing)...",
-                too_close.len()
-            );
-            tracing::warn!("keep-locks: {msg}");
-            shutdown_say(&state, msg).await;
-            release_only = Some(too_close.clone());
-        }
-        wait_for_submitting_after = Some((std::time::Instant::now(), too_close));
-    } else if kept {
-        shutdown_stage(&state, zkminer_tui::state::ShutdownStage::KeepingLocks).await;
-        let grace_end = std::time::Instant::now() + KEEP_LOCKS_SUBMIT_GRACE;
-        abandoned =
-            keep_wait_for_submitting(&state, &journal, &client, &mut sig_rx, headless, grace_end)
-                .await
-                == KeepWait::Abandoned;
-        if !abandoned {
+        let grace_end = keep_began + KEEP_LOCKS_SUBMIT_GRACE;
+        let waited = keep_wait_for_submitting(
+            &state,
+            &journal,
+            &client,
+            &mut sig_rx,
+            headless,
+            grace_end,
+            true,
+        )
+        .await;
+        abandoned = waited == KeepWait::Abandoned;
+        // The window closed (or a supervisor's signal came) while it waited: from here as a keep a
+        // close began, with what is left of the grace (review W8 F2).
+        supervised_keep = waited == KeepWait::Closing;
+        if waited == KeepWait::Done {
             // A lock this close to its cutoff would not survive a restart: the next start needs
             // the release margin plus its own start-up to release it, so keeping it trades a
             // release penalty for a slash (see `keep_too_close`). Those exempted during the wait
@@ -8430,6 +8441,35 @@ pub async fn run(
             }
         }
     }
+    if supervised_keep {
+        shutdown_stage(&state, zkminer_tui::state::ShutdownStage::KeepingLocks).await;
+        // As the wait below finds them after it: those within the horizon, and those exempted
+        // already that are still held.
+        let mut too_close = keep_too_close(&journal, &client);
+        {
+            let exempt = KEEP_LOCKS_EXEMPT.lock().unwrap_or_else(|p| p.into_inner());
+            let j = journal.lock().unwrap_or_else(|e| e.into_inner());
+            too_close.extend(
+                exempt
+                    .iter()
+                    .flatten()
+                    .filter(|id| j.entries.contains_key(*id))
+                    .copied(),
+            );
+        }
+        if !too_close.is_empty() {
+            exempt_from_keep(too_close.iter().copied());
+            let msg = format!(
+                "Releasing {} lock(s) too close to their deadline for a restart to save them, \
+                 first (the window is closing)...",
+                too_close.len()
+            );
+            tracing::warn!("keep-locks: {msg}");
+            shutdown_say(&state, msg).await;
+            release_only = Some(too_close.clone());
+        }
+        wait_for_submitting_after = Some((keep_began, too_close));
+    }
 
     // 3. ABANDON — release whatever is still ours, NEAREST DEADLINE FIRST.
     //
@@ -8454,6 +8494,7 @@ pub async fn run(
                         &mut sig_rx,
                         headless,
                         began + KEEP_LOCKS_SUBMIT_GRACE,
+                        false,
                     )
                     .await
                         == KeepWait::Abandoned
@@ -23943,7 +23984,8 @@ async fn release_and_clean_with_nonce(
 /// A keep-locks stop's wait for the proofs being submitted to reach the chain, until `grace_end`,
 /// and for the console ladder's hold ([`CONSOLE_KEEP_HOLD`]). The locks within the keep's horizon
 /// are freed to release at once and again each second: a lifecycle reaching its release margin
-/// during the wait must not be held back by the keep.
+/// during the wait must not be held back by the keep. The wait of a keep the operator began
+/// (`operators`) ends at a close ([`KeepWait::Closing`]).
 async fn keep_wait_for_submitting(
     state: &zkminer_tui::state::SharedState,
     journal: &SharedJournal,
@@ -23951,6 +23993,7 @@ async fn keep_wait_for_submitting(
     sig_rx: &mut tokio::sync::watch::Receiver<u8>,
     headless: bool,
     grace_end: std::time::Instant,
+    operators: bool,
 ) -> KeepWait {
     let mut warned = false;
     loop {
@@ -23973,6 +24016,7 @@ async fn keep_wait_for_submitting(
         }
         match keep_wait_step(
             ladder_phase(),
+            operators,
             submitting,
             now,
             grace_end,

@@ -396,16 +396,18 @@ fn spawn_ladder(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState, at_c
                 1 | 2 if supervised => {
                     let closing = "\nWINDOW CLOSING / SHUTDOWN — releasing held jobs now (Windows \
                                    ends the process within seconds; no proof could finish).";
+                    // During a keep the stop goes on keeping, but as a close's: the locks too
+                    // close to keep are released first (`run`'s keep wait sees SUPERVISED_STOP).
                     match stage {
                         2 if super::run::keep_in_progress() => {
-                            super::run::shutdown_say(&state, super::run::KEEP_SIGNAL_MSG).await
+                            super::run::shutdown_say(&state, super::run::KEEP_CLOSE_MSG).await
                         }
                         2 => match super::run::begin_abandon() {
                             Ok(()) => super::run::shutdown_say(&state, closing).await,
                             Err(why) => super::run::shutdown_say(&state, why).await,
                         },
                         _ if super::run::keep_in_progress() => {
-                            super::run::shutdown_say(&state, super::run::KEEP_SIGNAL_MSG).await
+                            super::run::shutdown_say(&state, super::run::KEEP_CLOSE_MSG).await
                         }
                         _ => super::run::shutdown_say(&state, closing).await,
                     }
