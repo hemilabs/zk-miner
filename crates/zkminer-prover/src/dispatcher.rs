@@ -26761,13 +26761,20 @@ mod declined_backend_tests {
         let mut waiting = slot(None, 0);
         WorkerPool::note_decline(&mut waiting, "sp1:cuda:1", "it declined".to_string());
         let pool = pool_with(vec![("sp1:cuda:0", due), ("sp1:cuda:1", waiting)]);
-        // The slots' worker (`/nonexistent`) cannot start.
+        // The slots' worker (`/nonexistent`) cannot start: on Windows a file gone since it was
+        // found is itself a decline (Defender's quarantine), whose words then stand as the reason;
+        // elsewhere the first reason is kept, with the retry's failure.
         assert_eq!(pool.retry_due_declines(), 1);
         let retried = pool.workers["sp1:cuda:0"].slot.lock().unwrap();
-        assert!(retried
-            .declined
-            .as_deref()
-            .is_some_and(|r| r.contains("it declined")));
+        let reason = retried.declined.clone().unwrap_or_default();
+        if cfg!(windows) {
+            assert!(
+                reason.contains(zkminer_prover_protocol::types::WORKER_DECLINED),
+                "{reason}"
+            );
+        } else {
+            assert!(reason.contains("it declined"), "{reason}");
+        }
         assert_eq!(retried.decline_retry.backoff, min(20));
         assert!(retried.decline_retry.at.unwrap() > Instant::now() + min(19));
         assert!(!WorkerPool::slot_eligible(&retried));
