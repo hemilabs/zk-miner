@@ -5,15 +5,22 @@
 //!   let in-flight proofs finish), 2nd ABANDON (release what can be released), 3rd force exit. In
 //!   the dashboard, Ctrl+C is a key (raw mode) that asks how to stop, like `q`; Ctrl+Break is still
 //!   a signal, and starts DRAIN. During a keep-locks stop, stage 2 keeps the locks.
-//! - Closing the console window, or Windows shutting down: nobody is there to press anything, and
-//!   Windows ends the process seconds later (tokio's handler holds it until then), enough for one
-//!   release at most. A keep-locks stop: the locks stay for the next start (as when a close killed
-//!   the miner outright), except one too close to its deadline to wait for it.
+//! - Closing the console window: nobody is there to press anything, and Windows ends the process
+//!   seconds later (tokio's handler holds it until then), enough for one release at most. A
+//!   keep-locks stop: the locks stay for the next start (as when a close killed the miner
+//!   outright), except one too close to its deadline to wait for it.
+//! - Windows shutting down, restarting or signing the user out: the miner is not told. It loads
+//!   gdi32.dll and user32.dll itself (its own VRAM accounting links gdi32), and Windows does not
+//!   call the console handler of a process that does for `CTRL_SHUTDOWN_EVENT` or
+//!   `CTRL_LOGOFF_EVENT` (SetConsoleCtrlHandler, Remarks): an interactive miner is ended with no
+//!   handler run, releasing nothing; its locks stay in the journal, whose every state is saved
+//!   before the action it describes, and a proof in flight counts as an interrupted one. The
+//!   shutdown listener below stays for a build that would not load them. Under a service manager
+//!   the stop it sends at a shutdown (NSSM's Ctrl+C) still arrives, and Windows ends the service
+//!   seconds later.
 //!
-//! Logoff is NOT handled: Windows sends it to every console process when ANY user logs off,
+//! Logoff is NOT listened for: Windows sends it to every console process when ANY user logs off,
 //! including a miner running as a service, which must not stop because an administrator signed out.
-//! (Windows also stops delivering close/shutdown events to a process that has loaded user32, which
-//! a GPU runtime may do; then those end the process as before.)
 //!
 //! Without this, Windows had a single `ctrl_c()` in headless mode and nothing at all after the TUI
 //! quit: a second Ctrl+C could not abandon the drain (although the drain said to press it), and

@@ -960,6 +960,59 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A shutdown, a sign-out or a restart of Windows ends the miner with no handler run: it loads
+    /// gdi32 and user32, and for such a process Windows never calls the console handler at a
+    /// shutdown or sign-out (SetConsoleCtrlHandler, Remarks). So all a start needs to take a lock
+    /// up again is on disk before the action it describes: the claim intent before the claim is
+    /// sent, the proof's start before the proof, the fulfil before it is sent (inline and witness),
+    /// each save made at once and flushed before its rename.
+    #[test]
+    fn every_state_needed_to_resume_a_lock_is_on_disk_before_its_action() {
+        let before = |text: &str, first: &str, then: &str| {
+            let a = text.find(first).unwrap_or_else(|| panic!("{first} moved"));
+            assert!(text[a..].contains(then), "`{first}` is not before `{then}`");
+            assert!(!text[..a].contains(then), "`{then}` comes before `{first}`");
+        };
+        let run = include_str!("commands/run.rs");
+        let job = &run[run.find("\nasync fn process_job_lifecycle(").unwrap()..];
+        let job = &job[..job.find("\n}\n").unwrap()];
+        before(
+            job,
+            "j.record_claim_intent(job_id",
+            ".claim_job_idempotent(job_id",
+        );
+        before(
+            job,
+            "record_proving(journal, job_id, lock_deadline)?;",
+            "pool.prove_min_vram(",
+        );
+        before(
+            job,
+            "journal_update(journal, |j| j.mark_fulfilling(job_id));",
+            ".fulfill_job_hashed(",
+        );
+        let witness = include_str!("commands/run/witness/runtime.rs");
+        before(
+            witness,
+            "j.record_claim_intent(jid",
+            "claim_job_idempotent(jid",
+        );
+        before(witness, "j.mark_fulfilling(jid)", ".fulfill_job_hashed(");
+        // Saved at once, under the journal's lock, not handed to a task.
+        let update = &run[run.find("\nfn journal_update(").unwrap()..];
+        assert!(update[..update.find("\n}\n").unwrap()].contains("save_journal_or_warn(&j);"));
+        // Through the replace helper, whose flush comes before its rename.
+        let journal = include_str!("journal.rs");
+        let save = &journal[journal.find("pub fn save_to(").unwrap()..];
+        assert!(save[..save.find("\n    }\n").unwrap()]
+            .contains("zkminer_chain::replace::replace_file("));
+        let replace = include_str!("../../zkminer-chain/src/replace.rs");
+        let body = &replace[replace.find("pub fn replace_file(").unwrap()..];
+        assert!(
+            body.find(".sync_all()").unwrap() < body.find("std::fs::rename(tmp, path)").unwrap()
+        );
+    }
+
     #[test]
     fn corrupt_file_is_moved_aside_never_overwritten() {
         let path = tmp_path("corrupt");
