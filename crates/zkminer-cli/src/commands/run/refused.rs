@@ -179,7 +179,8 @@ pub(super) fn on_stop(mode: zkminer_tui::state::StopMode) -> (OnStop, &'static s
         ),
         StopMode::KeepLocks => (
             OnStop::Keep(75),
-            "refused account: it exits now (75) and keeps the locks it holds",
+            "refused account: it exits now (75) and keeps the locks it holds; a service set to \
+             restart on 75 starts it again (stop a service with `nssm stop <service>`)",
         ),
         StopMode::Abandon => (
             OnStop::ReleaseAll,
@@ -221,11 +222,14 @@ fn hold_page(refusal: &str, held: &[Held], next: Option<u64>, release_all: bool)
     format!(
         "PAGE: PRIVILEGED-ACCOUNT refused; holding {} lock(s) without proving them (earliest \
          cutoff {earliest}), {when}. This process keeps Windows awake while it holds them; a \
-         sleep or shutdown asked for still happens and turns each release into a slash. To prove \
-         them instead, stop this process (`zkminer stop --keep-locks`, or stop the service) and \
-         start the miner as a dedicated standard user, or from a console that is not elevated; \
-         to release them all now, `zkminer stop --abandon` or `zkminer run --release-held`. \
-         {refusal}",
+         sleep or shutdown asked for still happens and turns each release into a slash. Another \
+         account proves them only if it signs with THIS key: copy the key, job_journal.json and \
+         slash_latch.json into its .zkminer first (README: Moving from LocalSystem, Keep the \
+         address); with a new key, nothing proves them, so let this process release each near its \
+         cutoff, or release them all now with `zkminer run --release-held` (or `zkminer stop \
+         --abandon`). To stop it for the move: a service with `nssm stop <service>`, which ends it \
+         at once keeping them (`zkminer stop --keep-locks` exits 75, which a service set to \
+         restart starts again); else `zkminer stop --keep-locks`. {refusal}",
         held.len()
     )
 }
@@ -560,8 +564,13 @@ mod tests {
         assert_eq!(on_stop(StopMode::Force).0, OnStop::Force);
         let page = hold_page("refusing to run", &[held(1, 0)], Some(1_900_000_000), false);
         assert!(page.starts_with("PAGE: PRIVILEGED-ACCOUNT"), "{page}");
+        // W11-SV-2: proving them takes this key; a service is stopped with nssm, not a
+        // keep-locks stop it restarts.
         assert!(
-            page.contains("--release-held") && page.contains("not elevated"),
+            page.contains("--release-held")
+                && page.contains("THIS key")
+                && page.contains("slash_latch.json")
+                && page.contains("nssm stop"),
             "{page}"
         );
         assert!(page.contains("keeps Windows awake"), "{page}");

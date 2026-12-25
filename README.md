@@ -1439,7 +1439,12 @@ Worth knowing:
   them, starting no worker, pages `PRIVILEGED-ACCOUNT` every 5 minutes, and releases each one only
   as its cutoff comes near (the release penalty is the job's flat one, 5% by default, the same as
   at once), so stopping it and starting the miner as the right account in the meantime still
-  proves them. While it holds locks it keeps the PC awake, as the miner does (`PAGE:
+  proves them, but only if that account signs with the same key: copy the key, `job_journal.json`
+  and `slash_latch.json` into its `.zkminer` first (Moving from LocalSystem, below, "Keep the
+  address"). With a new key nothing proves them: leave the refused process to release them, or
+  release them now with `zkminer run --release-held`. Stop a refused service with `nssm stop
+  <service>` (it ends at once, keeping its locks): `zkminer stop --keep-locks` exits 75, which a
+  service set to restart starts again. While it holds locks it keeps the PC awake, as the miner does (`PAGE:
   SLEPT-WHILE-HOLDING` if it did not run for minutes anyway), and it keeps the slash latch (below)
   current. `zkminer stop --keep-locks` stops it keeping what is left, `zkminer stop` (a drain)
   lets it go on releasing each lock near its cutoff and exit once none is left, `zkminer stop
@@ -1643,7 +1648,8 @@ Worth knowing:
 
   Moving from LocalSystem: a miner started in the new account's home does not see the old
   journal (`C:\Windows\System32\config\systemprofile\.zkminer\job_journal.json`), so locks still
-  held there are never driven. Drain them first, from an administrator console:
+  held there are never driven, unless a miner signs with the old key (its recovery reads them from
+  the chain). Drain them first, from an administrator console:
 
   1. `nssm set zkminer AppExit 0 Exit` and `nssm set zkminer AppExit 130 Exit`, so that the
      miner's stop stops the service instead of restarting it.
