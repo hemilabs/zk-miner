@@ -6373,8 +6373,8 @@ pub async fn run(
     // Windows: a copy of the key's variable kept in the registry outlives its removal from this
     // process, readable there by every user of this PC (the machine's or a service's environment)
     // or by every process of this one (`setx`), under any name the key is or was given as, whatever
-    // the key source (a copy outlives a move of the key to a key file). Not a refusal: the key is
-    // out already, and refusing would only leave held locks undriven.
+    // the key source (a copy outlives a move of the key to a key file). Paged here; Low workers,
+    // which can read every one of them, are refused beside it (`windows_sandbox::protect_secrets`).
     #[cfg(windows)]
     for var in zkminer_config::wallet::key_env_names(&config.wallet) {
         for copy in zkminer_config::wallet_win::persisted_key_env_copies(&var) {

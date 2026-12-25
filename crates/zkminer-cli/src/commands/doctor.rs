@@ -288,8 +288,8 @@ fn broker_file_findings(exposed: &[(PathBuf, Result<bool, String>)]) -> Vec<(Lev
 /// Windows, whatever the key source: what to say of each copy, kept in the registry
 /// (`zkminer_config::wallet_win`), of the variable `var`, one the key is or was given as
 /// (`wallet::key_env_names` of `wallet`), given as (where, readable by every user of this PC).
-/// Both fail: a machine-wide copy is readable by every user, and with a copy in the user's own
-/// environment no Low worker starts (`windows_sandbox::other_key_copies`). Each gives the steps
+/// Both fail: a machine-wide copy is readable by every user, and with either no Low worker starts
+/// (`windows_sandbox::other_key_copies`). Each gives the steps
 /// that keep the key (`wallet::key_env_copy_steps`): for the variable an `env` key is read from,
 /// import, check the address, then delete; for another (the key moved to a key file), check the
 /// address, then delete.
@@ -305,7 +305,8 @@ fn key_env_copy_findings(
             let steps = zkminer_config::wallet::key_env_copy_steps(wallet, var, place);
             let what = if *machine_wide {
                 "every user of this PC can read it there, and so can any process of theirs, \
-                 Low-integrity ones included"
+                 Low-integrity ones included, so no Low worker starts while it exists (PAGE: \
+                 SECRETS-UNLABELLED)"
             } else {
                 "every process of this user can read it there, Low-integrity workers included, so \
                  no Low worker starts while it exists (PAGE: SECRETS-UNLABELLED)"

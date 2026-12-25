@@ -108,19 +108,6 @@ pub fn persisted_key_env_copies(name: &str) -> Vec<KeyEnvCopy> {
     copies
 }
 
-/// The copy of the variable `name` in this user's environment (`setx`, `HKCU\Environment`), the one
-/// of [`persisted_key_env_copies`] that this user's Low-integrity processes read: one registry value,
-/// cheap enough to look at again while the miner runs. Names only, never values.
-pub fn user_key_env_copies(name: &str) -> Vec<KeyEnvCopy> {
-    value_exists(HKEY_CURRENT_USER as Hkey, "Environment", name)
-        .then(|| KeyEnvCopy {
-            location: format!(r"HKCU\Environment ({name})"),
-            machine_wide: false,
-        })
-        .into_iter()
-        .collect()
-}
-
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain([0]).collect()
 }

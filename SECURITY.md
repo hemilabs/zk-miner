@@ -969,10 +969,11 @@ escape its executor:
   requires both. A file the account can
   neither label nor, as its owner, open to labelling (one another account owns and made private to
   it without `WO`) is paged (`PAGE: SECRETS-UNLABELLED`), and no Low worker starts until it is
-  fixed. So does a copy, in this user's registry environment (`setx`), of a variable the key is
-  or was given as (`key_env_var`, the one `zkminer init --import-env-key` copied it from, and
-  `ZKMINER_PRIVATE_KEY`), whatever the key source: importing the key into a key file deletes no
-  copy, and every process of the user reads that one. Every command that starts a process takes
+  fixed. So does a copy, in this user's registry environment (`setx`), the machine's (`setx /M`)
+  or a service's (`AppEnvironmentExtra`), of a variable the key is or was given as (`key_env_var`,
+  the one `zkminer init --import-env-key` copied it from, and `ZKMINER_PRIVATE_KEY`), whatever the
+  key source: importing the key into a key file deletes no copy, every process of the user reads
+  the first, and every user's, Low ones included, the others. Every command that starts a process takes
   those variables out of its own environment first, so none it starts inherits one. The label
   keeps out this user's Low-integrity processes only: what another account of
   the PC may do with the key file is its DACL's. A key file whose DACL lets another account in (a

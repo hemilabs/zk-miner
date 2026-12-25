@@ -1557,10 +1557,12 @@ Worth knowing:
   status` shows the same address, and consider the key exposed (plan to rotate it): each is a
   full copy of the key. The config remembers the variable's name (`imported_key_env_var`), and
   the miner looks for copies under it, under `key_env_var` and under `ZKMINER_PRIVATE_KEY`
-  whatever the key source: one kept in your user environment (`setx`) keeps the Low-integrity
-  workers from starting until it is deleted, one in the machine's or a service's environment is
-  paged at every start, and each fails `zkminer doctor`. Every command that starts a process
-  removes those variables from its own environment first, so no worker inherits one. `init` keeps an existing key file only if it is owned by the
+  whatever the key source: one kept in your user environment (`setx`), the machine's (`setx
+  /M`) or a service's (NSSM's `AppEnvironmentExtra`) keeps the Low-integrity workers, which can
+  read each of them, from starting until it is deleted (the machine's and a service's are paged
+  as well: every user of the PC reads them), and each fails `zkminer doctor`. Every command that
+  starts a process removes those variables from its own environment first, so no worker
+  inherits one. `init` keeps an existing key file only if it is owned by the
   account (or Administrators) and its ACL grants no one but the account, SYSTEM and
   Administrators (read from the file's security descriptor itself), and, as it did not write
   it, only once you type `yes` at the terminal: another account may have put it there. For a key file made another way, `icacls "<file>"

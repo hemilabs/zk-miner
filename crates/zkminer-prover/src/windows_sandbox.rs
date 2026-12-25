@@ -1794,9 +1794,10 @@ fn command_histories(appdata: &Path) -> Vec<PathBuf> {
 /// `wallet`, a copy kept in this user's registry environment (`setx`) of any variable the key is or
 /// was given as (`wallet::key_env_names`: the configured one, the one `init` imported from, the
 /// default; whatever the key source, as a copy outlives a move of the key to a key file), which
-/// every process of this user can read and no label can close. `copies` lists a variable's copies
-/// in the registry (`wallet_win::persisted_key_env_copies`). What is wrong, with the remedy, if
-/// anything.
+/// every process of this user can read and no label can close, or in the machine's or a service's
+/// environment, which every user of the PC reads, Low-integrity processes of theirs included.
+/// `copies` lists a variable's copies in the registry (`wallet_win::persisted_key_env_copies`).
+/// What is wrong, with the remedy, if anything.
 fn other_key_copies(
     wallet: Option<&zkminer_config::config::WalletConfig>,
     appdata: Option<&Path>,
@@ -1830,11 +1831,18 @@ fn other_key_copies(
             .into_iter()
             .map(move |n| (*w, n))
     }) {
-        for copy in copies(&var).into_iter().filter(|c| !c.machine_wide) {
+        // A machine-wide or service copy too: every user of the PC reads it, and so does every
+        // Low-integrity process of theirs, this user's workers included.
+        for copy in copies(&var) {
             wrong.push(format!(
-                "{} holds a copy of the key's variable, a full copy of a key, which every process \
-                 of this user can read, Low-integrity workers included. In this order: {}",
+                "{} holds a copy of the key's variable, a full copy of a key, which {} can read, \
+                 Low-integrity workers included. In this order: {}",
                 copy.location,
+                if copy.machine_wide {
+                    "every user of this PC and every process of theirs"
+                } else {
+                    "every process of this user"
+                },
                 zkminer_config::wallet::key_env_copy_steps(wallet, &var, &copy.location)
             ));
         }
@@ -1902,7 +1910,7 @@ fn recheck_secrets() {
         &protected,
         dirs::home_dir().as_deref(),
         dirs::config_dir().as_deref(),
-        zkminer_config::wallet_win::user_key_env_copies,
+        zkminer_config::wallet_win::persisted_key_env_copies,
     );
     for path in &reopened {
         tracing::error!("PAGE: SECRET-WAS-OPEN — {}", secret_was_open(path));
@@ -1931,9 +1939,8 @@ fn recheck_secrets() {
 }
 
 /// [`recheck_secrets`]' look, for the home `home` and the roaming application data `appdata`, with
-/// `user_copies` the key's variable's copies in this user's registry environment
-/// (`wallet_win::user_key_env_copies`): what had lost its protection and was given it again, and
-/// whether everything is protected now.
+/// `user_copies` the key's variable's copies in the registry (`wallet_win::persisted_key_env_copies`):
+/// what had lost its protection and was given it again, and whether everything is protected now.
 fn recheck(
     protected: &Protected,
     home: Option<&Path>,
@@ -1995,7 +2002,7 @@ fn recheck(
         }
         protected
     };
-    // This user's registry environment only: one value per name, and the copy Low workers read.
+    // The registry's copies of the key's variable: the user's, the machine's and the services'.
     let copies = other_key_copies(Some(&protected.wallet), None, user_copies);
     (reopened, both(both(files, brokers), copies))
 }
@@ -4649,8 +4656,8 @@ mod tests {
     }
 
     /// PowerShell's command histories are labelled unreadable to Low processes (never read), and a
-    /// copy of an `env` key's variable in this user's registry environment refuses Low workers; a
-    /// machine-wide copy is paged elsewhere. So does a copy left behind once the key moved to a key
+    /// copy of an `env` key's variable in this user's registry environment refuses Low workers, and
+    /// so does a machine-wide or service one. So does a copy left behind once the key moved to a key
     /// file (`init --import-env-key`), under the configured name or the one imported from: the
     /// remedy is then to delete it, the key being in the key file already.
     #[test]
@@ -4707,7 +4714,7 @@ mod tests {
                 machine_wide: true,
             }]
         };
-        let machine_only = other_key_copies(Some(&env_key), None, machine);
+        let machine_only = other_key_copies(Some(&env_key), None, machine).unwrap_err();
         let left_behind = other_key_copies(Some(&file_key), None, user).unwrap_err();
         let no_config = other_key_copies(None, None, user);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4719,7 +4726,7 @@ mod tests {
             refused.contains(r"HKCU\Environment (ZKMINER_PRIVATE_KEY)")
                 && refused.contains("SetEnvironmentVariable('ZKMINER_PRIVATE_KEY', $null, 'User')")
                 && refused.contains("no Low worker is started")
-                && !refused.contains("HKLM"),
+                && refused.contains("HKLM"),
             "{refused}"
         );
         // Review 7 WR-1/VWI-2: the key is copied into a key file and its address checked before
@@ -4730,7 +4737,13 @@ mod tests {
             .expect("names the delete");
         assert!(import < delete, "{refused}");
         assert!(!refused.contains("--generate-key"), "{refused}");
-        assert_eq!(machine_only, Ok(()));
+        // A machine-wide or service copy refuses them too: every user reads it, at Low as well.
+        assert!(
+            machine_only.contains("HKLM (ZKMINER_PRIVATE_KEY)")
+                && machine_only.contains("every user of this PC")
+                && machine_only.contains("no Low worker is started"),
+            "{machine_only}"
+        );
         // The key in a key file now: both names' copies refuse, and the remedy deletes them.
         assert!(
             left_behind.contains(r"HKCU\Environment (ZKMINER_PRIVATE_KEY)")
