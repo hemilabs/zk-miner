@@ -1779,6 +1779,11 @@ pub const WITNESS_READ_DIR_ENV: &str = "ZKMINER_WITNESS_READ_DIR";
 /// whole of this, which every such worker's directory is below.
 pub const WITNESS_SEGMENT_DIR_ENV: &str = "ZKMINER_WITNESS_SEGMENT_DIR";
 
+/// What a risc0 worker told [`WITNESS_SEGMENT_DIR_ENV`] says, when it cannot make its own directory
+/// there, in the error it answers `Hello` with (it would refuse every witness proof after its
+/// claim, so it takes no job): the miner's page for it points at the directory, not at the GPU.
+pub const SEGMENT_DIR_DECLINE: &str = "could not make its own segment directory";
+
 /// Where SP1's servers take turns for their final wraps (`SP1_GROTH16_QUEUE_DIR`, lock files, one
 /// per slot) unless the operator says otherwise: `<home>/.zkminer/locks`. On disk, owned by the
 /// miner, the same for every worker it starts and for a worker started on its own, so every server

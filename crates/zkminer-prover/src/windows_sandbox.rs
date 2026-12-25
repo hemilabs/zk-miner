@@ -60,6 +60,8 @@ use std::process::{ChildStderr, ChildStdin, ChildStdout, ExitStatus};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod lowdir;
+
 /// Workers run at Low integrity unless this is `0` (see the module docs): the opt-out, paged at every
 /// start ([`page_medium_workers`]). `1`, or anything else, leaves them at Low.
 pub const LOW_IL_WORKERS_ENV: &str = "ZKMINER_WINDOWS_LOW_IL_WORKERS";
@@ -1053,6 +1055,10 @@ fn worker_name(program: &Path) -> std::borrow::Cow<'_, str> {
 /// planting a file where a Low directory goes). The slot stays without a worker and the dispatcher
 /// starts one again, at Low, after its back-off.
 pub(crate) fn low_il_worker_failed(backend: &str, program: &Path, why: &str) {
+    // A risc0 worker without its segment directory: the directory is the cause, not the runtime.
+    if why.contains(zkminer_prover_protocol::types::SEGMENT_DIR_DECLINE) {
+        return low_dir_failed(backend, program, why);
+    }
     let name = worker_name(program);
     tracing::error!(
         "PAGE: LOW-IL-WORKER-FAILED ({backend}, {name}) — a worker at Low integrity did not start: \
@@ -1139,23 +1145,6 @@ fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-/// Make `path`, whose parent exists, a plain directory: a file, a symbolic link or a junction
-/// there (a Low process can put one where a directory of the Low tree should be) is removed, never
-/// followed, and a directory made in its place.
-fn make_plain_dir(path: &Path) -> io::Result<()> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() && !is_reparse_point(&m) => return Ok(()),
-        // A link to a directory is removed as a directory (the link, not its target).
-        Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 => std::fs::remove_dir(path)?,
-        Ok(_) => std::fs::remove_file(path)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    std::fs::create_dir(path)
 }
 
 /// The SDDL of the label of the object `handle` (opened with `READ_CONTROL`).
@@ -2343,62 +2332,78 @@ fn low_dirs_in_home(home: &Path) -> [PathBuf; 2] {
     ]
 }
 
-/// The directories a Low worker writes, made and labelled: (variable, directory) for those it is
-/// pointed at, below `<local>\zkminer\worker`, then [`low_dirs_in_home`]. A Low process can write
-/// in each of them, so each is made a plain directory again first ([`make_plain_dir`]: a file or
-/// a link planted there is removed), and every label is set through the directory itself, never
-/// through a link ([`set_dir_label`]).
+/// The directories a Low worker writes, made and kept usable before every Low worker ([`lowdir`]):
+/// (variable, directory) for those it is pointed at, below `<local>\zkminer\worker`, then
+/// [`low_dirs_in_home`]. `<local>\zkminer\worker` itself is this user's at Medium, no longer
+/// Low-writable, so no Low process can put a file or a link where one of them goes; each of them
+/// carries an access list that keeps every process of the user's, Low workers included, from
+/// changing the directory itself ([`lowdir::low_dir_dacl`]): its access list, its place, a link in
+/// its place. Something there that the miner cannot use (left by an older version's Low worker) is
+/// removed as itself or set aside and the directory made again, paged ([`page_low_dir_repaired`]);
+/// one below `worker` that cannot be is replaced for this run by one beside it
+/// ([`lowdir::stand_in`]). Nothing a Low process made is deleted here: the dead SP1 workers'
+/// progress files an older version left in `tmp` go on a background thread.
 fn prepare_low_dirs(local: &Path, home: &Path) -> Result<Vec<(&'static str, PathBuf)>, String> {
-    fn at(dir: &Path) -> impl FnOnce(io::Error) -> String + '_ {
-        move |e| format!("{}: {e}", dir.display())
-    }
+    let dacl = low_dir_descriptor()?;
     let base = local.join("zkminer").join("worker");
+    // Its parent is this user's at Medium: no Low process changes it.
+    std::fs::create_dir_all(local.join("zkminer"))
+        .map_err(|e| format!("{}: {e}", local.join("zkminer").display()))?;
+    let mut repaired: Vec<String> = lowdir::prepare_base(&base)?.into_iter().collect();
     let mut dirs = Vec::new();
-    let mut plain = vec![base.clone()];
     for (vars, name) in LOW_DIRS {
         let dir = base.join(name);
+        let dir = match lowdir::prepare(&dir, &dacl) {
+            Ok(note) => {
+                repaired.extend(note);
+                dir
+            }
+            Err(why) => lowdir::stand_in(&dir, &dacl, &why)?,
+        };
         dirs.extend(vars.iter().map(|var| (*var, dir.clone())));
-        plain.push(dir);
     }
-    plain.extend(low_dirs_in_home(home));
-    for dir in &plain {
-        // The parents are this user's at Medium: no Low process changes them.
+    for dir in low_dirs_in_home(home) {
+        // `~/.zkminer` is this user's at Medium (labelled closed to Low processes at start).
         if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent).map_err(at(parent))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        make_plain_dir(dir).map_err(at(dir))?;
-        set_dir_label(dir, LOW_WRITABLE_DIR).map_err(at(dir))?;
+        repaired.extend(lowdir::prepare(&dir, &dacl)?);
     }
-    sweep_dead_progress_files(&base.join("tmp"));
+    for note in &repaired {
+        page_low_dir_repaired(note);
+    }
+    static SWEPT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    if SWEPT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(base.clone())
+    {
+        lowdir::sweep_progress_files(base.join("tmp"));
+    }
     Ok(dirs)
 }
 
-/// What dead SP1 workers left in the Low workers' shared `tmp` directory: their progress files
-/// (`zkminer-sp1-progress-<pid>.txt`), removed once no process runs under the pid. Nothing else
-/// removes them, and nothing on Windows cleans that directory. Only plain files of that name: a
-/// link a Low process put there is not a file to this (never followed, never removed).
-fn sweep_dead_progress_files(tmp: &Path) {
-    use zkminer_prover_protocol::liveness::{liveness, Liveness};
-    let Ok(read) = std::fs::read_dir(tmp) else {
-        return;
-    };
-    for entry in read.flatten() {
-        let name = entry.file_name();
-        let pid = name
-            .to_str()
-            .and_then(|n| n.strip_prefix("zkminer-sp1-progress-"))
-            .and_then(|n| n.strip_suffix(".txt"))
-            .and_then(|n| n.parse::<u32>().ok());
-        let Some(pid) = pid else { continue };
-        if entry.file_type().is_ok_and(|t| t.is_file()) && liveness(pid) == Liveness::Gone {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+/// The access list of the Low directories for this user ([`lowdir::low_dir_dacl`]).
+fn low_dir_descriptor() -> Result<Descriptor, String> {
+    let user = zkminer_config::wallet::current_user_sid()
+        .map_err(|e| format!("this account's SID could not be read ({e})"))?;
+    Descriptor::from_sddl(&lowdir::low_dir_dacl(&user)).map_err(|e| e.to_string())
+}
+
+/// Something a Low process (or the operator) put where a directory of the Low workers goes, or a
+/// directory of theirs the miner could not use, was replaced before a Low worker (`note` says what
+/// and how): evidence of a guest that got out of a worker, or of an older version's leftovers.
+pub(crate) fn page_low_dir_repaired(note: &str) {
+    tracing::error!(
+        "PAGE: LOW-DIR-REPAIRED — {note}. Only a Low-integrity process (a requester's guest that \
+         broke out of a worker) or this account's own programs put such a thing there; the \
+         Low-integrity workers go on with the new directory"
+    );
 }
 
 /// [`prepare_low_dirs`] for the next Low worker: in this user's profile, or below `root` (tests).
-/// Done again before every Low worker, not once per process: a Low worker can delete any of these
-/// directories or put a file or a link in its place, and the next one must not inherit that.
+/// Done again before every Low worker, not once per process: what an older version's Low worker
+/// left there must not reach the next one.
 fn low_dirs(root: Option<&Path>) -> Result<Vec<(&'static str, PathBuf)>, String> {
     match root {
         Some(root) => prepare_low_dirs(&root.join("local"), &root.join("home")),
@@ -2411,8 +2416,9 @@ fn low_dirs(root: Option<&Path>) -> Result<Vec<(&'static str, PathBuf)>, String>
 }
 
 /// For `zkminer doctor`, read only: the Low directories ([`prepare_low_dirs`]) that are a file or a
-/// link, not a directory. Only a Low process (or the operator) puts one there; the miner replaces
-/// it with a directory before each Low worker it starts.
+/// link, not a directory, or that this account cannot open (its access list was changed). Only a
+/// Low process (or the operator) does either; the miner replaces such a directory before each Low
+/// worker it starts.
 pub fn low_dirs_tampered() -> Vec<String> {
     let (Some(local), Some(home)) = (dirs::data_local_dir(), dirs::home_dir()) else {
         return Vec::new();
@@ -2424,43 +2430,127 @@ pub fn low_dirs_tampered() -> Vec<String> {
         .filter_map(|dir| match std::fs::symlink_metadata(&dir) {
             Ok(m) if is_reparse_point(&m) => Some(format!("{} is a link", dir.display())),
             Ok(m) if !m.is_dir() => Some(format!("{} is a file", dir.display())),
+            Ok(_) if open_for(&dir, READ_CONTROL_RIGHT).is_err() => Some(format!(
+                "{} cannot be opened by this account (its access list was changed)",
+                dir.display()
+            )),
             _ => None,
         })
         .collect()
 }
 
-/// Directories a worker is pointed at by its environment that it writes (the witness proofs'
-/// segment directory, an operator's SP1 queue directory): made and labelled before every Low
-/// worker, as [`low_dirs`] are (one a Low worker deleted is made again; a link there is refused).
+/// Directories a worker is pointed at by its environment that it writes: before every Low worker,
+/// the witness proofs' segment directory (`[retention] segment_dir`) and an operator's own
+/// `SP1_GROTH16_QUEUE_DIR`. Each is the operator's: one that may not be Low-writable
+/// ([`low_writable_dir_refusal`]), that is not a plain directory (a link there is neither followed
+/// nor removed), or (the queue) that another account can write, is refused, naming it and what to
+/// do: no Low worker starts. One that is missing is made this account's alone
+/// (`wallet::create_private_dir`): outside the profile (a volume's root, say) it would otherwise
+/// inherit what other users may do.
 ///
-/// The segment directory is labelled as a whole, so every Low worker may write in every job's
-/// directory below it (`<segment_dir>\<job>`), as in the temporary and cache directories they
-/// share: one that a guest took over can read or spoil another proof's segments, or plant a link
-/// there (removed as itself, never followed, when the directory is emptied). An accepted limit: the
-/// workers are all this user at Low, and no DACL tells one from another (no SID is a single
-/// worker's, and the job a worker proves next is not known when it is started).
-/// One that may not be Low-writable ([`low_writable_dir_refusal`]) is refused: no Low worker
-/// starts.
+/// The segment directory itself is not Low-writable (an older version's Low label is replaced on
+/// the directory alone): every Low worker's own segment directory is made in its `inline` folder,
+/// and nothing else in it is written at Low (a witness proof's segments go inside the worker's own
+/// directory). `inline` is the miner's, made, repaired and closed to changes like the Low
+/// directories ([`lowdir::prepare`]): a file a Low process left in its place made every later
+/// risc0 worker refuse every witness proof after its claim. Every Low worker may still write in
+/// every other worker's directory below it, as in the temporary and cache directories they share:
+/// one that a guest took over can read or spoil another proof's segments, or plant a link there
+/// (removed as itself, never followed, when the directory is emptied). An accepted limit: the
+/// workers are all this user at Low, and no access list tells one from another.
+///
+/// The queue directory is written at Low as a whole (the slot files are made in it): it gets the
+/// Low directories' access list and label ([`lowdir::prepare_named`]).
 fn label_env_dirs(env: &[(OsString, OsString)], home: Option<&Path>) -> Result<(), String> {
-    let written = [
-        zkminer_prover_protocol::types::WITNESS_SEGMENT_DIR_ENV,
-        "SP1_GROTH16_QUEUE_DIR",
-    ];
+    use zkminer_prover_protocol::types::WITNESS_SEGMENT_DIR_ENV;
     for (k, v) in env {
-        if v.is_empty() || !written.iter().any(|w| OsStr::new(w) == k.as_os_str()) {
+        let segments = k.as_os_str() == OsStr::new(WITNESS_SEGMENT_DIR_ENV);
+        let queue = k.as_os_str() == OsStr::new("SP1_GROTH16_QUEUE_DIR");
+        if v.is_empty() || !(segments || queue) {
             continue;
         }
         let dir = PathBuf::from(v);
+        // The miner's own queue (`~/.zkminer/locks`) is one of the Low directories already.
+        if queue
+            && home.is_some_and(|h| {
+                comparable_dir(&dir)
+                    == comparable_dir(&zkminer_prover_protocol::types::sp1_groth16_queue_dir(h))
+            })
+        {
+            continue;
+        }
         if let Some(why) = low_writable_dir_refusal_in(&dir, home) {
             return Err(why);
         }
-        // One that is missing is made this user's alone (`wallet::create_private_dir`): outside
-        // the profile (a volume's root, say) it would otherwise inherit what other users may do.
-        zkminer_config::wallet::create_private_dir(&dir)
-            .and_then(|_| label_low_writable(&dir))
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let what = if segments {
+            "the segment directory ([retention] segment_dir)"
+        } else {
+            "SP1_GROTH16_QUEUE_DIR"
+        };
+        if std::fs::symlink_metadata(&dir).is_err() {
+            zkminer_config::wallet::create_private_dir(&dir)
+                .map_err(|e| format!("{what} {}: {e}", dir.display()))?;
+        }
+        if queue {
+            if let Some(why) = queue_dir_exposure(&dir) {
+                return Err(why);
+            }
+            lowdir::prepare_named(&dir, &low_dir_descriptor()?, what)?;
+            continue;
+        }
+        lowdir::prepare_medium_named(&dir, what)?;
+        if let Some(note) = lowdir::prepare(&dir.join("inline"), &low_dir_descriptor()?)? {
+            page_low_dir_repaired(&note);
+        }
     }
     Ok(())
+}
+
+/// Why an operator's `SP1_GROTH16_QUEUE_DIR` (`dir`) is refused for who else can reach it, or
+/// `None`: another account that can write in it, or make an entry there, can lock a slot file and
+/// keep every SP1 server waiting at its final wrap, for as long as it likes; one whose access list
+/// cannot be read, or a link there, is refused too. Checked at `zkminer run`'s start and before every
+/// Low worker (it is made this account's alone if missing).
+pub fn queue_dir_exposure(dir: &Path) -> Option<String> {
+    use crate::windows_account::{principal_name, tree_access};
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if is_reparse_point(&m) || !m.is_dir() => {
+            return Some(format!(
+                "SP1_GROTH16_QUEUE_DIR {} is not a plain directory (a link or a file): name a \
+                 directory of this account's own, or unset it to use ~/.zkminer/locks",
+                dir.display()
+            ))
+        }
+        Ok(_) => {}
+        Err(_) => return None,
+    }
+    let own = match zkminer_config::wallet::current_user_sid() {
+        Ok(own) => own,
+        Err(e) => return Some(format!("this account's SID could not be read ({e})")),
+    };
+    let writers = match tree_access(dir, &own) {
+        Ok((writers, _)) => writers,
+        Err(e) => {
+            return Some(format!(
+                "the access list of SP1_GROTH16_QUEUE_DIR {} could not be read ({e}): name a \
+                 directory of this account's own, or unset it to use ~/.zkminer/locks",
+                dir.display()
+            ))
+        }
+    };
+    if writers.is_empty() {
+        return None;
+    }
+    let who: Vec<String> = writers.iter().map(|s| principal_name(s)).collect();
+    Some(format!(
+        "SP1_GROTH16_QUEUE_DIR {dir} can be written by {who}: whoever can lock a slot file there \
+         stops every SP1 final wrap for as long as it likes. Unset it (the miner then uses its own \
+         ~/.zkminer/locks), name a directory of this account's own, or make this one so: `icacls \
+         \"{dir}\" /inheritance:r /grant:r *{own}:(OI)(CI)F *S-1-5-18:(OI)(CI)F \
+         *S-1-5-32-544:(OI)(CI)F` (as an administrator if this account does not own it)",
+        dir = dir.display(),
+        who = who.join(", "),
+    ))
 }
 
 /// Why the directory `dir` may not be made Low-writable, with inheritance, for the workers (the
@@ -2692,15 +2782,15 @@ pub(crate) fn spawn_worker(
             Some(root) => Some(root.join("home")),
             None => dirs::home_dir(),
         };
+        let failed = |e: String| {
+            let why =
+                format!("a directory the Low-integrity workers write could not be prepared: {e}");
+            low_dir_failed(backend, program, &why);
+            io::Error::other(why)
+        };
         let dirs = low_dirs(test_root.as_deref())
             .and_then(|dirs| label_env_dirs(&env, home.as_deref()).map(|()| dirs))
-            .map_err(|e| {
-                let why = format!(
-                    "the directories a Low-integrity worker writes could not be prepared: {e}"
-                );
-                low_il_worker_failed(backend, program, &why);
-                io::Error::other(why)
-            })?;
+            .map_err(failed)?;
         // Last, so they win over the miner's own: a Low process cannot write those.
         env.extend(
             dirs.iter()
@@ -2715,18 +2805,34 @@ pub(crate) fn spawn_worker(
             zkminer_prover_protocol::types::LOW_INTEGRITY_WORKER_ENV.into(),
             "1".into(),
         ));
-    }
-    #[cfg(test)]
-    TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
-    spawn(program, &[], &env, low).inspect_err(|e| {
-        if low {
+        #[cfg(test)]
+        TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
+        return spawn(program, &[], &env, low).inspect_err(|e| {
             low_il_worker_failed(
                 backend,
                 program,
                 &format!("it could not be started at Low: {e}"),
             );
-        }
-    })
+        });
+    }
+    #[cfg(test)]
+    TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
+    spawn(program, &[], &env, low)
+}
+
+/// A Low worker of `backend` (`program`) was not started because a directory it writes could not
+/// be prepared (`why` names it, what is wrong and what to do). Paged as any failed Low worker start
+/// is, but without the advice to run the workers at Medium integrity: that would not help (they
+/// would not need the directory made Low-writable, but a guest that breaks out of one would read
+/// the key), and the cause is in the directory, which is where the page points.
+pub(crate) fn low_dir_failed(backend: &str, program: &Path, why: &str) {
+    let name = worker_name(program);
+    tracing::error!(
+        "PAGE: LOW-IL-WORKER-FAILED ({backend}, {name}) — a worker at Low integrity was not \
+         started: {why}. This {backend} slot proves nothing until it can be, which is tried again \
+         with back-off. Do not run the workers at Medium integrity ({LOW_IL_WORKERS_ENV}=0) for \
+         this: a guest that broke out of one could read the key"
+    );
 }
 
 #[cfg(test)]
@@ -5245,6 +5351,8 @@ mod tests {
         }
 
         let dirs = prepare_low_dirs(&local, &home).unwrap();
+        // Off the spawner thread (a delete of a file a Low process made may wait); here at once.
+        lowdir::sweep_dead_progress_files_now(&tmp);
         assert!(!dead.exists() && live.exists(), "progress files");
         for name in ["neo", "sycl"] {
             let m = std::fs::symlink_metadata(worker.join(name)).unwrap();
@@ -5329,6 +5437,360 @@ mod tests {
         assert_eq!(repaired, [true, true], "tmp, risc0-segments");
     }
 
+    /// At Low: tries each `verb:path` of `ZKMINER_TEST_ACTIONS` (separated by `|`) and prints
+    /// `#<i> <result>`: `create` makes a file, `list` lists a directory, `dacl` gives a directory an
+    /// access list that refuses this user everything (`OWNER RIGHTS` takes the owner's implicit
+    /// rights too), `open-dac` / `open-delete` / `open-attributes` open the path itself for
+    /// `WRITE_DAC` / `DELETE` / `FILE_WRITE_ATTRIBUTES` (what turning a directory into a link in place
+    /// takes).
+    #[test]
+    #[ignore = "run by the Low directory tests"]
+    fn low_dir_helper() {
+        if std::env::var(HELPER).as_deref() != Ok("lowdir") {
+            return;
+        }
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const DELETE: u32 = 0x0001_0000;
+        let open = |path: &str, access: u32| -> Result<OwnedHandle, Option<i32>> {
+            const OPEN_EXISTING: u32 = 3;
+            const BACKUP_SEMANTICS_AND_REPARSE_POINT: u32 = 0x0200_0000 | 0x0020_0000;
+            let name = wide(OsStr::new(path));
+            // SAFETY: a NUL-terminated path; the handle is owned at once.
+            unsafe {
+                let h = CreateFileW(
+                    name.as_ptr(),
+                    access,
+                    0x7,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    BACKUP_SEMANTICS_AND_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                );
+                if h as isize == -1 || h.is_null() {
+                    return Err(io::Error::last_os_error().raw_os_error());
+                }
+                Ok(OwnedHandle::from_raw_handle(h))
+            }
+        };
+        println!("LEVEL {:#x}", integrity_level());
+        let actions = std::env::var("ZKMINER_TEST_ACTIONS").unwrap();
+        for (i, action) in actions.split('|').enumerate() {
+            let (verb, path) = action.split_once(':').unwrap();
+            let result: Result<(), Option<i32>> = match verb {
+                "create" => std::fs::write(path, b"x").map_err(|e| e.raw_os_error()),
+                "list" => std::fs::read_dir(path)
+                    .map(drop)
+                    .map_err(|e| e.raw_os_error()),
+                "dacl" => open(path, WRITE_DAC).and_then(|h| {
+                    let hostile = Descriptor::from_sddl("D:P(A;;0x80;;;OW)").unwrap();
+                    set_dacl(h.as_raw_handle(), hostile.0).map_err(|e| e.raw_os_error())
+                }),
+                "open-dac" => open(path, WRITE_DAC).map(drop),
+                "open-delete" => open(path, DELETE).map(drop),
+                "open-attributes" => open(path, FILE_WRITE_ATTRIBUTES).map(drop),
+                other => panic!("{other}"),
+            };
+            println!("#{i} {result:?}");
+        }
+    }
+
+    /// [`low_dir_helper`] at Low with `actions`; its output.
+    fn low_dir_run(actions: &[(&str, &Path)]) -> String {
+        let list = actions
+            .iter()
+            .map(|(verb, path)| format!("{verb}:{}", path.display()))
+            .collect::<Vec<_>>()
+            .join("|");
+        let mut child = low_helper_child(
+            "windows_sandbox::tests::low_dir_helper",
+            &[(HELPER, "lowdir".into()), ("ZKMINER_TEST_ACTIONS", list)],
+        );
+        let out = read_all(&mut child);
+        assert!(child.wait().unwrap().success(), "{out}");
+        assert!(out.contains("LEVEL 0x1000"), "not at Low:\n{out}");
+        out
+    }
+
+    /// Asserts that action `i` of a [`low_dir_run`] printed `want`.
+    fn low_dir_result(out: &str, i: usize, want: &str) {
+        assert!(
+            out.lines().any(|l| l == format!("#{i} {want}")),
+            "action {i}: want {want}\n{out}"
+        );
+    }
+
+    /// Removes a test's tree, what a Low process gave an access list that refuses every Win32 call
+    /// included (deleted through its parent with a native open asking only `DELETE`).
+    fn remove_test_tree(root: &Path) {
+        fn walk(path: &Path) {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    walk(&entry.path());
+                }
+            }
+            let _ = lowdir::delete_natively_for_tests(path);
+        }
+        if std::fs::remove_dir_all(root).is_err() {
+            walk(root);
+        }
+    }
+
+    /// A Low process may make and delete files in the Low directories, and can do nothing to a
+    /// directory itself: rewrite its access list, delete or move it, turn it into a link in place
+    /// (all of which every later Low worker's start failed on, for good), or put a file where one
+    /// of them goes. The directories stay usable for the next worker.
+    #[test]
+    fn a_low_process_cannot_change_a_low_directory_itself() {
+        if skipped_when_elevated("a Low directory's access list") {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("zkminer-low-acl-{}", std::process::id()));
+        remove_test_tree(&root);
+        let (local, home) = (root.join("local"), root.join("home"));
+        prepare_low_dirs(&local, &home).unwrap();
+        let worker = local.join("zkminer").join("worker");
+        let (tmp, locks) = (worker.join("tmp"), home.join(".zkminer").join("locks"));
+        let out = low_dir_run(&[
+            ("create", &tmp.join("written")),
+            ("open-dac", &tmp),
+            ("open-delete", &worker.join("neo")),
+            ("open-attributes", &worker.join("sycl")),
+            ("dacl", &locks),
+            ("create", &worker.join("planted")),
+            ("open-delete", &home.join(".zkminer").join("risc0-segments")),
+        ]);
+        let again = prepare_low_dirs(&local, &home);
+        // Taken as they are: nothing was set aside (the access list read back is the one set).
+        let set_aside: Vec<String> = [&worker, &home.join(".zkminer")]
+            .iter()
+            .flat_map(|d| std::fs::read_dir(d).unwrap().flatten())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".broken-"))
+            .collect();
+        remove_test_tree(&root);
+        low_dir_result(&out, 0, "Ok(())");
+        for i in 1..=6 {
+            low_dir_result(&out, i, "Err(Some(5))");
+        }
+        again.unwrap();
+        assert!(set_aside.is_empty(), "{set_aside:?}");
+    }
+
+    /// A Low directory as an older version left it (the Low label, the access list it inherits:
+    /// this user's full control) that a Low process then gave an access list refusing this user
+    /// everything, the directory they are made in included, is set aside and made again before the
+    /// next Low worker, which was refused for good.
+    #[test]
+    fn a_low_directory_a_low_process_closed_is_set_aside_and_made_again() {
+        if skipped_when_elevated("a Low directory's access list") {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("zkminer-low-aside-{}", std::process::id()));
+        remove_test_tree(&root);
+        let (local, home) = (root.join("local"), root.join("home"));
+        let worker = local.join("zkminer").join("worker");
+        let locks = home.join(".zkminer").join("locks");
+        for dir in [&worker, &locks] {
+            label_low_writable(dir).unwrap();
+        }
+        let out = low_dir_run(&[("dacl", &locks), ("dacl", &worker)]);
+        low_dir_result(&out, 0, "Ok(())");
+        low_dir_result(&out, 1, "Ok(())");
+        let prepared = prepare_low_dirs(&local, &home);
+        let usable = [&worker, &locks].map(|d| std::fs::read_dir(d).is_ok());
+        let aside = |dir: &Path| {
+            std::fs::read_dir(dir.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".broken-"))
+        };
+        let set_aside = [aside(&worker), aside(&locks)];
+        remove_test_tree(&root);
+        let dirs = prepared.unwrap();
+        assert!(dirs.contains(&("TMP", worker.join("tmp"))), "{dirs:?}");
+        assert_eq!(usable, [true, true], "worker, locks");
+        assert_eq!(set_aside, [true, true], "worker, locks");
+    }
+
+    /// A file where a Low directory goes, held open without delete sharing by a process that
+    /// outlived an older version's worker, can be neither removed nor set aside: the Low workers
+    /// use a directory beside it meanwhile (the same one each time) instead of none starting at
+    /// all, and the directory itself again once it can be made.
+    #[test]
+    fn a_held_file_where_a_low_directory_goes_does_not_stop_low_workers() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let (local, home) = (root.path().join("local"), root.path().join("home"));
+        let worker = local.join("zkminer").join("worker");
+        std::fs::create_dir_all(&worker).unwrap();
+        let neo = worker.join("neo");
+        std::fs::write(&neo, b"planted").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&neo)
+            .unwrap();
+        let used = |dirs: &[(&str, PathBuf)]| {
+            dirs.iter()
+                .find(|(var, _)| *var == "NEO_CACHE_DIR")
+                .map(|(_, d)| d.clone())
+                .unwrap()
+        };
+        let first = used(&prepare_low_dirs(&local, &home).unwrap());
+        let second = used(&prepare_low_dirs(&local, &home).unwrap());
+        assert_ne!(first, neo);
+        assert_eq!(first.parent(), Some(worker.as_path()));
+        assert!(first.is_dir() && first == second, "{first:?} {second:?}");
+        drop(held);
+        let third = used(&prepare_low_dirs(&local, &home).unwrap());
+        assert_eq!(third, neo);
+        assert!(neo.is_dir());
+    }
+
+    /// A Low process can hold an oplock on a file it made in the shared `tmp` and never let it
+    /// go: each delete of that file then waits about ten seconds. The miner deletes what dead
+    /// workers left there off the worker spawner thread, so a Low worker's start does not wait.
+    #[test]
+    fn a_file_held_with_an_oplock_in_tmp_does_not_hold_up_a_low_worker() {
+        use std::os::windows::fs::OpenOptionsExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DeviceIoControl(
+                device: Handle,
+                code: u32,
+                input: *const c_void,
+                input_size: u32,
+                output: *mut c_void,
+                output_size: u32,
+                returned: *mut u32,
+                overlapped: *mut c_void,
+            ) -> i32;
+        }
+        const FSCTL_REQUEST_OPLOCK: u32 = 0x0009_0240;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        const ERROR_IO_PENDING: i32 = 997;
+        let root = tempfile::tempdir().unwrap();
+        let (local, home) = (root.path().join("local"), root.path().join("home"));
+        let tmp = local.join("zkminer").join("worker").join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dead = tmp.join("zkminer-sp1-progress-4000000001.txt");
+        std::fs::write(&dead, b"3/7").unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x7)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(&dead)
+            .unwrap();
+        // REQUEST_OPLOCK_INPUT_BUFFER: version 1, its size, Read-Handle, a request. The output
+        // buffer and the OVERLAPPED live as long as the test process (the request stays pending).
+        let input: [u32; 3] = [1 | (12 << 16), 0x1 | 0x2, 0x1];
+        let output: &'static mut [u64; 4] = Box::leak(Box::new([0; 4]));
+        let overlapped: &'static mut [u64; 4] = Box::leak(Box::new([0; 4]));
+        // SAFETY: an open overlapped handle and buffers that outlive the request.
+        let ok = unsafe {
+            DeviceIoControl(
+                holder.as_raw_handle(),
+                FSCTL_REQUEST_OPLOCK,
+                input.as_ptr().cast(),
+                12,
+                output.as_mut_ptr().cast(),
+                32,
+                std::ptr::null_mut(),
+                overlapped.as_mut_ptr().cast(),
+            )
+        };
+        let e = io::Error::last_os_error().raw_os_error();
+        assert!(ok == 0 && e == Some(ERROR_IO_PENDING), "no oplock: {e:?}");
+        // Let go after 8 s whatever happens (a delete on this thread would wait until then).
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            drop(holder);
+        });
+        let start = std::time::Instant::now();
+        prepare_low_dirs(&local, &home).unwrap();
+        let took = start.elapsed();
+        release.join().unwrap();
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    }
+
+    /// `[retention] segment_dir` is the operator's and stays closed to Low processes: only the
+    /// folder the workers' own directories are made in (`inline`) is Low-writable, and it is the
+    /// miner's: a file in its place is replaced by the directory before every Low worker (a risc0
+    /// worker without it refused every witness proof after the claim). A link where the segment
+    /// directory goes is refused, named, with what to do, and never followed.
+    #[test]
+    fn the_segment_directory_is_closed_and_its_inline_folder_is_repaired() {
+        if skipped_when_elevated("the segment directory's label") {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("zkminer-low-seg-{}", std::process::id()));
+        remove_test_tree(&root);
+        let home = root.join("home");
+        let segments = root.join("segments");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&segments).unwrap();
+        let inline = segments.join("inline");
+        std::fs::write(&inline, b"planted").unwrap();
+        let env = |dir: &Path| {
+            vec![(
+                OsString::from(zkminer_prover_protocol::types::WITNESS_SEGMENT_DIR_ENV),
+                dir.as_os_str().to_os_string(),
+            )]
+        };
+        let labelled = label_env_dirs(&env(&segments), Some(&home));
+        let plain = std::fs::symlink_metadata(&inline).is_ok_and(|m| m.is_dir());
+        let out = labelled.as_ref().ok().map(|()| {
+            low_dir_run(&[
+                ("create", &inline.join("x")),
+                ("create", &segments.join("planted")),
+                ("open-delete", &inline),
+            ])
+        });
+        let medium = root.join("medium");
+        std::fs::create_dir_all(&medium).unwrap();
+        let link = root.join("linked");
+        junction(&link, &medium);
+        let refused = label_env_dirs(&env(&link), Some(&home));
+        remove_test_tree(&root);
+        labelled.unwrap();
+        assert!(plain, "inline is not a directory");
+        let out = out.unwrap();
+        low_dir_result(&out, 0, "Ok(())");
+        low_dir_result(&out, 1, "Err(Some(5))");
+        low_dir_result(&out, 2, "Err(Some(5))");
+        let refused = refused.unwrap_err();
+        assert!(
+            refused.contains("rmdir") && !refused.contains(LOW_IL_WORKERS_ENV),
+            "{refused}"
+        );
+    }
+
+    /// An operator's `SP1_GROTH16_QUEUE_DIR` that another account can write is refused: whoever
+    /// can lock a slot file there stops every SP1 final wrap. One the miner made is used.
+    #[test]
+    fn a_queue_directory_others_can_write_is_refused() {
+        if skipped_when_elevated("a directory's access list") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = |dir: &Path| {
+            vec![(
+                OsString::from("SP1_GROTH16_QUEUE_DIR"),
+                dir.as_os_str().to_os_string(),
+            )]
+        };
+        let shared = root.path().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        icacls(&shared, &["/grant", "*S-1-5-11:(OI)(CI)M"]);
+        let refused = label_env_dirs(&env(&shared), Some(&home)).unwrap_err();
+        assert!(refused.contains("S-1-5-11"), "{refused}");
+        let own = root.path().join("own");
+        label_env_dirs(&env(&own), Some(&home)).unwrap();
+        assert!(own.is_dir());
+    }
+
     /// A directory that has the label asked for already is left as it is: setting an inheritable
     /// label rewrites the label of everything below it, which before every Low worker cost time in
     /// proportion to what workers left there. A new directory, or one whose label was changed (its
@@ -5357,17 +5819,23 @@ mod tests {
         assert!(!set_dir_label(&closed, NO_READ_UP_DIR).unwrap());
         std::fs::write(closed.join("later"), b"y").unwrap();
         assert!(has_no_read_up_label(&closed.join("later")).unwrap());
-        // The Low directories of a home: the second preparation writes no label.
+        // The Low directories of a home: the second preparation writes no label. The directory
+        // they are in is not Low-writable.
         let root = dir.path().join("root");
         let (local, home) = (root.join("local"), root.join("home"));
         prepare_low_dirs(&local, &home).unwrap();
         let worker = local.join("zkminer").join("worker");
-        let written: Vec<bool> = std::iter::once(worker.clone())
-            .chain(LOW_DIRS.iter().map(|(_, name)| worker.join(name)))
+        let written: Vec<bool> = LOW_DIRS
+            .iter()
+            .map(|(_, name)| worker.join(name))
             .chain(low_dirs_in_home(&home))
             .map(|d| set_dir_label(&d, LOW_WRITABLE_DIR).unwrap())
             .collect();
         assert!(written.iter().all(|w| !w), "{written:?}");
+        let base = open_for(&worker, READ_CONTROL_RIGHT)
+            .and_then(|h| label_of_handle(h.as_raw_handle()))
+            .unwrap();
+        assert!(same_label(&base, lowdir::MEDIUM_DIR_LABEL), "{base}");
     }
 
     #[test]
