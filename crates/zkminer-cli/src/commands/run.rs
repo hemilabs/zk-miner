@@ -58,6 +58,10 @@ pub(crate) mod slash_latch;
 /// workers when that lasts (G-1).
 mod chain_watch;
 
+/// The miner's own tasks, watched: a long-lived one that dies is paged and the miner stops to be
+/// started again; a job's lifecycle that panics hands its lock back to recovery.
+pub(crate) mod supervise;
+
 /// A miner run as root: a `PAGE:` on a bare host (review r4 LD2).
 #[cfg(target_os = "linux")]
 pub(crate) mod privilege;
@@ -5940,6 +5944,21 @@ pub async fn run(
     // Counter lives in a watch channel so the drain loop can observe escalation while it
     // waits, rather than being committed to a mode chosen at the first signal.
     let (sig_tx, mut sig_rx) = tokio::sync::watch::channel(0u8);
+    // The long-lived tasks, watched from here on: one that ends without having been asked to (a
+    // panic, a return) is paged and the miner stops to be started again (see `supervise`). The
+    // shutdown below aborts each of them through the handle kept here, which is being asked to.
+    let (monitor_handle, event_handle, refresh_handle, brain_handle, watch_handle) = {
+        let watched = supervise::Watched::new();
+        let handles = (
+            watched.add(supervise::MONITOR, monitor_handle),
+            watched.add(supervise::MONITOR_EVENTS, event_handle),
+            watched.add(supervise::REFRESH, refresh_handle),
+            watched.add(supervise::BRAIN, brain_handle),
+            watch_handle.map(|h| watched.add(supervise::CHAIN_WATCH, h)),
+        );
+        watched.spawn(sig_tx.clone(), state.clone());
+        handles
+    };
     // Installed ONLY for headless. In TUI mode the terminal is in raw mode (ISIG cleared)
     // and `run_tui` exits on a KEY event, not a signal — a handler here would swallow
     // SIGTERM, leave the miner claiming through the supervisor's whole grace window, and
@@ -6425,7 +6444,41 @@ pub async fn run(
                 }
             }
         }
-        if !outstanding.is_empty() && outstanding.iter().all(|id| idle_held.contains(id)) {
+        // A stop begun because a task of the miner died (`supervise`): the proofs in flight finish as
+        // in any drain, and once nothing in this process works on what is left (or the drain's time
+        // is up) it is kept for the next start, whose recovery drives it, where an operator's drain
+        // would release it. Asked of the tasks themselves (a lifecycle, a witness task, a release
+        // being sent): the kept list above is the brain's, which may be the task that died.
+        let restart = supervise::restart_wanted();
+        if restart {
+            let working = outstanding
+                .iter()
+                .filter(|id| {
+                    supervise::lifecycle_alive(**id)
+                        || ReleaseGuard::running(**id)
+                        || witness_rt.as_ref().is_some_and(|w| w.drives_lock(**id))
+                })
+                .count();
+            if (working == 0 || std::time::Instant::now() >= drain_deadline)
+                && move_ladder_phase(
+                    &[PHASE_MINING, PHASE_DRAINING, PHASE_KEEPING],
+                    PHASE_KEEPING,
+                )
+                .is_ok()
+            {
+                tracing::warn!(
+                    "drain ended with {working} job(s) still worked on: keeping the locks held for \
+                     the next start"
+                );
+                kept = true;
+                break;
+            }
+        }
+        // (Not in a stop for a restart: what nothing works on is kept there, above.)
+        if !restart
+            && !outstanding.is_empty()
+            && outstanding.iter().all(|id| idle_held.contains(id))
+        {
             tracing::warn!(
                 "drain: only {} lock(s) nothing is working on remain — to the abandon step",
                 outstanding.len()
@@ -14792,6 +14845,8 @@ fn spawn_lifecycle_task(
     tokio::spawn(zkminer_chain::rpc_meter::with_lane(lane, async move {
         // Frees the concurrency slot on return OR panic.
         let _slot = SlotGuard(jid, done_tx);
+        // This job has a task driving it for as long as this one lives (`supervise::lifecycle_alive`).
+        let _live = supervise::LiveLifecycle::enter(jid);
         // A job reserved for a claim is one of the jobs the claim limit counts from now on, while its
         // pre-claim checks run (descriptor, binding; a minute on a slow RPC). Said so on its row, or
         // it reads as held by the very limit it is counted in. The claim's own stage rewrites it.
@@ -14804,7 +14859,12 @@ fn spawn_lifecycle_task(
                 "claiming: checking the job before claiming it",
             );
         }
-        let outcome = process_job_lifecycle(
+        // For the mark of a job whose lifecycle panics every time (below).
+        let (program_id, submitter) = (job.info.program_id, job.info.caller);
+        // A panic in the lifecycle is caught, not left to end this task with the lock undriven until
+        // the next periodic recovery pass: the lock is handed back to recovery at once, and a job
+        // that panics every time is released at a limit (`supervise::after_lifecycle_panic`).
+        let caught = supervise::catch_panic(process_job_lifecycle(
             &client,
             &state,
             &journal,
@@ -14813,8 +14873,14 @@ fn spawn_lifecycle_task(
             proving_timeout,
             already_locked,
             prefetched_descriptor,
-        )
+        ))
         .await;
+        let (outcome, crash_loop) =
+            supervise::lifecycle_outcome(jid, caught, || journal_has(&journal, jid));
+        if let (true, Err(why)) = (crash_loop, &outcome) {
+            tracing::error!("PAGE: JOB-CRASH-LOOP — {why:#}");
+            mark_crash_looped(&journal, jid, program_id, submitter);
+        }
         // Over: nothing it said about a stage may outlive it (a row that comes back, re-driven, starts
         // clean; a job not claimed after all goes back to the market's reasons). A release below sets
         // its own note.

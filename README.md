@@ -1424,6 +1424,17 @@ Worth knowing:
   or the RPC is down. Checks repeat at least 30 minutes apart, the gap doubling with each recycle
   in the last 24 hours up to 4 hours. `ZKMINER_RECYCLE_TCP_MAX`, `ZKMINER_RECYCLE_UDP_MAX` and
   `ZKMINER_RECYCLE_GRACE_SECS` change the limits.
+  `PAGE: MINER-TASK-DIED <task>` says one of the miner's own long-lived tasks (`brain`, `refresh`,
+  `chain-monitor`, `monitor-events`, `chain-watch`) ended by itself, which only a defect in the
+  miner does. The miner then stops to be started again: no new claims, the proofs in flight are
+  finished and fulfilled, the locks nothing works on any more are kept (one too close to its
+  deadline to survive a restart is released, as in a keep-locks stop), and it exits with 75. A
+  service with `Restart=on-failure` starts it again, and that start takes the kept locks up
+  again; without one, start it again yourself (its last lines say by when). `PAGE: MINER-PANIC`
+  reports any panic in the miner and where it happened (the same place at most every 10
+  minutes). A job whose task panicked is handed back to the recovery pass and proven again, and
+  is released with `PAGE: JOB-CRASH-LOOP` if its task panics three times. Please report either
+  page.
   `PAGE: ESTIMATE-OVERRUN <card>` says jobs claimed on that card's benchmark rate overran their
   cutoff (a release penalty each) after its learned rate had refused them: the card is proving
   slower than benchmarked (a VRAM spill, heat, a smaller shard size). For the next 6 hours claims

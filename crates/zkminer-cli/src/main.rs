@@ -1019,6 +1019,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 .init();
         }
     }
+    // A panic anywhere in a run is also logged as a page (`PAGE: MINER-PANIC`): stderr is all the
+    // usual message reaches, which a service may drop and the dashboard covers.
+    if matches!(cli.command, Commands::Run { .. }) {
+        commands::run::supervise::install_panic_hook();
+    }
     if let Some(w) = log_filter_warning {
         tracing::warn!("{w}");
     }
