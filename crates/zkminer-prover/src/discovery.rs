@@ -2095,11 +2095,17 @@ pub fn normalize_pci_bus_id(id: &str) -> String {
         return id;
     };
     let (domain, rest) = id.split_at(first_colon);
-    // Trim an over-long domain to its last 4 hex digits ("00000000" -> "0000").
-    if domain.len() > 4 {
-        format!("{}{}", &domain[domain.len() - 4..], rest)
-    } else {
-        id
+    // Trim an over-long domain to its last 4 hex digits ("00000000" -> "0000"). By `get`: the
+    // text comes from tools, drivers and files, and an offset inside a character of a malformed
+    // one leaves it as it is (it then matches no card) instead of panicking.
+    let last4 = domain
+        .len()
+        .checked_sub(4)
+        .filter(|cut| *cut > 0)
+        .and_then(|cut| domain.get(cut..));
+    match last4 {
+        Some(last4) => format!("{last4}{rest}"),
+        None => id,
     }
 }
 
@@ -4308,6 +4314,26 @@ mod tests {
         assert_eq!(gpus[0].pci_bus_id, "0000:01:00.0");
         // And the canonical form must match what the TUI produces from sysfs.
         assert_eq!(normalize_pci_bus_id("0000:41:00.0"), gpus[1].pci_bus_id);
+    }
+
+    /// A malformed bus id (from a tool, a driver or a file) is left as it is, lowercased and
+    /// trimmed: never a panic on a byte offset inside a character.
+    #[test]
+    fn a_malformed_bus_id_is_kept_not_a_panic() {
+        for (raw, want) in [
+            ("€€:01:00.0", "€€:01:00.0"),
+            ("0\u{e9}000:01:00.0", "0\u{e9}000:01:00.0"),
+            ("ab€cde:01:00.0", "ab€cde:01:00.0"),
+            ("€", "€"),
+            (":", ":"),
+            ("", ""),
+        ] {
+            assert_eq!(normalize_pci_bus_id(raw), want, "{raw:?}");
+        }
+        // Well formed ones as before, a non-ASCII prefix on an 8-digit domain included.
+        assert_eq!(normalize_pci_bus_id(" 00000000:01:00.0 "), "0000:01:00.0");
+        assert_eq!(normalize_pci_bus_id("€0000000:01:00.0"), "0000:01:00.0");
+        assert_eq!(normalize_pci_bus_id("0000:01:00.0"), "0000:01:00.0");
     }
 
     #[test]

@@ -1130,8 +1130,9 @@ fn normalize_pci_bus_id(id: &str) -> String {
     if id.len() > 12 {
         if let Some(first_colon) = id.find(':') {
             let domain = &id[..first_colon];
-            if domain.len() == 8 {
-                return format!("{}{}", &domain[4..], &id[first_colon..]);
+            // `get`, not a slice: an offset inside a character (a malformed id) keeps the id.
+            if let Some(last4) = domain.get(4..).filter(|_| domain.len() == 8) {
+                return format!("{}{}", last4, &id[first_colon..]);
             }
         }
     }
@@ -2208,6 +2209,24 @@ pub(crate) mod gpu_identity_tests {
                 "normalization disagreed for {raw}",
             );
             assert_eq!(normalize_pci_bus_id(raw), "0000:06:1b.0");
+        }
+    }
+
+    /// A malformed bus id (a driver's or a file's) is kept as it is, never a panic on a byte offset
+    /// inside a character; both crates agree on it.
+    #[test]
+    fn a_malformed_bus_id_is_kept_not_a_panic() {
+        for raw in [
+            "ab€cde:01:00.0",
+            "a\u{e9}\u{e9}\u{e9}b:01:00.0",
+            "€€€€€€:01:00.0",
+        ] {
+            assert_eq!(normalize_pci_bus_id(raw), raw, "{raw:?}");
+            assert_eq!(
+                normalize_pci_bus_id(raw),
+                zkminer_prover::discovery::normalize_pci_bus_id(raw),
+                "{raw:?}"
+            );
         }
     }
 }
