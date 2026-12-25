@@ -807,6 +807,35 @@ fn pin_of(env: &HashMap<String, String>) -> String {
     .unwrap_or_else(|| "its device index".to_string())
 }
 
+/// How long a card's first mismatch is remembered (`confirmed_mismatch`).
+const MISMATCH_CONFIRM_WINDOW: Duration = Duration::from_secs(600);
+
+/// Whether a mismatch of the card at `expected` (normalized) confirms an earlier one, from a worker
+/// started within [`MISMATCH_CONFIRM_WINDOW`] before; the first is only remembered. A card that its
+/// driver is resetting (a GPU timeout, which a guest can provoke) can read as gone, or as another
+/// card at its index, for a moment, and the driver caches what `cuInit` found for the life of the
+/// process, so asking the same worker again shows nothing new: the next start, a fresh process
+/// after the respawn's back-off (seconds), asks again, and only a second mismatch sets the slot
+/// aside for the decline's wait (10 to 60 minutes). `matched` forgets the card's mismatch.
+fn confirmed_mismatch(expected: &str, matched: bool) -> bool {
+    static FIRST: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+    let mut first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+    first.retain(|(_, at)| at.elapsed() < MISMATCH_CONFIRM_WINDOW);
+    let earlier = first.iter().position(|(pci, _)| pci == expected);
+    match (matched, earlier) {
+        (true, Some(i)) => {
+            first.remove(i);
+            false
+        }
+        (true, None) => false,
+        (false, Some(_)) => true,
+        (false, None) => {
+            first.push((expected.to_string(), Instant::now()));
+            false
+        }
+    }
+}
+
 /// `PAGE: GPU-GONE`, once a process for each card (`expected`); after that a warning.
 fn page_gpu_gone(expected: &str, message: &str) {
     static PAGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -2189,8 +2218,9 @@ impl WorkerHandle {
     /// spawn's overrides): that its GPU runtime shows it that card and no other
     /// (`device_mismatch`). A pin is a vendor index set at discovery, so once a card has left the
     /// device list (disabled, removed, switched off, stopped by its driver) the others are
-    /// renumbered and the pin names another slot's card, or none. Such a worker is ended and its
-    /// spawn declined, which sets the slot aside (`WORKER_DECLINED`) instead of running a second
+    /// renumbered and the pin names another slot's card, or none. Such a worker is ended; its
+    /// spawn fails, and at a second start in a row that finds the same (`confirmed_mismatch`) is
+    /// declined, which sets the slot aside (`WORKER_DECLINED`) instead of running a second
     /// proof on another card, with `PAGE: GPU-GONE`. A worker that cannot say (its runtime would not
     /// answer) is let through with a warning: no opinion. One that does not answer at all within
     /// `DEVICES_TIMEOUT` is ended, and its spawn fails as any other.
@@ -2249,12 +2279,22 @@ impl WorkerHandle {
                 return Ok(());
             }
         };
+        let card = crate::discovery::normalize_pci_bus_id(expected);
         let Some(why) = device_mismatch(expected, &seen) else {
+            confirmed_mismatch(&card, true);
             return Ok(());
         };
         let pin = pin_of(env);
+        if !confirmed_mismatch(&card, false) {
+            bail!(
+                "Worker {} is not on its card ({pin}, the card at {expected}): {why}. Asked again \
+                 at its next start before the slot is set aside: a card its driver is resetting can \
+                 read so for a moment",
+                self.backend
+            );
+        }
         page_gpu_gone(
-            &crate::discovery::normalize_pci_bus_id(expected),
+            &card,
             &format!(
                 "the {} worker for the card at {expected} ({pin}) is not on that card: {why}. The \
                  cards were renumbered since the miner started (one disabled, removed, switched off \

@@ -102,8 +102,8 @@ fn a_worker_on_another_risc0_or_protocol_is_refused_at_the_handshake() {
 
 /// W11-e-multigpu-1: a worker pinned to a card (`GPU_PCI_BUS_ID_ENV`) is asked, after its
 /// handshake, which GPUs its runtime shows it. One on its card alone is taken. One that sees
-/// another card (the cards were renumbered after one left the device list), none, or two is
-/// declined, so its slot is set aside rather than run a proof on another slot's card. One that
+/// another card (the cards were renumbered after one left the device list), none, or two at two
+/// starts in a row is declined, so its slot is set aside rather than run a proof on another slot's card. One that
 /// cannot say is let through, and a worker pinned to no card is not asked.
 #[test]
 fn a_worker_not_on_its_card_is_declined() {
@@ -123,19 +123,42 @@ fn a_worker_not_on_its_card_is_declined() {
     // Its card, in the runtime's spelling (CUDA's 4-digit domain, nvidia-smi's 8, any case).
     assert!(spawn(Some("00000000:02:00.0"), Some("0000:02:00.0")).is_ok());
     assert!(spawn(Some("0000:0a:00.0"), Some("0000:0A:00.0")).is_ok());
-    for (seen, says) in [
-        ("0000:03:00.0", "instead of the card at 0000:02:00.0"),
-        ("", "no device"),
-        ("0000:02:00.0,0000:00:02.0", "2 devices"),
+    // The first mismatch of a card is a failed start, asked again at the next (a card its driver
+    // is resetting can read so for a moment); the second, from a fresh worker, is the decline.
+    for (card, seen, says) in [
+        (
+            "0000:02:00.0",
+            "0000:03:00.0",
+            "instead of the card at 0000:02:00.0",
+        ),
+        ("0000:04:00.0", "", "no device"),
+        ("0000:05:00.0", "0000:05:00.0,0000:00:02.0", "2 devices"),
     ] {
-        let err = match spawn(Some("0000:02:00.0"), Some(seen)) {
+        let mut errors = (0..2).map(|_| match spawn(Some(card), Some(seen)) {
             Ok(_) => panic!("a worker that sees {seen:?} was taken"),
             Err(e) => e,
-        };
+        });
+        let first = errors.next().unwrap();
+        assert!(
+            !first.contains(WORKER_DECLINED),
+            "declined at once: {first}"
+        );
+        assert!(
+            first.contains("Asked again") && first.contains(says),
+            "{first}"
+        );
+        let err = errors.next().unwrap();
         assert!(err.contains(WORKER_DECLINED), "not a decline: {err}");
         assert!(err.contains(says), "{err}");
         assert!(err.contains("CUDA_VISIBLE_DEVICES=1"), "{err}");
     }
+    // A card that reads right again is forgotten: its next mismatch is a first one again.
+    assert!(spawn(Some("0000:06:00.0"), Some("0000:07:00.0")).is_err());
+    assert!(spawn(Some("0000:06:00.0"), Some("0000:06:00.0")).is_ok());
+    let Err(again) = spawn(Some("0000:06:00.0"), Some("0000:07:00.0")) else {
+        panic!("a worker on another card was taken");
+    };
+    assert!(!again.contains(WORKER_DECLINED), "{again}");
     // It cannot say: no opinion.
     assert!(spawn(Some("0000:02:00.0"), None).is_ok());
     // Not pinned to a card: not asked, whatever it would say.
