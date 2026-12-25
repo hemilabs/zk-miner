@@ -80,6 +80,12 @@ fn is_worker_log_unsafe_format(c: char) -> bool {
         | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' // variation selectors, zero-width no-break space
         | '\u{E0000}'..='\u{E007F}'           // tag characters
         | '\u{E0100}'..='\u{E01EF}'           // variation selectors supplement
+        | '\u{180B}'..='\u{180D}' | '\u{180F}' // Mongolian free variation selectors
+        | '\u{2065}' | '\u{206A}'..='\u{206F}' // unassigned, deprecated format controls
+        | '\u{FFF9}'..='\u{FFFB}'             // interlinear annotation
+        | '\u{1BCA0}'..='\u{1BCA3}'           // shorthand format controls
+        | '\u{1D173}'..='\u{1D17A}'           // musical format controls
+        | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' // Hangul fillers: blank width
     )
 }
 
