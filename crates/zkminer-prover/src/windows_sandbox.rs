@@ -1630,31 +1630,62 @@ fn secret_present(path: &Path) -> Result<bool, String> {
         .map_err(|e| format!("it could not be examined: {e}"))
 }
 
-/// [`label_secret`] on each of the key file (if the key comes from one), `<home>/.zkminer/.env`, the
-/// journal and the miner's config file (`config`: its `[chain]` and `[artifacts]` RPC URLs may
-/// carry a provider's key) that exists: those that could not be labelled, in one message with the
-/// remedy, one whose presence could not be told among them ([`secret_present`]). No Low process
-/// reads the config: the workers are told what they need by the miner.
+/// Whether `state` (`~/.zkminer`) is a directory to label: one whose presence could not be told
+/// is no missing one (as [`secret_present`]), and a file of that name is none to label.
+fn state_dir_present(state: &Path) -> Result<bool, String> {
+    match std::fs::metadata(state) {
+        Ok(m) => Ok(m.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("it could not be examined: {e}")),
+    }
+}
+
+/// The secrets `~/.zkminer` (`state`) may hold whatever the config says now, labelled at every
+/// start like the configured ones: the default key file (one left there when the key moved to an
+/// environment variable or another file, or after a new key was made in a config of its own, holds
+/// a key as much as the configured one), `.env`, and the default config (an older one, whose RPC
+/// URLs may carry a provider's key). Others (`key - Copy`) are labelled best effort with the rest of
+/// the state ([`label_state`]).
+fn default_secrets(state: &Path) -> [PathBuf; 3] {
+    [
+        state.join("key"),
+        state.join(".env"),
+        state.join("config.toml"),
+    ]
+}
+
+/// [`label_secret`] on each of the key file (if the key comes from one), the secrets `~/.zkminer`
+/// may hold whatever the config says ([`default_secrets`]), the journal and the miner's config file
+/// (`config`: its `[chain]` and `[artifacts]` RPC URLs may carry a provider's key) that exists:
+/// those that could not be labelled, in one message with the remedy, one whose presence could not
+/// be told among them ([`secret_present`]). No Low process reads the config: the workers are told
+/// what they need by the miner.
 fn label_secrets(
     key_file: Option<&Path>,
     home: Option<&Path>,
     journal: &Path,
     config: Option<&Path>,
 ) -> Result<(), String> {
-    let state = home.map(|h| h.join(".zkminer")).filter(|s| s.is_dir());
-    let env_file = home.map(|h| h.join(".zkminer").join(".env"));
+    let state_dir = home.map(|h| h.join(".zkminer"));
+    let mut failed = Vec::new();
     // The directory first: what is written in it from then on is born labelled.
-    let mut failed: Vec<String> = state
-        .iter()
-        .filter_map(|state| {
-            let e = label_state_dir(state).err()?;
-            Some(format!("{} ({e})", state.display()))
-        })
-        .collect();
+    let mut state = None;
+    if let Some(dir) = &state_dir {
+        match state_dir_present(dir).and_then(|present| {
+            if present {
+                label_state_dir(dir)?;
+            }
+            Ok(present)
+        }) {
+            Ok(present) => state = present.then_some(dir),
+            Err(e) => failed.push(format!("{} ({e})", dir.display())),
+        }
+    }
+    let defaults = state_dir.as_deref().map(default_secrets);
     failed.extend(
         key_file
             .into_iter()
-            .chain(env_file.as_deref())
+            .chain(defaults.iter().flatten().map(PathBuf::as_path))
             .chain([journal])
             .chain(config)
             .filter_map(|path| {
@@ -1664,7 +1695,7 @@ fn label_secrets(
                     .map(|e| format!("{} ({e})", path.display()))
             }),
     );
-    if let Some(state) = &state {
+    if let Some(state) = state {
         label_state(state);
     }
     if failed.is_empty() {
@@ -2004,21 +2035,27 @@ fn recheck(
 ) -> (Vec<PathBuf>, Result<(), String>) {
     let mut reopened = Vec::new();
     let mut failed = Vec::new();
-    let state = home.map(|h| h.join(".zkminer")).filter(|s| s.is_dir());
+    let state = home.map(|h| h.join(".zkminer"));
     if let Some(state) = &state {
-        let lost = !has_no_read_up_label(state).unwrap_or(false);
-        match label_state_dir(state) {
-            Ok(()) if lost => reopened.push(state.clone()),
-            Ok(()) => {}
+        match state_dir_present(state) {
+            Ok(false) => {}
+            Ok(true) => {
+                let lost = !has_no_read_up_label(state).unwrap_or(false);
+                match label_state_dir(state) {
+                    Ok(()) if lost => reopened.push(state.clone()),
+                    Ok(()) => {}
+                    Err(e) => failed.push(format!("{} ({e})", state.display())),
+                }
+            }
             Err(e) => failed.push(format!("{} ({e})", state.display())),
         }
     }
-    let env_file = home.map(|h| h.join(".zkminer").join(".env"));
+    let defaults = state.as_deref().map(default_secrets);
     let histories = appdata.map(command_histories).unwrap_or_default();
     for path in protected
         .key_file
         .iter()
-        .chain(env_file.iter())
+        .chain(defaults.iter().flatten())
         .chain([&protected.journal])
         .chain(protected.config.iter())
         .chain(histories.iter())
@@ -2081,6 +2118,27 @@ fn secret_was_open(path: &Path) -> String {
          with the miner stopped",
         path.display()
     )
+}
+
+/// What `zkminer init` wrote, labelled at once as the miner's start labels it ([`label_secrets`]:
+/// `~/.zkminer`, the key file if the key comes from one, the secrets `~/.zkminer` may hold, the
+/// journal and `config`), so that doctor finds them labelled and no Low worker of a miner already
+/// running beside them reads them. Nothing with the workers at Medium. What could not be labelled
+/// is returned: the miner's start tries again, and starts no worker until it is.
+pub fn label_written_secrets(
+    wallet: &zkminer_config::config::WalletConfig,
+    journal: &Path,
+    config: &Path,
+) -> Result<(), String> {
+    if !low_il_workers() {
+        return Ok(());
+    }
+    let key_file = wallet
+        .key_file_path
+        .as_deref()
+        .filter(|_| wallet.key_source == "file")
+        .map(Path::new);
+    label_secrets(key_file, dirs::home_dir().as_deref(), journal, Some(config))
 }
 
 /// With Low workers, label the key file (if the key comes from one), `~/.zkminer/.env` and the lock
@@ -2212,8 +2270,9 @@ fn secrets_labelled() -> Result<(), String> {
     state.clone().unwrap_or(Ok(()))
 }
 
-/// For `zkminer doctor`, read only: those of the key file, `<home>/.zkminer/.env`, the journal and
-/// the config file that exist and have no label that keeps Low processes from reading them, each
+/// For `zkminer doctor`, read only: those of `~/.zkminer` itself, the key file, the secrets
+/// `~/.zkminer` may hold whatever the config says ([`default_secrets`]), the journal and the config
+/// file that exist and have no label that keeps Low processes from reading them, each
 /// with whether this account could label it ([`protect_secrets`] does at the miner's start): it
 /// may change the file's label, or, as its owner, its DACL; or, for one whose presence could not be
 /// told ([`secret_present`]), why. Nothing is changed.
@@ -2225,15 +2284,24 @@ pub fn secrets_unlabelled(
 ) -> Vec<(PathBuf, Result<bool, String>)> {
     const READ_CONTROL: u32 = 0x0002_0000;
     let state = home.join(".zkminer");
-    let env_file = state.join(".env");
-    // The state directory itself (its label keeps Low processes from holding it open).
-    let state = state.is_dir().then_some(state);
+    let defaults = default_secrets(&state);
+    // The state directory itself (its label keeps Low processes from holding it open): one whose
+    // presence cannot be told is said, as a secret's.
+    let state = (state_dir_present(&state) != Ok(false)).then_some(state);
+    let mut seen: Vec<&Path> = Vec::new();
     state
         .as_deref()
         .into_iter()
         .chain(key_file)
-        .chain([env_file.as_path(), journal])
+        .chain(defaults.iter().map(PathBuf::as_path))
+        .chain([journal])
         .chain(config)
+        .filter(|path| {
+            // Each once: the configured key file or config may be a default one.
+            let new = !seen.contains(path);
+            seen.push(path);
+            new
+        })
         .filter_map(|path| {
             let labellable = match secret_present(path) {
                 Ok(false) => return None,
@@ -4333,6 +4401,58 @@ mod tests {
         }
         assert!(child.wait().unwrap().success(), "{out}");
         (out, saved)
+    }
+
+    /// The key file and config an older build left in `~/.zkminer` under its old label (no-read-up
+    /// without no-execute-up, which a Low process reads through) are labelled anew at every start
+    /// whatever the key's source now: after a new key was made in a config of its own, the old one
+    /// still holds what is left on its address. Doctor names them until then.
+    #[test]
+    fn a_key_left_in_the_state_directory_is_labelled_whatever_the_key_source() {
+        let home = tempfile::tempdir().unwrap();
+        let state = home.path().join(".zkminer");
+        std::fs::create_dir(&state).unwrap();
+        let (key, config) = (state.join("key"), state.join("config.toml"));
+        for file in [&key, &config] {
+            std::fs::write(file, b"x").unwrap();
+            set_label(file, "S:(ML;;NWNR;;;ME)").unwrap();
+            assert!(!has_no_read_up_label(file).unwrap());
+        }
+        let journal = home.path().join("journal.json");
+        let named: Vec<PathBuf> = secrets_unlabelled(None, home.path(), &journal, None)
+            .into_iter()
+            .filter(|(_, labellable)| *labellable == Ok(true))
+            .map(|(path, _)| path)
+            .collect();
+        assert!(named.contains(&key) && named.contains(&config), "{named:?}");
+        // Each named once, when the configured key file and config are the default ones.
+        let twice = secrets_unlabelled(Some(&key), home.path(), &journal, Some(&config));
+        for file in [&key, &config] {
+            assert_eq!(
+                twice.iter().filter(|(p, _)| p == file).count(),
+                1,
+                "{twice:?}"
+            );
+        }
+        assert_eq!(
+            label_secrets(None, Some(home.path()), &journal, None),
+            Ok(())
+        );
+        assert!(has_no_read_up_label(&key).unwrap() && has_no_read_up_label(&config).unwrap());
+        assert!(secrets_unlabelled(None, home.path(), &journal, None).is_empty());
+    }
+
+    /// `~/.zkminer` is labelled when it is a directory; a file of that name is none, a missing one
+    /// is none, and one whose presence cannot be told is not taken for a missing one.
+    #[test]
+    fn a_state_directory_that_cannot_be_examined_is_not_taken_for_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(state_dir_present(dir.path()), Ok(true));
+        assert_eq!(state_dir_present(&dir.path().join("missing")), Ok(false));
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(state_dir_present(&file), Ok(false));
+        assert!(state_dir_present(&dir.path().join("n".repeat(300))).is_err());
     }
 
     /// `~/.zkminer` itself is closed to Low processes (no listing, no handle that would keep the

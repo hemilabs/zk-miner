@@ -450,6 +450,20 @@ pub fn run(
 
     // Short: the network, the key settings and what differs from the defaults.
     config.save_template(Some(&path))?;
+    // Windows: labelled closed to Low-integrity workers now, as the miner's start labels them, so
+    // that `zkminer doctor` finds them so and a miner already running beside them never has a
+    // worker that could read them.
+    #[cfg(windows)]
+    if let Err(why) = zkminer_prover::windows_sandbox::label_written_secrets(
+        &config.wallet,
+        &crate::journal::JobJournal::default_path(),
+        &path,
+    ) {
+        eprintln!(
+            "Warning: {why}. The miner tries again when it starts, and starts no worker until it \
+             can."
+        );
+    }
 
     if import_only {
         println!("Config file at {} now uses the key file.", path.display());

@@ -959,7 +959,10 @@ escape its executor:
   one lost since (a save that writes a new file and renames it, as some editors do, a restore, an
   unpack, a command history PowerShell started since) is put back and paged (`PAGE:
   SECRET-WAS-OPEN`), as a worker that ran meanwhile could have read the file; `zkminer doctor`
-  fails while one is unlabelled. A copy elsewhere (an editor's backup beside it, a copy made for a
+  fails while one is unlabelled and a miner runs, and says it is labelled at the next start when
+  none does (`zkminer init` labels what it writes). The default key file, `.env` and the default
+  config in `~/.zkminer` are named secrets whatever the config says: one that cannot be labelled
+  refuses Low workers, as the configured key file does. A copy elsewhere (an editor's backup beside it, a copy made for a
   backup) carries no label. No-execute-up is what makes the label keep a reader out: with
   no-read-up alone a Low process still opens the file for execute and reads it through an
   execute-only mapping (measured). Builds before this release labelled the key file, `.env`, the

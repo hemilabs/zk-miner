@@ -1594,8 +1594,12 @@ Worth knowing:
   program directly in `~/.zkminer`. The miner looks at these labels again before every Low worker
   and every 2 minutes: one lost since (a save that writes a new file and renames it, a restore, an
   unpack) is put back and paged (`PAGE: SECRET-WAS-OPEN`), as a worker that ran meanwhile could
-  have read the file; rotate a key it held. `zkminer doctor` fails while any of them is
-  unlabelled. They cannot open or end the miner, nor open each other or the threads each starts; and
+  have read the file; rotate a key it held. `zkminer init` labels what it writes the same way.
+  `zkminer doctor` fails while one of them is unlabelled and a miner runs; with none running it
+  says it is labelled at the next start (as after an upgrade, or for a file written by hand).
+  The default key file `~/.zkminer\key`, `.env` and `~/.zkminer\config.toml` are labelled whatever
+  the config says (one left there after the key moved holds a key all the same). They cannot open
+  or end the miner, nor open each other or the threads each starts; and
   they write only where Low processes may (their temporary, cache and segment directories, which
   the miner makes and checks before each Low worker it starts; none of them can change such a
   directory itself, only what is in it, and one an older version's worker spoiled is set aside and

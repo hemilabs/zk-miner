@@ -213,15 +213,43 @@ fn unexaminable_secret_finding(file: &Path, why: &str) -> (Level, String) {
     )
 }
 
-/// Windows, Low-integrity workers on: what to say of the key file, `.env` and the journal found
-/// without a label that keeps the workers from reading them
+/// Windows, Low-integrity workers on: what to say of the state directory, the key file, `.env` and
+/// the journal found without a label that keeps the workers from reading them
 /// (`windows_sandbox::secrets_unlabelled`), given as (file, whether this account can label it, or
-/// why it could not be examined).
+/// why it could not be examined), and whether a miner runs under this home (`running`: a lock
+/// probe). One this account can label fails only while a miner runs, whose workers can read it
+/// until it labels it again; with none running it is labelled at the next start, before any
+/// worker, so it is said (`zkminer init`, a config written by hand, an upgrade, come here).
 #[cfg(any(windows, test))]
-fn secret_label_findings(unlabelled: &[(PathBuf, Result<bool, String>)]) -> Vec<(Level, String)> {
+fn secret_label_findings(
+    unlabelled: &[(PathBuf, Result<bool, String>)],
+    running: bool,
+) -> Vec<(Level, String)> {
     unlabelled
         .iter()
         .map(|(file, labellable)| match labellable {
+            Ok(true) if file.is_dir() => (
+                if running { Level::Fail } else { Level::Info },
+                format!(
+                    "{} itself carries no label closing it to Low-integrity workers: one could hold \
+                     it open and keep the miner from saving its journal. {}",
+                    file.display(),
+                    if running {
+                        "The running miner labels it again before its next worker and within 2 \
+                         minutes (PAGE: SECRET-WAS-OPEN)"
+                    } else {
+                        "It is labelled at the miner's next start, before any worker"
+                    }
+                ),
+            ),
+            Ok(true) if !running => (
+                Level::Info,
+                format!(
+                    "{} is not labelled closed to Low-integrity workers yet, or carries an older \
+                     label: it is labelled at the miner's next start, before any worker",
+                    file.display()
+                ),
+            ),
             // A failure, not a note: a miner running now has workers that can read it until it
             // labels it again (before its next worker, and every 2 minutes).
             Ok(true) => (
@@ -229,10 +257,9 @@ fn secret_label_findings(unlabelled: &[(PathBuf, Result<bool, String>)]) -> Vec<
                 format!(
                     "{} is not labelled closed to Low-integrity workers (never yet, by an older \
                      label, or it was replaced since: an editor's save by renaming, a restore, an \
-                     unpack). A running miner's workers can read it until the miner labels it \
-                     again, before its next worker and within 2 minutes (PAGE: SECRET-WAS-OPEN); a \
-                     stopped miner labels it when it starts. If it holds the key and a miner ran \
-                     beside it unlabelled, consider the key exposed",
+                     unpack). The running miner's workers can read it until the miner labels it \
+                     again, before its next worker and within 2 minutes (PAGE: SECRET-WAS-OPEN). \
+                     If it holds the key, consider the key exposed",
                     file.display()
                 ),
             ),
@@ -254,12 +281,25 @@ fn secret_label_findings(unlabelled: &[(PathBuf, Result<bool, String>)]) -> Vec<
 
 /// Windows, Low-integrity workers on: what to say of the witness broker's config and key files a
 /// Low worker could read (`windows_sandbox::broker_files_exposed`), given as (file, whether this
-/// account can change its DACL, or why it could not be examined).
+/// account can change its DACL, or why it could not be examined), and whether a miner runs
+/// (`running`): as [`secret_label_findings`], one the miner fixes at its start fails only while one
+/// runs.
 #[cfg(any(windows, test))]
-fn broker_file_findings(exposed: &[(PathBuf, Result<bool, String>)]) -> Vec<(Level, String)> {
+fn broker_file_findings(
+    exposed: &[(PathBuf, Result<bool, String>)],
+    running: bool,
+) -> Vec<(Level, String)> {
     exposed
         .iter()
         .map(|(file, fixable)| match fixable {
+            Ok(true) if !running => (
+                Level::Info,
+                format!(
+                    "{} is readable to Low-integrity workers yet: the miner gives it the DACL that \
+                     grants it to itself and the broker only at its next start, before any worker",
+                    file.display()
+                ),
+            ),
             Ok(true) => (
                 Level::Fail,
                 format!(
@@ -460,13 +500,14 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
             &crate::journal::JobJournal::default_path(),
             config.source.as_deref(),
         );
-        for (level, finding) in secret_label_findings(&unlabelled) {
+        let running = miner_running() == Some(true);
+        for (level, finding) in secret_label_findings(&unlabelled, running) {
             report.say(level, "key", finding);
         }
         let exposed = zkminer_prover::windows_sandbox::broker_files_exposed(
             &super::run::broker_files(config),
         );
-        for (level, finding) in broker_file_findings(&exposed) {
+        for (level, finding) in broker_file_findings(&exposed, running) {
             report.say(level, "broker keys", finding);
         }
         // Old unlabelled copies in Volume Shadow Copies: the miner refuses Low workers on an
@@ -1221,14 +1262,12 @@ fn linux_replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_
     }
 }
 
-fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
-    report.section("This host");
-    let home = super::run::zkminer_home();
-    // Read-only probes: whether a miner holds the instance lock, what it left in the journal.
-    // (Taking the lock to probe it holds it for an instant: a miner started in that instant would
-    // be told another one is running.)
-    let lock = home.join("miner.lock");
-    let running = match std::fs::OpenOptions::new().write(true).open(&lock) {
+/// Whether a zkminer holds this home's instance lock (a miner, a benchmark, a stake prompt), read by
+/// trying it: `None` when the lock file cannot be opened to tell. (Taking the lock to probe it holds
+/// it for an instant: a miner started in that instant would be told another one is running.)
+fn miner_running() -> Option<bool> {
+    let lock = super::run::zkminer_home().join("miner.lock");
+    match std::fs::OpenOptions::new().write(true).open(&lock) {
         Ok(f) => match f.try_lock() {
             Ok(()) => Some(false),
             Err(std::fs::TryLockError::WouldBlock) => Some(true),
@@ -1236,7 +1275,17 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
-    };
+    }
+}
+
+fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
+    report.section("This host");
+    let home = super::run::zkminer_home();
+    // Read-only probes: whether a miner holds the instance lock, what it left in the journal.
+    // (Taking the lock to probe it holds it for an instant: a miner started in that instant would
+    // be told another one is running.)
+    let lock = home.join("miner.lock");
+    let running = miner_running();
     report.say(
         Level::Info,
         "miner",
@@ -2635,19 +2684,26 @@ mod tests {
         assert!(w.contains(".env, if it holds the key,"), "{w}");
     }
 
-    /// Windows, Low-integrity workers: an unlabelled secret fails, whether the miner can label it
-    /// (its running workers read it until it does) or not (with the icacls remedy naming the file).
+    /// Windows, Low-integrity workers: an unlabelled secret the miner cannot label fails (with the
+    /// icacls remedy naming the file); one it can fails while a miner runs (its workers read it
+    /// until it labels it again) and is only said with none running (labelled at the next start: a
+    /// fresh `zkminer init` comes here).
     #[test]
     fn doctor_fails_a_secret_the_miner_cannot_label() {
-        assert!(secret_label_findings(&[]).is_empty());
-        let found = secret_label_findings(&[
+        assert!(secret_label_findings(&[], true).is_empty());
+        let unlabelled = [
             (PathBuf::from(r"C:\keys\miner.key"), Ok(false)),
             (PathBuf::from(r"C:\Users\z\.zkminer\.env"), Ok(true)),
             (
                 PathBuf::from(r"C:\keys\other.key"),
                 Err("it could not be examined: denied".into()),
             ),
-        ]);
+        ];
+        let idle = secret_label_findings(&unlabelled, false);
+        assert_eq!(idle[1].0, Level::Info);
+        assert!(idle[1].1.contains("next start"), "{}", idle[1].1);
+        assert_eq!((idle[0].0, idle[2].0), (Level::Fail, Level::Fail));
+        let found = secret_label_findings(&unlabelled, true);
         assert_eq!(found.len(), 3);
         assert_eq!(found[0].0, Level::Fail);
         assert!(
@@ -2693,19 +2749,22 @@ mod tests {
         );
     }
 
-    /// Windows, Low-integrity workers: a broker file a Low worker could read fails, whether the miner
-    /// can close it (at start and while it runs) or not (with the remedy naming the file).
+    /// Windows, Low-integrity workers: a broker file a Low worker could read fails while a miner
+    /// runs whether the miner can close it (at start and while it runs) or not (with the remedy
+    /// naming the file); with none running the first is only said.
     #[test]
     fn doctor_fails_a_broker_file_the_miner_cannot_close() {
-        assert!(broker_file_findings(&[]).is_empty());
-        let found = broker_file_findings(&[
+        assert!(broker_file_findings(&[], true).is_empty());
+        let exposed = [
             (PathBuf::from(r"C:\broker\rpc.key"), Ok(false)),
             (PathBuf::from(r"C:\Users\z\.zkminer\broker.toml"), Ok(true)),
             (
                 PathBuf::from(r"C:\broker\x.key"),
                 Err("it could not be examined: x".into()),
             ),
-        ]);
+        ];
+        assert_eq!(broker_file_findings(&exposed, false)[1].0, Level::Info);
+        let found = broker_file_findings(&exposed, true);
         assert_eq!(found.len(), 3);
         assert_eq!(found[2].0, Level::Fail);
         assert_eq!(found[0].0, Level::Fail);
