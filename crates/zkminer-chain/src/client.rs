@@ -403,8 +403,9 @@ pub fn fee_ceiling_wei(fee_ceiling_gwei: Option<f64>, gas_price: Option<u128>) -
 /// A fixed price is every send's first tip, and a fulfil bids at most 64/81 of the ceiling (two
 /// 12.5% rungs under it, so its release can always out-bid it; [`crate::jobs::tip_limit`]), so
 /// from about 0.70 x the ceiling a fulfil can never be re-sent higher: from 0.79 x it is first
-/// sent at that top, and a price at or above the ceiling also raises the ceiling to itself
-/// ([`fee_ceiling_wei`]), which leaves claims and releases no step either. Said once at start and
+/// sent at that top. From about 0.89 x it claims and releases (which may use the whole ceiling)
+/// have no step either, and a price at or above the ceiling also raises the ceiling to itself
+/// ([`fee_ceiling_wei`]). Said once at start and
 /// by `zkminer doctor`. Not refused: a miner that will not start leaves the locks it holds
 /// undriven, which costs more than a fee ladder with no steps.
 pub fn fixed_price_flat_ladder(
@@ -432,6 +433,9 @@ pub fn fixed_price_flat_ladder(
         None => format!("unset: the default, {DEFAULT_FEE_CEILING_GWEI}"),
     };
     let raised = price_wei >= configured;
+    // A claim's or a release's ladder: the same test under the ceiling itself.
+    let claim_first = price_wei.max(MIN_PRIORITY_FEE_WEI).min(ceiling);
+    let claims_flat = claim_first.saturating_add((claim_first / 8).max(1)) > ceiling;
     Some(format!(
         "[chain] gas_price_gwei ({price}) leaves a fulfil's fee ladder no step under [chain] \
          fee_ceiling_gwei ({set}{}): a fulfil bids at most {} gwei, 64/81 of the ceiling (so that \
@@ -442,11 +446,15 @@ pub fn fixed_price_flat_ladder(
         if raised { ", raised to the price" } else { "" },
         gwei(top),
         gwei(first),
-        if raised {
-            " Claims and releases are first sent at the ceiling itself: an unmined claim is given \
-             up after its first rung (about 48 s)."
+        if claims_flat {
+            format!(
+                " Claims and releases have no step either: they are first sent at {} gwei{}, and \
+                 an unmined claim is given up after its first rung (about 48 s).",
+                gwei(claim_first),
+                if raised { ", the ceiling itself" } else { "" }
+            )
         } else {
-            ""
+            String::new()
         },
         gwei(price_wei.saturating_mul(2))
     ))
@@ -2290,6 +2298,15 @@ mod fee_ceiling_tests {
         // Just under its top: first sent at the price itself, with no room for 12.5% more.
         let said = fixed_price_flat_ladder(Some(2.82), None).unwrap();
         assert!(said.contains("first sent at 2.82 gwei"), "{said}");
+        assert!(!said.contains("Claims"), "{said}");
+        // From 8/9 of the ceiling (3.56 gwei) a claim has no step either, also under it.
+        let said = fixed_price_flat_ladder(Some(3.6), None).unwrap();
+        assert!(
+            said.contains("Claims and releases have no step either")
+                && said.contains("they are first sent at 3.6 gwei, and"),
+            "{said}"
+        );
+        assert!(!said.contains("raised"), "{said}");
         // At or above the ceiling: it is raised, a fulfil goes at 0.79 x the price, a claim at the
         // ceiling.
         let said = fixed_price_flat_ladder(Some(5.0), None).unwrap();

@@ -1177,9 +1177,10 @@ slashed: raise `fee_ceiling_gwei` if you want the miner to bid higher in a spike
 for it (`fulfill_gas_limit` x the ceiling per lock held). A fixed `[chain] gas_price_gwei` is
 every transaction's first tip, and a fulfil bids at most about 0.79 x the ceiling (3.16 gwei at
 the default), so a fixed price from about 0.7 x the ceiling up leaves a fulfil no step: it is
-never re-sent higher, and one held out by higher tips is never out-bid by its own ladder. A price
-at or above the ceiling also raises the ceiling to itself: a fulfil is then sent at 0.79 x the
-price, and an unmined claim is given up after its first rung. The miner says so at start and
+never re-sent higher, and one held out by higher tips is never out-bid by its own ladder. From
+about 0.89 x the ceiling up, claims and releases have no step either: an unmined claim is given up
+after its first rung. A price at or above the ceiling also raises the ceiling to itself, so a
+fulfil is then sent at 0.79 x the price. The miner says so at start and
 `zkminer doctor` warns of it; leave `gas_price_gwei` unset, or set `fee_ceiling_gwei` to at least
 twice it.
 
@@ -1878,7 +1879,8 @@ Worth knowing:
   unknown, which sends; the rest of the backlog is read in the background, at the lowest
   priority. A reading cut off that way is no reason to replace a fulfil already sent either: it
   is read again at the next attempt. A replaced fulfil is sent again once a complete reading
-  shows the throttle would take it, or after 50 blocks. The estimate carries no byte of the proof
+  shows the throttle would take it (a witness job's fulfil also needs the safe-head lag back under
+  ten minutes), or after 50 blocks. The estimate carries no byte of the proof
   (the seal is sized with its proof replaced by filler of its length), and when the endpoint
   cannot give one, a fulfil no longer than an ordinary one is still treated as ordinary. A high
   safe-head lag (a batcher that has not posted for ten minutes) replaces a large inline fulfil
