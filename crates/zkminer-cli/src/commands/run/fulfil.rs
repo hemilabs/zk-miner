@@ -7,8 +7,13 @@
 //! under the linked risc0's verifier parameters, which is what the chain's verifier will decide. An
 //! SP1 seal is held to its size and its circuit's prefix only: this build links no SP1 verifier.
 
+use std::sync::{Arc, OnceLock};
+
 use alloy::primitives::B256;
 use zkminer_chain::auction::ProofSystem;
+use zkminer_chain::da::{Backlog, BacklogReader, BacklogReading, BacklogSource, NonceRuleConfig};
+use zkminer_chain::jobs::FulfilDa;
+use zkminer_contracts::bindings::JobDescriptor;
 use zkminer_prover::engine::ProofOutput;
 
 /// The bare RISC Zero Groth16 proof a worker returns: the on-chain seal less its 4-byte selector.
@@ -210,6 +215,83 @@ pub(super) async fn risc0_onchain_seal_defect(
     .await
     .unwrap_or(Some(SealDefect::CheckDied));
     defect.map(|d| d.to_string())
+}
+
+/// Whether an inline fulfil goes out as `fulfillJobHashed`: wherever the router is known to have
+/// the entry point. That is every deployment this build verifies: `verify_deployment` holds the
+/// router to the audited code and checks that the selector is served there. Where nothing vouches
+/// for it (the code pins are skipped, or the deployment has not passed its check, as for a lock
+/// held across a router upgrade, which is still driven) the full `fulfillJob` is sent, as before.
+pub(super) fn hashed_entry_point(deployment_verified: bool, code_pins_skipped: bool) -> bool {
+    deployment_verified && !code_pins_skipped
+}
+
+/// The DA throttle rules an inline fulfil is sent under: the witness path's
+/// (witness-construction-jobs §5.5). A fulfil of the standard size is sent as it always was; a
+/// LARGE one (a long journal or long extra data) goes out only as this key's highest pending
+/// nonce, is held while a backlog reading proves the sequencer would leave it out, and is replaced
+/// at its nonce if it stays unmined, so that it cannot hold every later transaction of the key.
+/// One backlog reader serves every inline fulfil of the process (`[dev] da_backlog_bytes` in its
+/// place on a local test network).
+pub(super) fn inline_fulfil_da() -> FulfilDa {
+    static BACKLOG: OnceLock<BacklogSource> = OnceLock::new();
+    let backlog =
+        BACKLOG.get_or_init(
+            || match super::pq_gate::config().and_then(|c| c.dev_backlog) {
+                Some(b) => BacklogSource::Fixed(BacklogReading::fixed(Backlog::Known(b), Some(0))),
+                None => BacklogSource::Reader(Arc::new(BacklogReader::default())),
+            },
+        );
+    FulfilDa {
+        rule: NonceRuleConfig::default(),
+        backlog: backlog.clone(),
+    }
+}
+
+/// The size of the seal `backend`'s fulfil of a `proof_system_id` job carries: the 260-byte RISC
+/// Zero Groth16 seal (`risczero.groth16.v1` and the hybrid), SP1's 356 bytes, or the 4-byte
+/// selector of a single-leg Keccak STARK adapter (its proof is the fact on the Facts registry).
+pub(super) fn fulfil_seal_len(backend: &str, proof_system_id: B256) -> usize {
+    match WorkerSeal::of(backend, proof_system_id) {
+        WorkerSeal::Risc0Groth16 => super::RISC0_GROTH16_SEAL_LEN,
+        WorkerSeal::Sp1Groth16 => super::SP1_GROTH16_SEAL_LEN,
+        WorkerSeal::Unchecked => 4,
+    }
+}
+
+/// The claim gate's size check for an inline job: why its fulfil, with a journal of `journal_len`
+/// bytes (the measured journal's), does not fit `cap` estimated DA bytes, or `None` when it does.
+/// The fulfil is `fulfillJobHashed`'s: the journal, the descriptor's `callbackExtraData` and
+/// `extraVerifierData` and the seal count; `inputData` does not, whatever its size. Sized without
+/// an RPC, with every byte taken as incompressible
+/// (`zkminer_chain::da::hashed_fulfil_fits_da_cap`), so it refuses a little before the oracle's
+/// estimate of the real fulfil would.
+// Called from the claim gate (`process_job_lifecycle`, step 0), with `inline_fulfil_da_cap()`.
+#[allow(dead_code)]
+pub(super) fn fulfil_da_too_large(
+    backend: &str,
+    d: &JobDescriptor,
+    journal_len: usize,
+    cap: u64,
+) -> Option<String> {
+    zkminer_chain::da::hashed_fulfil_fits_da_cap(
+        journal_len,
+        d.callbackExtraData.len(),
+        d.extraVerifierData.len(),
+        fulfil_seal_len(backend, d.proofSystemId),
+        cap,
+    )
+    .err()
+    .map(|over| over.to_string())
+}
+
+/// The operator's cap for [`fulfil_da_too_large`]: `[witness] fulfil_da_cap_bytes` (2,048 unless
+/// set; at most 8,500), the cap the witness claim gate holds its fulfils to.
+#[allow(dead_code)]
+pub(super) fn inline_fulfil_da_cap() -> u64 {
+    super::pq_gate::config().map_or(zkminer_chain::da::DEFAULT_FULFIL_DA_CAP_BYTES, |c| {
+        c.inline_fulfil_da_cap_bytes
+    })
 }
 
 #[cfg(test)]
@@ -434,6 +516,113 @@ mod tests {
             .is_some());
     }
 
+    /// Inline fulfils go out as `fulfillJobHashed` under the DA rules wherever the deployment is
+    /// the verified one, and as the full form only where nothing vouches for the entry point.
+    #[test]
+    fn the_hashed_form_is_sent_on_a_verified_deployment() {
+        assert!(hashed_entry_point(true, false));
+        assert!(!hashed_entry_point(false, false), "not verified (yet)");
+        assert!(!hashed_entry_point(true, true), "code pins skipped");
+        assert!(!hashed_entry_point(false, true));
+
+        let f = fulfil_loop();
+        assert!(f.contains("fulfil::hashed_entry_point("));
+        assert!(f.contains("DEPLOYMENT_VERIFIED.load(std::sync::atomic::Ordering::SeqCst),"));
+        assert!(f.contains("zkminer_chain::deployment::code_pins_skipped(),"));
+        let hashed = f.find(".fulfill_job_hashed(").expect("the hashed fulfil");
+        let full = f
+            .find(".fulfill_job(")
+            .expect("the full form, as the fallback");
+        assert!(hashed < full);
+        // With the DA rules, and at the lock's block like the full form.
+        let call = &f[hashed..full];
+        assert!(call.contains("Some(da),") && call.contains("Some(lock_block),"));
+        // The witness path's rule, and one reader.
+        let da = inline_fulfil_da();
+        assert_eq!(da.rule, NonceRuleConfig::default());
+        assert!(matches!(da.backlog, BacklogSource::Reader(_)));
+        let (BacklogSource::Reader(a), BacklogSource::Reader(b)) =
+            (da.backlog, inline_fulfil_da().backlog)
+        else {
+            panic!("a chain reader")
+        };
+        assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    /// The claim gate's size check: an ordinary job fits whatever its `inputData`; a journal or
+    /// extra data of a few KB does not at the default cap.
+    #[test]
+    fn a_job_is_sized_by_what_its_hashed_fulfil_carries() {
+        use zkminer_prover_protocol::{BACKEND_RISC0, BACKEND_SP1};
+        let cap = inline_fulfil_da_cap();
+        assert_eq!(cap, zkminer_chain::da::DEFAULT_FULFIL_DA_CAP_BYTES);
+        let job = |ps: ProofSystem, input: usize, callback: usize, verifier: usize| JobDescriptor {
+            programId: B256::repeat_byte(1),
+            proofSystemId: ps.id(),
+            callbackContract: Default::default(),
+            assignedProver: Default::default(),
+            tag: B256::ZERO,
+            inputData: vec![7u8; input].into(),
+            callbackExtraData: vec![7u8; callback].into(),
+            extraVerifierData: vec![7u8; verifier].into(),
+            expectedJournalHash: B256::repeat_byte(2),
+            journalFields: B256::ZERO,
+        };
+        let risc0 = ProofSystem::Risc0Groth16;
+        assert_eq!(
+            fulfil_da_too_large(BACKEND_RISC0, &job(risc0, 0, 0, 0), 32, cap),
+            None
+        );
+        // 64 KB of input: the fulfil does not carry it.
+        assert_eq!(
+            fulfil_da_too_large(BACKEND_RISC0, &job(risc0, 65_536, 0, 0), 32, cap),
+            None
+        );
+        assert_eq!(
+            fulfil_da_too_large(
+                BACKEND_SP1,
+                &job(ProofSystem::Sp1Groth16, 4_096, 0, 0),
+                64,
+                cap
+            ),
+            None
+        );
+        for (journal, callback, verifier) in
+            [(4_096usize, 0usize, 0usize), (32, 4_096, 0), (32, 0, 4_096)]
+        {
+            let why = fulfil_da_too_large(
+                BACKEND_RISC0,
+                &job(risc0, 0, callback, verifier),
+                journal,
+                cap,
+            )
+            .expect("over the cap");
+            assert!(why.starts_with("FulfilDaTooLarge"), "{why}");
+            assert!(why.contains("2048"), "{why}");
+        }
+        // An unmeasured job is sized at the largest journal: over any cap.
+        assert!(fulfil_da_too_large(
+            BACKEND_RISC0,
+            &job(risc0, 0, 0, 0),
+            zkminer_chain::jobs::MAX_JOURNAL_BYTES,
+            zkminer_chain::da::MAX_FULFIL_DA_CAP_BYTES
+        )
+        .is_some());
+        assert_eq!(fulfil_seal_len(BACKEND_RISC0, risc0.id()), 260);
+        assert_eq!(
+            fulfil_seal_len(BACKEND_RISC0, ProofSystem::Risc0Hybrid.id()),
+            260
+        );
+        assert_eq!(
+            fulfil_seal_len(BACKEND_RISC0, ProofSystem::Risc0KeccakStark.id()),
+            4
+        );
+        assert_eq!(
+            fulfil_seal_len(BACKEND_SP1, ProofSystem::Sp1Groth16.id()),
+            356
+        );
+    }
+
     /// In the lifecycle: every attempt's proof goes through the check before the loop can end
     /// with it, a refusal becomes the attempt's error (so the retry and its steering apply), and
     /// the Keccak stage and the fulfil come after.
@@ -513,7 +702,7 @@ mod tests {
     fn the_mined_revert_hold_is_named() {
         let f = fulfil_loop();
         let hold = f
-            .find("FulfilClass::Keep if name == zkminer_chain::jobs::MINED_REVERT_HOLD_NAME =>")
+            .find("if name == zkminer_chain::jobs::MINED_REVERT_HOLD_NAME")
             .expect("the hold's own arm");
         let keep = f
             .find("FulfilClass::Keep => tracing::warn!(")

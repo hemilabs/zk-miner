@@ -400,6 +400,9 @@ pub(super) struct GateConfig {
     pub l1_headroom: f64,
     pub claim_hold_bytes: u64,
     pub fulfil_da_cap_bytes: u64,
+    /// `[witness] fulfil_da_cap_bytes`: the cap an ordinary (inline) job's fulfil is held to as
+    /// well (`fulfil::inline_fulfil_da_cap`).
+    pub inline_fulfil_da_cap_bytes: u64,
     /// `[dev] da_backlog_bytes`: a fixed reading for a node that cannot serve one.
     pub dev_backlog: Option<u64>,
 }
@@ -417,6 +420,7 @@ impl GateConfig {
             l1_headroom: c.prover.pq.l1_fee_headroom(),
             claim_hold_bytes: c.prover.pq.claim_hold_bytes(),
             fulfil_da_cap_bytes: c.prover.pq.fulfil_da_cap_bytes(),
+            inline_fulfil_da_cap_bytes: c.witness.fulfil_da_cap_bytes,
             dev_backlog: c.dev_da_backlog_bytes(),
         }
     }
@@ -1288,6 +1292,7 @@ mod tests {
             l1_headroom: 3.0,
             claim_hold_bytes: 1_500_000,
             fulfil_da_cap_bytes: 7_113,
+            inline_fulfil_da_cap_bytes: 2_048,
             dev_backlog: None,
         }
     }

@@ -336,7 +336,8 @@ reads it still needs (recovery, the chain) use reserved lanes that bypass per-ca
   - a fulfil larger than the standard size (about 600 estimated bytes) is sent only as the sender's
     highest pending nonce; if it stays unmined while the head advances, or the safe-head lag passes
     600 s, it is replaced at its nonce by a minimal self-transfer so later nonces proceed, and re-sent
-    when the throttle clears;
+    when the throttle clears (inline jobs' fulfils are sent the same way: `fulfillJobHashed`, under
+    this rule);
   - a batcher-stall fill eventually strands *any* fulfil, inline ones included; the guardian's router
     pause at a 2.75 MB backlog is what protects locks then.
 - **Ordinary blockspace.** Anyone can buy blockspace past a deadline; priced by the tip ladder and

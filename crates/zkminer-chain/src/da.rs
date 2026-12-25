@@ -343,6 +343,105 @@ pub fn da_bytes_upper_bound(unsigned_tx_len: usize) -> u64 {
     est.max(MIN_ESTIMATED_DA_BYTES)
 }
 
+/// The most a `fulfillJobHashed` transaction can be estimated at, from sizes alone: a journal of
+/// `journal_len` bytes, the descriptor's `callbackExtraData` and `extraVerifierData`, and a seal of
+/// `seal_len` bytes. No byte of `inputData` counts: the hashed form sends its hash. Every byte
+/// counted is taken as incompressible ([`da_bytes_upper_bound`] of the conservative transaction),
+/// so the oracle's estimate of the fulfil really sent ([`estimate_fulfil_da_bytes`]) is never above
+/// it; a journal that compresses well is estimated lower there. No RPC, for a claim gate that
+/// sizes every candidate.
+pub fn hashed_fulfil_da_upper_bound(
+    journal_len: usize,
+    callback_extra_data_len: usize,
+    extra_verifier_data_len: usize,
+    seal_len: usize,
+) -> u64 {
+    // The router caps a journal at 32,768 bytes and the descriptor's byte fields at 65,536 together.
+    // Sizes far past any transaction are not encoded to be measured.
+    const MOST: usize = 1 << 24;
+    let lens = [
+        journal_len,
+        callback_extra_data_len,
+        extra_verifier_data_len,
+        seal_len,
+    ];
+    if lens.iter().any(|l| *l > MOST) {
+        return u64::MAX;
+    }
+    let filler = |len: usize| Bytes::from(vec![0u8; len]);
+    let fulfil = HashedFulfil {
+        hashed: zkminer_contracts::bindings::HashedDescriptor {
+            programId: B256::ZERO,
+            proofSystemId: B256::ZERO,
+            callbackContract: Address::ZERO,
+            assignedProver: Address::ZERO,
+            tag: B256::ZERO,
+            inputDataHash: B256::ZERO,
+            expectedJournalHash: B256::ZERO,
+            journalFields: B256::ZERO,
+        },
+        callback_extra_data: filler(callback_extra_data_len),
+        extra_verifier_data: filler(extra_verifier_data_len),
+    };
+    let calldata = crate::jobs::fulfill_job_hashed_calldata(
+        B256::ZERO,
+        &fulfil,
+        &filler(journal_len),
+        &filler(seal_len),
+    );
+    // The longest chain id, like every other field the estimate does not know.
+    da_bytes_upper_bound(conservative_fulfil_tx(u64::MAX, Address::ZERO, calldata).len())
+}
+
+/// A fulfil that does not fit the operator's DA cap ([`hashed_fulfil_fits_da_cap`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FulfilOverDaCap {
+    /// [`hashed_fulfil_da_upper_bound`] of the fulfil.
+    pub estimated: u64,
+    pub cap: u64,
+}
+
+impl std::fmt::Display for FulfilOverDaCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "FulfilDaTooLarge: its fulfil could be {} estimated DA bytes, above the cap of {}",
+            self.estimated, self.cap
+        )
+    }
+}
+
+/// The claim gate's size check for a job fulfilled with `fulfillJobHashed`: whether its fulfil,
+/// sized by [`hashed_fulfil_da_upper_bound`] from the measured journal's length, the descriptor's
+/// `callbackExtraData` and `extraVerifierData` and the proof system's seal size, fits `cap_bytes`
+/// (the operator's `fulfil_da_cap_bytes`: [`DEFAULT_FULFIL_DA_CAP_BYTES`], at most
+/// [`MAX_FULFIL_DA_CAP_BYTES`]). `Ok` carries the bound.
+///
+/// A fulfil above the sequencer's per-transaction DA cap is left out of its blocks while the
+/// batcher throttles, with every later nonce of the key behind it (§5.5): a job whose fulfil could
+/// be that large is not one to lock collateral on.
+pub fn hashed_fulfil_fits_da_cap(
+    journal_len: usize,
+    callback_extra_data_len: usize,
+    extra_verifier_data_len: usize,
+    seal_len: usize,
+    cap_bytes: u64,
+) -> std::result::Result<u64, FulfilOverDaCap> {
+    let estimated = hashed_fulfil_da_upper_bound(
+        journal_len,
+        callback_extra_data_len,
+        extra_verifier_data_len,
+        seal_len,
+    );
+    if estimated > cap_bytes {
+        return Err(FulfilOverDaCap {
+            estimated,
+            cap: cap_bytes,
+        });
+    }
+    Ok(estimated)
+}
+
 /// The seal to estimate a fulfil with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SealSpec {
@@ -1451,5 +1550,160 @@ mod tests {
         );
         assert_eq!(incompressible(0, b"s").len(), 0);
         assert_eq!(incompressible(33, b"s").len(), 33);
+    }
+
+    /// A descriptor with these `inputData`, `callbackExtraData` and `extraVerifierData`.
+    fn sized_descriptor(
+        input: usize,
+        callback: usize,
+        verifier: usize,
+    ) -> zkminer_contracts::bindings::JobDescriptor {
+        zkminer_contracts::bindings::JobDescriptor {
+            programId: B256::repeat_byte(0x11),
+            proofSystemId: B256::repeat_byte(0x22),
+            callbackContract: Address::repeat_byte(0x33),
+            assignedProver: Address::repeat_byte(0x44),
+            tag: B256::repeat_byte(0x55),
+            inputData: incompressible(input, b"input"),
+            callbackExtraData: incompressible(callback, b"callback"),
+            extraVerifierData: incompressible(verifier, b"verifier"),
+            expectedJournalHash: B256::repeat_byte(0x66),
+            journalFields: B256::repeat_byte(0x77),
+        }
+    }
+
+    /// The size-only bound is the upper bound of the very transaction the miner would send: the
+    /// real calldata of that job (any content, any chain id) is never longer than what it sized.
+    #[test]
+    fn the_size_bound_covers_the_fulfil_that_is_sent() {
+        for (journal, callback, verifier, seal) in [
+            (0usize, 0usize, 0usize, 4usize),
+            (32, 0, 0, 260),
+            (8, 0, 0, 356),
+            (1_000, 31, 33, 260),
+            (32_768, 30_000, 35_536, 356),
+        ] {
+            let d = sized_descriptor(4_096, callback, verifier);
+            let calldata = crate::jobs::fulfill_job_hashed_calldata(
+                B256::repeat_byte(9),
+                &HashedFulfil::from_descriptor(&d),
+                &incompressible(journal, b"journal"),
+                &incompressible(seal, b"seal"),
+            );
+            let sent = conservative_fulfil_tx(743111, Address::repeat_byte(0xcc), calldata);
+            let bound = hashed_fulfil_da_upper_bound(journal, callback, verifier, seal);
+            assert!(
+                bound >= da_bytes_upper_bound(sent.len()),
+                "{journal}/{callback}/{verifier}/{seal}: {bound}"
+            );
+            // ...and by no more than the longer chain id is worth.
+            assert!(bound <= da_bytes_upper_bound(sent.len() + 8));
+        }
+        // Sizes no transaction has are over every cap, and are not allocated to be measured.
+        assert_eq!(
+            hashed_fulfil_da_upper_bound(usize::MAX, 0, 0, 260),
+            u64::MAX
+        );
+        assert_eq!(hashed_fulfil_da_upper_bound(0, 0, 1 << 30, 260), u64::MAX);
+    }
+
+    /// What the cap admits and refuses at its default (2,048) and its ceiling (8,500): standard
+    /// fulfils of every proof system fit; a journal or extra data of a few KB does not; and
+    /// `inputData` does not count at all, since the hashed form does not send it.
+    #[test]
+    fn the_claim_gates_size_check() {
+        let cap = DEFAULT_FULFIL_DA_CAP_BYTES;
+        // risc0 (a 32-byte journal, the 260-byte seal), SP1 (356), a single-leg Keccak STARK id's
+        // 4-byte selector, and a few hundred bytes of journal.
+        for (journal, seal) in [
+            (32usize, 260usize),
+            (32, 356),
+            (32, 4),
+            (8, 260),
+            (512, 260),
+        ] {
+            let est = hashed_fulfil_fits_da_cap(journal, 0, 0, seal, cap)
+                .unwrap_or_else(|e| panic!("journal {journal}, seal {seal}: {e}"));
+            assert!((MIN_ESTIMATED_DA_BYTES..=cap).contains(&est), "{est}");
+        }
+        // The same bytes cost the same wherever they are carried.
+        let in_journal = hashed_fulfil_da_upper_bound(1_024, 0, 0, 260);
+        assert_eq!(hashed_fulfil_da_upper_bound(0, 1_024, 0, 260), in_journal);
+        assert_eq!(hashed_fulfil_da_upper_bound(0, 0, 1_024, 260), in_journal);
+
+        // 4 KiB of journal, or of either extra, is over the default cap and under the ceiling.
+        for (journal, callback, verifier) in
+            [(4_096usize, 0usize, 0usize), (32, 4_096, 0), (32, 0, 4_096)]
+        {
+            let over = hashed_fulfil_fits_da_cap(journal, callback, verifier, 260, cap)
+                .expect_err("over the default cap");
+            assert_eq!(over.cap, cap);
+            assert!(over.estimated > cap);
+            assert!(over.to_string().starts_with("FulfilDaTooLarge"), "{over}");
+            assert!(hashed_fulfil_fits_da_cap(
+                journal,
+                callback,
+                verifier,
+                260,
+                MAX_FULFIL_DA_CAP_BYTES
+            )
+            .is_ok());
+        }
+        // The largest journal the router takes is over even the ceiling.
+        assert!(hashed_fulfil_fits_da_cap(32_768, 0, 0, 260, MAX_FULFIL_DA_CAP_BYTES).is_err());
+        // The cap is the bound's own figure: exactly at it fits, one below does not.
+        let exact = hashed_fulfil_da_upper_bound(700, 10, 20, 260);
+        assert_eq!(
+            hashed_fulfil_fits_da_cap(700, 10, 20, 260, exact),
+            Ok(exact)
+        );
+        assert!(hashed_fulfil_fits_da_cap(700, 10, 20, 260, exact - 1).is_err());
+    }
+
+    /// Why inline fulfils use the hashed form: the full form carries the requester's whole
+    /// `inputData`, so 40 KB of it puts the fulfil above the sequencer's per-transaction cap from the
+    /// first throttled block (20,000), whatever the journal; the hashed form of the same job is a
+    /// standard-sized fulfil.
+    #[test]
+    fn a_large_input_is_not_in_the_hashed_fulfil() {
+        use alloy::sol_types::SolCall;
+        use zkminer_contracts::bindings::IHemiProveFulfill;
+        let d = sized_descriptor(40_000, 0, 0);
+        let (journal, seal) = (
+            incompressible(32, b"journal"),
+            SealSpec::risc0_groth16().bytes(),
+        );
+        let full: Bytes = IHemiProveFulfill::fulfillJobCall {
+            jobId: B256::repeat_byte(9),
+            descriptor: d.clone(),
+            publicValues: journal.clone(),
+            proofBytes: seal.clone(),
+        }
+        .abi_encode()
+        .into();
+        let router = Address::repeat_byte(0xcc);
+        let full_bound = da_bytes_upper_bound(conservative_fulfil_tx(743111, router, full).len());
+        assert!(full_bound > THROTTLE_TX_CAP_HIGH, "{full_bound}");
+
+        let hashed = hashed_fulfil_da_upper_bound(journal.len(), 0, 0, seal.len());
+        assert!(hashed <= DEFAULT_FULFIL_DA_CAP_BYTES, "{hashed}");
+        // ...and of the same size for an empty input.
+        let empty = sized_descriptor(0, 0, 0);
+        assert_eq!(
+            crate::jobs::fulfill_job_hashed_calldata(
+                B256::repeat_byte(9),
+                &HashedFulfil::from_descriptor(&d),
+                &journal,
+                &seal
+            )
+            .len(),
+            crate::jobs::fulfill_job_hashed_calldata(
+                B256::repeat_byte(9),
+                &HashedFulfil::from_descriptor(&empty),
+                &journal,
+                &seal
+            )
+            .len()
+        );
     }
 }

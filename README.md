@@ -1462,6 +1462,20 @@ Worth knowing:
   failed attempt of its card ("refused by the miner's own check" in the log): that card's worker
   is restarted, the job is proven again on another card, and nothing is sent for it. An SP1 seal
   is held to its size and prefix only (SECURITY.md, "Known limits").
+- **A fulfil does not carry the job's input.** Every fulfil is sent as `fulfillJobHashed`: the
+  requester's `inputData` (up to 64 KiB) stays out of the transaction and only its hash travels.
+  While Hemi's batcher is throttled the sequencer leaves a transaction above its per-transaction
+  DA cap out of its blocks, and every later transaction of the same key with it. So a fulfil of
+  the ordinary size (about 600 estimated DA bytes) is sent as before; a larger one (a long
+  journal, long callback or verifier data) goes out only as the key's highest pending nonce, is
+  held while the throttle would leave it out, and is replaced at its nonce if it stays unmined
+  (docs/witness-construction-jobs.md §5.5). A job whose fulfil could be above `[witness]
+  fulfil_da_cap_bytes` (2,048 estimated DA bytes unless set, at most 8,500) is not claimed: its
+  measured journal, `callbackExtraData`, `extraVerifierData` and seal are counted, each byte as
+  incompressible, which leaves about 1.4 KB for the journal and the extra data together at the
+  default and about 8.9 KB at the highest setting. `inputData` does not count. With
+  `ZKMINER_SKIP_CODE_PINS=1`, or for a lock driven before the deployment has passed its check,
+  the full `fulfillJob` is sent, as it was.
 - **SP1 jobs are sized by gas** (protocol 15): SP1's measured cost weights precompiles (keccak,
   sha, bigint) by what they cost to prove, where the instruction count counted each as one.
   Benchmarks saved by an older miner count SP1 instructions per second, which is close for code

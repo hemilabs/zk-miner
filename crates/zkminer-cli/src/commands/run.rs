@@ -17504,6 +17504,22 @@ async fn process_job_lifecycle(
     };
     let public_values = Bytes::from(proof.journal.clone());
     let seal = Bytes::from(seal_bytes);
+    // The fulfil goes out as `fulfillJobHashed`: the requester's `inputData` (up to 64 KiB of the
+    // requester's choosing) stays out of the transaction, only its hash travels, and the DA
+    // throttle rules the witness path sends under apply (`fulfil::inline_fulfil_da`). A fulfil the
+    // sequencer leaves out for its size holds every later transaction of this key behind it. The
+    // full `fulfillJob` is the fallback where nothing vouches for the entry point
+    // (`fulfil::hashed_entry_point`).
+    let hashed_fulfil = fulfil::hashed_entry_point(
+        DEPLOYMENT_VERIFIED.load(std::sync::atomic::Ordering::SeqCst),
+        zkminer_chain::deployment::code_pins_skipped(),
+    )
+    .then(|| {
+        (
+            zkminer_chain::jobs::HashedFulfil::from_descriptor(&descriptor),
+            fulfil::inline_fulfil_da(),
+        )
+    });
     // Retried BY CLASS until the job settles or its window closes (handoff §9). Each round re-reads
     // the EFFECTIVE cutoff (D_eff + PROVER_GRACE): a pause or a downtime extension moves it out, so a
     // lock kept through a pause is fulfilled after the lift instead of released for nothing.
@@ -17546,17 +17562,34 @@ async fn process_job_lifecycle(
         // The deadline budget is enforced INSIDE fulfill_job (never a `tokio::time::timeout` that
         // would drop it mid-flight and orphan its nonce); on give-up it STASHES its pending nonce, so
         // the next round re-publishes at that SAME nonce and a release displaces it there.
-        let fulfil = client
-            .fulfill_job(
-                job_id,
-                descriptor.clone(),
-                public_values.clone(),
-                seal.clone(),
-                fulfill_budget,
-                Some(lock_block),
-            )
-            .await;
-        let e = match fulfil {
+        let sent = match &hashed_fulfil {
+            Some((hashed, da)) => {
+                client
+                    .fulfill_job_hashed(
+                        job_id,
+                        hashed.clone(),
+                        public_values.clone(),
+                        seal.clone(),
+                        fulfill_budget,
+                        Some(lock_block),
+                        Some(da),
+                    )
+                    .await
+            }
+            None => {
+                client
+                    .fulfill_job(
+                        job_id,
+                        descriptor.clone(),
+                        public_values.clone(),
+                        seal.clone(),
+                        fulfill_budget,
+                        Some(lock_block),
+                    )
+                    .await
+            }
+        };
+        let e = match sent {
             Ok(()) => break,
             Err(e) => e,
         };
@@ -17651,13 +17684,17 @@ async fn process_job_lifecycle(
                     ),
                 }
             }
-            // The chain client's own hold after this lock's fulfil was mined and reverted (it has
-            // paged): no protocol state stops the clock, so the release point is where it ends
-            // unless the reason is read first.
-            FulfilClass::Keep if name == zkminer_chain::jobs::MINED_REVERT_HOLD_NAME => {
+            // The chain client's own holds: after this lock's fulfil was mined and reverted (it
+            // has paged), or while the DA throttle would leave a large fulfil out of blocks. No
+            // protocol state stops the clock for either, so the release point is where the hold
+            // ends unless its cause does first.
+            FulfilClass::Keep
+                if name == zkminer_chain::jobs::MINED_REVERT_HOLD_NAME
+                    || name == zkminer_chain::da::DA_THROTTLE_HOLD_NAME =>
+            {
                 tracing::warn!(
-                    "HOLD: {} fulfil not sent again ({reason}) — keeping the lock until its \
-                     release point",
+                    "HOLD: {} fulfil held unsent ({reason}) — keeping the lock until its release \
+                     point",
                     short_id(job_id)
                 )
             }

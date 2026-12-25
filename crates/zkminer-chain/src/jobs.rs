@@ -3612,6 +3612,24 @@ impl ChainClient {
         preassigned: Option<u64>,
         seen: LockSeen,
     ) -> Result<()> {
+        let out = self.release_job_send(job_id, preassigned, seen).await;
+        if out.is_ok() {
+            // Our lock is gone, and with it whatever fulfil of this job was still out (the
+            // release displaced it at its nonce): nothing of the job is left for the DA rules to
+            // count among this key's unmined fulfils, or for the mined-revert count to bound.
+            self.da_book().forget_job(job_id);
+            self.fulfil_reverts().remove(&job_id);
+        }
+        out
+    }
+
+    /// [`Self::release_job_with_nonce`]'s send ladder.
+    async fn release_job_send(
+        &self,
+        job_id: B256,
+        preassigned: Option<u64>,
+        seen: LockSeen,
+    ) -> Result<()> {
         const MAX_ATTEMPTS: u32 = MAX_TX_ATTEMPTS;
         let fulfill = IHemiProveFulfill::new(self.hemi_prove, &*self.provider);
         // If a fulfill for THIS job gave up with its tx likely still pending, reuse
