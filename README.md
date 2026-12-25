@@ -1896,7 +1896,8 @@ Worth knowing:
   in the last 24 hours up to 4 hours. `ZKMINER_RECYCLE_TCP_MAX`, `ZKMINER_RECYCLE_UDP_MAX` and
   `ZKMINER_RECYCLE_GRACE_SECS` change the limits.
   `PAGE: MINER-TASK-DIED <task>` says one of the miner's own long-lived tasks (`brain`, `refresh`,
-  `chain-monitor`, `monitor-events`, `chain-watch`) ended by itself, which only a defect in the
+  `chain-monitor`, `monitor-events`, `chain-watch`, and `pq-uploader-funding`, which keeps the
+  Keccak STARK uploader keys funded) ended by itself, which only a defect in the
   miner does. The miner then stops to be started again: no new claims, the proofs in flight are
   finished and fulfilled, the locks nothing works on any more are kept (one too close to its
   deadline to survive a restart is released, as in a keep-locks stop), and it exits with 75. A

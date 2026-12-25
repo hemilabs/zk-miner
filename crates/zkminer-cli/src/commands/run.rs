@@ -7286,8 +7286,8 @@ pub async fn run(
     // checked above).
     check_pq_unit().await;
     // The Keccak STARK session uploader keys; what the last run recorded at their nonces is
-    // settled in the background.
-    pq::init_uploaders(
+    // settled in the background, and the keys are then kept funded (watched below).
+    let pq_funding_handle = pq::init_uploaders(
         &client,
         &config,
         zkminer_prover::engine::worker_pool().map_or(1, |p| p.proving_gpu_count()),
@@ -8015,7 +8015,14 @@ pub async fn run(
     // The long-lived tasks, watched from here on: one that ends without having been asked to (a
     // panic, a return) is paged and the miner stops to be started again (see `supervise`). The
     // shutdown below aborts each of them through the handle kept here, which is being asked to.
-    let (monitor_handle, event_handle, refresh_handle, brain_handle, watch_handle) = {
+    let (
+        monitor_handle,
+        event_handle,
+        refresh_handle,
+        brain_handle,
+        watch_handle,
+        pq_funding_handle,
+    ) = {
         let watched = supervise::Watched::new();
         let handles = (
             watched.add(supervise::MONITOR, monitor_handle),
@@ -8023,6 +8030,7 @@ pub async fn run(
             watched.add(supervise::REFRESH, refresh_handle),
             watched.add(supervise::BRAIN, brain_handle),
             watch_handle.map(|h| watched.add(supervise::CHAIN_WATCH, h)),
+            pq_funding_handle.map(|h| watched.add(supervise::PQ_FUNDING, h)),
         );
         watched.spawn(sig_tx.clone(), state.clone());
         handles
@@ -9654,6 +9662,10 @@ pub async fn run(
     refresh_handle.abort();
     hw_handle.abort();
     if let Some(h) = watch_handle {
+        h.abort();
+    }
+    // Not before: the sessions of the proofs the drain finished needed their keys funded.
+    if let Some(h) = pq_funding_handle {
         h.abort();
     }
 

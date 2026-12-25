@@ -64,15 +64,17 @@ static UPLOADERS: OnceLock<Arc<UploaderPool>> = OnceLock::new();
 
 /// Set up the uploader keys from `[prover]`'s `pq_*` knobs for a host with `gpus` proving cards,
 /// and settle, in the background, whatever the last run recorded at their nonces (plan risc0-full
-/// App. E.2 *Crash safety*). Once per process; a stage before it gets the defaults.
+/// App. E.2 *Crash safety*), then keep them funded. Once per process; a stage before it gets the
+/// defaults. Returns that background task, for the caller to watch (`supervise::PQ_FUNDING`): it
+/// runs for the life of the process, and hash claims go by the funding it reads.
 pub(super) fn init_uploaders(
     client: &ChainClient,
     config: &zkminer_config::ZkMinerConfig,
     gpus: usize,
     state: &zkminer_tui::state::SharedState,
-) {
+) -> Option<tokio::task::JoinHandle<()>> {
     if super::watch_only() || UPLOADERS.get().is_some() {
-        return;
+        return None;
     }
     for w in tip_warnings(&config.prover.pq, client.fee_ceiling) {
         tracing::warn!("Keccak STARK: {w}");
@@ -104,17 +106,21 @@ pub(super) fn init_uploaders(
                 );
                 // Settle what the last run recorded first: the funder's first pass then finds
                 // every key free and tops them up before any hash claim needs one.
-                tokio::spawn(async move {
+                return Some(tokio::spawn(async move {
                     zkminer_chain::rpc_meter::with_lane(
                         zkminer_chain::rpc_meter::Lane::HeldLock,
                         pool.recover(),
                     )
                     .await;
                     fund_uploaders(pool).await;
-                });
+                }));
             }
+            None
         }
-        Err(e) => tracing::error!("Keccak STARK: the session uploader keys: {e:#}"),
+        Err(e) => {
+            tracing::error!("Keccak STARK: the session uploader keys: {e:#}");
+            None
+        }
     }
 }
 

@@ -202,6 +202,12 @@ pub(super) const CHAIN_WATCH: Task = Task {
     name: "chain-watch",
     without_it: "a lost chain connection is no longer paged",
 };
+/// The Keccak STARK uploader keys' settling and funding (`pq::init_uploaders`).
+pub(super) const PQ_FUNDING: Task = Task {
+    name: "pq-uploader-funding",
+    without_it: "the Keccak STARK uploader keys are no longer topped up nor their balances read, \
+                 and hash jobs would go on being claimed by the last reading",
+};
 
 /// How a watched task ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -583,6 +589,30 @@ mod tests {
         // The shutdown's abort is being asked to.
         assert_eq!(death(REFRESH, &Ended::Aborted, false), None);
         assert_eq!(death(REFRESH, &Ended::Aborted, true), None);
+    }
+
+    /// The Keccak STARK uploaders' funding is one of the watched tasks: a panic in it (it used to
+    /// end it unwatched, the funding stopped for good while hash claims went by its last reading)
+    /// is a death that names it and what stops without it.
+    #[tokio::test]
+    async fn the_uploader_funding_task_is_watched() {
+        let mut watched = Watched::new();
+        watched.add(
+            PQ_FUNDING,
+            tokio::spawn(async { panic!("a key's balance read as more than 2^256") }),
+        );
+        let death = next_death(&mut watched.rx, || false)
+            .await
+            .expect("the panic is reported");
+        assert!(death.begin_stop);
+        assert!(
+            death
+                .page
+                .starts_with("PAGE: MINER-TASK-DIED pq-uploader-funding — "),
+            "{}",
+            death.page
+        );
+        assert!(death.page.contains("no longer topped up"), "{}", death.page);
     }
 
     /// The supervisor sees a watched task panic, and passes over one that was aborted.
