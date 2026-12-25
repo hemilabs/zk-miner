@@ -7,12 +7,16 @@
 //!   one component, no separator, no `:` stream syntax) and with `FILE_OPEN_REPARSE_POINT`, so a
 //!   symlink, junction, mount point or any other reparse point is opened as itself, never
 //!   traversed; the opened object is then checked *through the handle* and refused when it carries
-//!   `FILE_ATTRIBUTE_REPARSE_POINT` (`ELOOP`, as `O_NOFOLLOW`). A component swapped for a junction
-//!   between two checks cannot redirect a walk: the walk never re-resolves a path. The root itself
-//!   is opened by path (`CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT`): as on Linux, the
-//!   components above the root are resolved by the system, the root itself must not be a reparse
-//!   point. A volume mounted on a folder is such a reparse point, so a store on a folder-mounted
-//!   volume is addressed by its drive letter or `\\?\Volume{GUID}\` path.
+//!   `FILE_ATTRIBUTE_REPARSE_POINT` (`ELOOP`, as `O_NOFOLLOW`). One exception, for files only: the
+//!   two reparse points Windows itself puts on an ordinary file to store it differently (WOF
+//!   compression, `IO_REPARSE_TAG_WOF`; data deduplication, `IO_REPARSE_TAG_DEDUP`) leave it a
+//!   regular file, read through its filter by a reopen of the same file id and verified like any
+//!   other (`stored_differently`). A component swapped for a junction between two checks cannot
+//!   redirect a walk: the walk never re-resolves a path. The root itself is opened by path
+//!   (`CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT`): as on Linux, the components above the
+//!   root are resolved by the system, the root itself must not be a reparse point. A volume mounted
+//!   on a folder is such a reparse point, so a store on a folder-mounted volume is addressed by its
+//!   drive letter or `\\?\Volume{GUID}\` path.
 //! - **Rename without replace** is `FileRenameInformationEx` without
 //!   `FILE_RENAME_REPLACE_IF_EXISTS`, relative to the destination directory's handle
 //!   (`STATUS_OBJECT_NAME_COLLISION` is `EEXIST`). Rename with replace adds
@@ -148,6 +152,10 @@ const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 /// `IsReparseTagNameSurrogate`: the reparse point stands for another name (symlink, junction).
 const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+/// `IO_REPARSE_TAG_DEDUP`: a file Windows Server data deduplication has optimised.
+const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+/// `IO_REPARSE_TAG_WOF`: a file the Windows Overlay Filter keeps compressed (`compact /exe`).
+const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
 
 const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
@@ -445,12 +453,14 @@ fn open_path_nofollow(path: &Path, access: u32) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(h as RawHandle) })
 }
 
-/// Reopens the file behind `h` by its 128-bit file id (`OpenFileById`), never following a
-/// reparse point, and checks that the new handle names the same file (it cannot be another: `h`
-/// keeps the id allocated). A handle opened by id is not opened *under* any directory, so it does
-/// not stop that directory or its ancestors from being renamed, which NTFS refuses while anything
-/// below a directory is open by name (even with `FILE_SHARE_DELETE`, unlike Linux).
-fn reopen_by_id(h: RawHandle, access: u32) -> io::Result<OwnedHandle> {
+/// Reopens the file behind `h` by its 128-bit file id (`OpenFileById`) and checks that the new
+/// handle names the same file (it cannot be another unless a reparse point was followed: `h` keeps
+/// the id allocated). A handle opened by id is not opened *under* any directory, so it does not
+/// stop that directory or its ancestors from being renamed, which NTFS refuses while anything below
+/// a directory is open by name (even with `FILE_SHARE_DELETE`, unlike Linux). `flags` is
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (never follow one), or 0 to open a file through the filter of its
+/// reparse point ([`through_filter`]).
+fn reopen_by_id(h: RawHandle, access: u32, flags: u32) -> io::Result<OwnedHandle> {
     let id: FILE_ID_INFO = info(h, FILE_ID_INFO_CLASS)?;
     let desc = FILE_ID_DESCRIPTOR {
         dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
@@ -467,7 +477,7 @@ fn reopen_by_id(h: RawHandle, access: u32) -> io::Result<OwnedHandle> {
             access | SYNCHRONIZE,
             FILE_SHARE_ALL,
             ptr::null(),
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS | flags,
         )
     };
     if r == INVALID_HANDLE_VALUE {
@@ -489,7 +499,19 @@ fn reopen_by_id(h: RawHandle, access: u32) -> io::Result<OwnedHandle> {
 /// evicts, deletes or publishes the version, as on Linux. Where the file system has no file ids
 /// (only under `allow_any_filesystem`), the by-name handle is kept.
 fn detach(h: OwnedHandle, access: u32) -> OwnedHandle {
-    reopen_by_id(h.as_raw_handle(), access).unwrap_or(h)
+    reopen_by_id(h.as_raw_handle(), access, FILE_FLAG_OPEN_REPARSE_POINT).unwrap_or(h)
+}
+
+/// A file Windows stores differently ([`stored_differently`]), reopened by its file id *through*
+/// its filter driver (without `FILE_FLAG_OPEN_REPARSE_POINT`), so reads return the file's bytes as
+/// any ordinary open sees them, not the stream behind the reparse point (which, for a compressed or
+/// deduplicated file, need not hold them). The reopened handle must name the same file
+/// ([`reopen_by_id`]): a link put in the reparse point's place meanwhile would name another and is
+/// refused (`EIO`). Without the filter (a deduplicated volume on a system without deduplication:
+/// `ERROR_CANT_ACCESS_FILE`, measured) the reopen fails with an I/O error, so the store says
+/// unavailable, never corrupt. There is no fallback to the by-name handle.
+fn through_filter(h: OwnedHandle, access: u32) -> io::Result<OwnedHandle> {
+    reopen_by_id(h.as_raw_handle(), access, 0)
 }
 
 /// Runs `op` again while it fails as if something had the entry open (`EACCES`, `EBUSY`): an
@@ -564,10 +586,36 @@ fn refuse_reparse(h: RawHandle) -> io::Result<u32> {
     Ok(attrs)
 }
 
+/// The two reparse tags Windows itself puts on an ordinary file to store its bytes another way:
+/// WOF compression (`compact /c /exe`) and Windows Server data deduplication (files of 32 KB and
+/// more, optimised by a scheduled job). Such a file is still a regular file whose bytes its filter
+/// driver serves to any ordinary open, so the store reads it through the filter and verifies it as
+/// usual ([`through_filter`]) instead of calling it corrupt. Every other reparse point (a link, a
+/// cloud placeholder, HSM) stays refused.
+fn stored_differently(tag: u32) -> bool {
+    matches!(tag, IO_REPARSE_TAG_DEDUP | IO_REPARSE_TAG_WOF)
+}
+
+/// [`refuse_reparse`] for an entry opened as a file: `Ok(true)` when it is a file Windows stores
+/// differently ([`stored_differently`]), to be read through its filter; `ELOOP` for any other
+/// reparse point.
+fn refuse_reparse_file(h: RawHandle) -> io::Result<bool> {
+    let (attrs, tag) = attr_tag(h)?;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(false);
+    }
+    if kind_of(attrs, tag) == Kind::File {
+        return Ok(true);
+    }
+    Err(loop_error())
+}
+
 fn kind_of(attrs: u32, tag: u32) -> Kind {
     if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         if tag & REPARSE_TAG_NAME_SURROGATE != 0 {
             Kind::Symlink
+        } else if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 && stored_differently(tag) {
+            Kind::File
         } else {
             Kind::Other
         }
@@ -815,18 +863,23 @@ impl Dir {
         Ok(buf[0] == 2 && (buf[1] & 0xffff) == u32::from(b'\\'))
     }
 
-    /// Opens an existing file read-only without following a final reparse point (`ELOOP`).
-    /// Callers check the type with [`super::fstat_file`].
+    /// Opens an existing file read-only without following a final reparse point (`ELOOP`); a file
+    /// Windows stores differently (WOF compression, data deduplication) is read through its filter
+    /// ([`stored_differently`]). Callers check the type with [`super::fstat_file`].
     pub(crate) fn open_ro(&self, name: impl AsRef<OsStr>) -> io::Result<File> {
         let name = name.as_ref();
         faults::hit(Op::Open, || self.child(name))?;
         let w = cname(name)?;
         let h = nt_open(self.raw(), &w, FILE_GENERIC_READ, FILE_OPEN, 0)?;
-        refuse_reparse(h.as_raw_handle())?;
+        if refuse_reparse_file(h.as_raw_handle())? {
+            return through_filter(h, FILE_GENERIC_READ).map(File::from);
+        }
         Ok(File::from(detach(h, FILE_GENERIC_READ)))
     }
 
-    /// Opens (with `create`, creates) the lock file read-write, never through a reparse point.
+    /// Opens (with `create`, creates) the lock file read-write, never through a reparse point (one
+    /// Windows put there to store the file differently is the file itself: nothing is read from
+    /// it, only locked).
     pub(crate) fn open_lock(&self, name: impl AsRef<OsStr>, create: bool) -> io::Result<File> {
         let name = name.as_ref();
         if create {
@@ -836,7 +889,7 @@ impl Dir {
         let disposition = if create { FILE_OPEN_IF } else { FILE_OPEN };
         let access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
         let h = nt_open(self.raw(), &w, access, disposition, FILE_NON_DIRECTORY_FILE)?;
-        refuse_reparse(h.as_raw_handle())?;
+        refuse_reparse_file(h.as_raw_handle())?;
         Ok(File::from(detach(h, access)))
     }
 
@@ -1237,6 +1290,38 @@ mod tests {
             errno(&nt_error(0xC000_0101u32 as i32)),
             Some(errc::ENOTEMPTY)
         ); // DIRECTORY_NOT_EMPTY
+    }
+
+    /// What a listing or a stat calls an entry, by its attributes and reparse tag: a file Windows
+    /// stores differently (WOF compression, data deduplication) is a file; a name surrogate is a
+    /// link; every other reparse point, and either tag on a directory, is refused.
+    #[test]
+    fn kinds_by_reparse_tag() {
+        const RP: u32 = FILE_ATTRIBUTE_REPARSE_POINT;
+        const DIR: u32 = FILE_ATTRIBUTE_DIRECTORY;
+        const ARCHIVE: u32 = 0x20;
+        assert_eq!(kind_of(ARCHIVE, 0), Kind::File);
+        assert_eq!(kind_of(DIR, 0), Kind::Dir);
+        for tag in [IO_REPARSE_TAG_WOF, IO_REPARSE_TAG_DEDUP] {
+            assert_eq!(kind_of(RP | ARCHIVE, tag), Kind::File, "{tag:#x}");
+            assert_eq!(kind_of(RP | DIR, tag), Kind::Other, "{tag:#x}");
+        }
+        // Symlink, junction (mount point), WSL symlink.
+        for tag in [0xA000_000C, 0xA000_0003, 0xA000_001D] {
+            assert_eq!(kind_of(RP, tag), Kind::Symlink, "{tag:#x}");
+            assert_eq!(kind_of(RP | DIR, tag), Kind::Symlink, "{tag:#x}");
+        }
+        // Cloud files, Azure File Sync, HSM, single-instance storage, a WSL FIFO, a third party's.
+        for tag in [
+            0x9000_001A,
+            0x8000_001E,
+            0xC000_0004,
+            0x8000_0007,
+            0x8000_0024,
+            0x0000_1234,
+        ] {
+            assert_eq!(kind_of(RP | ARCHIVE, tag), Kind::Other, "{tag:#x}");
+        }
     }
 
     #[test]
