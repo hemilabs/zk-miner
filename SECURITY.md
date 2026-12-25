@@ -1215,8 +1215,12 @@ no second one):
   `spool_dir` (`<spool_dir>/zkminer-witness-broker`), where `blob/v1` bodies are spooled: made
   mode 0700 by the broker on Linux and granted to Landlock through the descriptor it was checked
   on (a link there is refused, not followed); made anew by the miner on Windows with an ACL of
-  its account alone and granted to the broker's AppContainer. Nothing else below `spool_dir` is
-  the broker's. (Windows builds before this one granted the broker's sandbox all of `spool_dir`,
+  its account alone and granted to the broker's AppContainer. (What an earlier broker left in it,
+  spool files of one that ran when the PC stopped without shutting down or anything a compromised
+  broker put there, is first moved aside whole, to `zkminer-witness-broker.left-<unix time>`
+  beside it, and paged, `PAGE: WITNESS-BROKER-LEFTOVERS`, so that it never keeps the next broker
+  from starting: look at it, then delete it.) Nothing else below `spool_dir` is the broker's.
+  (Windows builds before this one granted the broker's sandbox all of `spool_dir`,
   and such a grant outlives the build that made it. Before a running miner starts the broker it
   takes such a grant back, with what the files below inherited from it, wherever it would still
   reach something, also when it then refuses the file: on `spool_dir`, on the directories of the

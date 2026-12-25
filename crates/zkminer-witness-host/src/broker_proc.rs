@@ -580,14 +580,32 @@ fn revoke_own_grant(dir: &Path, sid: windows_sys::Win32::Security::PSID) -> std:
 /// account alone, for the grant to the broker's AppContainer that follows. Whatever has that name
 /// is removed first, as itself: an empty directory, or a link (never what it names). So the grant
 /// lands on a directory this call made, not on one somebody put there, and not on the target of a
-/// junction. Anything else there (a file, a directory with files) is the operator's to look at.
+/// junction. A directory that still holds something is what an earlier broker left there: spool
+/// files of one that ran when the PC stopped without shutting down (they are deleted when a broker
+/// closes them, which it never did), or whatever a compromised broker put there to keep the next
+/// one from starting. It is moved aside whole, beside it, for the operator to look at, and its new
+/// name returned (`None` when nothing was there); one that cannot be moved (a file in it still
+/// open: a broker of this directory still runs) is refused. Anything else there (a file) is
+/// the operator's to look at.
 #[cfg(windows)]
-fn fresh_work_dir(work: &Path) -> Result<()> {
+fn fresh_work_dir(work: &Path) -> Result<Option<std::path::PathBuf>> {
+    const ERROR_DIR_NOT_EMPTY: i32 = 145;
+    let mut aside = None;
     match std::fs::remove_dir(work) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // A link is removed as itself above, whatever it names: this is a directory with entries.
+        Err(e) if e.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY) => {
+            let moved = set_aside(work).map_err(|e| {
+                anyhow::anyhow!(
+                    "it holds what an earlier broker left, and it could not be moved aside ({e}): a \
+                     broker of this spool_dir may still be running; if none is, move it away"
+                )
+            })?;
+            aside = Some(moved);
+        }
         Err(e) => anyhow::bail!(
-            "it exists and could not be removed ({e}): it must be an empty directory; move what is in it away"
+            "it exists and could not be removed ({e}): it must be a directory; move it away"
         ),
     }
     if !zkminer_config::wallet::create_private_dir(work)? {
@@ -597,7 +615,45 @@ fn fresh_work_dir(work: &Path) -> Result<()> {
     if !meta.is_dir() || meta.file_type().is_symlink() {
         anyhow::bail!("it is not a plain directory");
     }
-    Ok(())
+    Ok(aside)
+}
+
+/// Windows: renames the directory `dir` to a name beside it that nothing has yet,
+/// `<name>.left-<unix seconds>` (then `-1`, `-2`, …), and returns it. Nothing is overwritten: a
+/// name taken meanwhile is skipped.
+#[cfg(windows)]
+fn set_aside(dir: &Path) -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    const ERROR_FILE_EXISTS: i32 = 80;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    let wide = |p: &std::ffi::OsStr| p.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let from = wide(dir.as_os_str());
+    for n in 0..64u32 {
+        let mut name = dir.as_os_str().to_owned();
+        name.push(format!(".left-{secs}"));
+        if n > 0 {
+            name.push(format!("-{n}"));
+        }
+        // SAFETY: two NUL-terminated paths; no flag, so an existing name is never replaced.
+        if unsafe { MoveFileExW(from.as_ptr(), wide(&name).as_ptr(), 0) } != 0 {
+            return Ok(name.into());
+        }
+        let e = std::io::Error::last_os_error();
+        if !matches!(
+            e.raw_os_error(),
+            Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)
+        ) {
+            return Err(e);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "64 names beside it are taken",
+    ))
 }
 
 impl BrokerProcess {
@@ -897,8 +953,19 @@ impl BrokerProcess {
         // Only its own directory inside it, made here: what else `spool_dir` holds stays closed
         // to the broker.
         let work = zkminer_witness_broker::spool::work_dir(&spool_dir);
-        fresh_work_dir(&work)
+        let aside = fresh_work_dir(&work)
             .with_context(|| format!("the broker's own directory {}", work.display()))?;
+        if let Some(aside) = aside {
+            tracing::error!(
+                "PAGE: WITNESS-BROKER-LEFTOVERS the witness broker's own directory {} held what an \
+                 earlier broker left there, and was moved to {} so that this one could start: a \
+                 broker leaves spool files there only when the PC stopped without shutting down, and \
+                 anything else was put there by a broker that may have been compromised. Look at \
+                 what it holds, then delete it",
+                work.display(),
+                aside.display()
+            );
+        }
         ws::grant(&work, &sid, ws::Access::ReadWriteTree)
             .context("granting the broker's own spool directory to its AppContainer")?;
 
@@ -1477,17 +1544,19 @@ mod spool_dir_tests {
     }
 
     /// Windows: the broker's own directory is made anew and private; what stood there is removed
-    /// only as itself (an empty directory, a link), and a directory holding files is refused.
+    /// only as itself (an empty directory, a link), and a directory holding files is moved aside
+    /// whole, so that what a broker left there never keeps the next one from starting, unless a
+    /// file in it is still open (a broker of that directory still runs).
     #[cfg(windows)]
     #[test]
     fn the_brokers_directory_is_made_anew() {
         let dir = tempfile::tempdir().unwrap();
         let work = zkminer_witness_broker::spool::work_dir(&dir.path().join("spool"));
         std::fs::create_dir_all(work.parent().unwrap()).unwrap();
-        fresh_work_dir(&work).unwrap();
+        assert_eq!(fresh_work_dir(&work).unwrap(), None);
         assert!(work.is_dir());
         // Again over the empty one it left.
-        fresh_work_dir(&work).unwrap();
+        assert_eq!(fresh_work_dir(&work).unwrap(), None);
         // A junction in its place is removed as a link: what it names keeps its files and gets
         // no grant.
         let target = dir.path().join("secrets");
@@ -1501,18 +1570,54 @@ mod spool_dir_tests {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
-        fresh_work_dir(&work).unwrap();
+        assert_eq!(fresh_work_dir(&work).unwrap(), None);
         assert!(!std::fs::symlink_metadata(&work)
             .unwrap()
             .file_type()
             .is_symlink());
         assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
         assert_eq!(std::fs::read(target.join("key")).unwrap(), b"k");
-        // Files in it: not removed, refused.
+        // A file in it, and a directory below (what a compromised broker could leave): all of it
+        // moved aside, as it was, and the directory made anew.
         std::fs::write(work.join("stray"), b"x").unwrap();
+        std::fs::create_dir(work.join("below")).unwrap();
+        std::fs::write(work.join("below").join("deep"), b"y").unwrap();
+        let aside = fresh_work_dir(&work).unwrap().expect("moved aside");
+        assert_eq!(aside.parent(), work.parent());
+        let name = aside.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("zkminer-witness-broker.left-"), "{name}");
+        assert_eq!(std::fs::read(aside.join("stray")).unwrap(), b"x");
+        assert_eq!(
+            std::fs::read(aside.join("below").join("deep")).unwrap(),
+            b"y"
+        );
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+        // Again within the same second: a name of its own, the first one left as it is.
+        std::fs::write(work.join("stray"), b"z").unwrap();
+        let again = fresh_work_dir(&work).unwrap().expect("moved aside");
+        assert_ne!(again, aside);
+        assert_eq!(std::fs::read(aside.join("stray")).unwrap(), b"x");
+        assert_eq!(std::fs::read(again.join("stray")).unwrap(), b"z");
+        // A spool file still open in it, as a running broker holds one (no sharing, deleted on
+        // close): not moved, refused, and the file is left to its broker.
+        let open = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .custom_flags(0x0400_0000) // FILE_FLAG_DELETE_ON_CLOSE
+                .open(work.join(".spool-1-0-0123456789abcdef0123456789abcdef"))
+                .unwrap()
+        };
         let e = format!("{:#}", fresh_work_dir(&work).unwrap_err());
-        assert!(e.contains("must be an empty directory"), "{e}");
-        assert!(work.join("stray").exists());
+        assert!(e.contains("could not be moved aside"), "{e}");
+        assert!(work
+            .join(".spool-1-0-0123456789abcdef0123456789abcdef")
+            .exists());
+        drop(open);
+        assert_eq!(fresh_work_dir(&work).unwrap(), None);
     }
 
     /// The access list (and label) of a file or directory, as SDDL.
