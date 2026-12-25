@@ -42,6 +42,18 @@ fn is_secret_env_name(name: &str) -> bool {
         || upper.ends_with("_RPC_URL")
 }
 
+/// Whether `name`=`value` is a proxy setting that may carry a user name and password
+/// (`http://user:password@proxy:3128`): `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, in either
+/// case, whose value has an `@` (or is not text). Such a setting is not passed to a worker, which
+/// may end up running a requester's code with its environment in reach. A proxy named without
+/// credentials is no secret and is kept: a worker's one-time setup downloads may need it.
+fn is_proxy_with_credentials(name: &str, value: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY"
+    ) && value.to_str().is_none_or(|v| v.contains('@'))
+}
+
 /// Sanitize a line of worker stderr before it reaches the operator's terminal or log file.
 ///
 /// A guest's stdout is routed onto the worker's stderr (fd 1 → 2), so a malicious guest ELF can
@@ -143,7 +155,8 @@ const REMOTE_PROVER_AND_DEV_ENV: &[&str] = &[
     "WITHOUT_VK_VERIFICATION",
 ];
 
-/// The environment a worker for `backend` starts with: `inherited` minus secret-named variables and
+/// The environment a worker for `backend` starts with: `inherited` minus secret-named variables,
+/// proxy settings that carry credentials ([`is_proxy_with_credentials`]) and
 /// [`GUEST_VISIBLE_ENV`], then the dispatcher's `overrides`, all without
 /// [`REMOTE_PROVER_AND_DEV_ENV`]; then on Windows `HOME` and `USERPROFILE` set to the miner's home,
 /// `RISC0_PROVER=local`, and for a worker that proves jobs the witness
@@ -155,9 +168,12 @@ fn worker_env(
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = inherited
         .into_iter()
-        .filter(|(k, _)| {
-            !k.to_str()
-                .is_some_and(|k| is_secret_env_name(k) || GUEST_VISIBLE_ENV.contains(&k))
+        .filter(|(k, v)| {
+            !k.to_str().is_some_and(|k| {
+                is_secret_env_name(k)
+                    || GUEST_VISIBLE_ENV.contains(&k)
+                    || is_proxy_with_credentials(k, v)
+            })
         })
         .chain(overrides.iter().map(|(k, v)| (k.into(), v.into())))
         // Exact names: they are the SDKs' own, which read them case-sensitively. (And the
@@ -1295,6 +1311,18 @@ impl WorkerHandle {
                 // written. It is about to exec the worker, which is dumpable again anyway.
                 libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0);
                 crate::memory::volunteer_as_oom_victim();
+                // Whatever else the miner has open stays the miner's: every descriptor from 3 up is
+                // closed at the exec (0 to 2 are the worker's pipes by now). The miner's own are
+                // close-on-exec already; this is for what it was started with, or a library left
+                // open (a wrapper's lock file, a secret handed over by descriptor), which a worker
+                // that runs a requester's guest must not inherit. Where the kernel has no such call
+                // (before 5.11) it fails and changes nothing.
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                );
                 Ok(())
             });
         }
@@ -2896,6 +2924,42 @@ mod exit_classification_tests {
 #[cfg(test)]
 mod secret_env_tests {
     use super::is_secret_env_name;
+
+    /// A proxy setting with a user name or password in it is not a worker's to see; one without is
+    /// kept, as its setup downloads may need it, and so is everything else about proxies.
+    #[test]
+    fn a_proxy_setting_with_credentials_stays_out_of_a_workers_environment() {
+        let inherited = |pairs: &[(&str, &str)]| -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect()
+        };
+        let env = super::worker_env(
+            "risc0",
+            inherited(&[
+                ("HTTPS_PROXY", "http://user:secret@proxy.example:3128"),
+                ("http_proxy", "http://user@proxy.example:3128"),
+                ("ALL_PROXY", "socks5://user:secret@proxy.example:1080"),
+                ("https_proxy", "http://proxy.example:3128"),
+                ("HTTP_PROXY", "http://10.0.0.1:3128"),
+                ("NO_PROXY", "localhost,127.0.0.1"),
+            ]),
+            &std::collections::HashMap::new(),
+        );
+        let kept = |name: &str| env.iter().any(|(k, _)| k == name);
+        for dropped in ["HTTPS_PROXY", "http_proxy", "ALL_PROXY"] {
+            assert!(!kept(dropped), "{dropped} reached the worker: {env:?}");
+        }
+        for name in ["https_proxy", "HTTP_PROXY", "NO_PROXY"] {
+            assert!(kept(name), "{name} was dropped: {env:?}");
+        }
+        assert!(
+            env.iter()
+                .all(|(_, v)| !v.to_string_lossy().contains("secret")),
+            "{env:?}"
+        );
+    }
 
     /// A worker that proves no job (a measure worker, which runs every requester's guest before any
     /// claim; the Keccak unit) is told of neither directory, and the dispatcher's marker for it
