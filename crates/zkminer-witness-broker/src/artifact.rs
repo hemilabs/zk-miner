@@ -571,8 +571,9 @@ impl ArtifactReader {
         let mut asm = Assembler::new(&m, file);
         let mut assembled = 0u64;
         let mut size = k.min(self.batch_limit.get(Instant::now())).max(1);
-        // Whether the endpoint refused a batch of this read (HTTP) that no smaller one has been
-        // served since.
+        // Whether the endpoint refused a batch of this read (HTTP) and the next batch sent is that
+        // one halved: only that batch served says what the endpoint takes (not the single reads
+        // after an over-cap answer, nor a batch shrunk for an answer that did not parse).
         let mut refused_here = false;
         // Whether an answer came over its batch's cap: the rest of the chunks are then read one at
         // a time under LONE_CHUNK_CAP, so that what is judged about them was parsed.
@@ -610,6 +611,8 @@ impl ArtifactReader {
                     );
                     alone = true;
                     size = 1;
+                    // The manifest's doing, not the endpoint's: these single reads are no limit.
+                    refused_here = false;
                     continue;
                 }
                 // Longer than any chunk's answer, or a code longer than any contract's (EIP-170):
@@ -643,6 +646,7 @@ impl ArtifactReader {
                 // smaller batches for this read only.
                 Err(RpcError::Malformed) if size > 1 => {
                     size = (batch.len() / 2).max(1);
+                    refused_here = false;
                     continue;
                 }
                 Err(e @ RpcError::Rpc(_)) => return Read::Unavailable(e.to_string()),

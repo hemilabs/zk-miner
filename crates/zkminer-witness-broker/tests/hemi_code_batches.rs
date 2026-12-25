@@ -345,3 +345,60 @@ async fn an_endpoint_that_refuses_every_batch_keeps_its_batch_size() {
     let seen = std::mem::take(&mut *batches.lock().unwrap());
     assert_eq!(seen, vec![(9, true)], "one batch of all nine chunks");
 }
+
+/// A manifest that under-declares its length (ten 8,000-byte chunks declared as 10 bytes, as a
+/// hostile requester can publish), read through an endpoint that takes batches of at most 3:
+/// refused at 10 and 5, the batch of 2 then comes over its cap and its chunks are read one at a
+/// time, the first already longer than declared. Those single reads are not the endpoint's batch
+/// limit: an honest builder read next still gets batches of 2, not single requests for an hour.
+#[tokio::test]
+async fn single_reads_after_an_over_cap_answer_leave_the_batch_size_alone() {
+    let mut code = HashMap::new();
+    let mut chunks = Vec::new();
+    for i in 0..10u8 {
+        let a = Address::repeat_byte(0xb0 + i);
+        code.insert(a, chunk_runtime_code(&vec![0x5a; 8_000]));
+        chunks.push(a);
+    }
+    let hostile = Published {
+        manifest: Address::repeat_byte(0x0a),
+        bytes: Vec::new(),
+        sha256: B256::repeat_byte(9),
+    };
+    code.insert(
+        hostile.manifest,
+        manifest_runtime_code(10, &[9u8; 32], &chunks),
+    );
+    let honest = publish(
+        &mut code,
+        Address::repeat_byte(0x0b),
+        0x20,
+        (0..900u32).map(|i| (i * 19) as u8).collect(),
+        100,
+    );
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let server = TestServer::start(node(Arc::new(code), batches.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, _task) = broker_on(dir.path(), &server).await;
+    assert!(
+        matches!(
+            fetch(&client, &hostile).await.err(),
+            Some(ArtifactFailure::ChunkInvalid { .. })
+        ),
+        "the chunks are longer than declared"
+    );
+    let seen = std::mem::take(&mut *batches.lock().unwrap());
+    assert!(
+        seen.starts_with(&[(10, false), (5, false), (2, true)]),
+        "{seen:?}"
+    );
+    let b = fetch(&client, &honest).await.expect("served");
+    assert_eq!(contents(&b), honest.bytes);
+    let seen = std::mem::take(&mut *batches.lock().unwrap());
+    let taken: Vec<usize> = seen.iter().filter(|(_, t)| *t).map(|(n, _)| *n).collect();
+    assert!(
+        taken.iter().any(|n| *n > 1),
+        "not single requests: {seen:?}"
+    );
+    assert_eq!(taken.iter().sum::<usize>(), 9, "{seen:?}");
+}

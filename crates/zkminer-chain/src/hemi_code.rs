@@ -736,7 +736,9 @@ impl HemiCodeReader {
                 Err(e) if k > 1 && e.refuses_batch() => {
                     let smaller = k / 2;
                     limit = smaller;
-                    refused |= matches!(e, RpcError::Refused(_));
+                    // Only a smaller batch served right after an HTTP refusal is the endpoint's
+                    // limit: one served after an answer that did not parse is this read's.
+                    refused = matches!(e, RpcError::Refused(_));
                     tracing::info!(
                         endpoint = %self.host,
                         "the artifact endpoint refused a batch of {k} reads ({}): sending at most {smaller} at a time",
