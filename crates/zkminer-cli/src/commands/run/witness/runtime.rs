@@ -2917,9 +2917,12 @@ impl WitnessRuntime {
     }
 
     /// The cards (slots) a new witness claim of the backend `sp1` may be proven on: the enabled
-    /// risc0 cards, or the enabled SP1 slots.
+    /// risc0 cards, or the enabled SP1 slots, each with a prove worker that is up or may start
+    /// again (the inline claim gate's rule, `is_backend_healthy`, here by slot: not one that
+    /// declined or whose worker failed until it was retired). Counted, a claim was taken onto a
+    /// card no worker would prove it on.
     async fn claim_slots(&self, sp1: bool) -> Vec<String> {
-        if sp1 {
+        let slots: Vec<String> = if sp1 {
             self.sp1_slots(true).await
         } else {
             run::current_risc0_cards(&self.state, true)
@@ -2927,6 +2930,13 @@ impl WitnessRuntime {
                 .into_iter()
                 .map(|c| c.slot)
                 .collect()
+        };
+        match zkminer_prover::engine::worker_pool() {
+            Some(pool) => slots
+                .into_iter()
+                .filter(|s| pool.is_backend_healthy(s))
+                .collect(),
+            None => slots,
         }
     }
 
@@ -4773,7 +4783,8 @@ impl WitnessRuntime {
         // an SP1 job's vkey and execute): a card switched off since is not claimed onto.
         if slots.is_empty() {
             return Some(format!(
-                "no {} card is enabled for new claims now",
+                "no {} card is enabled for new claims now with a prove worker that is up or may \
+                 start again",
                 backend_of(gate.proof_system_id)
             ));
         }
@@ -10419,6 +10430,23 @@ mod tests {
         }
         assert_eq!(rt.job_backend(live), zkminer_prover_protocol::BACKEND_SP1);
         assert!(lock(&rt.job_systems).len() <= PER_JOB_CAP);
+    }
+
+    /// A witness claim is booked only on a card whose prove worker is up or may start again, the
+    /// inline claim gate's rule by slot (`is_backend_healthy` takes a slot key): a declined or
+    /// retired risc0 slot counted, and a claim was taken onto a card no worker would prove it on.
+    #[test]
+    fn a_witness_claim_needs_a_prove_worker_that_may_run() {
+        let src = include_str!("runtime.rs");
+        let f = &src[src
+            .find("    async fn claim_slots(&self, sp1: bool)")
+            .unwrap()..];
+        let f = &f[..f.find("\n    }\n").unwrap()];
+        assert!(f.contains(".filter(|s| pool.is_backend_healthy(s))"));
+        let held = &src[src.find("    async fn lock_held_back(").unwrap()..];
+        assert!(
+            held.find("self.claim_slots(sp1).await").unwrap() < held.find("take_card(").unwrap()
+        );
     }
 
     /// A job whose fulfil this runtime saw mined is never driven again (nor released) on a read
