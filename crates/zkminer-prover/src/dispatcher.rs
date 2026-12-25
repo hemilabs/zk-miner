@@ -17156,6 +17156,21 @@ impl WorkerPool {
             .collect()
     }
 
+    /// The canonical PCI bus id of each card the prove slots run on, by benchmark device id
+    /// (`benchmark_device_id`): what the Settings screen's device toggles are kept with, so that
+    /// each follows its card when the cards' places change. A card whose bus id is unknown is left
+    /// out.
+    pub fn device_bus_ids(&self) -> std::collections::BTreeMap<String, String> {
+        self.workers
+            .iter()
+            .filter_map(|(key, entry)| {
+                let bus = entry.pci_bus_id.as_deref()?;
+                let device = Self::benchmark_device_id(key);
+                (device != "cpu").then(|| (device, crate::discovery::normalize_pci_bus_id(bus)))
+            })
+            .collect()
+    }
+
     /// Canonical benchmark device id for a GPU slot.
     ///
     /// `cuda` keeps the bare `gpuN` form so every existing `benchmarks.json`

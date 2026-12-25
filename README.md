@@ -2317,7 +2317,10 @@ The dashboard's Settings screen turns devices, backends and device x backend pai
 the miner runs; it saves them to `~/.zkminer/devices.toml`, which every start applies (headless
 too) among the workers the config started. So the config decides what starts, and the file what
 of that is off; a device the config leaves out cannot be turned on there. Delete the file to turn
-everything back on.
+everything back on. The file records each card it turns off by its PCI bus id as well as its place
+(`gpu1`), so a toggle stays with its card when a card is added, removed or moved to another slot;
+a card not found at a start keeps its toggle for when it is back. A file written by a build from
+before this is applied by place once and written again with the cards.
 
 ### Dangerous overrides
 

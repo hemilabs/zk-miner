@@ -1845,14 +1845,19 @@ fn adjust_clock(ts: &mut GpuTuningState, dir: i32, is_core: bool) -> bool {
 // Toggle helpers
 // ---------------------------------------------------------------------------
 
-/// The device and backend toggles as `~/.zkminer/devices.toml` keeps them.
+/// The device and backend toggles as `~/.zkminer/devices.toml` keeps them: each card's with its
+/// PCI bus id, beside what the file turned off on cards not found at this start and the keys this
+/// build does not know (`MinerState::devices_kept`).
 pub fn device_toggles(state: &MinerState) -> zkminer_config::devices::DeviceToggles {
     let rs = &state.runtime_settings;
     zkminer_config::devices::DeviceToggles {
         disabled_devices: rs.disabled_devices.iter().cloned().collect(),
         disabled_backends: rs.disabled_backends.iter().cloned().collect(),
         disabled_pairs: rs.disabled_device_backends.iter().cloned().collect(),
+        cards: Default::default(),
+        other: state.devices_kept.other.clone(),
     }
+    .to_save(&state.device_cards, &state.devices_kept)
 }
 
 /// Save the toggles to [`MinerState::devices_file`] (when set), so the next start applies them; a

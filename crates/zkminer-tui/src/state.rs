@@ -773,6 +773,12 @@ pub struct MinerState {
     /// Where the Settings screen saves its device and backend toggles (`~/.zkminer/devices.toml`,
     /// applied at the next start); `None`: not saved (a mock run, a test).
     pub devices_file: Option<std::path::PathBuf>,
+    /// The PCI bus id of each card found at this start, by device id, which the Settings screen's
+    /// device toggles are saved with so that each follows its card (`DeviceToggles::for_cards`).
+    pub device_cards: std::collections::BTreeMap<String, String>,
+    /// What the devices file turns off on cards not found at this start, and the keys this build
+    /// does not know: written back with the toggles.
+    pub devices_kept: zkminer_config::devices::DeviceToggles,
 
     // GPU tuning
     pub gpu_tuning: Vec<GpuTuningState>,
@@ -1476,6 +1482,8 @@ impl Default for MinerState {
             runtime_settings: RuntimeSettings::default(),
             settings_ui: SettingsUiState::default(),
             devices_file: None,
+            device_cards: Default::default(),
+            devices_kept: Default::default(),
             gpu_tuning: Vec::new(),
             gpu_tuning_bench_before: None,
             gpu_tuning_bench_result: None,

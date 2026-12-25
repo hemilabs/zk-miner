@@ -1782,12 +1782,50 @@ fn refuse_nonactive_from(env: Option<&str>, configured: bool) -> bool {
 
 /// Turn off, among the workers started, what `~/.zkminer/devices.toml` (the Settings screen's
 /// toggles, saved there) says, and have the screen save to it. An unreadable file is warned about
-/// and ignored (everything stays on).
-fn apply_device_toggles(s: &mut zkminer_tui::state::MinerState, path: &std::path::Path) {
+/// and ignored (everything stays on). Each card's toggle follows the card (`cards`: this start's
+/// PCI bus id of each device id), not its place in the list (`DeviceToggles::for_cards`); a file
+/// written before cards were recorded is applied by place and written again with them.
+fn apply_device_toggles(
+    s: &mut zkminer_tui::state::MinerState,
+    path: &std::path::Path,
+    cards: std::collections::BTreeMap<String, String>,
+) {
     s.devices_file = Some(path.to_path_buf());
+    s.device_cards = cards;
     match zkminer_config::devices::DeviceToggles::load(path) {
         Ok(None) => {}
-        Ok(Some(t)) => {
+        Ok(Some(saved)) => {
+            let (t, away) = saved.for_cards(&s.device_cards);
+            if !away.is_empty() {
+                let line = format!(
+                    "{}: what it turns off on {} is kept for when that card is back (not found \
+                     at this start)",
+                    path.display(),
+                    away.disabled_devices
+                        .iter()
+                        .chain(away.disabled_pairs.iter().map(|(d, _)| d))
+                        .filter_map(|d| away.cards.get(d))
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                tracing::info!("{line}");
+                s.add_log_logged(LogLevel::Info, line);
+            }
+            s.devices_kept = away;
+            s.devices_kept.other = t.other.clone();
+            // An earlier build's file (no card recorded for a card it names): written again with
+            // the cards, so the next start finds each by its bus id.
+            let rewritten = t.to_save(&s.device_cards, &s.devices_kept);
+            if rewritten.cards != saved.cards {
+                if let Err(e) = rewritten.save(path) {
+                    tracing::warn!(
+                        "{e:#}: its toggles apply by the cards' places until it is saved"
+                    );
+                }
+            }
             if !t.is_empty() {
                 let off: Vec<String> = t
                     .disabled_devices
@@ -7454,6 +7492,9 @@ pub async fn run(
         apply_device_toggles(
             &mut s,
             &zkminer_config::devices::DeviceToggles::default_path(),
+            pool.as_ref()
+                .map(|p| p.device_bus_ids())
+                .unwrap_or_default(),
         );
         // Default TRUE: every open-market job is journal-bound, and each is claimed only when the
         // journal its (program, input) measured satisfies its binding.
