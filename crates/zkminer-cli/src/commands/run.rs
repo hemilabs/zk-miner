@@ -10504,9 +10504,11 @@ fn synthetic_conservative_benchmark(
 ) -> zkminer_prover::benchmark::BenchmarkSuite {
     use std::time::Duration;
     use zkminer_prover::benchmark::{BenchmarkResult, BenchmarkSuite};
-    // 1 million cycles/sec — roughly CPU-tier. The evaluator will derive
-    // feasibility from this; real measured throughput will replace it.
-    let throughput_cps = 1_000_000.0;
+    // The claim gate's own floor for a card with no row (400k cycles/s at the default size, less
+    // at smaller ones): a placeholder must not rate a card above what the gate would assume without
+    // it. It was 1M, 2.5 times that floor and 8.6 times what an Arc A770 proves at: jobs no card
+    // here could finish were claimed and released at the penalty. Real throughput replaces it.
+    let throughput_cps = CONSERVATIVE_SIZING_CPS;
     let program = |name: &str, cycles: u64, weight: f64, precompile: bool| -> BenchmarkResult {
         BenchmarkResult {
             program_name: name.to_string(),
@@ -34580,6 +34582,22 @@ mod r2_sizing_tests {
                 ("gpu1".to_string(), "risc0".to_string(), 1e6),
             ]
         );
+    }
+
+    /// The placeholder rates no card above the claim gate's own floor for a card without a row, at
+    /// any size: an unbenchmarked card is not sized faster than the gate would size it anyway.
+    #[test]
+    fn the_placeholder_benchmark_rates_no_card_above_the_gates_floor() {
+        let cards = vec![("gpu0".to_string(), "0000:06:10.0".to_string())];
+        let suite = synthetic_conservative_benchmark(&cards);
+        for d in &suite.device_benchmarks {
+            assert_eq!(d.throughput, CONSERVATIVE_SIZING_CPS);
+        }
+        assert!(suite
+            .results
+            .iter()
+            .all(|r| r.throughput <= CONSERVATIVE_SIZING_CPS));
+        assert!(suite.zkops <= CONSERVATIVE_SIZING_CPS);
     }
 
     /// The placeholder suite is recognisable once it has been read back from the shared state, and a
