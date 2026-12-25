@@ -664,14 +664,27 @@ pub fn protect_console_host() {
     if let ConsoleHost::Unprotected(pid, why) =
         protect_console_host_of(unsafe { GetCurrentProcess() })
     {
-        tracing::warn!(
-            "the console host of the miner's terminal{} is not closed to Low-integrity workers: \
-             {why}. A requester's guest that broke out of a worker could end it, and the terminal \
-             with it (the miner would then carry on without its dashboard, paged \
-             DASHBOARD-GONE). Start the miner from a terminal this account opened itself, not \
-             elevated, to have it protected (`zkminer doctor` checks the terminal it is run in)",
-            pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
-        );
+        let pid = pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default();
+        // A service's console is nobody's to look at, and doctor checks only its own terminal:
+        // there it is a page.
+        if crate::windows_account::is_service_logon().unwrap_or(true) {
+            tracing::error!(
+                "PAGE: CONSOLE-HOST-UNPROTECTED — the console host of the miner's service \
+                 console{pid} is not closed to Low-integrity workers: {why}. A requester's guest \
+                 that broke out of a worker could end it; the miner then carries on without a \
+                 console (and pages DASHBOARD-GONE if it had a dashboard). Run the service as \
+                 the dedicated standard account the README's service set-up names"
+            );
+        } else {
+            tracing::warn!(
+                "the console host of the miner's terminal{pid} is not closed to Low-integrity \
+                 workers: {why}. A requester's guest that broke out of a worker could end it, and \
+                 the terminal with it (the miner would then carry on without its dashboard, \
+                 paged DASHBOARD-GONE). Start the miner from a terminal this account opened \
+                 itself, not elevated, to have it protected (`zkminer doctor` checks the terminal \
+                 it is run in)"
+            );
+        }
     }
 }
 

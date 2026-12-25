@@ -639,6 +639,8 @@ fn account_finding(
 #[cfg(windows)]
 fn console_host_finding(host: zkminer_prover::windows_sandbox::ConsoleHost) -> (Level, String) {
     use zkminer_prover::windows_sandbox::ConsoleHost;
+    const ONLY_HERE: &str = "this is the terminal doctor runs in; a miner run as a service pages \
+                             CONSOLE-HOST-UNPROTECTED if its own console's host cannot be labelled";
     match host {
         ConsoleHost::None => (
             Level::Info,
@@ -649,14 +651,15 @@ fn console_host_finding(host: zkminer_prover::windows_sandbox::ConsoleHost) -> (
             Level::Pass,
             format!(
                 "this terminal's (pid {pid}) is closed to Low-integrity workers: a miner started \
-                 here labelled it"
+                 here labelled it ({ONLY_HERE})"
             ),
         ),
         ConsoleHost::Unlabelled(pid) => (
             Level::Info,
             format!(
                 "this terminal's (pid {pid}) is not labelled yet: `zkminer run` started here labels \
-                 it closed to Low-integrity workers, so that none can end it and the terminal with it"
+                 it closed to Low-integrity workers, so that none can end it and the terminal with it \
+                 ({ONLY_HERE})"
             ),
         ),
         ConsoleHost::Unprotected(pid, why) => (
@@ -1180,7 +1183,8 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
         {
             report.say(level, "Low-integrity workers", detail);
         }
-        // The console host of this terminal, which `run` started here labels closed to them.
+        // The console host of this terminal, which `run` started here labels closed to them (a
+        // service's is not this one: its miner pages CONSOLE-HOST-UNPROTECTED itself).
         if on {
             let (level, detail) = console_host_finding(sandbox::console_host_status());
             report.say(level, "console host", detail);
