@@ -126,9 +126,9 @@ fn detect_all_gpus_with(
     }
 
     report("Looking for Intel GPUs");
-    let mut intel = detect_intel_gpus();
+    let (mut intel, other_intel) = detect_intel_gpus();
     if !intel.is_empty() {
-        number_intel_gpus_by_level_zero(&mut intel, explicit_binaries, search_dirs);
+        number_intel_gpus_by_level_zero(&mut intel, other_intel, explicit_binaries, search_dirs);
         // After the numbering: a card keeps the Level Zero index its pin selects it by.
         apply_gpu_name_filter(&mut intel, "Intel");
     }
@@ -893,42 +893,175 @@ fn parse_ze_device_list(output: &str) -> Vec<ZeListedDevice> {
         .collect()
 }
 
-/// Give each Intel card the index Level Zero knows it by, from `listing` (`--list-ze-devices`),
-/// matched by PCI address. Discovery numbers only the discrete cards, but `ZE_AFFINITY_MASK`
+/// Give each Intel card the index Level Zero knows it by, from `listing` (`--list-ze-devices`, or
+/// why it could not be had), matched by PCI address, and take out every card that cannot be given
+/// one, returning why for each. Discovery numbers only the discrete cards, but `ZE_AFFINITY_MASK`
 /// counts every device of the card's driver, an integrated GPU included, and the integrated GPU
-/// comes first in PCI order: without this the first card's worker was pinned to it.
+/// comes first in PCI order: a worker pinned by discovery's numbering drove it, not its card.
 ///
-/// All or nothing: if a card is not in the listing, or two cards would share an index (cards on
-/// two drivers), the cards keep discovery's numbering and the reason is returned.
-fn apply_level_zero_indices(
-    gpus: &mut [DetectedGpu],
-    listing: &[ZeListedDevice],
-) -> Result<(), String> {
-    let mut found: Vec<&ZeListedDevice> = Vec::with_capacity(gpus.len());
-    for gpu in gpus.iter() {
-        let pci = normalize_pci_bus_id(&gpu.pci_bus_id);
-        let Some(dev) = listing
-            .iter()
-            .find(|d| !d.integrated && !d.pci_bus_id.is_empty() && d.pci_bus_id == pci)
-        else {
-            return Err(format!(
-                "Level Zero does not list the Intel GPU at {pci} ({})",
-                gpu.name
-            ));
-        };
-        if let Some(other) = found.iter().find(|o| o.index == dev.index) {
-            return Err(format!(
-                "two Intel GPUs have Level Zero index {} (on drivers {} and {}), which \
-                 ZE_AFFINITY_MASK cannot tell apart",
-                dev.index, other.driver, dev.driver
-            ));
+/// * A card the listing does not show, or shows at an index another card has too (cards on two
+///   drivers, which `ZE_AFFINITY_MASK` cannot tell apart), has no index to pin it by.
+/// * Without a listing, the cards keep discovery's numbering only where it is Level Zero's: on a
+///   host with no Intel GPU discovery leaves out (`others`: an integrated one, or a card whose
+///   address could not be read), Level Zero lists the same cards in the same PCI order. Beside
+///   one, every card is taken out.
+fn number_by_level_zero(
+    gpus: &mut Vec<DetectedGpu>,
+    listing: Result<&[ZeListedDevice], &str>,
+    others: usize,
+) -> Vec<String> {
+    let listing = match listing {
+        Ok(listing) => listing,
+        Err(_) if others == 0 => return Vec::new(),
+        Err(why) => {
+            return std::mem::take(gpus)
+                .into_iter()
+                .map(|gpu| {
+                    format!(
+                        "{} at {}: Level Zero's numbering could not be read ({why}), and this host \
+                         has {others} other Intel GPU(s), which Level Zero numbers too",
+                        gpu.name, gpu.pci_bus_id
+                    )
+                })
+                .collect();
         }
-        found.push(dev);
+    };
+    let found: Vec<Option<&ZeListedDevice>> = gpus
+        .iter()
+        .map(|gpu| {
+            let pci = normalize_pci_bus_id(&gpu.pci_bus_id);
+            listing
+                .iter()
+                .find(|d| !d.integrated && !d.pci_bus_id.is_empty() && d.pci_bus_id == pci)
+        })
+        .collect();
+    let mut left_out = Vec::new();
+    let mut kept = Vec::new();
+    for (mut gpu, dev) in std::mem::take(gpus).into_iter().zip(&found) {
+        match dev {
+            None => left_out.push(format!(
+                "{} at {}: Level Zero does not list it",
+                gpu.name, gpu.pci_bus_id
+            )),
+            Some(dev)
+                if found
+                    .iter()
+                    .flatten()
+                    .any(|o| o.index == dev.index && o.driver != dev.driver) =>
+            {
+                left_out.push(format!(
+                    "{} at {}: another Intel GPU has its Level Zero index {} on another driver, \
+                     which ZE_AFFINITY_MASK cannot tell apart",
+                    gpu.name, gpu.pci_bus_id, dev.index
+                ))
+            }
+            Some(dev) => {
+                gpu.device_index = dev.index;
+                kept.push(gpu);
+            }
+        }
     }
-    for (gpu, dev) in gpus.iter_mut().zip(found) {
-        gpu.device_index = dev.index;
+    *gpus = kept;
+    left_out
+}
+
+/// The Level Zero devices the risc0 Intel worker lists (`--list-ze-devices`), or why it could not.
+/// A listing that ran out of time (a large binary's first start, a loaded host) is tried once more
+/// with twice the time; any other failure would fail again.
+fn list_level_zero_devices(
+    explicit_binaries: &HashMap<String, PathBuf>,
+    search_dirs: &[PathBuf],
+) -> Result<Vec<ZeListedDevice>, String> {
+    let Some(probe) = find_ze_probe(explicit_binaries, search_dirs) else {
+        return Err(format!(
+            "no {} to list them with",
+            worker_binary_name(BACKEND_RISC0, "intel")
+        ));
+    };
+    let mut budget = GPU_TOOL_TIMEOUT * 4;
+    loop {
+        // The probe must see every device, as a worker does before the host pins it.
+        let mut cmd = probe_command(&probe);
+        cmd.arg("--list-ze-devices")
+            .env_remove("ZE_AFFINITY_MASK")
+            .env_remove("ONEAPI_DEVICE_SELECTOR")
+            .env("RUST_LOG", "error");
+        // The order the mask counts in, as the dispatcher sets it for each worker (`gpu_env`).
+        if std::env::var_os("ZE_ENABLE_PCI_ID_DEVICE_ORDER").is_none() {
+            cmd.env("ZE_ENABLE_PCI_ID_DEVICE_ORDER", "1");
+        }
+        // A worker's start-up (a large binary, the SYCL runtime) takes longer than a GPU tool's.
+        let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
+            &mut cmd,
+            budget,
+            256 * 1024,
+        );
+        use zkminer_prover_protocol::proc::Outcome;
+        let listing = parse_ze_device_list(&stdout);
+        let why = match outcome {
+            Outcome::Ran { success: true, .. } if !listing.is_empty() => return Ok(listing),
+            Outcome::Ran { success: true, .. } => "it listed no device".to_string(),
+            Outcome::TimedOut { .. } | Outcome::Incomplete { .. }
+                if budget == GPU_TOOL_TIMEOUT * 4 =>
+            {
+                tracing::warn!(
+                    "listing the Level Zero devices with {} did not finish in {budget:?}; trying \
+                     once more with twice the time",
+                    probe.display()
+                );
+                budget *= 2;
+                continue;
+            }
+            other => other.describe(),
+        };
+        return Err(format!("{} --list-ze-devices: {why}", probe.display()));
     }
-    Ok(())
+}
+
+/// Number the Intel cards as Level Zero does (see `number_by_level_zero`), from the risc0 Intel
+/// worker's listing, taking out the cards that cannot be numbered so (no worker starts on them;
+/// paged once a process). `others` is how many Intel GPUs the host has besides `gpus`.
+fn number_intel_gpus_by_level_zero(
+    gpus: &mut Vec<DetectedGpu>,
+    others: usize,
+    explicit_binaries: &HashMap<String, PathBuf>,
+    search_dirs: &[PathBuf],
+) {
+    let listing = list_level_zero_devices(explicit_binaries, search_dirs);
+    let before: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
+    let left_out = number_by_level_zero(gpus, listing.as_deref().map_err(String::as_str), others);
+    if let Err(why) = &listing {
+        if left_out.is_empty() {
+            tracing::warn!(
+                "listing the Level Zero devices failed ({why}); the Intel GPUs keep discovery's \
+                 numbering, which is Level Zero's on this host (it has no other Intel GPU)"
+            );
+        }
+    }
+    if !left_out.is_empty() {
+        static PAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let message = format!(
+            "{} Intel GPU(s) get no worker, as none could be pinned to its own device: {}. Check \
+             that the risc0 Intel worker beside the miner lists the cards (`{} \
+             --list-ze-devices` prints one `ze|` line per device with its PCI address) and that \
+             the Intel graphics driver is current, then restart the miner",
+            left_out.len(),
+            left_out.join("; "),
+            worker_binary_name(BACKEND_RISC0, "intel"),
+        );
+        if !PAGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!("PAGE: INTEL-GPU-UNPINNED — {message}");
+        } else {
+            tracing::warn!("{message}");
+        }
+    }
+    let after: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
+    if !gpus.is_empty() && after != before {
+        tracing::info!(
+            "Intel GPUs numbered as Level Zero enumerates them (an integrated GPU counts too): \
+             {after:?}"
+        );
+    }
 }
 
 /// A `Command` for a worker binary run to list GPUs: on Windows in the binary's own directory, as a
@@ -960,70 +1093,10 @@ fn find_ze_probe(
         .or_else(|| search_in_path(&bin_name))
 }
 
-/// Number the Intel cards as Level Zero does (see `apply_level_zero_indices`), from the risc0
-/// Intel worker's listing. Without that worker, or if it cannot list, the cards keep discovery's
-/// numbering (right when Level Zero drives no Intel integrated GPU on the host), with a warning.
-fn number_intel_gpus_by_level_zero(
-    gpus: &mut [DetectedGpu],
-    explicit_binaries: &HashMap<String, PathBuf>,
-    search_dirs: &[PathBuf],
-) {
-    let Some(probe) = find_ze_probe(explicit_binaries, search_dirs) else {
-        tracing::debug!("no risc0 Intel worker to list the Level Zero devices with");
-        return;
-    };
-    // The probe must see every device, as a worker does before the host pins it.
-    let mut cmd = probe_command(&probe);
-    cmd.arg("--list-ze-devices")
-        .env_remove("ZE_AFFINITY_MASK")
-        .env_remove("ONEAPI_DEVICE_SELECTOR")
-        .env("RUST_LOG", "error");
-    // The order the mask counts in, as the dispatcher sets it for each worker (`gpu_env`).
-    if std::env::var_os("ZE_ENABLE_PCI_ID_DEVICE_ORDER").is_none() {
-        cmd.env("ZE_ENABLE_PCI_ID_DEVICE_ORDER", "1");
-    }
-    // A worker's start-up (a large binary, the SYCL runtime) takes longer than a GPU tool's.
-    let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-        &mut cmd,
-        GPU_TOOL_TIMEOUT * 4,
-        256 * 1024,
-    );
-    let ran = matches!(
-        outcome,
-        zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
-    );
-    let listing = parse_ze_device_list(&stdout);
-    if !ran || listing.is_empty() {
-        let why = if ran {
-            "no devices listed".to_string()
-        } else {
-            outcome.describe()
-        };
-        tracing::warn!(
-            "listing the Level Zero devices with {} failed ({why}); the Intel GPUs keep \
-             discovery's numbering, which is off by one where Level Zero also drives an Intel \
-             integrated GPU",
-            probe.display()
-        );
-        return;
-    }
-    let before: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
-    match apply_level_zero_indices(gpus, &listing) {
-        Ok(()) => {
-            let after: Vec<u32> = gpus.iter().map(|g| g.device_index).collect();
-            if after != before {
-                tracing::info!(
-                    "Intel GPUs numbered as Level Zero enumerates them (an integrated GPU counts \
-                     too): {before:?} -> {after:?}"
-                );
-            }
-        }
-        Err(e) => tracing::warn!("{e}; the Intel GPUs keep discovery's numbering"),
-    }
-}
-
-/// Detect Intel discrete GPUs: from sysfs on Linux, from the PnP display devices on Windows.
-fn detect_intel_gpus() -> Vec<DetectedGpu> {
+/// Detect Intel discrete GPUs: from sysfs on Linux, from the PnP display devices on Windows. Also
+/// how many other Intel GPUs the host has (an integrated one, or a card whose PCI address could
+/// not be read), which Level Zero numbers too (`number_by_level_zero`).
+fn detect_intel_gpus() -> (Vec<DetectedGpu>, usize) {
     #[cfg(windows)]
     {
         detect_intel_gpus_windows()
@@ -1046,13 +1119,12 @@ fn detect_intel_gpus() -> Vec<DetectedGpu> {
 const WINDOWS_DISPLAY_DEVICES_PS: &str = r#"Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" | ForEach-Object { $p = @{}; Get-PnpDeviceProperty -InstanceId $_.PNPDeviceID -KeyName DEVPKEY_Device_LocationInfo,DEVPKEY_Device_Driver,DEVPKEY_Device_BusNumber,DEVPKEY_Device_Address -ErrorAction SilentlyContinue | ForEach-Object { $p[$_.KeyName] = $_.Data }; $mem = ''; if ($p['DEVPKEY_Device_Driver']) { $mem = (Get-ItemProperty ('HKLM:\SYSTEM\CurrentControlSet\Control\Class\' + $p['DEVPKEY_Device_Driver']) -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize' }; '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.Name, $_.PNPDeviceID, $p['DEVPKEY_Device_LocationInfo'], $mem, $p['DEVPKEY_Device_BusNumber'], $p['DEVPKEY_Device_Address'] }"#;
 
 /// Detect Intel discrete GPUs on Windows, which has no sysfs: list the PnP display devices
-/// through PowerShell and keep Intel's discrete parts (see `parse_windows_intel_gpus`).
+/// through PowerShell and keep Intel's discrete parts (see `parse_windows_intel_gpus`), and count
+/// the other Intel display devices.
 #[cfg(windows)]
-fn detect_intel_gpus_windows() -> Vec<DetectedGpu> {
-    query_windows_intel_gpus()
-        .into_iter()
-        .map(|(gpu, _)| gpu)
-        .collect()
+fn detect_intel_gpus_windows() -> (Vec<DetectedGpu>, usize) {
+    let (gpus, others) = query_windows_intel_gpus();
+    (gpus.into_iter().map(|(gpu, _)| gpu).collect(), others)
 }
 
 /// The VRAM of the Intel GPU at `pci_bus_id`, where the platform reports it: on Windows, what its
@@ -1116,12 +1188,19 @@ fn remember_intel_vram(known: &mut HashMap<String, u64>, pci: &str, bytes: u64) 
 }
 
 /// The Intel discrete GPUs on Windows with their VRAM (see `WINDOWS_DISPLAY_DEVICES_PS`), each size
-/// also remembered in [`INTEL_VRAM`].
+/// also remembered in [`INTEL_VRAM`], and how many other Intel display devices there are
+/// (`other_intel_display_devices`).
 #[cfg(windows)]
-fn query_windows_intel_gpus() -> Vec<(DetectedGpu, Option<u64>)> {
-    let gpus = run_windows_display_devices_ps("Intel GPUs")
-        .map(|stdout| parse_windows_intel_gpus_with_vram(&stdout))
-        .unwrap_or_default();
+fn query_windows_intel_gpus() -> (Vec<(DetectedGpu, Option<u64>)>, usize) {
+    let Some(stdout) = run_windows_display_devices_ps("Intel GPUs") else {
+        let _ = INTEL_VRAM
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new);
+        return (Vec::new(), 0);
+    };
+    let gpus = parse_windows_intel_gpus_with_vram(&stdout);
+    let others = other_intel_display_devices(&stdout, gpus.len());
     let mut known = INTEL_VRAM.lock().unwrap_or_else(|e| e.into_inner());
     let known = known.get_or_insert_with(HashMap::new);
     for (gpu, vram) in &gpus {
@@ -1129,7 +1208,24 @@ fn query_windows_intel_gpus() -> Vec<(DetectedGpu, Option<u64>)> {
             remember_intel_vram(known, &gpu.pci_bus_id, *bytes);
         }
     }
-    gpus
+    (gpus, others)
+}
+
+/// How many Intel PCI display devices `output` (`WINDOWS_DISPLAY_DEVICES_PS`) lists besides the
+/// `kept` discrete cards: integrated GPUs, and cards left out for an unreadable address. Level Zero
+/// numbers them too.
+#[cfg(any(windows, test))]
+fn other_intel_display_devices(output: &str, kept: usize) -> usize {
+    output
+        .lines()
+        .filter(|line| {
+            line.trim()
+                .split('|')
+                .nth(1)
+                .is_some_and(|id| id.trim().to_uppercase().starts_with("PCI\\VEN_8086&DEV_"))
+        })
+        .count()
+        .saturating_sub(kept)
 }
 
 /// The output of `WINDOWS_DISPLAY_DEVICES_PS`, or `None` (logged, as listing them for `what`) if
@@ -1312,24 +1408,26 @@ const DRM_CLASS: Option<&str> = Some("/sys/class/drm");
 const DRM_CLASS: Option<&str> = None;
 
 /// Detect Intel discrete GPUs via /sys/class/drm/card*/device/ (see
-/// `is_discrete_intel_sysfs_device`).
+/// `is_discrete_intel_sysfs_device`), and count the other Intel GPUs there (integrated ones, and
+/// any without a readable PCI address).
 #[cfg_attr(windows, allow(dead_code))]
-fn detect_intel_gpus_sysfs() -> Vec<DetectedGpu> {
+fn detect_intel_gpus_sysfs() -> (Vec<DetectedGpu>, usize) {
     let Some(drm_base) = DRM_CLASS.map(Path::new) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     if !drm_base.is_dir() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
 
     let mut entries: Vec<_> = match std::fs::read_dir(drm_base) {
         Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
-        Err(_) => return Vec::new(),
+        Err(_) => return (Vec::new(), 0),
     };
     // Numeric cardN order (card10 must sort after card2, not before it).
     entries.sort_by_key(|e| card_number(&e.file_name().to_string_lossy()));
 
     let mut gpus = Vec::new();
+    let mut others = 0;
     let mut device_index: u32 = 0;
 
     for entry in entries {
@@ -1358,6 +1456,7 @@ fn detect_intel_gpus_sysfs() -> Vec<DetectedGpu> {
             &read_pci_slot_from_uevent(&device_dir.join("uevent")).unwrap_or_default(),
         );
         if pci_bus_id.is_empty() {
+            others += 1;
             continue;
         }
 
@@ -1367,6 +1466,7 @@ fn detect_intel_gpus_sysfs() -> Vec<DetectedGpu> {
             .and_then(|d| u16::from_str_radix(d.trim().trim_start_matches("0x"), 16).ok());
         let has_local_memory = device_dir.join("tile0").is_dir() || pci_bar2_nonempty(&device_dir);
         if !is_discrete_intel_sysfs_device(device_id, &pci_bus_id, has_local_memory) {
+            others += 1;
             continue;
         }
 
@@ -1384,7 +1484,7 @@ fn detect_intel_gpus_sysfs() -> Vec<DetectedGpu> {
         device_index += 1;
     }
 
-    gpus
+    (gpus, others)
 }
 
 /// An Intel discrete card's device memory as its driver reports it: `(total, used)` in bytes over its
@@ -3877,30 +3977,78 @@ mod tests {
         assert!(listing[0].integrated);
         assert_eq!(listing[2].pci_bus_id, "0000:0a:00.0");
         let mut gpus = vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
-        apply_level_zero_indices(&mut gpus, &listing).unwrap();
+        assert!(number_by_level_zero(&mut gpus, Ok(listing.as_slice()), 1).is_empty());
+        assert_eq!(gpus.len(), 2);
         assert_eq!(gpus[0].device_index, 1);
         assert_eq!(gpus[1].device_index, 2);
     }
 
+    /// A card Level Zero cannot be asked to pin gets no worker: kept on discovery's numbering (as
+    /// these cards used to be), its worker would drive another device. The others keep the index
+    /// the listing gives them.
     #[test]
-    fn level_zero_numbering_is_all_or_nothing() {
-        // A card the listing does not have: nobody is renumbered.
+    fn a_card_level_zero_cannot_pin_is_left_out() {
+        // A card the listing does not have: left out; the listed one is numbered as listed (its
+        // discovery index, 0, is the integrated GPU's).
         let listing = parse_ze_device_list(concat!(
             "ze|0|0|0000:00:02.0|1|0x7d55|iGPU\n",
             "ze|0|1|0000:03:00.0|0|0xe20b|B580\n",
         ));
         let mut gpus = vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
-        assert!(apply_level_zero_indices(&mut gpus, &listing).is_err());
-        assert_eq!((gpus[0].device_index, gpus[1].device_index), (0, 1));
+        let left_out = number_by_level_zero(&mut gpus, Ok(listing.as_slice()), 1);
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        assert!(left_out[0].contains("0000:0a:00.0"), "{left_out:?}");
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(
+            (gpus[0].pci_bus_id.as_str(), gpus[0].device_index),
+            ("0000:03:00.0", 1)
+        );
         // Two cards on two drivers at the same index: the mask could not tell them apart.
         let listing = parse_ze_device_list(concat!(
             "ze|0|0|0000:03:00.0|0|0xe20b|B580\n",
             "ze|1|0|0000:0a:00.0|0|0x56a0|A770\n",
         ));
-        assert!(apply_level_zero_indices(&mut gpus, &listing).is_err());
-        assert_eq!((gpus[0].device_index, gpus[1].device_index), (0, 1));
+        let mut gpus = vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
+        assert_eq!(
+            number_by_level_zero(&mut gpus, Ok(listing.as_slice()), 0).len(),
+            2
+        );
+        assert!(gpus.is_empty());
         // A worker that predates the flag prints no `ze|` lines.
         assert!(parse_ze_device_list("0|0000:03:00.0|0|1|x\n").is_empty());
+    }
+
+    /// Without Level Zero's listing, discovery's numbering is kept where it is Level Zero's (no
+    /// other Intel GPU on the host), and nothing is pinned beside an integrated GPU, which Level
+    /// Zero numbers first: there a worker pinned by discovery's index 0 drove the integrated GPU.
+    #[test]
+    fn without_a_listing_no_card_is_pinned_beside_another_intel_gpu() {
+        let cards = || vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
+        let mut gpus = cards();
+        assert!(number_by_level_zero(&mut gpus, Err("it timed out"), 0).is_empty());
+        assert_eq!(
+            gpus.iter().map(|g| g.device_index).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        let mut gpus = cards();
+        let left_out = number_by_level_zero(&mut gpus, Err("it timed out"), 1);
+        assert!(gpus.is_empty());
+        assert_eq!(left_out.len(), 2);
+        assert!(left_out[0].contains("it timed out"), "{left_out:?}");
+        // What counts as another Intel GPU on Windows: an Intel PCI display device not kept as a card.
+        let out = [
+            r"AMD Radeon(TM) Graphics|PCI\VEN_1002&DEV_13C0&SUBSYS_D0001458&REV_C9\4&1&0&0|PCI bus 19, device 0, function 0||25|0",
+            r"Intel(R) Arc(TM) B580 Graphics|PCI\VEN_8086&DEV_E20B&SUBSYS_11001849&REV_00\6&1&0&0|PCI bus 3, device 0, function 0|12884901888|3|0",
+            r"Intel(R) Graphics|PCI\VEN_8086&DEV_7D55&SUBSYS_00000000&REV_08\3&1&0&10|PCI bus 0, device 2, function 0||0|131072",
+        ]
+        .join("\r\n");
+        let kept = parse_windows_intel_gpus_with_vram(&out).len();
+        assert_eq!(kept, 1);
+        assert_eq!(other_intel_display_devices(&out, kept), 1);
+        assert_eq!(
+            other_intel_display_devices(&out.replace("DEV_7D55", "DEV_E20B"), 2),
+            0
+        );
     }
 
     #[test]

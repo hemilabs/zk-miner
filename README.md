@@ -2259,6 +2259,13 @@ Intel card whose size Windows does not report, since nothing before a proof woul
 a card too small for it; the log says so, and `ZKMINER_MIN_AVAILABLE_VRAM_MB=0` lifts it, at the
 risk of proofs that run out of memory part-way.
 
+Intel cards' workers are pinned by the index Level Zero gives each card, which the risc0 Intel
+worker (`zkminer-prove-risc0-intel --list-ze-devices`) lists at start. A card Level Zero does not
+list gets no worker; and if the listing cannot be had at all on a PC with another Intel GPU (an
+integrated one, which Level Zero counts first), no Intel worker is started, since one pinned by
+the miner's own numbering would run on the other GPU. `PAGE: INTEL-GPU-UNPINNED` says which cards
+and why.
+
 The dashboard's Settings screen turns devices, backends and device x backend pairs off and on while
 the miner runs; it saves them to `~/.zkminer/devices.toml`, which every start applies (headless
 too) among the workers the config started. So the config decides what starts, and the file what
