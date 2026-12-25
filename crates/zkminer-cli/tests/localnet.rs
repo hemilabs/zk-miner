@@ -2081,10 +2081,17 @@ impl Miner {
             let _ = self.child.wait();
             return Some(ExitStatus::from_raw(0));
         }
-        // Windows: `zkminer stop` (drain) through its request file, which a headless miner polls.
+        // Windows: `zkminer stop` (drain) through its request file, which a headless miner polls,
+        // written as `zkminer stop` writes it: this account's alone (the miner obeys no other).
         #[cfg(windows)]
-        std::fs::write(self.dir.join(".zkminer").join("stop-request"), "drain")
-            .expect("write the stop request");
+        {
+            use std::io::Write;
+            let path = self.dir.join(".zkminer").join("stop-request");
+            let _ = std::fs::remove_file(&path);
+            zkminer_config::wallet::create_private(&path)
+                .and_then(|mut f| f.write_all(b"drain"))
+                .expect("write the stop request");
+        }
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             if let Some(status) = self.exit_status() {

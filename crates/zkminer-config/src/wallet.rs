@@ -1331,6 +1331,180 @@ pub fn create_private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What lets another account of the PC into a directory with the owner and DACL `view` (`user`:
+/// this account's SID): another owner (it may change the DACL), no DACL, or an allow entry for
+/// anyone but this user, SYSTEM, Administrators and CREATOR OWNER (who is this user for what this
+/// user makes there), an inherit-only one included, as that one reaches what is made inside. A
+/// DACL inherited from a private parent (the profile's) is no problem.
+#[cfg(any(windows, test))]
+fn dir_exposure(view: &AclView, user: &str) -> Vec<String> {
+    const CREATOR_OWNER: &str = "S-1-3-0";
+    let mut problems = Vec::new();
+    match view.owner.as_deref() {
+        Some(o) if o == user || o == ADMINISTRATORS_SID => {}
+        Some(o) => problems.push(format!("owned by {}", account_of(o))),
+        None => problems.push("its owner could not be read".to_string()),
+    }
+    match &view.dacl {
+        None => problems.push("it has no ACL: anyone may open it".to_string()),
+        Some(dacl) => {
+            for ace in dacl.entries.iter().filter(|a| !denies(a.kind)) {
+                match ace.sid.as_deref() {
+                    Some(sid)
+                        if [user, SYSTEM_SID, ADMINISTRATORS_SID, CREATOR_OWNER].contains(&sid) => {
+                    }
+                    Some(sid) => problems.push(format!(
+                        "an entry (rights {:#x}) for {}",
+                        ace.mask,
+                        account_of(sid)
+                    )),
+                    None => problems.push(format!(
+                        "an entry it does not understand (type {}, rights {:#x})",
+                        ace.kind, ace.mask
+                    )),
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// Windows: what lets another account of the PC into the miner's state directory `dir`
+/// (`~/.zkminer`, or the directory it is a link to: followed), [`dir_exposure`]; empty when only
+/// this account (and SYSTEM, Administrators) may. `Err` when its owner and DACL cannot be read.
+#[cfg(windows)]
+pub fn state_dir_exposure(dir: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let user = current_user_sid()?;
+    Ok(dir_exposure(&win_security::acl_view_of(dir)?, &user))
+}
+
+/// Windows, at every start: make the miner's state directory `dir` (`~/.zkminer`, or the directory
+/// it is a link to, which the operator may keep on another disk) this account's alone, as Linux
+/// makes it 0700: owned by this account, with a protected DACL granting this account, SYSTEM and
+/// Administrators full control, inherited by everything in it (the journal, the requests, the lock
+/// file the miner writes there take the folder's entries). A folder made below a volume's root
+/// inherits Authenticated Users: Modify, and every account of the PC could then leave a stop
+/// request the miner obeys, take its lock, hold its journal, read `.env`, or swap the folder.
+/// `Ok(problems)` when it had to be repaired (what it was), `Ok(empty)` when it was private;
+/// `Err` (why, and what to do) when it is not and cannot be made so: another account owns it and
+/// this one may not take it, or the volume keeps no ACL (a share, FAT).
+#[cfg(windows)]
+pub fn ensure_private_state_dir(dir: &std::path::Path) -> std::result::Result<Vec<String>, String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn SetNamedSecurityInfoW(
+            name: *const u16,
+            object_type: i32,
+            information: u32,
+            owner: *mut std::ffi::c_void,
+            group: *mut std::ffi::c_void,
+            dacl: *mut std::ffi::c_void,
+            sacl: *mut std::ffi::c_void,
+        ) -> u32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut std::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorOwner(
+            descriptor: *mut std::ffi::c_void,
+            owner: *mut *mut std::ffi::c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            descriptor: *mut std::ffi::c_void,
+            present: *mut i32,
+            dacl: *mut *mut std::ffi::c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    const SE_FILE_OBJECT: i32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x4;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    let user = current_user_sid().map_err(|e| format!("this account could not be read ({e})"))?;
+    let remedy = format!(
+        "As an administrator, in cmd or PowerShell: `icacls \"{}\" /setowner \"*{user}\"`, then \
+         start the miner again (it makes the folder private itself); or keep the state on a local \
+         NTFS disk",
+        dir.display()
+    );
+    let before = state_dir_exposure(dir).map_err(|e| {
+        format!("its owner and ACL could not be read ({e}): it may be on a share or a disk that keeps none. {remedy}")
+    })?;
+    if before.is_empty() {
+        return Ok(before);
+    }
+    let sddl: Vec<u16> = private_dir_sddl(&user).encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated SDDL string and out-pointers; the descriptor is freed below, and
+    // the owner and DACL pointers point into it.
+    let status = unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(format!(
+                "its new ACL could not be made ({})",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let (mut owner, mut dacl, mut present, mut defaulted) =
+            (std::ptr::null_mut(), std::ptr::null_mut(), 0, 0);
+        let parts = GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) != 0
+            && GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) != 0;
+        // Owner first, DACL protected: what is inherited below is recomputed from it.
+        let status = if parts {
+            SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        } else {
+            u32::MAX
+        };
+        LocalFree(descriptor);
+        status
+    };
+    if status != 0 {
+        let why = if status == u32::MAX {
+            std::io::Error::other("its new ACL could not be read")
+        } else {
+            std::io::Error::from_raw_os_error(status as i32)
+        };
+        return Err(format!(
+            "other accounts of this PC may change it ({}), and it could not be made this account's \
+             alone ({why}). {remedy}",
+            before.join("; ")
+        ));
+    }
+    match state_dir_exposure(dir) {
+        Ok(after) if after.is_empty() => Ok(before),
+        Ok(after) => Err(format!(
+            "it was made this account's alone, but other accounts may still change it ({}). \
+             {remedy}",
+            after.join("; ")
+        )),
+        Err(e) => Err(format!("its ACL could not be read back ({e}). {remedy}")),
+    }
+}
+
 /// Elsewhere [`create_private_dirs`] is `create_dir_all`: a directory below another user's is not
 /// theirs to rename.
 #[cfg(not(windows))]
@@ -1712,6 +1886,123 @@ mod tests {
 
     /// The well-known first Anvil/Hardhat dev key (public, never funded on a real chain).
     const TEST_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
+    /// Windows: the state directory is judged by who may get in: a DACL inherited from a private
+    /// profile is fine, an entry for Authenticated Users (an inherit-only one too: it reaches what
+    /// is made inside) or another owner is not; CREATOR OWNER is this user for what this user makes.
+    #[cfg(windows)]
+    #[test]
+    fn a_state_directory_is_private_only_to_this_account() {
+        let user = "S-1-5-21-1-2-3-1001";
+        let open = |sddl: &str| dir_exposure(&view(sddl), user);
+        assert!(open(&format!(
+            "O:{user}D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;{user})"
+        ))
+        .is_empty());
+        assert!(open(&format!(
+            "O:{user}D:P(A;OICI;FA;;;{user})(A;OICIIO;FA;;;CO)(D;;FA;;;WD)"
+        ))
+        .is_empty());
+        let p = open(&format!(
+            "O:{user}D:AI(A;ID;0x1301bf;;;AU)(A;OICIIOID;GA;;;AU)(A;OICIID;FA;;;{user})"
+        ));
+        assert!(
+            p.len() == 2 && p.iter().all(|x| x.contains("Authenticated Users")),
+            "{p:?}"
+        );
+        assert!(!open(&format!("O:BUD:P(A;OICI;FA;;;{user})")).is_empty());
+        assert!(!open(&format!("O:{user}D:NO_ACCESS_CONTROL")).is_empty());
+    }
+
+    /// Windows, on a real folder made the way a folder below a volume root is (Authenticated
+    /// Users: Modify, inherited by what is made inside): the start makes it this account's alone,
+    /// what is inside loses the entry too, and a second start changes nothing. A request written
+    /// `create_private`'s way passes the check the miner makes before it obeys one, one written
+    /// plainly into the folder does not.
+    #[cfg(windows)]
+    #[test]
+    fn an_open_state_directory_is_made_private_at_start() {
+        let root = temp_dir("state-private");
+        let user = current_user_sid().unwrap();
+        let state = root.join("state");
+        {
+            #[repr(C)]
+            struct SecurityAttributes {
+                length: u32,
+                descriptor: *mut std::ffi::c_void,
+                inherit_handle: i32,
+            }
+            #[link(name = "advapi32")]
+            extern "system" {
+                fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl: *const u16,
+                    revision: u32,
+                    descriptor: *mut *mut std::ffi::c_void,
+                    size: *mut u32,
+                ) -> i32;
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateDirectoryW(name: *const u16, attributes: *const SecurityAttributes)
+                    -> i32;
+                fn LocalFree(mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+            }
+            use std::os::windows::ffi::OsStrExt;
+            let sddl: Vec<u16> =
+                format!("O:{user}D:P(A;OICI;0x1301bf;;;AU)(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)")
+                    .encode_utf16()
+                    .chain([0])
+                    .collect();
+            let name: Vec<u16> = state.as_os_str().encode_wide().chain([0]).collect();
+            let mut descriptor = std::ptr::null_mut();
+            // SAFETY: test FFI: a NUL-terminated SDDL and path, a descriptor freed after.
+            unsafe {
+                assert!(
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        1,
+                        &mut descriptor,
+                        std::ptr::null_mut()
+                    ) != 0
+                );
+                let attributes = SecurityAttributes {
+                    length: std::mem::size_of::<SecurityAttributes>() as u32,
+                    descriptor,
+                    inherit_handle: 0,
+                };
+                assert!(CreateDirectoryW(name.as_ptr(), &attributes) != 0);
+                LocalFree(descriptor);
+            }
+        }
+        let journal = state.join("job_journal.json");
+        std::fs::write(&journal, b"{}").unwrap();
+        assert!(!state_dir_exposure(&state).unwrap().is_empty());
+        let was = ensure_private_state_dir(&state).unwrap();
+        assert!(
+            was.iter().any(|w| w.contains("Authenticated Users")),
+            "{was:?}"
+        );
+        assert!(state_dir_exposure(&state).unwrap().is_empty());
+        let inside = win_security::sddl(&journal, win_security::DACL).unwrap();
+        assert!(!inside.contains(";;;AU)"), "{inside}");
+        assert!(ensure_private_state_dir(&state).unwrap().is_empty());
+        // The stop request's check: written privately, or plainly.
+        let private = state.join("stop-request");
+        {
+            use std::io::Write;
+            create_private(&private)
+                .unwrap()
+                .write_all(b"drain")
+                .unwrap();
+        }
+        assert!(ensure_private_file(&private).is_ok());
+        let plain = state.join("plain-request");
+        std::fs::write(&plain, b"abandon").unwrap();
+        assert!(ensure_private_file(&plain).is_err());
+        // A folder whose ACL cannot be read: refused, never taken for private.
+        assert!(ensure_private_state_dir(&root.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// Windows: every folder made for a config or a key file is this user's alone from its creation
     /// (a protected DACL: nothing inherited from a volume root that lets every authenticated user

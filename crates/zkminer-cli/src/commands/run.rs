@@ -1160,10 +1160,22 @@ pub(crate) fn parse_stop_mode(word: &str) -> Option<zkminer_tui::state::StopMode
 fn take_stop_request_file() -> Option<Result<zkminer_tui::state::StopMode, String>> {
     let path = stop_request_path();
     let word = std::fs::read_to_string(&path).ok()?;
+    // Only one `zkminer stop` of this account wrote (`create_private`, as the stake request's): one
+    // another account could write or replace is not obeyed. The directory is this account's too
+    // (`hold_instance_lock`).
+    let private = zkminer_config::wallet::ensure_private_file(&path);
     if let Err(e) = std::fs::remove_file(&path) {
         // Left in place it would be read again every second.
         tracing::error!(
             "cannot remove the stop request {}: {e} — ignoring it",
+            path.display()
+        );
+        return None;
+    }
+    if let Err(e) = private {
+        tracing::error!(
+            "ignored a stop request that is not this account's alone ({}): {e:#}. `zkminer stop` \
+             writes one only this account can change; run it again",
             path.display()
         );
         return None;
@@ -1966,8 +1978,10 @@ pub(crate) fn hold_instance_lock(role: &str) -> Result<()> {
     static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
     let dir = instance_dir(dirs::home_dir())?;
     // Private to this user: anyone who can open the lock file can hold it (flock needs no write
-    // access), and a held lock keeps a restarted miner from recovering its locks. (On Windows the
-    // profile directory is already private to its user.)
+    // access), and a held lock keeps a restarted miner from recovering its locks; and anyone who can
+    // write here can leave a stop request the miner obeys. On Windows the profile directory is
+    // private, but `~/.zkminer` may be a link to a folder on another disk, and one made below a
+    // volume's root lets every account of the PC modify it: made this account's alone below.
     #[cfg(unix)]
     {
         let mut builder = std::fs::DirBuilder::new();
@@ -1988,7 +2002,25 @@ pub(crate) fn hold_instance_lock(role: &str) -> Result<()> {
         }
     }
     #[cfg(windows)]
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    {
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        match zkminer_config::wallet::ensure_private_state_dir(&dir) {
+            Ok(was) if was.is_empty() => {}
+            Ok(was) => tracing::warn!(
+                "{} was open to other accounts of this PC ({}): it is this account's alone now \
+                 (with SYSTEM and Administrators). Another account could have left a stop request \
+                 there, held its files or read `.env` meanwhile",
+                dir.display(),
+                was.join("; ")
+            ),
+            Err(why) => anyhow::bail!(
+                "{} (where the miner keeps its journal, its lock and the requests it obeys) is not \
+                 private to this account: {why}. Refusing to start: another account of this PC \
+                 could stop the miner, keep it from starting, hold its journal or read its files",
+                dir.display()
+            ),
+        }
+    }
     let path = dir.join("miner.lock");
     #[cfg(unix)]
     let file = {

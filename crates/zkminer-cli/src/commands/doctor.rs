@@ -419,6 +419,34 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
     ) {
         report.say(Level::Warn, "key", warning);
     }
+    // The state directory (or what it links to): this account's alone, or the miner refuses to
+    // start (`wallet::ensure_private_state_dir`, which repairs one this account owns).
+    #[cfg(windows)]
+    {
+        let state = ZkMinerConfig::default_dir();
+        if state.is_dir() {
+            match zkminer_config::wallet::state_dir_exposure(&state) {
+                Ok(open) if open.is_empty() => {}
+                Ok(open) => report.say(
+                    Level::Fail,
+                    "state",
+                    format!(
+                        "{} is open to other accounts of this PC ({}): any of them could leave a stop \
+                         request the miner obeys, take its lock or read its files. The miner makes it \
+                         this account's alone at its next start where this account owns it, and \
+                         refuses to start otherwise",
+                        state.display(),
+                        open.join("; ")
+                    ),
+                ),
+                Err(e) => report.say(
+                    Level::Warn,
+                    "state",
+                    format!("{}: its owner and ACL could not be read ({e})", state.display()),
+                ),
+            }
+        }
+    }
     // With Low-integrity workers, the label that keeps them from the key: there, or settable.
     #[cfg(windows)]
     if zkminer_prover::windows_sandbox::low_il_workers() {

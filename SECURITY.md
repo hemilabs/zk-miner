@@ -974,7 +974,13 @@ escape its executor:
   the one `zkminer init --import-env-key` copied it from, and `ZKMINER_PRIVATE_KEY`), whatever the
   key source: importing the key into a key file deletes no copy, every process of the user reads
   the first, and every user's, Low ones included, the others. Every command that starts a process takes
-  those variables out of its own environment first, so none it starts inherits one. The label
+  those variables out of its own environment first, so none it starts inherits one. Against
+  other accounts, `~/.zkminer` itself (or the directory it is a link to, which may be on another
+  disk, where a folder made below the root lets every account change it) is made this account's
+  alone at every start: owner and protected DACL of the account, SYSTEM and Administrators,
+  inherited by what is in it; a start where that cannot be done (another account owns it, the
+  disk keeps no ACL) refuses, saying why. A stop request, like a stake request, is obeyed only
+  when written so that no other account can change it. The label
   keeps out this user's Low-integrity processes only: what another account of
   the PC may do with the key file is its DACL's. A key file whose DACL lets another account in (a
   folder made below `C:\` lets Users and Authenticated Users read what is made in it; a file

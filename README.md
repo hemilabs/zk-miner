@@ -1929,7 +1929,11 @@ Worth knowing:
   stages gigabytes there, which on a tmpfs would be RAM the miner does not count. Each worker has
   a directory of its own (mode 0700): `<segment_dir>/inline/<pid>-<start>` when `[retention]` is
   configured, beside the witness proofs', else `~/.zkminer/risc0-segments/<pid>-<start>`
-  (`~/.zkminer` may be a link of yours to a directory of yours, on another disk). Keep room there:
+  (`~/.zkminer` may be a link of yours to a directory of yours, on another disk; at every start
+  the miner makes that directory yours alone, as Linux makes it 0700: on Windows owner and
+  protected ACL of your account, SYSTEM and Administrators, since a folder made below a disk's
+  root lets every account of the PC change it, and it refuses to start when that cannot be done,
+  saying why). Keep room there:
   an inline risc0 job is claimed only while its segments (estimated at 4 bytes per sized cycle)
   fit beside those of every proof planned or running, witness ones included, with 1 GiB to spare,
   and a worker does not start a proof with under 1 GiB free. A proof that fails while the disk

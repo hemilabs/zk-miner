@@ -1681,12 +1681,12 @@ fn label_state_dir(state: &Path) -> Result<(), String> {
     }
 }
 
-/// The miner's state in `state` (`~/.zkminer`) that holds no secret but that a Low worker must not
-/// be able to hold open or lock, labelled like the journal ([`label_secret`]): the slash latch, a
-/// stop or stake request waiting there (each is written labelled; one from an older version is
-/// not), the instance lock and its holder (a Low process that outlived the miner and took the lock
-/// would refuse every later start), and what the miner rewrites there and reads again while
-/// workers run (born labelled now, [`STATE_DIR_LABEL`]; one an older version wrote is not); the
+/// The miner's state in `state` (`~/.zkminer`) that a Low worker must not be able to read, hold
+/// open or lock, labelled like the journal ([`label_secret`]): every file directly in it (the slash
+/// latch, a stop or stake request, the instance lock and its holder, which a Low process that
+/// outlived the miner could take and so refuse every later start, what the miner rewrites there
+/// and reads again while workers run, and any copy the operator made there; each is born labelled
+/// now, [`STATE_DIR_LABEL`], one an older version wrote or one copied in is not), but programs; the
 /// directories whose files only the miner reads (the Keccak STARK stage's `pq-seals` and `pq`, the
 /// logs, the ELF cache, and a watch-only run's), made if missing so that what is written there
 /// later inherits the label; and the program directories' own label ([`PROGRAM_DIRS`]), read back.
@@ -1698,27 +1698,30 @@ fn label_state(state: &Path) {
     if !state.is_dir() {
         return;
     }
-    let files = [
-        "slash_latch.json",
-        "stop-request",
-        "stake-request",
-        "stake-request.taken",
-        "miner.lock",
-        "miner.lock.holder",
-        "stop-response",
-        "devices.toml",
-        "benchmarks.json",
-        "sp1_vkeys.json",
-        "host_peaks.json",
-        "sp1_shard_caps.json",
-    ];
+    // Every file directly in it, not only those the miner names (the slash latch, a request, the
+    // instance lock, what it rewrites): a copy the operator made there (`key - Copy`, an editor's
+    // backup of `.env`) or one an older version wrote is as open as the file it copies. Not a
+    // program or library: an old layout's worker beside the state must stay loadable at Low.
+    let files: Vec<PathBuf> = std::fs::read_dir(state)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .map(|e| e.path())
+                .filter(|p| {
+                    !p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
+                        x.eq_ignore_ascii_case("exe") || x.eq_ignore_ascii_case("dll")
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let present_dirs = ["watch"]
         .into_iter()
         .filter(|name| state.join(name).is_dir());
     let failed = files
-        .iter()
-        .map(|name| state.join(name))
-        .filter(|path| path.is_file() && !has_no_read_up_label(path).unwrap_or(false))
+        .into_iter()
+        .filter(|path| !has_no_read_up_label(path).unwrap_or(false))
         .filter_map(|path| {
             let e = label_secret(&path).err()?;
             Some(format!("{} ({e})", path.display()))
@@ -4133,9 +4136,18 @@ mod tests {
         for file in &rewritten {
             std::fs::write(file, b"{}").unwrap();
         }
-        let other = state.join("notes.txt");
+        // A copy the operator made beside the key: closed too; a program beside the state is not
+        // (an old layout's worker must stay loadable), nor a file in a directory of its own.
+        let copy = state.join("key - Copy");
+        std::fs::write(&copy, b"{}").unwrap();
+        let program = state.join("old-worker.dll");
+        std::fs::write(&program, b"MZ").unwrap();
+        let other = state.join("provers").join("notes.txt");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
         std::fs::write(&other, b"{}").unwrap();
         label_state(&state);
+        assert!(has_no_read_up_label(&copy).unwrap());
+        assert!(!has_no_read_up_label(&program).unwrap());
         for file in existing.iter().chain(&rewritten) {
             assert!(has_no_read_up_label(file).unwrap(), "{}", file.display());
         }
@@ -4152,7 +4164,6 @@ mod tests {
             std::fs::write(file, b"y").unwrap();
             assert!(has_no_read_up_label(file).unwrap(), "{}", file.display());
         }
-        // Only what is named: the rest of the directory is as it was.
         assert!(!has_no_read_up_label(&other).unwrap());
     }
 

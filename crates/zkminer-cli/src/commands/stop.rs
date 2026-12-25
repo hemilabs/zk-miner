@@ -46,14 +46,20 @@ fn write_request(mode: StopMode) -> Result<()> {
     let path = stop_request_path();
     // Our own temporary: two `zkminer stop` at once must not rename each other's half-written word.
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    // Windows, with Low-integrity workers: closed to them from its creation, like the journal. One
-    // of them holding the request open would keep the miner from reading it.
-    #[cfg(windows)]
-    let written =
-        zkminer_prover::windows_sandbox::write_secret_file(&tmp, stop_mode_word(mode).as_bytes());
-    #[cfg(not(windows))]
-    let written = std::fs::write(&tmp, stop_mode_word(mode));
-    written.with_context(|| format!("write {}", tmp.display()))?;
+    // This account's alone from its creation (`wallet::create_private`: on unix 0600; on Windows
+    // owner and protected DACL of this account and SYSTEM, and the label that keeps Low-integrity
+    // workers from reading or holding it), as the stake request is: the miner obeys only such a
+    // request (`take_stop_request_file`).
+    let _ = std::fs::remove_file(&tmp);
+    let written = zkminer_config::wallet::create_private(&tmp).and_then(|mut file| {
+        use std::io::Write;
+        file.write_all(stop_mode_word(mode).as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
     std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))
 }
 
