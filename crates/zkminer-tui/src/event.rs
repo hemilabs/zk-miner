@@ -53,10 +53,14 @@ pub struct BurstClassifier {
 
 impl BurstClassifier {
     /// The arrival of the key read at `at`, given when the key after it was read (`next`: `None`
-    /// when none came within [`BURST_GAP`]).
-    pub fn arrival(&mut self, at: Instant, next: Option<Instant>) -> KeyArrival {
+    /// when none came within [`BURST_GAP`]), and whether the dashboard was behind when it was read
+    /// (`backlog`: the event before found the queue full). A backlogged key was typed ahead or
+    /// pasted: the queue's pace, not the typing's, spaced it from its neighbours, so it is part of
+    /// a burst whatever the gaps.
+    pub fn arrival(&mut self, at: Instant, next: Option<Instant>, backlog: bool) -> KeyArrival {
         let close = |a: Instant, b: Instant| b.saturating_duration_since(a) < BURST_GAP;
-        let burst = self.last.is_some_and(|last| close(last, at))
+        let burst = backlog
+            || self.last.is_some_and(|last| close(last, at))
             || next.is_some_and(|next| close(at, next));
         self.last = Some(at);
         KeyArrival { at, burst }
@@ -69,6 +73,11 @@ enum Read {
     Other(AppEvent),
 }
 
+/// How many events wait for the dashboard at most. Past that the reader waits too, and a long
+/// paste's later keys are read at the dashboard's pace: they count as a burst
+/// ([`BurstClassifier::arrival`]'s `backlog`).
+const QUEUE: usize = 100;
+
 /// Spawn a background task that reads terminal events and sends them to a channel.
 ///
 /// Uses `spawn_blocking` so the synchronous `crossterm::event::poll()` call
@@ -76,15 +85,17 @@ enum Read {
 /// up to [`BURST_GAP`] after it arrives, until the next key or the gap says whether it came in a
 /// burst ([`BurstClassifier`]).
 pub fn spawn_event_reader(tick_rate: Duration) -> mpsc::Receiver<AppEvent> {
-    let (tx, rx) = mpsc::channel(100);
+    let (tx, rx) = mpsc::channel(QUEUE);
 
     tokio::task::spawn_blocking(move || {
         let mut bursts = BurstClassifier::default();
-        // The last key read, with when, not sent yet.
-        let mut held: Option<(KeyEvent, Instant)> = None;
+        // The last key read, with when and whether the dashboard was behind then, not sent yet.
+        let mut held: Option<(KeyEvent, Instant, bool)> = None;
+        // Whether the last event sent found the queue full.
+        let mut backlog = false;
         loop {
             let wait = match &held {
-                Some((_, at)) => BURST_GAP.saturating_sub(at.elapsed()),
+                Some((_, at, _)) => BURST_GAP.saturating_sub(at.elapsed()),
                 None => tick_rate,
             };
             // Check if there's a crossterm event within the wait
@@ -106,19 +117,26 @@ pub fn spawn_event_reader(tick_rate: Duration) -> mpsc::Receiver<AppEvent> {
                 _ => None,
             };
             let mut out = Vec::with_capacity(2);
-            if let Some((key, at)) = held.take() {
-                out.push(AppEvent::Key(key, bursts.arrival(at, next_key_at)));
+            if let Some((key, at, behind)) = held.take() {
+                out.push(AppEvent::Key(key, bursts.arrival(at, next_key_at, behind)));
             }
             match read {
-                Some(Read::Key(key, at)) => held = Some((key, at)),
+                Some(Read::Key(key, at)) => held = Some((key, at, backlog)),
                 Some(Read::Other(ev)) => out.push(ev),
                 // No event within tick_rate → send a tick (or the key held, at the end of its gap)
                 None if out.is_empty() => out.push(AppEvent::Tick),
                 None => {}
             }
             for ev in out {
-                if tx.blocking_send(ev).is_err() {
-                    return;
+                match tx.try_send(ev) {
+                    Ok(()) => backlog = false,
+                    Err(mpsc::error::TrySendError::Full(ev)) => {
+                        backlog = true;
+                        if tx.blocking_send(ev).is_err() {
+                            return;
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => return,
                 }
             }
         }
@@ -141,21 +159,28 @@ mod tests {
         let mut c = BurstClassifier::default();
         // A paste of three keys.
         assert!(
-            c.arrival(us(0), Some(us(40))).burst,
+            c.arrival(us(0), Some(us(40)), false).burst,
             "the first key of a paste"
         );
-        assert!(c.arrival(us(40), Some(us(80))).burst);
-        assert!(c.arrival(us(80), None).burst, "the last key of a paste");
+        assert!(c.arrival(us(40), Some(us(80)), false).burst);
+        assert!(
+            c.arrival(us(80), None, false).burst,
+            "the last key of a paste"
+        );
         // Typed, 150 ms apart, then a key repeating at 30 ms.
         let mut c = BurstClassifier::default();
-        assert!(!c.arrival(ms(0), None).burst);
-        assert!(!c.arrival(ms(150), None).burst);
-        assert!(!c.arrival(ms(300), Some(ms(330))).burst);
-        assert!(!c.arrival(ms(330), Some(ms(360))).burst);
+        assert!(!c.arrival(ms(0), None, false).burst);
+        assert!(!c.arrival(ms(150), None, false).burst);
+        assert!(!c.arrival(ms(300), Some(ms(330)), false).burst);
+        assert!(!c.arrival(ms(330), Some(ms(360)), false).burst);
         // One more just under the gap after it, which a person cannot.
-        assert!(c.arrival(ms(360), Some(ms(375))).burst);
-        assert!(c.arrival(ms(375), None).burst);
-        // A key well after the burst is on its own again.
-        assert!(!c.arrival(ms(500), None).burst);
+        assert!(c.arrival(ms(360), Some(ms(375)), false).burst);
+        assert!(c.arrival(ms(375), None, false).burst);
+        // A key well after the burst is on its own again...
+        assert!(!c.arrival(ms(500), None, false).burst);
+        // ...unless the dashboard was behind when it was read: a long paste's tail, read at the
+        // dashboard's pace once the queue filled, is spaced like typing but is not.
+        assert!(c.arrival(ms(900), None, true).burst);
+        assert!(!c.arrival(ms(1500), None, false).burst);
     }
 }
