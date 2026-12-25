@@ -53,17 +53,19 @@ pub const REFRESH_ENTRIES_PER_FRAME: usize = 1_000;
 /// The most entries a whole `RefreshPrefixes` may carry, over all its parts: what the broker holds
 /// for the miner, and what its floor then compares every connection against.
 pub const MAX_REFRESH_ENTRIES: usize = 16_000;
-/// The version of the control channel, which a broker reports with its `SelfTest` answer and the
-/// miner requires to be its own before it serves a witness job
-/// (`zkminer_witness_broker::client::BrokerClient::self_test`): the two ship together, and a
-/// request one of them understands otherwise than the other is not always refused. Any change to
-/// what either side reads on the control channel or on the connector's socket bumps it.
+/// The version of the control channel, which the miner asks a broker for before anything else
+/// (`ControlRequest::Version`, `zkminer_witness_broker::client::BrokerClient::check_version`) and
+/// requires to be its own before it sends it any other request or serves its connector; the
+/// broker reports it with its `SelfTest` answer too. The two ship together, and a request one of
+/// them understands otherwise than the other is not always refused. Any change to what either side
+/// reads on the control channel or on the connector's socket bumps it.
 /// 1: `RefreshPrefixes` in parts (`part`, `more`). A broker from before reports no version (read
 /// as 0), ignores both fields and takes every part for a whole list, so that its floor would end
 /// up with the last part only.
 /// 2: on Windows a connector answer carries the value of the pipe end a connection is relayed over
-/// (48 bytes), not a socket's protocol info (668 bytes). A broker of version 1 reads its answers
-/// out of frame and gets no connection.
+/// (48 bytes), not a socket's protocol info (668 bytes), and the miner asks the version first
+/// (`ControlRequest::Version`). A broker of version 1 cannot answer that, and would read the
+/// connector's answers out of frame.
 pub const CONTROL_VERSION: u32 = 2;
 /// The fd at which the broker finds its end of the control socketpair.
 pub const BROKER_CONTROL_FD: i32 = 3;
@@ -340,6 +342,11 @@ pub enum ControlRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         more: bool,
     },
+    /// The broker's [`CONTROL_VERSION`], answered by `Version`. The miner asks it first, before it
+    /// sends anything else or serves the broker's connector, and goes on only with a broker of its
+    /// own version. A broker from before it was asked cannot read it: it answers `Error{Malformed}`
+    /// under id 0, which is read as version 0.
+    Version,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -470,6 +477,10 @@ pub enum ControlResponse {
     /// `RefreshPrefixes` applied: the number of prefixes now in the floor.
     PrefixesRefreshed {
         count: u32,
+    },
+    /// The answer to `Version`: the broker's [`CONTROL_VERSION`].
+    Version {
+        control_version: u32,
     },
 }
 

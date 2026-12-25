@@ -221,6 +221,15 @@ async fn raw_control_frames() {
         let (id, body) = ask(7, ControlRequest::CheckProvisioned { sources: vec![] }, None);
         assert_eq!(id, 7);
         assert!(matches!(body, zkminer_witness::ipc::ControlResponse::Provisioned { ok } if ok.is_empty()));
+        // The question the miner asks first: the broker's control version.
+        let (id, body) = ask(8, ControlRequest::Version, None);
+        assert_eq!(id, 8);
+        assert_eq!(
+            body,
+            zkminer_witness::ipc::ControlResponse::Version {
+                control_version: zkminer_witness::ipc::CONTROL_VERSION
+            }
+        );
         miner
     })
     .await

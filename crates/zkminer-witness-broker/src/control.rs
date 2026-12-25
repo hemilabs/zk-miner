@@ -348,6 +348,12 @@ async fn dispatch(
             };
             let _ = tx.send((id, r, None)).await;
         }
+        ControlRequest::Version => {
+            let r = ControlResponse::Version {
+                control_version: zkminer_witness::ipc::CONTROL_VERSION,
+            };
+            let _ = tx.send((id, r, None)).await;
+        }
     }
 }
 

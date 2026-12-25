@@ -10,6 +10,8 @@
 //! ```
 //!
 //! Requests may be issued concurrently from many tasks; each gets its own id and its own answer.
+//! The first thing asked is the broker's control version ([`BrokerClient::check_version`]): every
+//! request waits for it, and a broker of another version is sent nothing else.
 //!
 //! # A broker that breaks the protocol (review r3 W1)
 //!
@@ -549,6 +551,11 @@ pub struct BrokerClient {
     /// Windows: what the broker's silence is judged by ([`Silence`]).
     #[cfg(windows)]
     silence: Arc<Mutex<Silence>>,
+    /// The broker's control version, once it answered (or 0: it could not read the question).
+    version: tokio::sync::OnceCell<u32>,
+    /// Told when the broker answers `Error{Malformed}` under id 0: what a broker from before the
+    /// version was asked answers it ([`BrokerClient::check_version`]).
+    unread_request: Arc<Notify>,
 }
 
 impl Drop for BrokerClient {
@@ -566,11 +573,13 @@ impl BrokerClient {
         let pending: Pending = Arc::default();
         let next_id = Arc::new(AtomicU64::new(1));
         let violation = Arc::new(Violation::default());
+        let unread_request = Arc::new(Notify::new());
         let reader = tokio::spawn(read_loop(
             sock.clone(),
             pending.clone(),
             next_id.clone(),
             violation.clone(),
+            unread_request.clone(),
         ));
         Ok(Self {
             sock,
@@ -583,6 +592,8 @@ impl BrokerClient {
             fetch_limit: fetch_limit(crate::config::TimeoutConfig::default().artifact_fetch()),
             refresh: tokio::sync::Mutex::new(()),
             too_large_paged: Mutex::new(None),
+            version: tokio::sync::OnceCell::new(),
+            unread_request,
         })
     }
 
@@ -595,11 +606,13 @@ impl BrokerClient {
         let next_id = Arc::new(AtomicU64::new(1));
         let violation = Arc::new(Violation::default());
         let silence: Arc<Mutex<Silence>> = Arc::default();
+        let unread_request = Arc::new(Notify::new());
         let reader = tokio::spawn(read_loop(
             sock.clone(),
             pending.clone(),
             next_id.clone(),
             violation.clone(),
+            unread_request.clone(),
             peer.clone(),
             silence.clone(),
         ));
@@ -616,6 +629,8 @@ impl BrokerClient {
             refresh: tokio::sync::Mutex::new(()),
             too_large_paged: Mutex::new(None),
             silence,
+            version: tokio::sync::OnceCell::new(),
+            unread_request,
         })
     }
 
@@ -697,8 +712,56 @@ impl BrokerClient {
         ))
     }
 
-    /// Sends a request and returns its entry in `pending` and the channel its answers arrive on.
+    /// The broker's control version, asked once, before anything else is sent to it: every request
+    /// waits for it, and the broker process serves the broker's connector only once it has passed
+    /// (`zkminer-witness-host`). [`ClientError::Version`] unless it is this build's, with what to
+    /// install. A broker of this build answers the question with its version. One from before the
+    /// question cannot read it and answers `Error{Malformed}` under id 0; that, or any other answer
+    /// under the question's id, is version 0. A channel that ends or a broker that does not answer
+    /// in time is not taken for a version: the next request asks again.
+    pub async fn check_version(&self) -> Result<(), ClientError> {
+        let version = self
+            .version
+            .get_or_try_init(|| async {
+                let asked = self.call_raw(ControlRequest::Version, None, CALL_TIMEOUT);
+                tokio::select! {
+                    answer = asked => match answer {
+                        Ok((ControlResponse::Version { control_version }, None)) => {
+                            Ok(control_version)
+                        }
+                        Ok(_) | Err(ClientError::Refused(_)) => Ok(0),
+                        Err(e) => Err(e),
+                    },
+                    () = self.unread_request.notified() => Ok(0),
+                }
+            })
+            .await?;
+        if *version == zkminer_witness::ipc::CONTROL_VERSION {
+            Ok(())
+        } else {
+            Err(ClientError::Version { broker: *version })
+        }
+    }
+
+    /// Tests whose fake broker answers no `Version`: its version taken as this build's.
+    #[cfg(test)]
+    fn assume_own_version(self) -> Self {
+        let _ = self.version.set(zkminer_witness::ipc::CONTROL_VERSION);
+        self
+    }
+
+    /// [`Self::start_raw`], once the broker's version has passed ([`Self::check_version`]).
     async fn start(
+        &self,
+        body: ControlRequest,
+        fd: Attach<'_>,
+    ) -> Result<(InFlight<'_>, mpsc::Receiver<Answer>), ClientError> {
+        self.check_version().await?;
+        self.start_raw(body, fd).await
+    }
+
+    /// Sends a request and returns its entry in `pending` and the channel its answers arrive on.
+    async fn start_raw(
         &self,
         body: ControlRequest,
         fd: Attach<'_>,
@@ -724,8 +787,19 @@ impl BrokerClient {
         Ok((req, rx))
     }
 
-    /// One request and its one answer, within `limit` (then [`ClientError::Timeout`]).
+    /// [`Self::call_raw`], once the broker's version has passed ([`Self::check_version`]).
     async fn call(
+        &self,
+        body: ControlRequest,
+        fd: Attach<'_>,
+        limit: Duration,
+    ) -> Result<Answer, ClientError> {
+        self.check_version().await?;
+        self.call_raw(body, fd, limit).await
+    }
+
+    /// One request and its one answer, within `limit` (then [`ClientError::Timeout`]).
+    async fn call_raw(
         &self,
         body: ControlRequest,
         fd: Attach<'_>,
@@ -733,7 +807,7 @@ impl BrokerClient {
     ) -> Result<Answer, ClientError> {
         #[cfg(windows)]
         let sent = tokio::time::Instant::now();
-        let (_req, mut rx) = self.start(body, fd).await?;
+        let (_req, mut rx) = self.start_raw(body, fd).await?;
         let answer = tokio::time::timeout(limit, rx.recv()).await;
         #[cfg(windows)]
         if answer.is_err() && limit == CALL_TIMEOUT {
@@ -1030,6 +1104,7 @@ async fn read_loop(
     pending: Pending,
     next_id: Arc<AtomicU64>,
     violation: Arc<Violation>,
+    unread_request: Arc<Notify>,
     #[cfg(windows)] peer: BrokerPeer,
     #[cfg(windows)] silence: Arc<Mutex<Silence>>,
 ) {
@@ -1097,6 +1172,17 @@ async fn read_loop(
             // broker's invention.
             if frame.fd.is_some() && (msg.id == 0 || msg.id >= next_id.load(Ordering::Relaxed)) {
                 break Some("a file descriptor for a request never made".into());
+            }
+            // What a broker answers a request it cannot read (a broker from before `Version`).
+            if msg.id == 0
+                && matches!(
+                    msg.body,
+                    ControlResponse::Error {
+                        code: ControlErrorCode::Malformed
+                    }
+                )
+            {
+                unread_request.notify_one();
             }
             continue;
         };
@@ -1179,7 +1265,7 @@ mod tests {
         let (miner, broker) = UnixStream::pair().unwrap();
         broker.set_nonblocking(true).unwrap();
         (
-            BrokerClient::new(miner).unwrap(),
+            BrokerClient::new(miner).unwrap().assume_own_version(),
             Arc::new(tokio::net::UnixStream::from_std(broker).unwrap()),
         )
     }
@@ -1253,6 +1339,88 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), c.violated())
             .await
             .expect("a violation")
+    }
+
+    /// A client whose broker's version is still to be asked.
+    fn unchecked_pair() -> (BrokerClient, Arc<tokio::net::UnixStream>) {
+        let (miner, broker) = UnixStream::pair().unwrap();
+        broker.set_nonblocking(true).unwrap();
+        (
+            BrokerClient::new(miner).unwrap(),
+            Arc::new(tokio::net::UnixStream::from_std(broker).unwrap()),
+        )
+    }
+
+    /// The version is asked first: a broker of another version is asked nothing else, and its
+    /// self-test fails with what to install, not with what its connector or checks would say.
+    #[tokio::test]
+    async fn a_broker_of_another_version_is_asked_nothing_else() {
+        let (client, broker) = unchecked_pair();
+        let other = zkminer_witness::ipc::CONTROL_VERSION + 1;
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (msg, _) = request(&broker).await;
+                assert_eq!(msg.body, ControlRequest::Version);
+                let v = ControlResponse::Version {
+                    control_version: other,
+                };
+                answer(&broker, msg.id, v, None).await.unwrap();
+                let more = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    recv_with_fd_async(&broker, MAX_CONTROL_BYTES),
+                )
+                .await;
+                assert!(more.is_err(), "asked more: {more:?}");
+            }
+        });
+        let e = client.self_test().await.unwrap_err();
+        assert!(
+            matches!(e, ClientError::Version { broker } if broker == other),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("not from this miner's build"), "{e}");
+        fake.await.unwrap();
+    }
+
+    /// A broker from before the version was asked cannot read the question and answers it
+    /// `Malformed` under id 0; one that answers it under its id with anything but a version is not
+    /// of this build either. Each is version 0, at once, and is asked nothing else.
+    #[tokio::test]
+    async fn a_broker_that_does_not_answer_its_version_is_version_0() {
+        for under_its_id in [false, true] {
+            let (client, broker) = unchecked_pair();
+            let fake = tokio::spawn({
+                let broker = broker.clone();
+                async move {
+                    let (msg, _) = request(&broker).await;
+                    let id = if under_its_id { msg.id } else { 0 };
+                    let e = ControlResponse::Error {
+                        code: ControlErrorCode::Malformed,
+                    };
+                    answer(&broker, id, e, None).await.unwrap();
+                    let more = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        recv_with_fd_async(&broker, MAX_CONTROL_BYTES),
+                    )
+                    .await;
+                    assert!(more.is_err(), "asked more: {more:?}");
+                }
+            });
+            let r = tokio::time::timeout(Duration::from_secs(5), client.check_version())
+                .await
+                .expect("at once, not at the call's timeout");
+            assert!(
+                matches!(r, Err(ClientError::Version { broker: 0 })),
+                "{r:?}"
+            );
+            let r = client.check_provisioned(Vec::new()).await;
+            assert!(
+                matches!(r, Err(ClientError::Version { broker: 0 })),
+                "{r:?}"
+            );
+            fake.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1523,7 +1691,7 @@ mod tests {
                 Err(e) => panic!("{e}"),
             }
         }
-        let client = BrokerClient::new(miner).unwrap();
+        let client = BrokerClient::new(miner).unwrap().assume_own_version();
         let t0 = tokio::time::Instant::now();
         let r = client
             .fetch_artifact(fetch_request(), |_| async { true })
@@ -1820,7 +1988,9 @@ mod tests_windows {
 
     fn pair() -> (BrokerClient, Arc<Pipe>) {
         let (miner, broker) = crate::winpipe::pair().unwrap();
-        let client = BrokerClient::new(miner, BrokerPeer::current().unwrap()).unwrap();
+        let client = BrokerClient::new(miner, BrokerPeer::current().unwrap())
+            .unwrap()
+            .assume_own_version();
         (client, Arc::new(Pipe::from_handle(broker).unwrap()))
     }
 
@@ -1957,6 +2127,120 @@ mod tests_windows {
             "{:?}",
             client.violation()
         );
+    }
+
+    /// A client whose broker's version is still to be asked.
+    fn unchecked_pair() -> (BrokerClient, Arc<Pipe>) {
+        let (miner, broker) = crate::winpipe::pair().unwrap();
+        let client = BrokerClient::new(miner, BrokerPeer::current().unwrap()).unwrap();
+        (client, Arc::new(Pipe::from_handle(broker).unwrap()))
+    }
+
+    /// The version is asked first: a broker of another version is asked nothing else, and its
+    /// self-test fails with what to install, not with what its connector or checks would say.
+    #[tokio::test]
+    async fn a_broker_of_another_version_is_asked_nothing_else() {
+        let (client, broker) = unchecked_pair();
+        let other = zkminer_witness::ipc::CONTROL_VERSION + 1;
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (msg, _) = request(&broker).await;
+                assert_eq!(msg.body, ControlRequest::Version);
+                let v = ControlResponse::Version {
+                    control_version: other,
+                };
+                answer(&broker, msg.id, v, None).await.unwrap();
+                let more = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    recv_with_fd_async(&broker, MAX_CONTROL_BYTES),
+                )
+                .await;
+                assert!(more.is_err(), "asked more: {more:?}");
+            }
+        });
+        let e = client.self_test().await.unwrap_err();
+        assert!(
+            matches!(e, ClientError::Version { broker } if broker == other),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("not from this miner's build"), "{e}");
+        let r = client.check_provisioned(Vec::new()).await;
+        assert!(matches!(r, Err(ClientError::Version { .. })), "{r:?}");
+        fake.await.unwrap();
+    }
+
+    /// A broker from before the version was asked cannot read the question and answers it
+    /// `Malformed` under id 0; one that answers it under its id with anything but a version is not
+    /// of this build either. Each is version 0, at once, and is asked nothing else.
+    #[tokio::test]
+    async fn a_broker_that_does_not_answer_its_version_is_version_0() {
+        for under_its_id in [false, true] {
+            let (client, broker) = unchecked_pair();
+            let fake = tokio::spawn({
+                let broker = broker.clone();
+                async move {
+                    let (msg, _) = request(&broker).await;
+                    let id = if under_its_id { msg.id } else { 0 };
+                    let e = ControlResponse::Error {
+                        code: ControlErrorCode::Malformed,
+                    };
+                    answer(&broker, id, e, None).await.unwrap();
+                    let more = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        recv_with_fd_async(&broker, MAX_CONTROL_BYTES),
+                    )
+                    .await;
+                    assert!(more.is_err(), "asked more: {more:?}");
+                }
+            });
+            let r = tokio::time::timeout(Duration::from_secs(5), client.check_version())
+                .await
+                .expect("at once, not at the call's timeout");
+            assert!(
+                matches!(r, Err(ClientError::Version { broker: 0 })),
+                "{r:?}"
+            );
+            let r = client.check_provisioned(Vec::new()).await;
+            assert!(
+                matches!(r, Err(ClientError::Version { broker: 0 })),
+                "{r:?}"
+            );
+            fake.await.unwrap();
+        }
+    }
+
+    /// A broker of this version is asked once, by the first requests together; then they go.
+    #[tokio::test]
+    async fn the_version_is_asked_once_and_then_requests_go() {
+        let (client, broker) = unchecked_pair();
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (msg, _) = request(&broker).await;
+                assert_eq!(msg.body, ControlRequest::Version);
+                let v = ControlResponse::Version {
+                    control_version: zkminer_witness::ipc::CONTROL_VERSION,
+                };
+                answer(&broker, msg.id, v, None).await.unwrap();
+                for _ in 0..2 {
+                    let (msg, _) = request(&broker).await;
+                    assert!(
+                        matches!(msg.body, ControlRequest::CheckProvisioned { .. }),
+                        "{:?}",
+                        msg.body
+                    );
+                    let ok = ControlResponse::Provisioned { ok: Vec::new() };
+                    answer(&broker, msg.id, ok, None).await.unwrap();
+                }
+            }
+        });
+        let (a, b) = tokio::join!(
+            client.check_provisioned(Vec::new()),
+            client.check_provisioned(Vec::new())
+        );
+        assert!(a.unwrap().is_empty() && b.unwrap().is_empty());
+        fake.await.unwrap();
     }
 
     /// A frame has `FRAME_TIMEOUT` from its first byte to its last on Windows as on Linux: a broker

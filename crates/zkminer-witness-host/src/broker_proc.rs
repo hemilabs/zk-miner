@@ -862,8 +862,18 @@ impl BrokerProcess {
             let (connector, cut, runners) =
                 (connector.clone(), cut.clone(), client.runners().clone());
             let violated = client.violated();
+            let client = client.clone();
             async move {
-                let serve = connector.serve(connector_end);
+                // The connector serves a broker only once its control version has passed: one of
+                // another build is served nothing (its self-test fails with what to install, not
+                // as a breach), and one that breaks the protocol meanwhile is cut off below.
+                let serve = async move {
+                    if version_passed(&client).await {
+                        connector.serve(connector_end).await
+                    } else {
+                        std::future::pending().await
+                    }
+                };
                 tokio::pin!(serve);
                 // A broker that broke the control protocol (review r3 W1) is cut off as one that
                 // broke the connector's.
@@ -1143,8 +1153,18 @@ impl BrokerProcess {
                 child.clone(),
             );
             let violated = client.violated();
+            let client = client.clone();
             async move {
-                let serve = connector.serve(connector_end, peer);
+                // The connector serves a broker only once its control version has passed: one of
+                // another build is served nothing (its self-test fails with what to install, not
+                // as a breach), and one that breaks the protocol meanwhile is cut off below.
+                let serve = async move {
+                    if version_passed(&client).await {
+                        connector.serve(connector_end, peer).await
+                    } else {
+                        std::future::pending().await
+                    }
+                };
                 tokio::pin!(serve);
                 // A broker that broke the control protocol (review r3 W1) is cut off as one that
                 // broke the connector's.
@@ -1432,6 +1452,33 @@ fn refresh_to_send(
 }
 
 /// Sends the host's facts to the broker at start and whenever they change (see the module doc).
+/// How soon a broker that has not answered the version question yet is asked again.
+const VERSION_ASKED_AGAIN: Duration = Duration::from_secs(5);
+
+/// Waits until the broker's control version has passed ([`BrokerClient::check_version`]): `true`
+/// once it has, `false` once it never will (a broker of another build, or a channel that ended).
+/// The broker's self-test then says which, with what to do. A broker that has not answered yet (one
+/// slow to start) is asked again.
+async fn version_passed(client: &BrokerClient) -> bool {
+    loop {
+        match client.check_version().await {
+            Ok(()) => return true,
+            Err(ClientError::Version { broker }) => {
+                tracing::warn!(
+                    broker,
+                    "the witness broker is of another build: nothing of it is served"
+                );
+                return false;
+            }
+            Err(ClientError::Closed | ClientError::Violation) => return false,
+            Err(e) => {
+                tracing::debug!(error = %e, "the witness broker's version: asked again");
+                tokio::time::sleep(VERSION_ASKED_AGAIN).await;
+            }
+        }
+    }
+}
+
 async fn refresh_facts(
     client: Arc<BrokerClient>,
     opts: zkminer_netguard::FactsOptions,
@@ -1493,7 +1540,10 @@ async fn refresh_facts(
                     }
                 }
             }
-            Err(ClientError::Closed | ClientError::Violation) => return,
+            // A broker of another build is not refreshed: its self-test says what to do.
+            Err(ClientError::Closed | ClientError::Violation | ClientError::Version { .. }) => {
+                return
+            }
             Err(e) => tracing::warn!(
                 "network guard: refreshing the witness broker's host facts failed: {e}"
             ),
@@ -1529,6 +1579,66 @@ impl Drop for BrokerProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A broker stand-in that answers the version question with `version`.
+    async fn answering_version(version: u32) -> (BrokerClient, tokio::task::JoinHandle<()>) {
+        use zkminer_witness::ipc::{
+            decode_control, encode_control, ControlMessage, ControlRequest, ControlResponse,
+            KIND_CONTROL, MAX_CONTROL_BYTES,
+        };
+        use zkminer_witness_broker::fdpass::{recv_with_fd_async, send_with_fd_async};
+        #[cfg(unix)]
+        let (client, broker) = {
+            let (miner, broker) = UnixStream::pair().unwrap();
+            broker.set_nonblocking(true).unwrap();
+            (
+                BrokerClient::new(miner).unwrap(),
+                tokio::net::UnixStream::from_std(broker).unwrap(),
+            )
+        };
+        #[cfg(windows)]
+        let (client, broker) = {
+            let (miner, broker) = zkminer_witness_broker::winpipe::pair().unwrap();
+            let peer = zkminer_witness_broker::client::BrokerPeer::current().unwrap();
+            (
+                BrokerClient::new(miner, peer).unwrap(),
+                zkminer_witness_broker::winpipe::Pipe::from_handle(broker).unwrap(),
+            )
+        };
+        let fake = tokio::spawn(async move {
+            let f = recv_with_fd_async(&broker, MAX_CONTROL_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            let msg: ControlMessage<ControlRequest> = decode_control(&f.payload).unwrap();
+            assert_eq!(msg.body, ControlRequest::Version);
+            let body = ControlResponse::Version {
+                control_version: version,
+            };
+            let reply = encode_control(&ControlMessage { id: msg.id, body });
+            send_with_fd_async(&broker, KIND_CONTROL, &reply, None)
+                .await
+                .unwrap();
+            // Kept open until the test is done with the client.
+            std::future::pending::<()>().await;
+        });
+        (client, fake)
+    }
+
+    /// The broker's connector is served only once its version has passed: a broker of another
+    /// build never passes (it is served nothing), one of this build does.
+    #[tokio::test]
+    async fn only_a_broker_of_this_build_passes_its_version() {
+        let own = zkminer_witness::ipc::CONTROL_VERSION;
+        for (version, passes) in [(own + 1, false), (0, false), (own, true)] {
+            let (client, fake) = answering_version(version).await;
+            let passed = tokio::time::timeout(Duration::from_secs(10), version_passed(&client))
+                .await
+                .expect("an answer in time");
+            assert_eq!(passed, passes, "version {version}");
+            fake.abort();
+        }
+    }
 
     fn miner(rpc_url: &str, dev: bool) -> ZkMinerConfig {
         let mut c = ZkMinerConfig::default();

@@ -1299,13 +1299,16 @@ no second one):
   socket the connector hands it for its first endpoint while `TCP_NODELAY` works, and that the
   connector refuses an index past the configuration; and, in the
   miner, that the connector refuses an address outside every role entry, a private address (public
-  mode) and a malformed request. With its answer the broker reports the version of the control
-  channel it speaks. The miner and the broker ship together, and a broker of another build may
-  take a request otherwise than the miner means it (one from before long refreshes were sent in
-  parts would keep only the last part as the host's refused prefixes; on Windows, one from before
-  connections were relayed reads the connector's answers out of frame), so the miner fails the
-  self-test of a broker that reports another version, or none, and serves no witness job with
-  it: `PAGE: WITNESS-DISABLED` says to install the `zkminer-witness-broker` the miner came with.
+  mode) and a malformed request. The miner and the broker ship together, and a broker of another
+  build may take a request otherwise than the miner means it (one from before long refreshes were
+  sent in parts would keep only the last part as the host's refused prefixes; on Windows, one from
+  before connections were relayed reads the connector's answers out of frame). So the first thing
+  the miner asks a broker is the version of the control channel it speaks, and until that is the
+  miner's own it sends it nothing else and serves none of its connector requests (a broker too old
+  to know the question answers it as a request it cannot read, which counts as version 0). The
+  self-test of a broker of another version, or none, fails with that, and the miner serves no
+  witness job with it: `PAGE: WITNESS-DISABLED` says to install the `zkminer-witness-broker` the
+  miner came with.
 - **Keys** (`key_file`) travel only over `https` in public mode. In developer mode they may also
   go over `http` to an IP literal that is **not global** and is loopback or inside the endpoint's
   own `cidrs` (a global literal is never "the operator's own wire", whatever its `cidrs`). A
