@@ -2007,8 +2007,11 @@ pub async fn simulate_witness_job(
     tracing::info!(job = %job.job_id, attempt = %short(job_key), ?po2s, prefix = prefix.is_some(), sp1 = sp1.is_some(), nonce = proof_nonce.is_some(), "witness job: static gates passed");
 
     // 2. The builder artifact.
+    // Each step's time is the time the machine was awake (`AwakeMark`): the execute's is recorded in
+    // the bundle and sizes the claim, and a sleep of the PC counted in it had the job dropped as
+    // needing hours more than it does.
     check_abort(token, Step::Artifact)?;
-    let t = Instant::now();
+    let t = zkminer_prover::slept::AwakeMark::now();
     let artifact = match job.artifact {
         Some(bytes) => local_artifact(ctx, bytes, envelope.job.builderId)?,
         None => obtain_artifact(ctx, job, &envelope, job_key, hooks).await?,
@@ -2018,7 +2021,7 @@ pub async fn simulate_witness_job(
     // 3. The builder, W into a new bundle version.
     const B: Step = Step::Builder;
     check_abort(token, B)?;
-    let t = Instant::now();
+    let t = zkminer_prover::slept::AwakeMark::now();
     let fields = DescriptorFields {
         program_id,
         proof_system_id: d.proofSystemId,
@@ -2134,7 +2137,7 @@ pub async fn simulate_witness_job(
     // 4. Seal W, hash prefix ‖ W from the sealed file, execute at every po2.
     const E: Step = Step::Execute;
     check_abort(token, E)?;
-    let t = Instant::now();
+    let t = zkminer_prover::slept::AwakeMark::now();
     let (writer, w_file, input, w_sha256, w_len) = blocking(E, move || {
         let mut writer = writer;
         let file = writer.seal_w().map_err(|e| store_skip(&e, E))?;
@@ -2351,7 +2354,7 @@ pub async fn simulate_witness_job(
     // 6. Publish: the ELF, then the bundle.
     const P: Step = Step::Publish;
     check_abort(token, P)?;
-    let t = Instant::now();
+    let t = zkminer_prover::slept::AwakeMark::now();
     let hold = {
         let (store, program_id_fn, elf, ps) = (
             ctx.store.clone(),
@@ -2455,6 +2458,20 @@ pub async fn simulate_witness_job(
 
 #[cfg(test)]
 mod tests {
+    /// Every step's recorded time counts awake time only: a sleep of the PC during the execute
+    /// was recorded in the bundle and judged the job too slow for its window.
+    #[test]
+    fn step_times_are_awake_times() {
+        let src = include_str!("pipeline.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert_eq!(
+            code.matches("let t = zkminer_prover::slept::AwakeMark::now();")
+                .count(),
+            4
+        );
+        assert!(!code.contains("    let t = Instant::now();"));
+    }
+
     use super::*;
 
     /// Both execute workers answer the same build handshake: each flavour takes only its own
