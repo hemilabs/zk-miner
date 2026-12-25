@@ -120,6 +120,54 @@ async fn stop(s: Sandboxed) {
     );
 }
 
+/// In its AppContainer, but in a job with no memory cap (not as the miner starts it): the broker
+/// refuses to serve, before it reads its configuration, as it does outside an AppContainer.
+#[test]
+fn the_broker_refuses_to_serve_outside_a_confining_job() {
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sid = container_sid(Role::Broker).unwrap();
+    grant_program(Path::new(BROKER), &sid).unwrap();
+    let config = dir.path().join("broker.toml");
+    let (control_miner, control_broker) = winpipe::pair().unwrap();
+    let (connector_miner, connector_broker) = winpipe::pair().unwrap();
+    let (mut said_read, said_write) = std::io::pipe().unwrap();
+    let child = zkminer_witness_winsandbox::spawn_with_stderr(
+        Path::new(BROKER),
+        Role::Broker,
+        Limits {
+            memory_bytes: None,
+            active_processes: 1,
+            cpu_weight: None,
+        },
+        &[
+            control_broker.as_raw_handle(),
+            connector_broker.as_raw_handle(),
+        ],
+        Some(said_write.as_raw_handle()),
+        |h| {
+            vec![
+                "--handles".into(),
+                format!("{},{}", h[0], h[1]).into(),
+                "--config".into(),
+                config.clone().into_os_string(),
+            ]
+        },
+    )
+    .unwrap();
+    drop((control_broker, connector_broker, said_write));
+    let code = wait_or_kill(&child, Duration::from_secs(20)).unwrap();
+    let mut said = String::new();
+    let _ = said_read.read_to_string(&mut said);
+    assert_eq!(code, Some(3), "{said}");
+    assert!(
+        said.contains("not confined by the broker's job") && said.contains("no memory limit"),
+        "{said}"
+    );
+    drop((control_miner, connector_miner));
+}
+
 fn sandbox_checks_pass(r: &zkminer_witness_broker::client::SelfTestResult) {
     for c in [
         SelfTestCheck::LandlockActive,

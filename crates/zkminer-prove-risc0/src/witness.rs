@@ -572,10 +572,12 @@ pub(crate) use execute::execute_main;
 ///   handle. The miner applies the sandbox when it creates the process (an AppContainer with no
 ///   capabilities, a job object, process mitigations: `zkminer-witness-winsandbox`), so there is
 ///   nothing to restrict here: instead the first thing the process does is refuse to run unless its
-///   token is an AppContainer's ([`WitnessExecuteFailure::Sandbox`]). `W` must be a file handle
-///   without any right to change the file, read with `seek_read`. A build with the `testing`
-///   feature also runs outside an AppContainer when `ZKMINER_TEST_WITNESS_EXECUTE_UNSANDBOXED` is
-///   `1` (tests only; a release build has no such switch).
+///   token is an AppContainer's and it is in a job with a memory limit that holds it alone
+///   (`zkminer_witness_winsandbox::in_confining_job`), as the launcher's is
+///   ([`WitnessExecuteFailure::Sandbox`]). `W` must be a file handle without any right to change
+///   the file, read with `seek_read`. A build with the `testing` feature also runs outside that
+///   sandbox when `ZKMINER_TEST_WITNESS_EXECUTE_UNSANDBOXED` is `1` (tests only; a release build
+///   has no such switch).
 /// - With [`WITNESS_EXECUTE_BUILD_ARG`] after the mode argument: one [`WitnessExecuteBuild`] frame on
 ///   fd 1 (what every response of this binary names as its build), exit 0; no request, no `W`, no
 ///   guest, under the same restriction.
@@ -691,12 +693,9 @@ mod execute {
     /// only checks it is there (see the module docs), then takes its channels from argv.
     #[cfg(windows)]
     pub(crate) fn execute_main() -> ! {
-        // 1. Inside an AppContainer, or nothing at all is read.
-        if !sandboxed() {
-            let _ = writeln!(
-                std::io::stderr(),
-                "witness execute: not inside the execute worker's AppContainer; refusing to run"
-            );
+        // 1. Inside an AppContainer and the launcher's job, or nothing at all is read.
+        if let Err(why) = sandboxed() {
+            let _ = writeln!(std::io::stderr(), "witness execute: {why}; refusing to run");
             std::process::exit(Failure::Sandbox.code());
         }
         // 2. The channels: `[--build] --handles LIST` after the mode argument.
@@ -729,18 +728,21 @@ mod execute {
         std::process::exit(serve(request, response, move || take(w)))
     }
 
-    /// Whether this process may run an execute: it is inside an AppContainer (or a `testing` build
-    /// was told to run without one).
+    /// Whether this process may run an execute, and why not if not: it is inside an AppContainer
+    /// and in the job the launcher made for it (a memory cap, and no process beside it), as the SP1
+    /// worker checks; an AppContainer process started some other way would run a guest with
+    /// neither cap. (Or a `testing` build was told to run without them.)
     #[cfg(windows)]
-    fn sandboxed() -> bool {
-        if zkminer_witness_winsandbox::in_app_container() {
-            return true;
-        }
+    fn sandboxed() -> Result<(), String> {
         #[cfg(feature = "testing")]
         if std::env::var_os(UNSANDBOXED_TEST_ENV).is_some_and(|v| v == "1") {
-            return true;
+            return Ok(());
         }
-        false
+        if !zkminer_witness_winsandbox::in_app_container() {
+            return Err("not inside the execute worker's AppContainer".into());
+        }
+        zkminer_witness_winsandbox::in_confining_job()
+            .map_err(|why| format!("not confined by the execute worker's job ({why})"))
     }
 
     /// `--handles A,B,…` with exactly `count` non-zero decimal values, and nothing after it.

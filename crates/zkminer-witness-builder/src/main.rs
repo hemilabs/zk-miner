@@ -86,11 +86,21 @@ fn main() {
     let fds = unsafe { RunnerFds::from_handles(handles) };
     let unsandboxed_ok =
         std::env::var_os("ZKMINER_RUNNER_UNSANDBOXED_TESTS").is_some_and(|v| v == "1");
-    if !zkminer_witness_winsandbox::in_app_container() && !unsandboxed_ok {
+    // In an AppContainer, and in the job the miner made for it (a memory cap, and no process
+    // beside it): an AppContainer process started some other way would run a builder with neither.
+    let sandbox = if unsandboxed_ok {
+        Ok(())
+    } else if !zkminer_witness_winsandbox::in_app_container() {
+        Err("not in an AppContainer".to_string())
+    } else {
+        zkminer_witness_winsandbox::in_confining_job()
+            .map_err(|why| format!("not confined by the runner's job ({why})"))
+    };
+    if let Err(why) = sandbox {
         let RunnerFds { summary, log, .. } = fds;
         let _ = writeln!(
             File::from(log),
-            "[runner] sandbox: not in an AppContainer; refusing to run a builder"
+            "[runner] sandbox: {why}; refusing to run a builder"
         );
         let _ = File::from(summary).write_all(
             &BuilderSummary {

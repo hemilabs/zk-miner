@@ -239,11 +239,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if !zkminer_witness_broker::fdpass::in_app_container()
-        && std::env::var_os(UNSANDBOXED_TESTS_ENV).as_deref() != Some(std::ffi::OsStr::new("1"))
-    {
-        eprintln!("zkminer-witness-broker: not running in an AppContainer: refusing to serve (the miner starts the broker sandboxed)");
-        return ExitCode::from(3);
+    if std::env::var_os(UNSANDBOXED_TESTS_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        if !zkminer_witness_broker::fdpass::in_app_container() {
+            eprintln!("zkminer-witness-broker: not running in an AppContainer: refusing to serve (the miner starts the broker sandboxed)");
+            return ExitCode::from(3);
+        }
+        // And in the job the miner made for it (a memory cap, and no process beside it): an
+        // AppContainer process started some other way would serve with neither.
+        if let Err(why) = zkminer_witness_winsandbox::in_confining_job() {
+            eprintln!("zkminer-witness-broker: not confined by the broker's job ({why}): refusing to serve (the miner starts the broker sandboxed)");
+            return ExitCode::from(3);
+        }
     }
     let mut config = match BrokerConfig::load(&path, mode) {
         Ok(c) => c,
