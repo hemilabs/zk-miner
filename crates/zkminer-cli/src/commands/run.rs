@@ -11548,6 +11548,32 @@ fn risc0_conservative_cps(sizes: &[u8]) -> f64 {
         * zkminer_prover::benchmark::RISC0_PO2_STEP_DOWN_FACTOR.powi(i32::from(below))
 }
 
+/// The slowest rate the cached benchmark measured for `backend` on any card, if it measured one.
+fn slowest_benchmarked_cps(
+    suite: &zkminer_prover::benchmark::BenchmarkSuite,
+    backend: &str,
+) -> Option<f64> {
+    suite
+        .device_benchmarks
+        .iter()
+        .filter(|d| d.prover_backend == backend && d.throughput.is_finite() && d.throughput > 0.0)
+        .map(|d| d.throughput)
+        .min_by(f64::total_cmp)
+}
+
+/// Whether a measured job's watchdog may be tightened below `proving_timeout`, and on what rate:
+/// `Some` with the rate `prove_watchdog` takes. A fresh claim always (its `planning_cps`, or the
+/// 400k floor when it has none). A recovered lock only with a rate: its claim's planning rate is
+/// not journalled, and the floor alone is far above a slow card's rate (an Arc A770 proves risc0 at
+/// ~116k c/s at its job size): without one it keeps `proving_timeout`, its deadline still bounding it.
+fn recovered_watchdog_cps(is_recovery: bool, planning_cps: Option<f64>) -> Option<Option<f64>> {
+    match planning_cps {
+        Some(c) if c.is_finite() && c >= 1.0 => Some(Some(c)),
+        _ if is_recovery => None,
+        _ => Some(None),
+    }
+}
+
 /// The per-attempt proving watchdog for a measured job of `cycles`: four times its time at the slower
 /// of 400k cycles/s and `planning_cps` (the slowest card the claim was sized on: a risc0 card at a
 /// small size proves below 400k, and a watchdog sized above it would kill every attempt), plus the
@@ -18946,15 +18972,27 @@ async fn process_job_lifecycle(
     // What every slot's estimate adds for executing the guest (`slot_estimates_for`).
     let estimate_allowance = execute_allowance_secs(backend, snapshot.measured_execute_secs);
     let mut snapshot = snapshot;
-    if is_recovery && snapshot.preferred_device.is_none() {
+    // A recovered lock has no planning rate either (the claim's is not journalled): its watchdog is
+    // sized on the slowest card the benchmark measured for its backend, as a fresh claim's is on the
+    // slowest card it may go to (`recovered_watchdog_cps`).
+    if is_recovery && (snapshot.preferred_device.is_none() || snapshot.planning_cps.is_none()) {
         let backend_name = backend.to_string();
-        snapshot.preferred_device = tokio::task::spawn_blocking(move || {
-            zkminer_prover::benchmark::load_cached_benchmark()
-                .and_then(|suite| fastest_benchmarked_device(&suite, &backend_name))
+        let (fastest, slowest) = tokio::task::spawn_blocking(move || {
+            zkminer_prover::benchmark::load_cached_benchmark().map_or((None, None), |suite| {
+                (
+                    fastest_benchmarked_device(&suite, &backend_name),
+                    slowest_benchmarked_cps(&suite, &backend_name),
+                )
+            })
         })
         .await
-        .ok()
-        .flatten();
+        .unwrap_or((None, None));
+        if snapshot.preferred_device.is_none() {
+            snapshot.preferred_device = fastest;
+        }
+        if snapshot.planning_cps.is_none() {
+            snapshot.planning_cps = slowest;
+        }
     }
 
     // No VRAM floor up front, however long the job: both zkVMs prove in fixed-size pieces (risc0
@@ -18999,9 +19037,14 @@ async fn process_job_lifecycle(
     // slow proof is never killed.
     // `sizing_cycles` = max(declared, measured) (or the FALLBACK floor), never the
     // raw declared field, so a small declaration cannot shrink this below the measured work.
-    // Only a MEASURED job is tightened: a recovered lock carries no measurement, and a small
-    // declared count (or the floor) would kill a long proof on every attempt.
-    let effective_timeout = if sizing_cycles > 0 && snapshot.measured_cycles.is_some() {
+    // Only a MEASURED job is tightened: a small declared count (or the floor) would kill a long proof
+    // on every attempt. A recovered lock carries its measurement (journalled at the claim), but is
+    // tightened only with a rate for the cards it may go to (above): the 400k c/s floor alone gave a
+    // card proving at ~100k c/s no headroom, and every attempt was killed (`recovered_watchdog_cps`).
+    let effective_timeout = if sizing_cycles > 0
+        && snapshot.measured_cycles.is_some()
+        && recovered_watchdog_cps(is_recovery, snapshot.planning_cps).is_some()
+    {
         let fixed = fixed_proving_allowance_secs(backend)
             + execute_allowance_secs(backend, snapshot.measured_execute_secs);
         prove_watchdog(sizing_cycles, snapshot.planning_cps, fixed, proving_timeout)
@@ -27663,7 +27706,11 @@ mod tests {
         assert_eq!((invalid.pin, invalid.min_vram), (None, None));
     }
 
-    fn row(device: &str, backend: &str, bus: &str) -> zkminer_prover::benchmark::DeviceBenchmark {
+    pub(super) fn row(
+        device: &str,
+        backend: &str,
+        bus: &str,
+    ) -> zkminer_prover::benchmark::DeviceBenchmark {
         zkminer_prover::benchmark::DeviceBenchmark {
             device_id: device.to_string(),
             device_label: String::new(),
@@ -32333,6 +32380,45 @@ mod r2_sizing_tests {
             .map(|j| j.len())
             .sum();
         assert!(total <= MEASURED_JOURNAL_BYTES_CAP);
+    }
+
+    /// A lock kept across a restart has its measurement but not its claim's planning rate. Its
+    /// watchdog is tightened only with a rate (the slowest card the benchmark measured for its
+    /// backend): on the 400k floor alone a 77k c/s card's 100M-cycle proof (~1,300 s) was killed at
+    /// ~1,000 s on every attempt and the lock released. Without a rate it keeps `proving_timeout`.
+    #[test]
+    fn a_recovered_lock_is_watched_at_its_cards_rate_or_not_tightened() {
+        assert_eq!(recovered_watchdog_cps(true, None), None);
+        assert_eq!(recovered_watchdog_cps(true, Some(f64::NAN)), None);
+        assert_eq!(
+            recovered_watchdog_cps(true, Some(77_000.0)),
+            Some(Some(77_000.0))
+        );
+        // A fresh claim as before: its own rate, or the floor.
+        assert_eq!(recovered_watchdog_cps(false, None), Some(None));
+        assert_eq!(recovered_watchdog_cps(false, Some(2e6)), Some(Some(2e6)));
+        let cap = Duration::from_secs(3600);
+        let watchdog = prove_watchdog(100_000_000, Some(77_000.0), 0, cap);
+        assert!(
+            watchdog.as_secs() >= 100_000_000 / 77_000 * 2,
+            "{watchdog:?} leaves the slow card room"
+        );
+        // The rate is the slowest benchmarked card's for the backend.
+        let row = |backend: &str, throughput: f64| zkminer_prover::benchmark::DeviceBenchmark {
+            throughput,
+            ..super::tests::row("gpu0", backend, "")
+        };
+        let suite = zkminer_prover::benchmark::BenchmarkSuite {
+            device_benchmarks: vec![
+                row("risc0", 1_300_000.0),
+                row("risc0", 116_000.0),
+                row("sp1", 50_000.0),
+                row("risc0", f64::NAN),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(slowest_benchmarked_cps(&suite, "risc0"), Some(116_000.0));
+        assert_eq!(slowest_benchmarked_cps(&suite, "openvm"), None);
     }
 
     #[test]
