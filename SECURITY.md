@@ -475,9 +475,11 @@ executor:
   secret (keys, tokens, passwords, credentials, RPC URLs), without a proxy setting that carries a
   user name or password (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, in either case; a proxy named
   without credentials is kept, as a worker's one-time downloads may need it: behind a proxy that
-  wants credentials, give the workers one that does not, or install what they download yourself).
-  On Linux a worker inherits no open file of the miner's but its three pipes: every other
-  descriptor is closed as it starts.
+  wants credentials, give the workers one that does not, or install what they download yourself),
+  and without the workers' own test hooks (`RISC0_TEST_INJECT_INVALID`,
+  `ZKMINER_TEST_FORCE_FAIL`), which only a worker started by hand reads. On Linux a worker
+  inherits no open file of the miner's but its three pipes: every other descriptor is closed as
+  it starts.
 - **Sockets (seccomp).** The risc0 and OpenVM workers have none at all: no `socket` or
   `socketpair` of any domain, Unix included, and no `connect`, `bind`, `listen` or `accept`. (The
   CUDA driver opens a listening Unix socket at `cuInit`, so a CUDA worker initialises the driver

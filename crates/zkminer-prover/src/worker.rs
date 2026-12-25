@@ -111,6 +111,24 @@ pub fn set_risc0_witness_dirs(retention: PathBuf, segments: PathBuf) {
     let _ = RISC0_WITNESS_DIRS.set((absolute(retention), absolute(segments)));
 }
 
+/// Test hooks the released worker binaries read from their environment: `RISC0_TEST_INJECT_INVALID`
+/// (the first N proofs of a risc0 worker fail on purpose) and `ZKMINER_TEST_FORCE_FAIL` (the named
+/// warm-up and benchmark steps fail on purpose). They are for a worker started by hand or by a
+/// test. A miner does not pass them on, from its own environment or from an override
+/// ([`worker_env`]): left in a service's environment after a test run, the first one failed every
+/// proof of every claimed job, each released at its penalty. Unless the miner was built for the
+/// tests ([`PASS_TEST_HOOKS`]).
+const TEST_HOOK_ENV: &[&str] = &["RISC0_TEST_INJECT_INVALID", "ZKMINER_TEST_FORCE_FAIL"];
+
+/// Whether [`TEST_HOOK_ENV`] reaches the workers: only in a build with the `testing` feature, which
+/// no released miner has.
+const PASS_TEST_HOOKS: bool = cfg!(feature = "testing");
+
+/// Whether `name` is one of [`TEST_HOOK_ENV`] (in any case: Windows reads a variable's name so).
+fn is_test_hook(name: &str) -> bool {
+    TEST_HOOK_ENV.iter().any(|h| h.eq_ignore_ascii_case(name))
+}
+
 /// In a worker's overrides, from whoever spawns one that proves no requester's job (a measure
 /// worker, the Keccak unit): such a worker is told of no witness directory ([`worker_env`], which
 /// does not pass this on). A measure worker runs every requester's guest before any claim, for
@@ -158,7 +176,7 @@ const REMOTE_PROVER_AND_DEV_ENV: &[&str] = &[
 /// The environment a worker for `backend` starts with: `inherited` minus secret-named variables,
 /// proxy settings that carry credentials ([`is_proxy_with_credentials`]) and
 /// [`GUEST_VISIBLE_ENV`], then the dispatcher's `overrides`, all without
-/// [`REMOTE_PROVER_AND_DEV_ENV`]; then on Windows `HOME` and `USERPROFILE` set to the miner's home,
+/// [`REMOTE_PROVER_AND_DEV_ENV`] and the workers' test hooks ([`TEST_HOOK_ENV`]); then on Windows `HOME` and `USERPROFILE` set to the miner's home,
 /// `RISC0_PROVER=local`, and for a worker that proves jobs the witness
 /// directories (see [`set_risc0_witness_dirs`], [`NO_WITNESS_DIRS`]). Later entries win.
 fn worker_env(
@@ -177,10 +195,13 @@ fn worker_env(
         })
         .chain(overrides.iter().map(|(k, v)| (k.into(), v.into())))
         // Exact names: they are the SDKs' own, which read them case-sensitively. (And the
-        // dispatcher's own marker, which is for this function alone.)
+        // dispatcher's own marker, which is for this function alone, and the workers' test hooks.)
         .filter(|(k, _)| {
-            !k.to_str()
-                .is_some_and(|n| REMOTE_PROVER_AND_DEV_ENV.contains(&n) || n == NO_WITNESS_DIRS)
+            !k.to_str().is_some_and(|n| {
+                REMOTE_PROVER_AND_DEV_ENV.contains(&n)
+                    || n == NO_WITNESS_DIRS
+                    || (!PASS_TEST_HOOKS && is_test_hook(n))
+            })
         })
         .collect();
     // Windows: a worker's home is the miner's (`dirs::home_dir`, the profile), whatever `HOME` the
@@ -2924,6 +2945,30 @@ mod exit_classification_tests {
 #[cfg(test)]
 mod secret_env_tests {
     use super::is_secret_env_name;
+
+    /// The workers' test hooks do not reach a worker through a miner, from its environment or an
+    /// override, whatever case they are written in: only through one built for the tests.
+    #[test]
+    fn a_miner_does_not_pass_the_workers_test_hooks_on() {
+        let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+            ("RISC0_TEST_INJECT_INVALID".into(), "1000000".into()),
+            ("zkminer_test_force_fail".into(), "warmup".into()),
+            ("PATH".into(), "/usr/bin".into()),
+        ];
+        let overrides = std::collections::HashMap::from([(
+            "ZKMINER_TEST_FORCE_FAIL".to_string(),
+            "warmup".to_string(),
+        )]);
+        let env = super::worker_env("risc0", inherited, &overrides);
+        let hooks = env
+            .iter()
+            .filter(|(k, _)| super::is_test_hook(&k.to_string_lossy()))
+            .count();
+        assert_eq!(hooks, if super::PASS_TEST_HOOKS { 3 } else { 0 }, "{env:?}");
+        assert!(env.iter().any(|(k, _)| k == "PATH"), "{env:?}");
+        assert!(super::is_test_hook("Risc0_Test_Inject_Invalid"));
+        assert!(!super::is_test_hook("RISC0_PROVER"));
+    }
 
     /// A proxy setting with a user name or password in it is not a worker's to see; one without is
     /// kept, as its setup downloads may need it, and so is everything else about proxies.
