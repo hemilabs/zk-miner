@@ -10,6 +10,17 @@ use crate::fsutil::{is_enoent, read_capped, Kind, ReadError};
 use crate::layout::{parse_verdict_name, verdict_name};
 use crate::store::{Inner, State, Store, Usage, MAX_SMALL_RECORD_BYTES};
 
+/// A verdict file this release cannot read as a record, but that a later release could have
+/// written (one of a shape this release does not know): a JSON object whose `expires_at` is a
+/// number still ahead of `now_unix`. [`Store::expire_verdicts`] keeps it until then, so going back
+/// to this release does not delete a later release's post-lock verdicts; it is not acted on here.
+fn later_record_holds(bytes: &[u8], now_unix: u64) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("expires_at")?.as_u64())
+        .is_some_and(|t| t > now_unix)
+}
+
 impl Inner {
     /// Removes a job's verdict if present.
     pub(crate) fn drop_verdict(&self, st: &mut State, job_id: &B256) -> Result<bool, StoreError> {
@@ -118,8 +129,10 @@ impl Store {
     }
 
     /// Drops every verdict with `expires_at <= now_unix`, and every verdict file that does not read
-    /// back as a record for its job (a verdict is advisory; an unreadable one is worth nothing).
-    /// Returns how many were dropped.
+    /// back as a record for its job (a verdict is advisory; an unreadable one is worth nothing),
+    /// except one that reads as a later release's record: a JSON object whose `expires_at` is still
+    /// ahead ([`later_record_holds`]), which this release keeps (a reason it does not know already
+    /// reads, as [`SkipReason::Unknown`]). Returns how many were dropped.
     pub fn expire_verdicts(&self, now_unix: u64) -> Result<usize, StoreError> {
         let inner = &self.inner;
         inner.check_usable()?;
@@ -135,8 +148,10 @@ impl Store {
                 continue;
             };
             let keep = match read_capped(&verdicts, name, MAX_SMALL_RECORD_BYTES) {
-                Ok(b) => serde_json::from_slice::<VerdictRecord>(&b)
-                    .is_ok_and(|v| v.job_id == job_id && v.expires_at > now_unix),
+                Ok(b) => match serde_json::from_slice::<VerdictRecord>(&b) {
+                    Ok(v) => v.job_id == job_id && v.expires_at > now_unix,
+                    Err(_) => later_record_holds(&b, now_unix),
+                },
                 Err(ReadError::Io(err)) if is_enoent(&err) => continue,
                 Err(ReadError::Io(err)) => return Err(StoreError::io(err, &verdicts.child(name))),
                 Err(ReadError::TooLarge | ReadError::NotRegular) => false,

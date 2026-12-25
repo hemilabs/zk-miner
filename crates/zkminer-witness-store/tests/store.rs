@@ -1394,6 +1394,56 @@ fn post_lock_records_are_written_on_a_full_store() {
     assert_accounting(&s);
 }
 
+/// Going back from a later release keeps its verdicts. One with a reason this release does not
+/// know reads (the reason as `Unknown`) and holds as written; one of a shape this release cannot
+/// read at all is kept while its `expires_at` is ahead (a post-lock verdict lasts until its job is
+/// terminal); a file that is no record is dropped as before.
+#[test]
+fn a_later_releases_verdicts_are_kept() {
+    let d = tmpdir();
+    let s = open(d.path());
+    let file = |j: u8| {
+        d.path()
+            .join("verdicts")
+            .join(format!("{}.json", hex::encode(job(j))))
+    };
+    let rec = |j: u8| VerdictRecord {
+        job_id: job(j),
+        reason: SkipReason::PostLockFailure,
+        attempts: 1,
+        recorded_at: 1,
+        expires_at: u64::MAX,
+        wasmtime_version: None,
+        count_of: None,
+        simulation_failures: 0,
+        backoff_verdicts: 0,
+    };
+    for j in [1, 2, 3] {
+        s.put_verdict(&rec(j)).unwrap();
+    }
+    // As a later release could have written them: a new reason; a field of another type.
+    let json = fs::read_to_string(file(1)).unwrap();
+    fs::write(file(1), json.replace("PostLockFailure", "SomeLaterReason")).unwrap();
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(file(2)).unwrap()).unwrap();
+    v["attempts"] = serde_json::json!("several");
+    fs::write(file(2), serde_json::to_vec(&v).unwrap()).unwrap();
+    fs::write(file(3), b"not a record").unwrap();
+
+    assert_eq!(
+        s.verdict(job(1)).unwrap(),
+        Some(VerdictRecord {
+            reason: SkipReason::Unknown,
+            ..rec(1)
+        })
+    );
+    assert!(s.verdict(job(2)).unwrap_err().is_corrupt());
+    assert_eq!(s.expire_verdicts(1_000).unwrap(), 1, "only the non-record");
+    assert!(file(1).exists() && file(2).exists() && !file(3).exists());
+    assert_eq!(s.verdicts().unwrap().len(), 1);
+    s.scan().unwrap();
+    assert_accounting(&s);
+}
+
 /// Jobs the miner's recovery could not decide about yet (a lock of ours whose state it could not
 /// read) are spared by eviction, pinned or not, until it says otherwise; a scan keeps the set.
 #[test]

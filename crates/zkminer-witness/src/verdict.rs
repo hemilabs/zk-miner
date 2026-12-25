@@ -138,6 +138,13 @@ pub enum SkipReason {
     /// (device, failure class) apart from the simulation verdicts, never against the caller's
     /// simulation record.
     PostLockFailure,
+    /// A reason this release does not know: read from a record a later release wrote, after the
+    /// operator went back to this one. The record still reads, so its verdict is kept (never
+    /// deleted as unreadable) and holds until it expires as the most cautious one does: final,
+    /// never the caller's. This release never judges a job with it. (Reasons must stay unit
+    /// variants for this to hold.)
+    #[serde(other)]
+    Unknown,
 }
 
 impl SkipReason {
@@ -198,6 +205,8 @@ impl SkipReason {
         use Retry::*;
         use SkipReason::*;
         let (retry, blames_caller) = match self {
+            // A later release's reason: what its record says holds, and blames nobody here.
+            Unknown => (Never, false),
             // The job itself is malformed or exceeds what it declared: permanent, the caller's.
             EnvelopeMalformed
             | EnvelopeOutOfRange
@@ -427,6 +436,51 @@ pub struct VerdictRecord {
 mod tests {
     use super::*;
     use SkipReason::*;
+
+    /// A record a later release wrote, with a reason this one does not know, still reads (the
+    /// reason as `Unknown`: final, nobody's), so going back to this release keeps its verdict, a
+    /// post-lock one ("never locked again") or a tally, instead of dropping it as unreadable.
+    #[test]
+    fn a_reason_of_a_later_release_still_reads() {
+        let rec = VerdictRecord {
+            job_id: B256::repeat_byte(1),
+            reason: PostLockFailure,
+            attempts: 2,
+            recorded_at: 3,
+            expires_at: u64::MAX,
+            wasmtime_version: None,
+            count_of: Some(PostLockFailure),
+            simulation_failures: 0,
+            backoff_verdicts: 0,
+        };
+        let later = serde_json::to_string(&rec)
+            .unwrap()
+            .replace("\"PostLockFailure\"", "\"SomeLaterReason\"");
+        let back: VerdictRecord = serde_json::from_str(&later).unwrap();
+        assert_eq!(
+            back,
+            VerdictRecord {
+                reason: Unknown,
+                count_of: Some(Unknown),
+                ..rec
+            }
+        );
+        assert_eq!(
+            Unknown.verdict(),
+            Verdict {
+                retry: Retry::Never,
+                blames_caller: false
+            }
+        );
+        assert!(
+            !SkipReason::ALL.contains(&Unknown),
+            "never a judgement here"
+        );
+        // A known reason reads as itself.
+        let same: VerdictRecord =
+            serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+        assert_eq!(same, rec);
+    }
 
     #[test]
     fn table_matches_section_16() {
