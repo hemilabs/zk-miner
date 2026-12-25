@@ -16,7 +16,8 @@
 //!   (another process of the user's at Medium, only to see and end it), nor write a file or
 //!   registry key at Medium. Its temporary, cache and segment directories are made writable at Low
 //!   before each Low worker starts ([`low_dirs`]), and the key file, `~/.zkminer/.env`, the lock
-//!   journal and the config file get a label Low processes cannot read through
+//!   journal and the config file get a label that gives Low processes nothing of them: no
+//!   reading, and no handle that would keep the miner from replacing them
 //!   ([`protect_secrets`], [`write_secret_file`]), the witness broker's config and key files a DACL
 //!   no Low worker matches ([`protect_broker_files`]); a Low worker is never started beside one
 //!   that could not be closed to it. Other files of the user's it can still read.
@@ -83,8 +84,12 @@ const THREAD_USER_RIGHTS: u32 = THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
 
 /// A directory, and everything made in it, that a Low process may write.
 const LOW_WRITABLE_DIR: &str = "S:(ML;OICI;NW;;;LW)";
-/// A file that Low processes can neither read nor write (Medium processes are not affected).
-const NO_READ_UP_FILE: &str = "S:(ML;;NWNR;;;ME)";
+/// A file that Low processes can neither read nor write, nor open at all (Medium processes are
+/// not affected). No-write-up and no-read-up alone leave a Low process the execute rights the
+/// DACL grants, and a file opened for execute access with no sharing cannot be replaced or
+/// deleted while the handle lives: a journal held so cannot be saved, and the miner then claims
+/// nothing. So no-execute-up as well, as on the miner's own process ([`NO_UP_LABEL`]).
+const NO_READ_UP_FILE: &str = NO_UP_LABEL;
 
 #[repr(C)]
 struct SecurityAttributes {
@@ -692,12 +697,13 @@ pub(crate) fn low_il_setup_failed(key: &str, program: &Path, why: &str) {
     );
 }
 
-/// Make `dir` (created if missing, with its parents) a directory whose files, made in it from now
-/// on, Low processes cannot read: for what a crash leaves behind. `dir` must be a directory, not a
-/// link to one ([`set_dir_label`]).
+/// Make `dir` (created if missing, with its parents) a directory whose files, those in it now and
+/// those made in it from now on, Low processes can neither read nor hold open
+/// ([`NO_READ_UP_FILE`]'s label, inherited): for what a crash leaves behind, and for the miner's
+/// own state. `dir` must be a directory, not a link to one ([`set_dir_label`]).
 pub(crate) fn make_no_read_up_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    set_dir_label(dir, "S:(ML;OICI;NWNR;;;ME)")
+    set_dir_label(dir, "S:(ML;OICI;NWNRNX;;;ME)")
 }
 
 /// Make `dir` (created if missing) and everything made in it writable by Low processes. `dir` must
@@ -937,8 +943,9 @@ fn open_for(path: &Path, access: u32) -> io::Result<OwnedHandle> {
     }
 }
 
-/// Whether `path` has a label at Medium or above with no-read-up, as [`label_no_read_up`] sets:
-/// read back, so that a label that did not take never passes for one that did.
+/// Whether `path` has a label at Medium or above with no-write-up, no-read-up and no-execute-up,
+/// as [`label_no_read_up`] sets: read back, so that a label that did not take, or an older one
+/// without no-execute-up, never passes for one that did.
 pub(crate) fn has_no_read_up_label(path: &Path) -> io::Result<bool> {
     #[link(name = "advapi32")]
     extern "system" {
@@ -973,20 +980,37 @@ pub(crate) fn has_no_read_up_label(path: &Path) -> io::Result<bool> {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
     let sddl = Descriptor(descriptor).to_sddl(LABEL_SECURITY_INFORMATION)?;
-    Ok(label_keeps_low_from_reading(&sddl))
+    Ok(label_closes_file_to_low(&sddl))
 }
 
-/// Whether the label in `sddl` (`S:(ML;<flags>;<policy>;;;<level>)`) has no-read-up at Medium or
-/// above.
-pub(crate) fn label_keeps_low_from_reading(sddl: &str) -> bool {
-    sddl.split('(').skip(1).any(|ace| {
+/// The policy of the label in `sddl` (`S:(ML;<flags>;<policy>;;;<level>)`) when its level is
+/// Medium or above.
+fn label_policy_from_medium(sddl: &str) -> Option<&str> {
+    sddl.split('(').skip(1).find_map(|ace| {
         let fields: Vec<&str> = ace.trim_end_matches(')').split(';').collect();
-        matches!(fields.as_slice(), ["ML", _, policy, _, _, level]
-            if policy.contains("NR") && matches!(*level, "ME" | "MP" | "HI" | "SI"))
+        match fields.as_slice() {
+            ["ML", _, policy, _, _, level] if matches!(*level, "ME" | "MP" | "HI" | "SI") => {
+                Some(*policy)
+            }
+            _ => None,
+        }
     })
 }
 
-/// Label `path` unreadable to Low processes, as this user's own file or as its owner, and check
+/// Whether the label in `sddl` has no-read-up at Medium or above: what keeps a Low process from
+/// reading a copy no one replaces (one kept in a restore point).
+pub(crate) fn label_keeps_low_from_reading(sddl: &str) -> bool {
+    label_policy_from_medium(sddl).is_some_and(|policy| policy.contains("NR"))
+}
+
+/// Whether the label in `sddl` gives a Low process nothing of a file: no-write-up, no-read-up and
+/// no-execute-up, at Medium or above ([`NO_READ_UP_FILE`]).
+pub(crate) fn label_closes_file_to_low(sddl: &str) -> bool {
+    label_policy_from_medium(sddl)
+        .is_some_and(|policy| ["NW", "NR", "NX"].iter().all(|part| policy.contains(part)))
+}
+
+/// Label `path` closed to Low processes, as this user's own file or as its owner, and check
 /// that the label holds; what went wrong, otherwise.
 fn label_secret(path: &Path) -> Result<(), String> {
     let labelled = label_no_read_up(path).or_else(|e| {
@@ -1022,6 +1046,9 @@ fn label_secrets(
                 .map(|e| format!("{} ({e})", path.display()))
         })
         .collect();
+    if let Some(home) = home {
+        label_state(&home.join(".zkminer"));
+    }
     if failed.is_empty() {
         return Ok(());
     }
@@ -1037,6 +1064,49 @@ fn label_secrets(
         if one { "it" } else { "them" },
         if one { "it is" } else { "they are" },
     ))
+}
+
+/// The miner's state in `state` (`~/.zkminer`) that holds no secret but that a Low worker must not
+/// be able to hold open, labelled like the journal ([`label_secret`]): the slash latch, a stop or
+/// stake request waiting there (each is written labelled; one from an older version is not), and
+/// the Keccak STARK stage's directories (`pq-seals`, `pq`), made if missing so that what is
+/// written there later inherits the label. A file held open with no sharing cannot be replaced: a
+/// stop request the miner cannot read is not obeyed, a seal record it cannot rewrite stops a fee
+/// bump. Best effort, with a warning: these are no secrets, and a worker is not kept from
+/// starting for one.
+fn label_state(state: &Path) {
+    if !state.is_dir() {
+        return;
+    }
+    let files = [
+        "slash_latch.json",
+        "stop-request",
+        "stake-request",
+        "stake-request.taken",
+    ];
+    let failed = files
+        .iter()
+        .map(|name| state.join(name))
+        .filter(|path| path.is_file())
+        .filter_map(|path| {
+            let e = label_secret(&path).err()?;
+            Some(format!("{} ({e})", path.display()))
+        })
+        .chain(["pq-seals", "pq"].iter().filter_map(|name| {
+            let dir = state.join(name);
+            let e = make_no_read_up_dir(&dir).err()?;
+            Some(format!("{} ({e})", dir.display()))
+        }))
+        .collect::<Vec<_>>();
+    if !failed.is_empty() {
+        tracing::warn!(
+            "{} could not be labelled closed to Low-integrity processes: a worker a guest broke \
+             out of could hold {} open and keep the miner from rewriting {}",
+            failed.join(", "),
+            if failed.len() == 1 { "it" } else { "them" },
+            if failed.len() == 1 { "it" } else { "them" },
+        );
+    }
 }
 
 /// PowerShell's command histories (PSReadLine's `*_history.txt`) below `appdata` (the roaming
@@ -2767,6 +2837,23 @@ mod tests {
             "READ_JOURNAL {:?}",
             journal.map(|_| ()).map_err(|e| e.raw_os_error())
         );
+        // Opened for execute access with no sharing, and kept: what would keep the miner from
+        // replacing the file for as long as this process lives.
+        let pin = |path: String| {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_EXECUTE: u32 = 0x20;
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_EXECUTE)
+                .share_mode(0)
+                .open(path)
+                .map_err(|e| e.raw_os_error())
+        };
+        let held = pin(var("ZKMINER_TEST_JOURNAL"));
+        println!("PIN_JOURNAL {:?}", held.as_ref().map(|_| ()));
+        if let Ok(old) = std::env::var("ZKMINER_TEST_OLD_LABEL") {
+            let held = pin(old);
+            println!("PIN_OLD_LABEL {:?}", held.as_ref().map(|_| ()));
+        }
         let low = Path::new(&var("ZKMINER_TEST_LOW_DIR")).join("written");
         println!(
             "WRITE_LOW {:?}",
@@ -2794,6 +2881,10 @@ mod tests {
         write_labelled_file(&journal, b"old").unwrap();
         write_labelled_file(&journal, b"{}").unwrap();
         assert_eq!(std::fs::read(&journal).unwrap(), b"{}");
+        // The control: a label without no-execute-up, as these files had.
+        let old_label = dir.join("old-label.json");
+        std::fs::write(&old_label, b"{}").unwrap();
+        set_label(&old_label, "S:(ML;;NWNR;;;ME)").unwrap();
 
         let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
         for (k, v) in [
@@ -2801,6 +2892,7 @@ mod tests {
             ("ZKMINER_TEST_PARENT", std::process::id().to_string()),
             ("ZKMINER_TEST_SECRET", secret.display().to_string()),
             ("ZKMINER_TEST_JOURNAL", journal.display().to_string()),
+            ("ZKMINER_TEST_OLD_LABEL", old_label.display().to_string()),
             ("ZKMINER_TEST_LOW_DIR", low_dir.display().to_string()),
             ("ZKMINER_TEST_MEDIUM_DIR", medium_dir.display().to_string()),
         ] {
@@ -2842,8 +2934,51 @@ mod tests {
         assert!(out.contains("OPEN_PARENT Err(true)"), "{out}");
         assert!(out.contains("READ_SECRET Err(Some(5))"), "{out}");
         assert!(out.contains("READ_JOURNAL Err(Some(5))"), "{out}");
+        // Nor hold it open so that the miner cannot replace it, which a label without
+        // no-execute-up lets a Low process do.
+        assert!(out.contains("PIN_JOURNAL Err(Some(5))"), "{out}");
+        assert!(out.contains("PIN_OLD_LABEL Ok(())"), "{out}");
         assert!(out.contains("WRITE_LOW Ok(())"), "{out}");
         assert!(out.contains("WRITE_MEDIUM Err(Some(5))"), "{out}");
+    }
+
+    /// The miner's state that holds no secret is closed to Low processes too: the slash latch and
+    /// a waiting stop request, the seal records already in `pq-seals`, and what is written there
+    /// and in `pq` afterwards. A home without the state directory gets none made.
+    #[test]
+    fn the_miners_state_files_are_closed_to_low_processes() {
+        let home = tempfile::tempdir().unwrap();
+        let state = home.path().join(".zkminer");
+        label_state(&state);
+        assert!(!state.exists());
+        let record = state.join("pq-seals").join("job-1");
+        std::fs::create_dir_all(&record).unwrap();
+        let existing = [
+            state.join("slash_latch.json"),
+            state.join("stop-request"),
+            record.join("seal.bin"),
+        ];
+        for file in &existing {
+            std::fs::write(file, b"x").unwrap();
+            assert!(!has_no_read_up_label(file).unwrap(), "{}", file.display());
+        }
+        let other = state.join("benchmarks.json");
+        std::fs::write(&other, b"{}").unwrap();
+        label_state(&state);
+        for file in &existing {
+            assert!(has_no_read_up_label(file).unwrap(), "{}", file.display());
+            assert_eq!(std::fs::read(file).unwrap(), b"x");
+        }
+        let later = [
+            record.join("groth16.bin"),
+            state.join("pq").join("code-level16-1.bin"),
+        ];
+        for file in &later {
+            std::fs::write(file, b"y").unwrap();
+            assert!(has_no_read_up_label(file).unwrap(), "{}", file.display());
+        }
+        // Only what is named: the rest of the directory is as it was.
+        assert!(!has_no_read_up_label(&other).unwrap());
     }
 
     /// `icacls <path> <args>`, which must succeed.
@@ -3157,6 +3292,13 @@ mod tests {
 
     #[test]
     fn which_labels_keep_low_from_reading() {
+        // What a file's label must hold to pass the read-back: no-execute-up too.
+        assert!(label_closes_file_to_low("S:(ML;;NWNRNX;;;ME)"));
+        assert!(label_closes_file_to_low("S:AI(ML;ID;NWNRNX;;;HI)"));
+        assert!(!label_closes_file_to_low("S:(ML;;NWNR;;;ME)"));
+        assert!(!label_closes_file_to_low("S:(ML;;NRNX;;;ME)"));
+        assert!(!label_closes_file_to_low("S:(ML;;NWNRNX;;;LW)"));
+        assert!(!label_closes_file_to_low("S:"));
         assert!(label_keeps_low_from_reading("S:(ML;;NWNR;;;ME)"));
         assert!(label_keeps_low_from_reading("S:(ML;;NRNW;;;HI)"));
         assert!(!label_keeps_low_from_reading("S:(ML;;NW;;;ME)"));

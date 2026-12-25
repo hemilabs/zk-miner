@@ -743,7 +743,8 @@ pub fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> 
 }
 
 /// Create `path`, which must not exist, owned by this user and with a protected ACL (no inherited
-/// entries) granting full access to this user and SYSTEM only, and a Medium no-read-up label, in
+/// entries) granting full access to this user and SYSTEM only, and a Medium label that gives Low
+/// processes nothing of it (no reading, no handle that would keep it from being replaced), in
 /// the same call that creates it, and open it for writing with no sharing, so nothing else can
 /// open it until it is closed. By the user's own SID, not OWNER RIGHTS: from an elevated prompt
 /// the default owner is Administrators, and a later non-elevated miner could then not read its own
@@ -751,12 +752,14 @@ pub fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> 
 #[cfg(windows)]
 pub fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let user = current_user_sid()?;
-    // Labelled Medium no-read-up/no-write-up from its creation, as the miner labels it at start
-    // (`windows_sandbox`): a restore point taken before then would otherwise keep a copy that
-    // Low-integrity processes can read. A process may set a label up to its own level.
+    // Labelled Medium no-read-up/no-write-up/no-execute-up from its creation, as the miner labels
+    // it at start (`windows_sandbox`): a restore point taken before then would otherwise keep a
+    // copy that Low-integrity processes can read, and without no-execute-up a Low process could
+    // hold the file open so that it cannot be replaced. A process may set a label up to its own
+    // level.
     create_with_sddl(
         path,
-        &format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)S:(ML;;NWNR;;;ME)"),
+        &format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)S:(ML;;NWNRNX;;;ME)"),
     )
 }
 

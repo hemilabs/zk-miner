@@ -839,7 +839,12 @@ escape its executor:
   user, and gets nothing either.
 - **The key.** The key file, `~/.zkminer/.env`, the job journal and the config file (its
   `[chain]` and `[artifacts]` RPC URLs may carry a provider's key; `zkminer init` writes it
-  labelled) carry a Medium no-read-up label, read back after it is set. A file the account can
+  labelled) carry a Medium label with no-write-up, no-read-up and no-execute-up, read back after
+  it is set: a Low worker gets no access to them at all, so it can neither read them nor hold one
+  open with no sharing, which would keep the miner from replacing it (a journal that cannot be
+  saved stops every claim). The slash latch, a waiting `zkminer stop` or `zkminer stake` request
+  and the Keccak STARK stage's `pq-seals` and `pq` directories are labelled the same way (best
+  effort: they hold no secret, and no worker is kept from starting for them). A file the account can
   neither label nor, as its owner, open to labelling (one another account owns and made private to
   it without `WO`) is paged (`PAGE: SECRETS-UNLABELLED`), and no Low worker starts until it is
   fixed. The witness broker's config and the key files it names cannot be labelled: the broker

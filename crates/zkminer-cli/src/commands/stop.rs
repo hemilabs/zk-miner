@@ -46,8 +46,14 @@ fn write_request(mode: StopMode) -> Result<()> {
     let path = stop_request_path();
     // Our own temporary: two `zkminer stop` at once must not rename each other's half-written word.
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, stop_mode_word(mode))
-        .with_context(|| format!("write {}", tmp.display()))?;
+    // Windows, with Low-integrity workers: closed to them from its creation, like the journal. One
+    // of them holding the request open would keep the miner from reading it.
+    #[cfg(windows)]
+    let written =
+        zkminer_prover::windows_sandbox::write_secret_file(&tmp, stop_mode_word(mode).as_bytes());
+    #[cfg(not(windows))]
+    let written = std::fs::write(&tmp, stop_mode_word(mode));
+    written.with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))
 }
 

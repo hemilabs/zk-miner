@@ -209,8 +209,8 @@ fn secret_label_findings(unlabelled: &[(PathBuf, bool)]) -> Vec<(Level, String)>
                 (
                     Level::Info,
                     format!(
-                        "{} is not labelled yet: the miner labels it unreadable to its \
-                         Low-integrity workers when it starts",
+                        "{} is not labelled yet, or carries an older label: the miner labels \
+                         it closed to its Low-integrity workers when it starts",
                         file.display()
                     ),
                 )
