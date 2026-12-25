@@ -475,7 +475,14 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
-#[cfg(not(unix))]
+/// Bytes available to this user (quotas included) on the volume holding `dir` (Windows): the room
+/// check ([`check_room`]) refuses there as it does on Unix.
+#[cfg(windows)]
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    zkminer_prover_protocol::windows_program::free_bytes(dir)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
     None
 }
@@ -839,6 +846,25 @@ mod windows_tests {
 
     /// A pid no process has: not a multiple of 4.
     const GONE: u32 = 4_000_000_001;
+
+    /// The room check reads the free space on Windows too: a disk with room passes, and the
+    /// threshold refuses below it as on Unix.
+    #[test]
+    fn the_room_check_reads_the_free_space() {
+        let dir = std::env::temp_dir();
+        let free = free_bytes(&dir).expect("free space read");
+        assert!(free > 0);
+        if free >= MIN_FREE_BYTES {
+            check_room_in(&dir).unwrap();
+        } else {
+            let e = check_room_in(&dir).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
+        }
+        assert!(free_bytes(Path::new(
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\"
+        ))
+        .is_none());
+    }
 
     /// A full disk is told by its Win32 code (an errno never reaches an `io::Error` here).
     #[test]

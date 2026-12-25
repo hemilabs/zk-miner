@@ -443,14 +443,7 @@ fn check_room(dir: &Path, kept: &Path) -> Result<()> {
 
 /// Bytes free to this user on the disk holding `dir`, where that can be read.
 fn free_bytes(dir: &Path) -> Option<u64> {
-    #[cfg(windows)]
-    {
-        zkminer_prover_protocol::windows_program::free_bytes(dir)
-    }
-    #[cfg(not(windows))]
-    {
-        crate::segments::free_bytes(dir)
-    }
+    crate::segments::free_bytes(dir)
 }
 
 /// The waits between attempts to rename the unpacked component into place. On Windows a directory
