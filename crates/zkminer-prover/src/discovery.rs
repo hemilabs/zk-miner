@@ -1055,17 +1055,43 @@ fn detect_intel_gpus_windows() -> Vec<DetectedGpu> {
         .collect()
 }
 
-/// The VRAM of the Intel GPU at `pci_bus_id`, where the platform reports it: on Windows, from the
-/// adapter's driver key. `None` elsewhere or if unknown. By PCI address, not index: a card's index
-/// is Level Zero's (`number_intel_gpus_by_level_zero`), which this query does not know.
+/// The VRAM of the Intel GPU at `pci_bus_id`, where the platform reports it: on Windows, what its
+/// driver's key gave when the display devices were listed ([`INTEL_VRAM`]), else the kernel's figure
+/// for the adapter at that address (`windows_gpu_memory::dedicated_bytes_at`). `None` elsewhere or if
+/// unknown, which keeps SP1 off the card (`dispatcher::spawn_refusal`). By PCI address, not index: a
+/// card's index is Level Zero's (`number_intel_gpus_by_level_zero`), which this query does not know.
 pub fn intel_vram_bytes(pci_bus_id: &str) -> Option<u64> {
     #[cfg(windows)]
     {
         let pci = normalize_pci_bus_id(pci_bus_id);
-        query_windows_intel_gpus()
-            .into_iter()
-            .find(|(gpu, _)| gpu.pci_bus_id == pci)
-            .and_then(|(_, vram)| vram)
+        // Discovery lists the display devices; a process that has not asks once.
+        if INTEL_VRAM
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            let _ = query_windows_intel_gpus();
+        }
+        let known = |pci: &str| {
+            INTEL_VRAM
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|sizes| sizes.get(pci).copied())
+        };
+        if let Some(bytes) = known(&pci) {
+            return Some(bytes);
+        }
+        let bytes = crate::windows_gpu_memory::dedicated_bytes_at(&pci)?;
+        remember_intel_vram(
+            INTEL_VRAM
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new),
+            &pci,
+            bytes,
+        );
+        known(&pci)
     }
     #[cfg(not(windows))]
     {
@@ -1074,12 +1100,36 @@ pub fn intel_vram_bytes(pci_bus_id: &str) -> Option<u64> {
     }
 }
 
-/// The Intel discrete GPUs on Windows with their VRAM (see `WINDOWS_DISPLAY_DEVICES_PS`).
+/// Each Intel GPU's memory on Windows, by PCI bus id: the first answer that gave a size for it
+/// ([`remember_intel_vram`]). A card's size does not change, and listing the display devices again
+/// at each use (a PowerShell and WMI query of up to 20 s, three times for each Intel slot at a
+/// start) let one slow or failed answer make a known card one of unknown size. `None` until the
+/// display devices have been listed in this process.
+#[cfg(windows)]
+static INTEL_VRAM: std::sync::Mutex<Option<HashMap<String, u64>>> = std::sync::Mutex::new(None);
+
+/// Records `bytes` as the size of the card at `pci` unless one is known already: the first good
+/// answer stands.
+#[cfg(any(windows, test))]
+fn remember_intel_vram(known: &mut HashMap<String, u64>, pci: &str, bytes: u64) {
+    known.entry(pci.to_string()).or_insert(bytes);
+}
+
+/// The Intel discrete GPUs on Windows with their VRAM (see `WINDOWS_DISPLAY_DEVICES_PS`), each size
+/// also remembered in [`INTEL_VRAM`].
 #[cfg(windows)]
 fn query_windows_intel_gpus() -> Vec<(DetectedGpu, Option<u64>)> {
-    run_windows_display_devices_ps("Intel GPUs")
+    let gpus = run_windows_display_devices_ps("Intel GPUs")
         .map(|stdout| parse_windows_intel_gpus_with_vram(&stdout))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut known = INTEL_VRAM.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_with(HashMap::new);
+    for (gpu, vram) in &gpus {
+        if let Some(bytes) = vram {
+            remember_intel_vram(known, &gpu.pci_bus_id, *bytes);
+        }
+    }
+    gpus
 }
 
 /// The output of `WINDOWS_DISPLAY_DEVICES_PS`, or `None` (logged, as listing them for `what`) if
@@ -4970,6 +5020,19 @@ mod tests {
             "PCI-Bus 3, Gerät 0, Funktion 0",
         );
         assert!(parse_windows_intel_gpus_with_vram(&older_german).is_empty());
+    }
+
+    /// An Intel card's size is the first answer that gave one: a later answer without it, or with
+    /// another figure, does not replace it.
+    #[test]
+    fn an_intel_cards_size_is_its_first_answer() {
+        let mut known = HashMap::new();
+        remember_intel_vram(&mut known, "0000:03:00.0", 12 << 30);
+        remember_intel_vram(&mut known, "0000:03:00.0", 1 << 30);
+        remember_intel_vram(&mut known, "0000:04:00.0", 16 << 30);
+        assert_eq!(known.get("0000:03:00.0"), Some(&(12 << 30)));
+        assert_eq!(known.get("0000:04:00.0"), Some(&(16 << 30)));
+        assert_eq!(known.get("0000:05:00.0"), None);
     }
 
     /// An `nvidia-smi` listing whose output did not all arrive is no answer (the caller falls

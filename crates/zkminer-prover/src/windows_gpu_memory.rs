@@ -177,6 +177,14 @@ pub(crate) fn card_memory(pci_bus_id: &str) -> Option<CardMemory> {
     })
 }
 
+/// The dedicated video memory of the one display adapter at `pci_bus_id` (normalized,
+/// `0000:03:00.0`), as its driver reports it to the kernel: `None` when no single adapter is at that
+/// address (a service session lists none) or its size cannot be read.
+pub(crate) fn dedicated_bytes_at(pci_bus_id: &str) -> Option<u64> {
+    let luid = d3dkmt::adapters().and_then(|a| luid_for_pci(&a, pci_bus_id))?;
+    dedicated_bytes_cached(luid)
+}
+
 /// The dedicated video memory of adapter `luid` (`d3dkmt::dedicated_bytes`), asked of the driver
 /// once per adapter and process: a card's size does not change, and the spill watch reads every 2 s
 /// for each proof. An adapter that comes back after a driver reset has a new LUID, and is asked again.

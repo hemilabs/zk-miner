@@ -2303,7 +2303,12 @@ fn slot_gpu_tag(key: &str) -> &str {
 /// refused against a floor, and no worker is re-sized, because no table measures what an Intel
 /// server needs against Windows' counters.
 fn reads_for_room_only(key: &str) -> bool {
-    cfg!(windows) && slot_gpu_tag(key) == "intel"
+    card_read_for_room_only(slot_gpu_tag(key))
+}
+
+/// [`reads_for_room_only`] for a card of `gpu_tag`.
+fn card_read_for_room_only(gpu_tag: &str) -> bool {
+    cfg!(windows) && gpu_tag == "intel"
 }
 
 /// The physical-GPU identity of a slot key, for the per-GPU proving guard.
@@ -2475,7 +2480,8 @@ fn spawn_refusal(
     // A card with UNKNOWN VRAM is allowed through: `nvidia-smi` failing is not evidence that
     // the card is too small, and refusing on a missing reading would be the same fail-closed
     // mistake the host-memory gate made. If it turns out to be too small, the worker declines
-    // on first use and the slot retires.
+    // on first use and the slot retires. (Not SP1 on an Intel card under Windows, which no
+    // reading before a proof would refuse: see below.)
     // A backend that FAULTS on this card's architecture, whatever its size.
     //
     // Separate from the VRAM floor because the two are different facts. SP1's CUDA kernels
@@ -2601,6 +2607,26 @@ fn spawn_refusal(
                 have as f64 / (1u64 << 30) as f64,
             ));
         }
+    }
+
+    // A card of UNKNOWN size that nothing reads before a proof: an Intel card under Windows is read
+    // only to make room on it (`reads_for_room_only`), so the floors here are all that keeps SP1 off
+    // one too small, and they need its size. Let through, a 12 GB card whose size Windows did not
+    // report took SP1 claims. Unknown is refused for it instead, unless the operator turned the
+    // free-VRAM checks off.
+    if vram_bytes.is_none()
+        && backend == zkminer_prover_protocol::BACKEND_SP1
+        && card_read_for_room_only(gpu_tag)
+        && crate::discovery::min_available_vram_bytes_for_backend(backend, gpu_tag, None).is_some()
+    {
+        return Some(format!(
+            "{backend} needs to know how much memory this Intel card has, and Windows reported \
+             none (neither its driver's registry key nor the kernel's adapter list), so the slot is \
+             not advertised and {backend} jobs will be routed to another card. Updating the Intel \
+             graphics driver usually restores the figure; {} lifts this check, at the risk of \
+             proofs that run out of memory part-way.",
+            crate::discovery::MIN_AVAILABLE_VRAM_MB_ENV,
+        ));
     }
 
     // A card whose whole VRAM is under the free VRAM its backend needs before every proof
@@ -22601,6 +22627,31 @@ mod tests {
             spawn_refusal("risc0", "intel", None, None, path, Some(12 * GIB)),
             None
         );
+    }
+
+    /// An Intel card under Windows is read only to make room on it, so the floors at spawn are all
+    /// that keeps SP1 off one too small: one whose size Windows did not report is refused for SP1,
+    /// not let through. Its known sizes, risc0 (no floor) and other cards keep their rules.
+    #[test]
+    fn sp1_is_not_started_on_a_windows_intel_card_of_unknown_size() {
+        let path = std::path::Path::new("zkminer-prove-sp1");
+        const GIB: u64 = 1 << 30;
+        let unknown = spawn_refusal("sp1", "intel", Some("0000:03:00.0"), None, path, None);
+        assert_eq!(unknown.is_some(), cfg!(windows), "{unknown:?}");
+        if let Some(why) = unknown {
+            assert!(why.contains("not advertised"), "{why}");
+        }
+        assert_eq!(
+            spawn_refusal("sp1", "intel", None, None, path, Some(32 * GIB)),
+            None
+        );
+        assert!(spawn_refusal("sp1", "intel", None, None, path, Some(12 * GIB)).is_some());
+        assert_eq!(
+            spawn_refusal("risc0", "intel", None, None, path, None),
+            None
+        );
+        assert_eq!(spawn_refusal("sp1", "rocm", None, None, path, None), None);
+        assert_eq!(spawn_refusal("sp1", "cuda", None, None, path, None), None);
     }
 
     #[test]

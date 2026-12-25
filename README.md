@@ -2253,6 +2253,12 @@ case, before that (`ZKMINER_GPU_NAME_FILTER=4090`). The miner pins each worker t
 so a `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` or `ZE_AFFINITY_MASK` of your own chooses
 nothing; the miner warns once when one is set and points here.
 
+On Windows the miner takes an Intel card's memory size from its driver's registry key (else from
+the kernel's list of display adapters) once, when it lists the cards. SP1 is not started on an
+Intel card whose size Windows does not report, since nothing before a proof would then keep it off
+a card too small for it; the log says so, and `ZKMINER_MIN_AVAILABLE_VRAM_MB=0` lifts it, at the
+risk of proofs that run out of memory part-way.
+
 The dashboard's Settings screen turns devices, backends and device x backend pairs off and on while
 the miner runs; it saves them to `~/.zkminer/devices.toml`, which every start applies (headless
 too) among the workers the config started. So the config decides what starts, and the file what
