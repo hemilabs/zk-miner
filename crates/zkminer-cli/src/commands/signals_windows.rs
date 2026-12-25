@@ -255,12 +255,11 @@ pub(crate) fn spawn(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState) 
 }
 
 /// Whether a person is at this process's console: stdin is a console, and this is not a service
-/// logon (a check that fails counts as one).
+/// logon (`crate::console::service_logon`, where a check that fails counts as one).
 fn at_console() -> bool {
     static AT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AT.get_or_init(|| {
-        std::io::IsTerminal::is_terminal(&std::io::stdin())
-            && !zkminer_prover::windows_account::is_service_logon().unwrap_or(true)
+        std::io::IsTerminal::is_terminal(&std::io::stdin()) && !crate::console::service_logon()
     })
 }
 
@@ -277,7 +276,8 @@ pub(crate) fn first_interrupt_does() -> &'static str {
 /// [`spawn`], at a console a person is at or not (`at_console`).
 fn spawn_ladder(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState, at_console: bool) {
     use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
-    let service = zkminer_prover::windows_account::is_service_logon().unwrap_or(false);
+    // The same answer as `at_console`'s: a failed check is a service, whose interrupts drain.
+    let service = crate::console::service_logon();
     // Registered here, synchronously, so an event that arrives before the task first polls is
     // still seen (a listener created after the event never observes it).
     let (mut c, mut brk, mut close, mut shutdown) = (
@@ -447,6 +447,21 @@ mod tests {
     const CTRL_BREAK_EVENT: u32 = 1;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CHILD: &str = "ZKMINER_TEST_SIGNAL_LADDER_CHILD";
+
+    /// The ladder asks whether this is a service once, through `console::service_logon` (a failed
+    /// check is a service), for the drain rule and the console check alike, as Ctrl+C's take-back
+    /// does: two reads with opposite defaults gave a failed check the scripted ladder.
+    #[test]
+    fn the_service_check_is_one_answer_with_one_default() {
+        let here = include_str!("signals_windows.rs");
+        let console = include_str!("../console.rs");
+        let call = ["is_service_logon", "()"].concat();
+        assert!(!here.contains(&call), "signals_windows asks itself");
+        assert_eq!(console.matches(&call).count(), 1, "console.rs asks once");
+        assert!(console.contains(".unwrap_or_else(|e| {"));
+        let ask = ["crate::console::", "service_logon()"].concat();
+        assert_eq!(here.matches(&ask).count(), 2);
+    }
 
     /// Under a service logon an interrupt is a drain request and never escalates; a close, and
     /// every interrupt of an interactive miner, walk the ladder as before.

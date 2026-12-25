@@ -421,6 +421,25 @@ fn ctrl_c_back(service: bool, attached: u32) -> bool {
     service || attached == 1
 }
 
+/// Whether this process runs under a service logon, read once for the run: whether Ctrl+C is
+/// taken back ([`take_ctrl_c_back`]), whether a person may be at the console, and whether an
+/// interrupt is a service manager's drain request (`commands::signals_windows`) all go by the same
+/// answer. A check that fails counts as a service: a service wrapper's one Ctrl+C must stay a
+/// drain, and at a real console `zkminer stop --abandon` still releases.
+#[cfg(windows)]
+pub fn service_logon() -> bool {
+    static SERVICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SERVICE.get_or_init(|| {
+        zkminer_prover::windows_account::is_service_logon().unwrap_or_else(|e| {
+            tracing::warn!(
+                "could not tell whether this is a service logon ({e}): taken as one, so every \
+                 Ctrl+C is a drain request; `zkminer stop --abandon` releases the locks"
+            );
+            true
+        })
+    })
+}
+
 /// Windows, `zkminer run`: a process started with Ctrl+C ignored (`start /b`, a launcher's
 /// `CREATE_NEW_PROCESS_GROUP`) inherits the ignore, even into a console of its own, and then its
 /// handlers never see Ctrl+C: a service wrapper's stop never comes, and it kills the miner after
@@ -430,7 +449,7 @@ fn ctrl_c_back(service: bool, attached: u32) -> bool {
 #[cfg(windows)]
 pub fn take_ctrl_c_back() {
     use windows_sys::Win32::System::Console::{GetConsoleProcessList, SetConsoleCtrlHandler};
-    let service = zkminer_prover::windows_account::is_service_logon().unwrap_or(false);
+    let service = service_logon();
     let mut pids = [0u32; 2];
     // SAFETY: a buffer of two and its length; the count of processes attached is returned.
     let attached = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) };
