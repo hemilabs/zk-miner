@@ -11195,7 +11195,7 @@ async fn miner_brain(
                 } else if !claim_predicate_now && job_is_bound(jid) {
                     Some("bound job (claim_predicate_jobs is off)")
                 } else if program_has_no_elf_source(j.info.program_id) {
-                    Some("its program's ELF has no source or could not be downloaded (checked again within 10 min)")
+                    Some("its program's ELF has no source or could not be downloaded (tried again later, after longer each time it fails)")
                 } else {
                     None
                 };
@@ -14904,6 +14904,7 @@ async fn process_job_lifecycle(
                 honor_registry_hash,
                 snapshot.measured_registry_elf_hash,
                 !cache_only,
+                true,
             ),
         )
         .await
@@ -14968,6 +14969,9 @@ async fn process_job_lifecycle(
                         short_id(job_id),
                         zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
                     );
+                    if let Some(held) = e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>() {
+                        mark_program_no_elf_source_for(program_id, held.retry_in);
+                    }
                 }
                 // Possibly transient (a storage outage): keep it a candidate behind an escalating
                 // back-off, up to a limit — a withheld ELF must not re-take a claim slot forever.
@@ -18497,7 +18501,7 @@ async fn measure_cycles(
         MEASURE_FETCH_BUDGET,
         // Measure path (bootstrap): no co-stored hash yet — the risc0 worker's image-id check inside
         // execute_cycles below is the binding, and it is what first produces the hash we store.
-        fetch_or_download_elf(client, state, program_id, None, backend != "risc0"),
+        fetch_elf_before_claim(client, state, program_id, None, backend != "risc0"),
     )
     .await
     {
@@ -18520,6 +18524,14 @@ async fn measure_cycles(
                     .is_some()
             {
                 mark_program_no_elf_source(program_id);
+            }
+            // Held by the download allowance, or by its sources' back-offs: no job of the program
+            // takes a measure slot to ask again before the fetch can do more.
+            if let (true, Some(held)) = (
+                paces_claims,
+                e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>(),
+            ) {
+                mark_program_no_elf_source_for(program_id, held.retry_in);
             }
             tracing::debug!(
                 "measure {}: no ELF source now ({e:#}) — backing off",
@@ -19135,6 +19147,31 @@ pub(crate) async fn fetch_or_download_elf(
         honor_registry_hash,
         None,
         true,
+        false,
+    )
+    .await
+}
+
+/// [`fetch_or_download_elf`] for a job that is not claimed yet (the measure path, the background
+/// fetch for a claim): a download is held to the day's allowances and to what is remembered of the
+/// program's sources (`zkminer_chain::programs::FetchLedger`), and fails with
+/// `zkminer_chain::programs::ElfFetchHeld` when they stop it. A held lock's fetch never is.
+async fn fetch_elf_before_claim(
+    client: &ChainClient,
+    state: &zkminer_tui::state::SharedState,
+    program_id: alloy::primitives::B256,
+    expected_risc0_hash: Option<alloy::primitives::B256>,
+    honor_registry_hash: bool,
+) -> Result<Vec<u8>> {
+    fetch_elf(
+        client,
+        state,
+        program_id,
+        expected_risc0_hash,
+        honor_registry_hash,
+        None,
+        true,
+        true,
     )
     .await
 }
@@ -19142,7 +19179,9 @@ pub(crate) async fn fetch_or_download_elf(
 /// [`fetch_or_download_elf`], with two more checks for the pre-claim step. `measured_registry_hash`
 /// is the registry `elf_hash` the job was measured under: when the registry now names another, this
 /// fails with [`ElfHashChanged`] before reading anything. Without `allow_download`, an ELF that is not
-/// in the cache fails with [`ElfNotCached`] instead of being downloaded.
+/// in the cache fails with [`ElfNotCached`] instead of being downloaded. `before_claim`: nothing is
+/// locked on this fetch, so a download is bounded (see [`fetch_elf_before_claim`]).
+#[allow(clippy::too_many_arguments)]
 async fn fetch_elf(
     client: &ChainClient,
     state: &zkminer_tui::state::SharedState,
@@ -19151,6 +19190,7 @@ async fn fetch_elf(
     honor_registry_hash: bool,
     measured_registry_hash: Option<alloy::primitives::B256>,
     allow_download: bool,
+    before_claim: bool,
 ) -> Result<Vec<u8>> {
     let cache = zkminer_chain::programs::ElfCache::new();
     // Query the registry for the canonical content hash so we can verify cached
@@ -19276,12 +19316,23 @@ async fn fetch_elf(
     // Through the network guard built from this config (`client.elf_fetcher()`): every storage URI
     // and redirect is submitter-controlled, so only public destinations are reached unless
     // `[dev] private_network` is on.
-    let elf = zkminer_chain::programs::download_elf(
-        client.elf_fetcher(),
-        &info.storage_uris,
-        integrity_hash,
-    )
-    .await
+    let elf = if before_claim {
+        zkminer_chain::programs::download_elf_bounded(
+            client.elf_fetcher(),
+            zkminer_chain::programs::FetchLedger::shared(),
+            program_id,
+            &info.storage_uris,
+            integrity_hash,
+        )
+        .await
+    } else {
+        zkminer_chain::programs::download_elf(
+            client.elf_fetcher(),
+            &info.storage_uris,
+            integrity_hash,
+        )
+        .await
+    }
     .context("ELF download failed")?;
     // Cache only bytes bound to a known hash. Unverified risc0 bytes (the measure bootstrap, a
     // recovery re-fetch) are cached by the measure path once the worker has image-id-verified them.
@@ -19394,6 +19445,14 @@ fn preclaim_elf_action(
         Ok(_) => PreclaimElfAction::Claim,
         Err(e) if e.downcast_ref::<ElfNotCached>().is_some() => PreclaimElfAction::RequeuePrefetch,
         Err(e) if e.downcast_ref::<ElfHashChanged>().is_some() => PreclaimElfAction::Remeasure,
+        // Held by the download allowance or its sources' back-offs: the job waits, and is not
+        // counted toward the failures that drop it (nothing failed for it).
+        Err(e)
+            if e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>()
+                .is_some() =>
+        {
+            PreclaimElfAction::RequeueStrike
+        }
         Err(_) if elf_failures() < MAX_PRECLAIM_ELF_FAILURES => PreclaimElfAction::RequeueStrike,
         Err(_) => PreclaimElfAction::Drop,
     }
@@ -19507,7 +19566,7 @@ fn schedule_elf_prefetch(
         let _slot = slot;
         let fetched = tokio::time::timeout(
             MEASURE_FETCH_BUDGET,
-            fetch_or_download_elf(
+            fetch_elf_before_claim(
                 &client,
                 &state,
                 program_id,
@@ -19530,6 +19589,21 @@ fn schedule_elf_prefetch(
                     .is_some() =>
             {
                 mark_program_no_elf_source(program_id);
+            }
+            // Held by the download allowance or its sources' back-offs: no strike, and no other
+            // fetch of the program before this one could do more.
+            Err(e)
+                if e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>()
+                    .is_some() =>
+            {
+                if let Some(held) = e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>() {
+                    mark_program_no_elf_source_for(program_id, held.retry_in);
+                }
+                tracing::debug!(
+                    "ELF prefetch for {}: {}",
+                    short_id(program_id),
+                    zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
+                );
             }
             // An RPC failure, or one of the artifact endpoint's, says nothing about the program.
             Err(e)
@@ -19735,8 +19809,9 @@ fn note_registry_fetch_ok(program_id: B256) {
 /// What the measure path does with a failed ELF fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MeasureFetchFailure {
-    /// No ELF source now: not registered, no URIs, the registry unreadable, or the artifact
-    /// endpoint failing (`ArtifactEndpointUnavailable`). A back-off.
+    /// No ELF source now: not registered, no URIs, the registry unreadable, the artifact
+    /// endpoint failing (`ArtifactEndpointUnavailable`), or the download held (`ElfFetchHeld`).
+    /// A back-off.
     NoSource,
     /// The URIs still serve the bytes of the registry's previous `elf_hash`: the new hash was set
     /// before its bytes were uploaded. A back-off, not a strike: a strike-out here would retire the
@@ -19754,6 +19829,10 @@ fn measure_fetch_failure(e: &anyhow::Error, rollout: Option<RolloutState>) -> Me
         .is_some()
         || e.downcast_ref::<RegistryUnavailable>().is_some()
         || e.downcast_ref::<zkminer_chain::programs::ArtifactEndpointUnavailable>()
+            .is_some()
+        // The download was held (the day's allowance, or every source waiting out a failure):
+        // nothing was learned of the program.
+        || e.downcast_ref::<zkminer_chain::programs::ElfFetchHeld>()
             .is_some()
     {
         MeasureFetchFailure::NoSource
@@ -25138,6 +25217,16 @@ mod r2_sizing_tests {
             preclaim_elf_action(&other(), || MAX_PRECLAIM_ELF_FAILURES),
             PreclaimElfAction::Drop
         );
+        // A download held by its allowance or its sources' back-offs puts the job back and is
+        // never one of the failures that drop it.
+        let held: Result<Vec<u8>> = Err(anyhow::Error::from(
+            zkminer_chain::programs::ElfFetchHeld::new(Duration::from_secs(600), "held"),
+        )
+        .context("ELF download failed"));
+        assert_eq!(
+            preclaim_elf_action(&held, not_called),
+            PreclaimElfAction::RequeueStrike
+        );
     }
 
     #[test]
@@ -25453,6 +25542,17 @@ mod r2_sizing_tests {
             ),
             NoSource
         );
+        // Nor does a download the allowance or the sources' back-offs held: no strike, whatever
+        // the program's rollout.
+        let held = || {
+            anyhow::Error::from(zkminer_chain::programs::ElfFetchHeld::new(
+                Duration::from_secs(600),
+                "held",
+            ))
+            .context("ELF download failed")
+        };
+        assert_eq!(measure_fetch_failure(&held(), None), NoSource);
+        assert_eq!(measure_fetch_failure(&held(), rollout(0, 60)), NoSource);
     }
 
     /// RP1: each change of the registry `elf_hash` starts its own free answers; a good fetch ends

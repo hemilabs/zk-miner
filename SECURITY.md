@@ -297,6 +297,18 @@ Every connection a requester can cause goes through one guard
 - On top of that, unchanged: every ELF is checked against its registry and content hashes,
   capped at 248 MiB, and fetched within a time budget, no compression is decoded, and the
   `User-Agent` is a constant `zkminer`.
+- **Before a claim, downloads are bounded by the day too.** A requester lists a program's
+  download addresses and can leave jobs open for as long as it likes, so the miner counts what
+  it reads for jobs it has not claimed: one program's addresses may serve 992 MiB in 24 hours
+  and all programs together 15.5 GiB, whether or not the bytes turn out to be the program (a
+  program keeps 64 MiB of its own when the total is spent, far more than a real guest). An
+  address that failed is not read again for a time that doubles with each failure in a row:
+  from one minute up to six hours, or from ten minutes up to a day when it served a whole file
+  that was another ELF, which the miner then remembers instead of downloading it again. An
+  address whose declared content hash is not the expected ELF's, or whose file is known to be
+  larger than what its program may still read that day, is not asked at all. While a program is
+  held this way its jobs are skipped, not failed. A lock the miner already holds is never
+  subject to any of this: its ELF is fetched without these limits.
 
 ### The network guard on macOS
 
