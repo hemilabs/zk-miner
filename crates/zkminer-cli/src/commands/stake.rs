@@ -193,7 +193,7 @@ pub async fn run(
 
     println!("Stake");
     println!("──────────────────────────────────────────────────");
-    println!("Account:        {:?}", client.address);
+    println!("Account:        {}", client.address);
     println!("Amount:         {} HEMI", fmt_hemi(wei));
     // Format it: printing raw wei here would be the exact unit confusion this command
     // exists to prevent, in the command's own output.

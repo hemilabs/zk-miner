@@ -87,7 +87,7 @@ fn key_plan_on(
     if let Some((place, address)) = env_key {
         let address = address.map_or_else(
             || "its address could not be read here".to_string(),
-            |a| format!("address {a:?}"),
+            |a| format!("address {a}"),
         );
         let var_flag = req
             .key_env_var
@@ -443,7 +443,7 @@ pub fn run(
         if let Some((place, address)) = &env_key {
             if *address != Some(made.address()) && plan != KeyPlan::Import {
                 left_behind.push(match address {
-                    Some(a) => format!("{place} ({a:?})"),
+                    Some(a) => format!("{place} ({a})"),
                     None => place.clone(),
                 });
             }
@@ -498,7 +498,7 @@ pub fn run(
     match key {
         Some(KeyFile::Created(a)) => {
             println!("  1. A new key was saved to {}.", key_path.display());
-            println!("     Its address is {a:?}");
+            println!("     Its address is {a}");
             for line in zkminer_config::wallet::KEY_BACKUP_ADVICE {
                 println!("     {line}");
             }
@@ -511,7 +511,7 @@ pub fn run(
             } else {
                 println!("  1. The key was copied into {}.", key_path.display());
             }
-            println!("     It holds {a:?}, the same address as {place}.");
+            println!("     It holds {a}, the same address as {place}.");
             #[cfg(windows)]
             let copies: Vec<(String, bool)> =
                 zkminer_config::wallet_win::persisted_key_env_copies(&key_env_var)
@@ -533,7 +533,7 @@ pub fn run(
                 "  1. Using the key already in {} (kept, never",
                 key_path.display()
             );
-            println!("     overwritten). Its address is {a:?}");
+            println!("     overwritten). Its address is {a}");
             println!(
                 "     This init did not make it ({}): make sure it is yours.",
                 origin(&key_path)
@@ -571,9 +571,7 @@ pub fn run(
     if import_only {
         return Ok(());
     }
-    let address_hint = key
-        .map(|m| format!(" ({:?})", m.address()))
-        .unwrap_or_default();
+    let address_hint = key.map(|m| address_hint(m.address())).unwrap_or_default();
     for line in funding_steps(network, &address_hint) {
         println!("{line}");
     }
@@ -659,6 +657,12 @@ fn summary(network: &str) -> Vec<String> {
         format!("  Router:  {}", TESTNET.router),
         format!("  Token:   {} (tHEMI — owner-minted)", TESTNET.token),
     ]
+}
+
+/// The funding address as the steps show it: EIP-55 checksummed (`Address`'s `Display`), the one
+/// form a wallet can check a hand-copied address against; its `Debug` is all lowercase.
+fn address_hint(address: Address) -> String {
+    format!(" ({address})")
 }
 
 /// Next steps 2 and 3: funding the key's address and staking. Every step names the command that
@@ -759,6 +763,18 @@ fn origin(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    /// The address the funding steps name is the checksummed one, which a wallet can check a
+    /// copied address against, not the lowercase `Debug` form it accepts unchecked.
+    #[test]
+    fn the_funding_address_is_shown_checksummed() {
+        let a: Address = "0x52908400098527886e0f7030069857d2e4169ee7".parse().unwrap();
+        let hint = address_hint(a);
+        assert_eq!(hint, " (0x52908400098527886E0F7030069857D2E4169EE7)");
+        assert!(funding_steps("testnet", &hint)
+            .iter()
+            .any(|l| l.contains(&a.to_checksum(None))));
+    }
+
     fn req(generate_key: bool, key_source: Option<&str>) -> KeyRequest<'_> {
         KeyRequest {
             generate_key,
@@ -808,7 +824,7 @@ mod tests {
         assert!(
             refused.contains("--import-env-key")
                 && refused.contains("--generate-key")
-                && refused.contains(&format!("{a:?}")),
+                && refused.contains(&a.to_checksum(None)),
             "{refused}"
         );
         let unknown = key_plan_on(true, req(false, None), false, Some((r"HKLM\x (K)", None)))
