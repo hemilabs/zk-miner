@@ -25560,19 +25560,39 @@ fn storage_short(
     })
 }
 
-/// Page `code` (`JOURNAL-UNWRITABLE`, `DISK-LOW`) for `why`, at most every 10 minutes: no job is
+/// Page `code` (`JOURNAL-UNWRITABLE`, `DISK-LOW`) for `why`, each at most every 10 minutes: no job is
 /// claimed and no proof started while it lasts.
 fn page_storage(code: &str, why: &str) {
-    static PAGED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static PAGED: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
     let mut paged = PAGED.lock().unwrap_or_else(|p| p.into_inner());
-    if paged.is_none_or(|at| at.elapsed() >= Duration::from_secs(600)) {
-        *paged = Some(std::time::Instant::now());
+    if storage_page_due(&mut paged, code, std::time::Instant::now()) {
         tracing::error!(
             "PAGE: {code} — {why}: no job is claimed and no proof started until it is fixed (a \
              proof whose start cannot be recorded could crash the miner over and over without the \
              crash-loop limit ever seeing it). {}",
             storage_remedy(code)
         );
+    }
+}
+
+/// Whether a storage page of `code` is due at `now`, given when each code was last paged (`paged`,
+/// updated): each code has its own 10 minutes, so one cause's page never hides the other's.
+fn storage_page_due(
+    paged: &mut Vec<(String, std::time::Instant)>,
+    code: &str,
+    now: std::time::Instant,
+) -> bool {
+    const EVERY: Duration = Duration::from_secs(600);
+    match paged.iter_mut().find(|(c, _)| c == code) {
+        Some((_, at)) if now.saturating_duration_since(*at) < EVERY => false,
+        Some((_, at)) => {
+            *at = now;
+            true
+        }
+        None => {
+            paged.push((code.to_string(), now));
+            true
+        }
     }
 }
 
@@ -29379,6 +29399,31 @@ async fn release_and_clean_with_nonce(",
         assert!(f.contains(
             "let slash_opens = view.as_ref().map_or(0, |v| v.slashOpensAt.to::<u64>());"
         ));
+    }
+
+    /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
+    /// quiet for ten minutes, and each repeats at most every ten minutes.
+    #[test]
+    fn each_storage_page_has_its_own_limit() {
+        let t0 = std::time::Instant::now();
+        let mut paged = Vec::new();
+        assert!(storage_page_due(&mut paged, "DISK-LOW", t0));
+        assert!(storage_page_due(&mut paged, "JOURNAL-UNWRITABLE", t0));
+        let later = t0 + Duration::from_secs(60);
+        assert!(!storage_page_due(&mut paged, "DISK-LOW", later));
+        assert!(!storage_page_due(&mut paged, "JOURNAL-UNWRITABLE", later));
+        let much_later = t0 + Duration::from_secs(601);
+        assert!(storage_page_due(
+            &mut paged,
+            "JOURNAL-UNWRITABLE",
+            much_later
+        ));
+        assert!(!storage_page_due(
+            &mut paged,
+            "JOURNAL-UNWRITABLE",
+            much_later
+        ));
+        assert!(storage_page_due(&mut paged, "DISK-LOW", much_later));
     }
 
     /// A release's reads go out in the held-lock lane: nothing calls the release's body but
