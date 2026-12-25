@@ -394,6 +394,45 @@ pub fn rate_expiry(s: &str) -> Result<i64, String> {
         .map_err(|_| "witness.hemi_per_eth_expires is not an RFC 3339 timestamp".to_string())
 }
 
+/// The HEMI/ETH rate pair as the Keccak STARK ids price with it, whether witness serving is on or
+/// not, checked when the miner starts (`now_unix`): `(rate, expiry)`, `None` when neither key is
+/// set, and an error naming the key when only one is set, the rate is not a positive number, the
+/// expiry is not an RFC 3339 timestamp, or it is more than [`MAX_RATE_VALIDITY_SECS`] ahead. An
+/// expiry already passed is returned as it is: the claim gate holds hash claims on it.
+pub fn rate_pair(w: &WitnessConfig, now_unix: i64) -> Result<Option<(f64, i64)>, String> {
+    match (w.hemi_per_eth, w.hemi_per_eth_expires.as_deref()) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(
+            "witness.hemi_per_eth is set without witness.hemi_per_eth_expires: set both (the \
+             expiry an RFC 3339 timestamp at most 31 days ahead)"
+                .into(),
+        ),
+        (None, Some(_)) => {
+            Err("witness.hemi_per_eth_expires is set without witness.hemi_per_eth: set both".into())
+        }
+        (Some(rate), Some(exp)) => {
+            if !(rate.is_finite() && rate > 0.0) {
+                return Err(format!(
+                    "witness.hemi_per_eth must be a positive number of HEMI per ETH (got {rate})"
+                ));
+            }
+            let t = rate_expiry(exp).map_err(|_| {
+                format!(
+                    "witness.hemi_per_eth_expires = {exp:?} is not an RFC 3339 timestamp (a date \
+                     and a time with its offset, e.g. \"2027-01-31T00:00:00Z\")"
+                )
+            })?;
+            if t.saturating_sub(now_unix) > MAX_RATE_VALIDITY_SECS {
+                return Err(format!(
+                    "witness.hemi_per_eth_expires = {exp:?} is more than 31 days ahead: set the \
+                     rate's expiry at most 31 days from now, and renew both before it passes"
+                ));
+            }
+            Ok(Some((rate, t)))
+        }
+    }
+}
+
 /// One line per effective setting, for the startup log (§19). No secrets live in these sections.
 pub fn effective_summary(
     w: &WitnessConfig,
@@ -559,6 +598,51 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("RFC 3339"));
+    }
+
+    /// The pair the Keccak STARK ids price with is checked whether witness serving is on or not:
+    /// at most 31 days ahead, an expiry that does not parse named as such (not as "unset"), a rate
+    /// without its expiry refused; a passed expiry is the gate's to hold on.
+    #[test]
+    fn the_rate_pair_is_checked_with_witness_serving_off() {
+        let at = |secs: i64| {
+            Some(
+                chrono::DateTime::from_timestamp(NOW + secs, 0)
+                    .unwrap()
+                    .to_rfc3339(),
+            )
+        };
+        let w = |rate: Option<f64>, exp: Option<String>| WitnessConfig {
+            enabled: false,
+            hemi_per_eth: rate,
+            hemi_per_eth_expires: exp,
+            ..WitnessConfig::default()
+        };
+        assert_eq!(rate_pair(&w(None, None), NOW), Ok(None));
+        assert_eq!(
+            rate_pair(&w(Some(30_000.0), at(86_400)), NOW),
+            Ok(Some((30_000.0, NOW + 86_400)))
+        );
+        assert_eq!(
+            rate_pair(&w(Some(30_000.0), at(-1)), NOW),
+            Ok(Some((30_000.0, NOW - 1)))
+        );
+        let refused = |c: WitnessConfig, needle: &str| {
+            let e = rate_pair(&c, NOW).unwrap_err();
+            assert!(e.contains(needle), "{needle}: {e}");
+        };
+        refused(w(Some(30_000.0), at(60 * 86_400)), "more than 31 days");
+        refused(
+            w(Some(30_000.0), Some("2027-01-31".into())),
+            "\"2027-01-31\" is not an RFC 3339 timestamp",
+        );
+        refused(
+            w(Some(30_000.0), None),
+            "without witness.hemi_per_eth_expires",
+        );
+        refused(w(None, at(86_400)), "without witness.hemi_per_eth");
+        refused(w(Some(0.0), at(86_400)), "positive");
+        refused(w(Some(f64::NAN), at(86_400)), "positive");
     }
 
     #[test]

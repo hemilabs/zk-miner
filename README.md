@@ -796,7 +796,9 @@ max_locked_stake_fraction = 0.5     # every held lock together: at most this sha
 # status_line_secs = 60             # headless: one INFO status line this often (0 = off)
 # devices = ["gpu0"]                # only these devices; exclude_devices, backends: see "Choosing devices"
 # Keccak STARK ids (risczero.keccak-stark.v1.r2, risczero.groth16+keccak-stark.v1.r2), all optional;
-# their jobs are priced in ETH, so they also need [witness] hemi_per_eth and hemi_per_eth_expires:
+# their jobs are priced in ETH, so they also need [witness] hemi_per_eth and hemi_per_eth_expires
+# (an RFC 3339 time at most 31 days ahead, e.g. "2027-01-31T00:00:00Z"; checked at start even
+# with witness serving off: a pair that fails the check holds every hash claim, PAGE: RATE-INVALID):
 # pq_gas_headroom = 3               # a hash job's price: this x its modelled gas (claim, session, fulfil)
 # pq_uploader_keys = 3              # session uploader keys from the staked key; unset = GPUs + 1
 # pq_upload_tip_wei = 100000000     # a session transaction's starting tip (testnet RPC floor)

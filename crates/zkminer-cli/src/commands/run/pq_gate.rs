@@ -397,6 +397,9 @@ pub(super) fn max_base_fee(samples: &VecDeque<u128>) -> u128 {
 pub(super) struct GateConfig {
     pub hemi_per_eth: Option<f64>,
     pub rate_expires: Option<i64>,
+    /// Why the configured rate pair cannot price hash jobs (`zkminer_config::witness::rate_pair`,
+    /// checked at start): every hash claim is held with it.
+    pub rate_error: Option<String>,
     pub gas_headroom: f64,
     pub l1_headroom: f64,
     pub claim_hold_bytes: u64,
@@ -410,13 +413,21 @@ pub(super) struct GateConfig {
 
 impl GateConfig {
     pub(super) fn from_config(c: &zkminer_config::ZkMinerConfig) -> Self {
+        Self::from_config_at(c, chrono::Utc::now().timestamp())
+    }
+
+    /// [`Self::from_config`] with the rate pair checked at `now_unix`.
+    pub(super) fn from_config_at(c: &zkminer_config::ZkMinerConfig, now_unix: i64) -> Self {
+        let (hemi_per_eth, rate_expires, rate_error) =
+            match zkminer_config::witness::rate_pair(&c.witness, now_unix) {
+                Ok(Some((rate, expires))) => (Some(rate), Some(expires), None),
+                Ok(None) => (None, None, None),
+                Err(e) => (None, None, Some(e)),
+            };
         Self {
-            hemi_per_eth: c.witness.hemi_per_eth,
-            rate_expires: c
-                .witness
-                .hemi_per_eth_expires
-                .as_deref()
-                .and_then(|e| zkminer_config::witness::rate_expiry(e).ok()),
+            hemi_per_eth,
+            rate_expires,
+            rate_error,
             gas_headroom: c.prover.pq.gas_headroom(),
             l1_headroom: c.prover.pq.l1_fee_headroom(),
             claim_hold_bytes: c.prover.pq.claim_hold_bytes(),
@@ -429,8 +440,15 @@ impl GateConfig {
 
 static CONFIG: OnceLock<GateConfig> = OnceLock::new();
 
-/// Set the gate's configuration (once, at startup).
+/// Set the gate's configuration (once, at startup). A rate pair that cannot price hash jobs is
+/// paged now, not only at the first hash job it holds.
 pub(super) fn configure(c: GateConfig) {
+    if let Some(e) = &c.rate_error {
+        tracing::error!(
+            "PAGE: RATE-INVALID — {e}. No Keccak STARK job is claimed until it is fixed; the rate is \
+             read when the miner starts"
+        );
+    }
     let _ = CONFIG.set(c);
 }
 
@@ -830,6 +848,9 @@ pub(super) fn claim_terms(
     cores: usize,
     keys: usize,
 ) -> Result<ClaimTerms, Hold> {
+    if let Some(e) = &cfg.rate_error {
+        return Err(hold(CLAIMS_HELD, format!("Keccak STARK: {e}")));
+    }
     let (rate, expires) =
         match (cfg.hemi_per_eth, cfg.rate_expires) {
             (Some(r), Some(e)) if r.is_finite() && r > 0.0 => (r, e),
@@ -842,7 +863,12 @@ pub(super) fn claim_terms(
     if expires <= now_unix {
         return Err(hold(
             CLAIMS_HELD,
-            "Keccak STARK: [witness] hemi_per_eth has expired",
+            format!(
+                "Keccak STARK: [witness] hemi_per_eth expired at {}: set both keys again (an \
+                 expiry at most 31 days ahead) and restart the miner",
+                chrono::DateTime::from_timestamp(expires, 0)
+                    .map_or_else(|| expires.to_string(), |t| t.to_rfc3339())
+            ),
         ));
     }
     let base = readings
@@ -1298,6 +1324,7 @@ mod tests {
         GateConfig {
             hemi_per_eth: Some(10.0),
             rate_expires: Some(2_000_000_000),
+            rate_error: None,
             gas_headroom: 3.0,
             l1_headroom: 3.0,
             claim_hold_bytes: 1_500_000,
@@ -1347,6 +1374,61 @@ mod tests {
             own_claim_in_flight: false,
             callback_gas: callback_gas(0),
         }
+    }
+
+    /// The rate pair is checked at start with witness serving off (the default), as the hash ids
+    /// price with it: an expiry more than 31 days ahead, or one that does not parse, holds every
+    /// hash claim with a message naming the key (not "unset"); a passed one names the expiry.
+    #[test]
+    fn the_rate_pair_is_checked_at_start_with_witness_serving_off() {
+        let now = 1_900_000_000;
+        let gate = |rate: Option<f64>, expires: Option<&str>| {
+            let mut c = zkminer_config::ZkMinerConfig::default();
+            assert!(!c.witness.enabled);
+            c.witness.hemi_per_eth = rate;
+            c.witness.hemi_per_eth_expires = expires.map(str::to_string);
+            GateConfig::from_config_at(&c, now)
+        };
+        let rfc = |secs: i64| {
+            chrono::DateTime::from_timestamp(now + secs, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let held = |g: &GateConfig, at: i64| {
+            claim_terms(
+                job(),
+                &readings(Backlog::Known(0)),
+                g,
+                &Seen::default(),
+                at,
+                16,
+                1,
+            )
+            .expect_err("held")
+            .detail
+        };
+        let fine = gate(Some(10.0), Some(&rfc(7 * 86_400)));
+        assert!(fine.rate_error.is_none());
+        assert!(claim_terms(
+            job(),
+            &readings(Backlog::Known(0)),
+            &fine,
+            &Seen::default(),
+            now,
+            16,
+            1
+        )
+        .is_ok());
+        let far = gate(Some(10.0), Some(&rfc(60 * 86_400)));
+        assert!(held(&far, now).contains("more than 31 days ahead"));
+        let bad = gate(Some(10.0), Some("2027-01-31"));
+        let why = held(&bad, now);
+        assert!(why.contains("not an RFC 3339 timestamp"), "{why}");
+        assert!(!why.contains("unset"), "{why}");
+        // Passed since the start: held, naming when.
+        let why = held(&fine, now + 8 * 86_400);
+        assert!(why.contains("expired at 2030-03-24"), "{why}");
+        assert!(held(&gate(None, None), now).contains("unset"));
     }
 
     /// The callback gas the requester set is priced on the fulfil: a larger limit costs more.
