@@ -325,6 +325,10 @@ async fn begin_restart_stop(
         RESTART_WANTED.store(false, Ordering::SeqCst);
         return;
     }
+    // A stop is decided, as at every other (`raise_stage`): the proofs still running are not a
+    // crash, whatever ends the process from here (a closing console, Windows' shutdown, a service
+    // manager's kill at the end of its stop time-out).
+    super::end_counted_prove_starts();
     tracing::warn!("stopping to be started again: draining, then keeping the locks still held");
     super::shutdown_say(state, RESTART_STOP_MSG).await;
 }
@@ -582,14 +586,33 @@ mod tests {
     /// ladder goes to its drain, marked to end by keeping the locks, and never to an abandon.
     #[tokio::test]
     async fn a_task_that_panics_stops_the_miner_for_a_restart() {
-        // Nothing else in the tests reads the mark; it goes back however this ends.
+        // The stop ends every counted proof start, which the tests that count them share.
+        let _serial = super::super::tests::JOURNAL_SAVE_TESTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        super::super::TEST_JOURNAL_SAVES.set(Some(true));
+        // Nothing else in the tests reads the marks; they go back however this ends.
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
                 RESTART_WANTED.store(false, Ordering::SeqCst);
+                super::super::PROVE_STARTS_ENDED.store(false, Ordering::SeqCst);
+                super::super::TEST_JOURNAL_SAVES.set(None);
             }
         }
         let _reset = Reset;
+        // A proof in flight, its start counted: the stop for a restart is a decided stop like any
+        // other, so it is not left counted as a crash (a console close or a shutdown in the drain
+        // would otherwise end the process with it counted).
+        let job = B256::repeat_byte(0x5d);
+        let journal: super::super::SharedJournal = {
+            let mut j = crate::journal::JobJournal::default();
+            j.mark_claimed(job, None, u64::MAX);
+            std::sync::Arc::new(Mutex::new(j))
+        };
+        let start = super::super::ProveStart::new(&journal, job);
+        start.count_now();
+        assert_eq!(journal.lock().unwrap().prove_starts(job), 1);
         let (sig_tx, mut sig_rx) = tokio::sync::watch::channel(0u8);
         let state = zkminer_tui::state::new_shared_state();
         let watched = Watched::new();
@@ -610,6 +633,12 @@ mod tests {
         .expect("the supervisor begins a stop");
         assert_eq!(*sig_rx.borrow(), 1, "a drain, not an abandon");
         assert!(restart_wanted(), "the drain is to end by keeping the locks");
+        assert_eq!(
+            journal.lock().unwrap().prove_starts(job),
+            0,
+            "the stop for a restart ended the proof-start count"
+        );
+        drop(start);
     }
 
     /// A stop already under way is not turned into a restart by a task dying during it.
