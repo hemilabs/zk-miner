@@ -146,25 +146,18 @@ pub fn library_dir_rule(dir: &Path, own_dir: Option<&Path>, home: Option<&Path>)
     }
 }
 
-/// A path a worker is granted for reading, and why, in words for the operator ("the directory of
-/// the worker zkminer-prove-sp1").
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Grant {
-    pub path: PathBuf,
-    pub why: String,
-}
-
-/// Those of `secrets` (by index) that lie in or below a path of `grants`, each with the first such
-/// grant. The caller resolves the symbolic links of both: a rule reaches what is below its path as
-/// the kernel sees it, whatever name a file was given by. A grant without a path reaches nothing.
-pub fn secrets_in_reach<'g>(secrets: &[PathBuf], grants: &'g [Grant]) -> Vec<(usize, &'g Grant)> {
+/// Those of `secrets` that lie in or below a path of `granted`: each as its index and the index of
+/// the first such path. The caller resolves the symbolic links of both: a rule reaches what is
+/// below its path as the kernel sees it, whatever name a file was given by. An empty path reaches
+/// nothing.
+pub fn secrets_in_reach(secrets: &[PathBuf], granted: &[PathBuf]) -> Vec<(usize, usize)> {
     secrets
         .iter()
         .enumerate()
         .filter_map(|(i, secret)| {
-            grants
+            granted
                 .iter()
-                .find(|g| !g.path.as_os_str().is_empty() && secret.starts_with(&g.path))
+                .position(|g| !g.as_os_str().is_empty() && secret.starts_with(g))
                 .map(|g| (i, g))
         })
         .collect()
@@ -446,32 +439,29 @@ mod tests {
         );
     }
 
-    fn grant(path: &str, why: &str) -> Grant {
-        Grant {
-            path: PathBuf::from(path),
-            why: why.to_string(),
-        }
-    }
-
     /// The miner's check: a key below `/opt`, below a worker's directory or below a library
     /// directory is within a worker's reach; the documented layouts are not.
     #[test]
     fn a_secret_below_a_granted_path_is_within_reach() {
-        let grants = [
-            grant("/usr", "system"),
-            grant("/opt", "system"),
-            grant("/etc/passwd", "system"),
-            grant("/etc/ssl", "system"),
-            grant("/home/miner/.zkminer/provers", "the workers' directory"),
-            grant("/home/miner/.zkminer/bin", "the workers' directory"),
-            grant("/home/miner/cuda/lib64", "LD_LIBRARY_PATH"),
-            grant("/home/miner/.sp1", "SP1's files"),
-            grant("", "nothing"),
-        ];
+        let granted: Vec<PathBuf> = [
+            "/usr",
+            "/opt",
+            "/etc/passwd",
+            "/etc/ssl",
+            // The workers' directories, a library directory, SP1's files.
+            "/home/miner/.zkminer/provers",
+            "/home/miner/.zkminer/bin",
+            "/home/miner/cuda/lib64",
+            "/home/miner/.sp1",
+            "",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
         let found = |secret: &str| {
-            secrets_in_reach(&[PathBuf::from(secret)], &grants)
+            secrets_in_reach(&[PathBuf::from(secret)], &granted)
                 .first()
-                .map(|(_, g)| g.path.to_string_lossy().into_owned())
+                .map(|(_, g)| granted[*g].to_string_lossy().into_owned())
         };
         // The documented layout: the key, the config and `.env` in ~/.zkminer, the workers in
         // provers/, the miner and the witness binaries in bin/; the unit's environment file and
@@ -510,21 +500,15 @@ mod tests {
             assert_eq!(found(secret).as_deref(), Some(grant), "{secret}");
         }
         // The old layout: the miner and a worker beside the key in ~/.zkminer.
-        let old = [grant("/home/miner/.zkminer", "the directory of a worker")];
+        let old = [PathBuf::from("/home/miner/.zkminer")];
         let secrets = [
             PathBuf::from("/home/miner/.zkminer/key"),
             PathBuf::from("/etc/zkminer/env"),
             PathBuf::from("/home/miner/.zkminer/config.toml"),
         ];
-        let hits = secrets_in_reach(&secrets, &old);
-        assert_eq!(
-            hits.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-            [0, 2],
-            "{hits:?}"
-        );
-        assert!(hits
-            .iter()
-            .all(|(_, g)| g.why == "the directory of a worker"));
+        assert_eq!(secrets_in_reach(&secrets, &old), [(0, 0), (2, 0)]);
+        assert!(secrets_in_reach(&secrets, &[]).is_empty());
+        assert!(secrets_in_reach(&[], &old).is_empty());
     }
 
     #[test]

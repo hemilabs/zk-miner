@@ -983,6 +983,19 @@ fn linux_replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_
             ),
         );
     }
+    // A secret of the miner where a worker's confinement lets it read (`run::file_access`).
+    let within = access::worker_reach_findings(config, service.as_deref());
+    if within.is_empty() {
+        report.say(
+            Level::Pass,
+            "secrets and the workers",
+            "the key's files, the config and the broker's keys lie outside what a worker that ran \
+             a guest could read",
+        );
+    }
+    for finding in within {
+        report.say(Level::Fail, "secrets and the workers", finding);
+    }
 }
 
 fn host_checks(report: &mut Report, config: &ZkMinerConfig) {

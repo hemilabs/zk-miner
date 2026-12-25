@@ -4719,6 +4719,14 @@ pub async fn run(
         tracing::error!("{msg}");
         note_page(msg);
     }
+    // Linux: a secret of the miner where a worker's confinement lets it read (beside a worker,
+    // below /opt or /usr, on the library path). Paged, and no worker that runs guests is started
+    // while it lies there, as on Windows beside a secret that could not be labelled.
+    #[cfg(target_os = "linux")]
+    for msg in file_access::worker_reach_pages(&config) {
+        tracing::error!("{msg}");
+        note_page(msg);
+    }
     if let Some(banner) = config.dev_mode_banner() {
         tracing::warn!("{banner}");
     }

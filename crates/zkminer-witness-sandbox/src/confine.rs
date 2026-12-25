@@ -18,8 +18,10 @@
 //!   worker may be installed beside the miner, in the directory that holds the key. Anything else,
 //!   the user's home first of all (dotfiles, `~/.config`, `~/.zkminer` with the key file, the
 //!   config and the lock journal), is out of reach, for reading and writing alike, and so are
-//!   the miner's files and the host's secrets in `/etc` ([`ETC_DENIED`]). TCP bind and connect are
-//!   refused by Landlock too;
+//!   the miner's files and the host's secrets in `/etc` ([`ETC_DENIED`]). What the system's paths
+//!   hold (`/usr`, `/opt`) is readable whatever it is, so the miner starts no worker while a
+//!   secret of its own lies there ([`refuse_guest_workers`]). TCP bind and connect are refused by
+//!   Landlock too;
 //! - **other processes**: no signal to, and no `ptrace`-class access (`/proc/<pid>/mem`, `environ`,
 //!   `fd`) to, a process outside its Landlock domain (the miner, other workers); no abstract Unix
 //!   socket of another domain. The miner can still signal it;
@@ -848,6 +850,26 @@ pub fn program_dir_read_paths(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Why the miner starts no worker that runs guests, if it does not ([`refuse_guest_workers`]).
+static GUEST_WORKERS_REFUSED: Mutex<Option<String>> = Mutex::new(None);
+
+/// The miner's side: from now on this process starts no worker that runs guests, because of `why`
+/// (a secret of the miner lies where a worker's rules let it read: see [`reach`]). The miner's
+/// worker spawn asks [`guest_workers_refused`] first. `None` lifts it.
+pub fn refuse_guest_workers(why: Option<String>) {
+    *GUEST_WORKERS_REFUSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = why;
+}
+
+/// Why this process must start no worker that runs guests, if [`refuse_guest_workers`] said so.
+pub fn guest_workers_refused() -> Option<String> {
+    GUEST_WORKERS_REFUSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// The dynamic loader, which the kernel opens for execution with every dynamically linked program.
 pub fn loader_paths() -> Vec<PathBuf> {
     #[cfg(target_arch = "x86_64")]
@@ -1127,6 +1149,18 @@ mod tests {
             assert!(path != dir && !dir.starts_with(path), "{}", path.display());
             assert_eq!(path.parent(), Some(dir), "{}", path.display());
         }
+    }
+
+    #[test]
+    fn the_miner_can_refuse_guest_workers() {
+        assert_eq!(guest_workers_refused(), None);
+        refuse_guest_workers(Some("a secret is within reach".into()));
+        assert_eq!(
+            guest_workers_refused().as_deref(),
+            Some("a secret is within reach")
+        );
+        refuse_guest_workers(None);
+        assert_eq!(guest_workers_refused(), None);
     }
 
     /// The rules of every inline worker: no grant on `/etc` itself or the miner's files there, only
