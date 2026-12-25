@@ -20339,20 +20339,12 @@ async fn process_job_lifecycle(
                     // attempt is the job's: the miner's own writers keep to their reservations, and
                     // a guest that broke out of its worker can fill the disk from anywhere a Low
                     // worker may write (`segment_disk::verdict`).
-                    let disk = if backend == zkminer_prover_protocol::BACKEND_SP1 {
-                        if disk_room_short(backend, job_id, sizing_cycles, 0) {
-                            segment_disk::DiskVerdict::Host
-                        } else {
-                            segment_disk::DiskVerdict::Room
-                        }
-                    } else {
-                        segment_disk::verdict(
-                            *attempt_disk.lock().unwrap_or_else(|p| p.into_inner()),
-                            zkminer_prover::memory::page_files_size(),
-                            job_took_disk,
-                            |credit| disk_room_short(backend, job_id, sizing_cycles, credit),
-                        )
-                    };
+                    let disk = segment_disk::verdict(
+                        *attempt_disk.lock().unwrap_or_else(|p| p.into_inner()),
+                        zkminer_prover::memory::page_files_size(),
+                        job_took_disk,
+                        |credit| disk_room_short(backend, job_id, sizing_cycles, credit),
+                    );
                     if disk == segment_disk::DiskVerdict::Job {
                         // Its own doing: counted, and marked if every attempt fails, as any failure
                         // of the job's; a disk it leaves short stays its own for later attempts.
@@ -25499,6 +25491,13 @@ mod host_release_tests {
             .unwrap()
             + judged;
         let arm = &job[judged..counted];
+        // Both backends by the same rule (an SP1 failure on a disk that ran short during it is
+        // the job's too).
+        assert!(
+            arm.starts_with("let disk = segment_disk::verdict("),
+            "{}",
+            &arm[..80]
+        );
         // The job's verdict is counted and spares no mark; only the host's waits.
         let job_arm = arm
             .find("if disk == segment_disk::DiskVerdict::Job {")

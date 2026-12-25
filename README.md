@@ -2065,7 +2065,8 @@ Worth knowing:
   not held against the job's program or submitter, and the job waits for room, not counted as an
   attempt, for up to 5 minutes in all (past that its attempts count again; a job released for it
   is paged as the host's). The same goes for
-  an SP1 proof on Windows when the volume of the workers' temporary directory has under 1 GiB free.
+  an SP1 proof on Windows when the volume of the workers' temporary directory has under 1 GiB free,
+  judged the same way (below): only a volume already that short as the attempt began.
   Whose a disk-full failure is goes by when the disk ran short: short already as the attempt began,
   it is this host's; with room then (for its segments beside every other proof's and 1 GiB) and
   short by its end, it is the job's, as a guest that broke out of its worker and filled the disk
