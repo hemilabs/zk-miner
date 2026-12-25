@@ -120,6 +120,7 @@ fn detect_all_gpus_with(
             .map(|g| format!("[{}] {} ({})", g.device_index, g.name, g.pci_bus_id))
             .collect();
         tracing::info!("Detected {} AMD GPU(s): {}", amd.len(), names.join(", "));
+        #[cfg(unix)]
         warn_if_inaccessible(&[Path::new("/dev/kfd")], "AMD");
         gpus.extend(amd);
     }
@@ -590,9 +591,6 @@ fn warn_if_inaccessible(nodes: &[&Path], vendor: &str) {
         );
     }
 }
-
-#[cfg(not(unix))]
-fn warn_if_inaccessible(_nodes: &[&Path], _vendor: &str) {}
 
 /// Detect NVIDIA GPUs via nvidia-smi, falling back to /proc/driver/nvidia/gpus/.
 fn detect_nvidia_gpus() -> Vec<DetectedGpu> {

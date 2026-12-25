@@ -1632,7 +1632,10 @@ impl HostFacts {
 }
 
 /// Files whose `nameserver` lines name DNS servers this host uses: the resolver's own, and the
-/// upstream servers behind a local stub (systemd-resolved's, NetworkManager's).
+/// upstream servers behind a local stub (systemd-resolved's, NetworkManager's). Not on Windows,
+/// which has none: each would be a file at the current drive's root that any local account may
+/// create, so no Windows code can come to read one.
+#[cfg(not(windows))]
 pub const RESOLV_CONF_PATHS: &[&str] = &[
     "/etc/resolv.conf",
     "/run/systemd/resolve/resolv.conf",

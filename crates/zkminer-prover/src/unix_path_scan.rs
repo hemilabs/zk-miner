@@ -1,20 +1,24 @@
-//! A scan of the workspace's sources: no Linux pseudo-file path (`/proc`, `/sys`) in code built
-//! for Windows.
+//! A scan of the workspace's sources: no path under a Unix root (`/proc`, `/sys`, `/dev`, `/etc`,
+//! `/run`, `/tmp`, `/var`, ...: [`UNIX_ROOTS`]) in code built for Windows.
 //!
 //! On Windows a path that starts with one `/` is not absolute: it is relative to the root of the
 //! current drive (`/proc/x` opens `C:\proc\x`), where any local account may create folders. A
-//! pseudo-file read there is a file another account wrote, taken for the kernel's: a claim brake
-//! held shut, phantom or mis-targeted GPUs, a discarded benchmark. Such reads are built only for
-//! Unix (`#[cfg(not(windows))]`, `#[cfg(unix)]`, `#[cfg(target_os = "linux")]`, ...), and Windows
-//! gets the answer it has when the file is absent, or "cannot tell" where the read is a second
-//! opinion after a tool.
+//! system file read there is a file another account wrote, taken for the system's: a claim brake
+//! held shut, phantom or mis-targeted GPUs, a discarded benchmark, DNS servers asked first, a
+//! prompt answered. Such reads are built only for Unix (`#[cfg(not(windows))]`, `#[cfg(unix)]`,
+//! `#[cfg(target_os = "linux")]`, ...), and Windows gets the answer it has when the file is
+//! absent, or "cannot tell" where the read is a second opinion after a tool. A literal that is
+//! built for Windows but is no read there (dead code, a prefix compared, a path inside a Linux
+//! container) is listed in [`NOT_READ_ON_WINDOWS`], by file and number.
 //!
 //! What is scanned: every `.rs` file the crates' roots reach (`mod` declarations followed, with
 //! their `#[cfg]` and `#[path]`), each string literal judged by the `#[cfg(..)]` attributes of the
 //! module declarations, items and statements around it, as in a Windows build without
 //! `cfg(test)`. A feature counts as on, and a `cfg!(..)` branch is still built, so neither gates.
-//! Files whose paths come from sysfs without a literal (the dashboard's GPU tuning, which also
-//! writes them) are held to no file access at all in a Windows build ([`NO_FILES_ON_WINDOWS`]).
+//! A literal is read as written, so `"\\proc"` counts as `/proc`; a path joined from pieces
+//! (`Path::new("/").join("proc")`) is not seen. Files whose paths come from sysfs without a
+//! literal (the dashboard's GPU tuning, which also writes them) are held to no file access at all
+//! in a Windows build ([`NO_FILES_ON_WINDOWS`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -451,25 +455,137 @@ fn mod_declarations(mask: &[u8]) -> Vec<(usize, String)> {
     out
 }
 
-/// The lines of `src` that hold a `/proc` or `/sys` path literal its attributes build on Windows.
-fn unguarded(src: &str) -> Vec<usize> {
+/// The top-level directories of Linux and macOS a path literal may name. On Windows each is a
+/// folder at the root of the current drive.
+const UNIX_ROOTS: &[&str] = &[
+    "/Applications",
+    "/Library",
+    "/System",
+    "/Users",
+    "/Volumes",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/home",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/media",
+    "/mnt",
+    "/nix",
+    "/opt",
+    "/private",
+    "/proc",
+    "/root",
+    "/run",
+    "/sbin",
+    "/snap",
+    "/srv",
+    "/sys",
+    "/tmp",
+    "/usr",
+    "/var",
+];
+
+/// Literals under a Unix root that a Windows build holds and that are no read of a file there:
+/// (file, literal as written, how many there are in its Windows-built code, why). A new one, or
+/// one more of these, fails the scan; so does an entry that no longer matches.
+const NOT_READ_ON_WINDOWS: &[(&str, &str, usize, &str)] = &[
+    (
+        "zkminer-prove-risc0/src/groth16_wrap.rs",
+        "/mnt",
+        1,
+        "a path inside the Linux container the wrap runs in",
+    ),
+    (
+        "zkminer-prove-risc0/src/groth16_wrap.rs",
+        "/mnt/proof.json",
+        1,
+        "a path inside the Linux container the wrap runs in",
+    ),
+    (
+        "zkminer-prove-sp1/src/main.rs",
+        "/usr/local",
+        1,
+        "`cuda12_candidate_dirs`: its one caller returns first off Linux",
+    ),
+    (
+        "zkminer-prove-sp1/src/main.rs",
+        "/usr/lib/x86_64-linux-gnu",
+        1,
+        "`cuda12_candidate_dirs`: its one caller returns first off Linux",
+    ),
+    (
+        "zkminer-prover-protocol/src/sp1_shm.rs",
+        "/dev/shm/",
+        1,
+        "a prefix compared in a `maps` line it is given, not opened",
+    ),
+    (
+        "zkminer-prover/src/discovery.rs",
+        "/usr/share/libdrm/amdgpu.ids",
+        1,
+        "`read_amd_gpu_name`: its one caller, the sysfs AMD walk, is never called on Windows",
+    ),
+    (
+        "zkminer-prover/src/discovery.rs",
+        "/usr/local/share/libdrm/amdgpu.ids",
+        1,
+        "`read_amd_gpu_name`: its one caller, the sysfs AMD walk, is never called on Windows",
+    ),
+    (
+        "zkminer-tui/src/hardware.rs",
+        "/dev/dri/",
+        1,
+        "a prefix compared on a link target, in a scan Windows never runs (`PROC` is None)",
+    ),
+    (
+        "zkminer-witness-host/src/broker_proc.rs",
+        "/tmp",
+        1,
+        "a `cfg!(unix)` branch of a list of directories compared, not opened",
+    ),
+    (
+        "zkminer-witness-host/src/broker_proc.rs",
+        "/var/tmp",
+        1,
+        "a `cfg!(unix)` branch of a list of directories compared, not opened",
+    ),
+    (
+        "zkminer-witness-host/src/broker_proc.rs",
+        "/dev/shm",
+        1,
+        "a `cfg!(unix)` branch of a list of directories compared, not opened",
+    ),
+];
+
+/// Whether a string literal, as written in the source, is a path under one of [`UNIX_ROOTS`]:
+/// `\\proc\\x` and a raw `\proc\x` name the same folder on Windows as `/proc/x`.
+fn names_a_unix_root(literal: &str) -> bool {
+    let path = literal.replace("\\\\", "/").replace('\\', "/");
+    UNIX_ROOTS.iter().any(|root| {
+        path.strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// Each literal of `src` under a Unix root that its attributes build on Windows: its line, and the
+/// literal as written.
+fn unguarded(src: &str) -> Vec<(usize, String)> {
     let (mask, strings) = lex(src);
     let attrs = Attributes::of(src, &mask);
-    let pseudo_file = |s: &str| {
-        ["/proc", "/sys"].iter().any(|root| {
-            s.strip_prefix(root)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
-    };
     strings
         .iter()
-        .filter(|(_, s)| pseudo_file(s))
+        .filter(|(_, s)| names_a_unix_root(s))
         .filter(|(at, _)| attrs.gate(*at) != Some(false))
-        .map(|(at, _)| {
-            1 + src.as_bytes()[..*at]
+        .map(|(at, s)| {
+            let line = 1 + src.as_bytes()[..*at]
                 .iter()
                 .filter(|&&c| c == b'\n')
-                .count()
+                .count();
+            (line, s.to_string())
         })
         .collect()
 }
@@ -559,7 +675,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn no_linux_pseudo_file_path_is_built_for_windows() {
+fn no_unix_root_path_is_built_for_windows() {
     let crates = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("..")).unwrap();
     let shown = |file: &Path| {
         file.strip_prefix(&crates)
@@ -599,24 +715,42 @@ fn no_linux_pseudo_file_path_is_built_for_windows() {
         .collect();
     assert!(missed.is_empty(), "reached from no crate root: {missed:#?}");
     assert!(reached.len() > 100, "{} files reached", reached.len());
-    let found: Vec<String> = reached
+    // Each Windows-built literal under a Unix root, less those listed as no read; an entry must
+    // still match exactly as many as it says.
+    let mut allowed: Vec<usize> = vec![0; NOT_READ_ON_WINDOWS.len()];
+    let mut found = Vec::new();
+    for (file, _) in reached.iter().filter(|(_, gate)| **gate != Some(false)) {
+        let src = std::fs::read_to_string(file).unwrap();
+        for (line, literal) in unguarded(&src) {
+            let entry = NOT_READ_ON_WINDOWS
+                .iter()
+                .position(|(name, lit, _, _)| file.ends_with(name) && *lit == literal);
+            match entry {
+                Some(i) if allowed[i] < NOT_READ_ON_WINDOWS[i].2 => allowed[i] += 1,
+                _ => found.push(format!("{}:{line}: {literal:?}", shown(file))),
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "a path under a Unix root in code built for Windows, where it names a folder at the root \
+         of the current drive that any local account may create: build the read for Unix only \
+         (`#[cfg(not(windows))]` or narrower) and give Windows its answer for an absent file, or \
+         \"cannot tell\" where the read is a second opinion (a literal that is no read on \
+         Windows goes in NOT_READ_ON_WINDOWS, with why):\n{}",
+        found.join("\n")
+    );
+    let stale: Vec<String> = NOT_READ_ON_WINDOWS
         .iter()
-        .filter(|(_, gate)| **gate != Some(false))
-        .flat_map(|(file, _)| {
-            let src = std::fs::read_to_string(file).unwrap();
-            let file = shown(file);
-            unguarded(&src)
-                .into_iter()
-                .map(move |line| format!("{file}:{line}"))
+        .zip(&allowed)
+        .filter(|((_, _, count, _), seen)| *seen != count)
+        .map(|((name, literal, count, _), seen)| {
+            format!("{name} {literal:?}: listed {count}, found {seen}")
         })
         .collect();
     assert!(
-        found.is_empty(),
-        "a `/proc` or `/sys` path in code built for Windows, where it names a folder at the root \
-         of the current drive that any local account may create: build the read for Unix only \
-         (`#[cfg(not(windows))]` or narrower) and give Windows its answer for an absent file, or \
-         \"cannot tell\" where the read is a second opinion:\n{}",
-        found.join("\n")
+        stale.is_empty(),
+        "NOT_READ_ON_WINDOWS no longer matches: {stale:#?}"
     );
     for (name, tokens) in NO_FILES_ON_WINDOWS {
         let (file, _) = reached
@@ -659,13 +793,26 @@ mod tests { fn t() { let _ = "/proc/t"; } }
 fn w() -> Option<u8> { None }
 fn last() { let _ = "/sys"; }
 "##;
-    assert_eq!(unguarded(src), [2, 10, 18, 23]);
+    let lines = |src: &str| -> Vec<usize> { unguarded(src).into_iter().map(|(l, _)| l).collect() };
+    assert_eq!(lines(src), [2, 10, 18, 23]);
     // A file built for Unix only by its own inner attribute.
-    assert!(unguarded("#![cfg(unix)]\nfn x() { let _ = \"/proc/x\"; }\n").is_empty());
+    assert!(lines("#![cfg(unix)]\nfn x() { let _ = \"/proc/x\"; }\n").is_empty());
     assert_eq!(
-        unguarded("#![cfg(windows)]\nfn x() { let _ = \"/proc/x\"; }\n"),
+        lines("#![cfg(windows)]\nfn x() { let _ = \"/proc/x\"; }\n"),
         [2]
     );
+    // Every Unix root, not only the pseudo-file systems; a backslash spelling is the same folder;
+    // a URL path, a lone `/`, a Windows path, a verbatim path and a pipe are none.
+    let roots = r##"
+fn tty() { std::fs::OpenOptions::new().read(true).open("/dev/tty"); }
+fn dns() -> &'static str { "/etc/resolv.conf" }
+#[cfg(not(windows))]
+fn run() { let _ = "/run/systemd/resolve/resolv.conf"; }
+fn escaped() { let _ = ("\\proc\\self\\stat", r"\sys\class"); }
+fn none() { let _ = ("/dns-query", "/", "/Windows/x", "\\\\?\\C:\\x", "\\\\.\\pipe\\p"); }
+"##;
+    assert_eq!(lines(roots), [2, 3, 6, 6]);
+    assert_eq!(unguarded(roots)[0].1, "/dev/tty");
 }
 
 #[test]
