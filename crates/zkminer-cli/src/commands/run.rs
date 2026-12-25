@@ -13266,6 +13266,8 @@ async fn miner_brain(
     // When the last pass began: a pass a freed card triggers waits out the rest of
     // `MIN_EARLY_PASS_SPACING` after it, so a burst of finishing jobs cannot spin the brain.
     let mut last_pass = std::time::Instant::now();
+    // The proving cap the claim gate last looked at jobs set aside under (see the raise below).
+    let mut timeout_seen_by_gate = proving_timeout;
     loop {
         // Every `interval` tick, or as soon as a job hands back its card. `tick_count` counts the
         // ticks only: the periodic work keyed on it keeps its 5 s cadence.
@@ -13279,6 +13281,24 @@ async fn miner_brain(
             tokio::time::sleep(rest).await;
         }
         last_pass = std::time::Instant::now();
+        // The per-attempt proving cap, live from the Settings screen too, read first in every
+        // pass: the recovery drives and witness attempts of a pass that stops early (paused,
+        // nothing open, held-locks-only) take it as well, and the cap is their watchdog (raising
+        // it to save a held lock must reach that lock). The claim gate's "too large" check and each
+        // new lifecycle's watchdog use this pass's value; an attempt already running keeps the cap
+        // it started with.
+        proving_timeout = Duration::from_secs(
+            state
+                .read()
+                .await
+                .runtime_settings
+                .proving_timeout_secs
+                .max(60),
+        );
+        // The witness runtime sizes and proves its jobs under the same cap.
+        if let Some(w) = &witness_rt {
+            w.note_proving_timeout(proving_timeout);
+        }
         // PAGE lines logged since the last tick (only collected in TUI mode, where the log file is
         // all the operator would otherwise see of them), each shown again at most every 10 minutes.
         // Each also stays on the banner until acknowledged (`[A]` or `zkminer status --ack`).
@@ -14051,23 +14071,8 @@ async fn miner_brain(
                 s.runtime_settings.token_price_usd,
             )
         };
-        // The per-attempt proving cap, live from the Settings screen too: the claim gate's "too
-        // large" check and each new lifecycle's watchdog use this pass's value. An attempt already
-        // running keeps the cap it started with. Assigned, not shadowed, so the recovery drive at
-        // the top of the next pass takes it too.
-        let previous_timeout = proving_timeout;
-        proving_timeout = Duration::from_secs(
-            state
-                .read()
-                .await
-                .runtime_settings
-                .proving_timeout_secs
-                .max(60),
-        );
-        // The witness runtime sizes and proves its jobs under the same cap.
-        if let Some(w) = &witness_rt {
-            w.note_proving_timeout(proving_timeout);
-        }
+        // The proving cap was read at the top of this pass.
+        let previous_timeout = std::mem::replace(&mut timeout_seen_by_gate, proving_timeout);
         // Raised: the jobs set aside as too long for the old cap are looked at again now, not when
         // their set-aside runs out half an hour later.
         if proving_timeout > previous_timeout {
@@ -32003,6 +32008,33 @@ mod r2_sizing_tests {
                 "nothing awaited between the drain and the reap"
             );
         }
+    }
+
+    /// The Settings proving cap is read at the top of every pass, before recovery and before any
+    /// early end of the pass (paused, nothing open, held-locks-only), so a re-drive takes a raised
+    /// cap; jobs set aside under a lower cap are looked at again once the gate runs.
+    #[test]
+    fn the_settings_proving_cap_reaches_recovery_and_paused_passes() {
+        let src = include_str!("run.rs");
+        let brain = &src[src.find("\nasync fn miner_brain(").unwrap()..];
+        let brain = &brain[..brain.find("\n}\n").unwrap()];
+        let read = brain
+            .find("        proving_timeout = Duration::from_secs(")
+            .unwrap();
+        assert_eq!(
+            brain
+                .matches("        proving_timeout = Duration::from_secs(")
+                .count(),
+            1
+        );
+        let recovery = brain.find("let pass = recover_claimed_jobs(").unwrap();
+        let tick = brain
+            .find("last_pass = std::time::Instant::now();")
+            .unwrap();
+        assert!(tick < read && read < recovery);
+        assert!(brain.contains(
+            "let previous_timeout = std::mem::replace(&mut timeout_seen_by_gate, proving_timeout);"
+        ));
     }
 
     /// The breaker's marks, its failures and its hold come back after a restart (kept in the slash
