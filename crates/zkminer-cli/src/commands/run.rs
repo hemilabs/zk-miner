@@ -19128,6 +19128,9 @@ async fn process_job_lifecycle(
         // Set once an attempt found the disk short that had room when it began: the job's doing
         // (`segment_disk::verdict`), so a disk still short from it is never the host's for this job.
         let mut job_took_disk = false;
+        // Whether its start waited for the page file's room on the disk (said once): a budget that
+        // runs out meanwhile is the host's.
+        let mut warned_page_file_disk = false;
         let mut attempt = 0u32;
         // Where this risc0 job can go, for the claim gate's free-card count; removed when proving ends.
         let _placement = (backend == zkminer_prover_protocol::BACKEND_RISC0)
@@ -19241,6 +19244,7 @@ async fn process_job_lifecycle(
                             && !waited_for_gpu_memory
                             && !waiting_for_backend
                             && !disk_short
+                            && !warned_page_file_disk
                         {
                             note_post_claim_divergence(
                                 program_id,
@@ -19250,7 +19254,7 @@ async fn process_job_lifecycle(
                             );
                         }
                         // Released for this host's state, not the job's: said where it is seen.
-                        if disk_short {
+                        if disk_short || warned_page_file_disk {
                             page_host_release(HostCause::SegmentDisk, job_id);
                         } else if waiting_for_card {
                             page_host_release(HostCause::NoCard, job_id);
@@ -19275,6 +19279,28 @@ async fn process_job_lifecycle(
             // back (another proof's segments emptied, the page file shrunk, the operator's doing),
             // not counted, rather than spend the job's attempts back to back on a disk that cannot
             // hold its files. Bounded by the budget above, which pages it as the host's.
+            // Windows: a proof whose start would grow the page file into the disk promised to its
+            // own segments, another proof's or the ELF cache (what a claim does not count on, but
+            // the start's commit admission does) waits for room the same way first, within the
+            // same limit; then it starts as before (its commit admission is not changed).
+            let page_file_short = disk_waited < DISK_ROOM_WAIT_LIMIT
+                && page_file_would_take_promised_disk(pool, backend);
+            if page_file_short && !warned_page_file_disk {
+                warned_page_file_disk = true;
+                tracing::warn!(
+                    "{}: starting it now would grow the page file into disk space its segments \
+                     or the ELF cache need; waiting for room (up to {} minutes, not counted as an \
+                     attempt)",
+                    short_id(job_id),
+                    DISK_ROOM_WAIT_LIMIT.as_secs() / 60
+                );
+            }
+            if page_file_short {
+                attempt = attempt.saturating_sub(1);
+                tokio::time::sleep(DISK_ROOM_WAIT).await;
+                disk_waited += DISK_ROOM_WAIT;
+                continue;
+            }
             if waiting_for_disk {
                 if disk_waited < DISK_ROOM_WAIT_LIMIT
                     && disk_room_short(backend, job_id, sizing_cycles, 0)
@@ -25229,6 +25255,32 @@ fn disk_room_short(backend: &str, job_id: B256, cycles: u64, credit: u64) -> boo
     }
 }
 
+/// Windows: whether a `backend` proof started now would have the page file grow into disk space
+/// promised to proofs' segments or the ELF cache: a claim's commit figures, which do not count on
+/// that space (`memory::claim_commit_figures`), are short of it while the figures its start is
+/// admitted on, which do, have more. `false` elsewhere.
+fn page_file_would_take_promised_disk(
+    pool: &zkminer_prover::dispatcher::WorkerPool,
+    backend: &str,
+) -> bool {
+    let (Some(claim), Some(start)) = (
+        zkminer_prover::memory::claim_commit_figures(),
+        zkminer_prover::memory::commit_figures(),
+    ) else {
+        return false;
+    };
+    claim.available < start.available
+        && pool.claim_short_of_commit(
+            pool.expected_host_peak(backend),
+            backend,
+            0,
+            0,
+            1,
+            None,
+            None,
+        )
+}
+
 /// The disk as an attempt of `job_id` begins ([`segment_disk::AttemptStart`]).
 fn attempt_start(backend: &str, job_id: B256, cycles: u64) -> segment_disk::AttemptStart {
     segment_disk::AttemptStart {
@@ -25523,7 +25575,14 @@ mod host_release_tests {
         assert!(job[accepted..accepted + 300]
             .contains("Some(attempt_start(&backend_at_start, job_id, sizing_cycles));"));
         assert!(job.contains("&& !disk_short\n"));
-        assert!(job.contains("if disk_short {\n                            page_host_release(HostCause::SegmentDisk, job_id);"));
+        assert!(job.contains("&& !warned_page_file_disk\n"));
+        // A start that would grow the page file into promised disk waits first, within the limit.
+        let page_file = job
+            .find("&& page_file_would_take_promised_disk(pool, backend);")
+            .unwrap();
+        assert!(page_file < starts);
+        assert!(job[page_file..wait].contains("attempt = attempt.saturating_sub(1);"));
+        assert!(job.contains("if disk_short || warned_page_file_disk {\n                            page_host_release(HostCause::SegmentDisk, job_id);"));
         assert!(job.contains("if rode_measurement && !env_declined && !disk_short {"));
     }
 }

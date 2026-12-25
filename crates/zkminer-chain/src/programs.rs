@@ -682,6 +682,29 @@ impl ElfCache {
         }
     }
 
+    /// Where the cache keeps its files.
+    pub fn cache_dir(&self) -> &std::path::Path {
+        &self.cache_dir
+    }
+
+    /// How much more disk the cache may take before it is pruned: its budget less what its ELFs
+    /// take now (an unbounded cache is counted at the default budget). For the disk the miner
+    /// promises its own writers, beside a proof's segments and the page file's growth.
+    pub fn headroom_bytes(&self) -> u64 {
+        let budget = match Self::cache_budget_bytes() {
+            0 => 4 * 1024 * 1024 * 1024,
+            b => b,
+        };
+        let held = std::fs::read_dir(&self.cache_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("elf"))
+            .filter_map(|e| e.metadata().ok())
+            .fold(0u64, |sum, m| sum.saturating_add(m.len()));
+        budget.saturating_sub(held)
+    }
+
     /// Maximum total bytes kept in the on-disk ELF cache. Override with
     /// `ZKMINER_ELF_CACHE_MAX_BYTES` (0 = unbounded, the old behaviour).
     fn cache_budget_bytes() -> u64 {
@@ -1749,6 +1772,26 @@ async fn download_elf_inner(
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    /// The cache's headroom is its budget less what its ELFs take (other files not counted).
+    #[test]
+    fn the_cache_headroom_is_its_budget_less_its_elfs() {
+        let dir =
+            std::env::temp_dir().join(format!("zkminer-elf-room-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = ElfCache {
+            cache_dir: dir.clone(),
+        };
+        let budget = ElfCache::cache_budget_bytes();
+        let budget = if budget == 0 { 4 << 30 } else { budget };
+        assert_eq!(cache.headroom_bytes(), budget);
+        std::fs::write(dir.join("a.elf"), vec![0u8; 3000]).unwrap();
+        std::fs::write(dir.join("a.elf.tmp"), vec![0u8; 5000]).unwrap();
+        assert_eq!(cache.headroom_bytes(), budget - 3000);
+        assert_eq!(cache.cache_dir(), dir.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn pinned_elfs_are_not_evicted_by_prune() {

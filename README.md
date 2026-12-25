@@ -2149,8 +2149,10 @@ Worth knowing:
   Windows' default page file (system-managed) grows by itself when commit runs short, so it needs
   no setting: the miner counts how far it can still grow. It grows into the free space of its
   drive (C:), which by default also holds `~/.zkminer` and the risc0 segments: a claim counts
-  each free byte once, as room for the page file to grow or for a proof's segments, and keeps
-  4 GiB of it free. Keep that drive's free space above the commit your proofs need beyond RAM,
+  each free byte once, as room for the page file to grow, for a proof's segments or for the ELF
+  cache to grow to its budget (`~/.zkminer/elfs`, 4 GiB), and keeps 4 GiB of it free. A held
+  lock whose proof would grow the page file into that space waits up to 5 minutes for room (not
+  counted as an attempt), then starts as before. Keep that drive's free space above the commit your proofs need beyond RAM,
   plus their segments and 2 GiB. A fixed page file can't grow, so with
   one, keep it at least as large as the commit the proofs you run at once need beyond RAM, or make
   it system-managed again (System Properties → Advanced → Performance → Virtual memory). Only the

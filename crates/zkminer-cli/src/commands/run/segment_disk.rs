@@ -107,12 +107,50 @@ pub(crate) fn disk_held() -> Vec<(String, u64)> {
         let Some(drive) = drive_of(&existing(&dir)) else {
             continue;
         };
-        match held.iter_mut().find(|(d, _)| *d == drive) {
-            Some((_, sum)) => *sum = sum.saturating_add(bytes),
-            None => held.push((drive, bytes)),
-        }
+        add_held(&mut held, drive, bytes);
+    }
+    // The ELF cache may still grow to its budget on its own drive: pre-claim measurements write
+    // each program's ELF there, so a requester can fill it after a claim.
+    let elfs = zkminer_chain::programs::ElfCache::new();
+    if let Some(drive) = drive_of(&existing(elfs.cache_dir())) {
+        add_held(&mut held, drive, elfs.headroom_bytes());
     }
     held
+}
+
+fn add_held(held: &mut Vec<(String, u64)>, drive: String, bytes: u64) {
+    match held.iter_mut().find(|(d, _)| *d == drive) {
+        Some((_, sum)) => *sum = sum.saturating_add(bytes),
+        None => held.push((drive, bytes)),
+    }
+}
+
+/// What the ELF cache may still take ([`ElfCache::headroom_bytes`]) when it is on the volume
+/// holding `dir`, else 0: beside a proof's segments it is room the miner itself may write into.
+///
+/// [`ElfCache::headroom_bytes`]: zkminer_chain::programs::ElfCache::headroom_bytes
+fn elf_cache_beside(dir: &Path) -> u64 {
+    let elfs = zkminer_chain::programs::ElfCache::new();
+    if same_volume(&existing(elfs.cache_dir()), dir) {
+        elfs.headroom_bytes()
+    } else {
+        0
+    }
+}
+
+/// Whether `a` and `b` (both existing) are on one volume; `false` where that cannot be told.
+#[cfg(unix)]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    matches!((drive_of(a), drive_of(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// Reserves `need` bytes for `jid`'s proof under `dir` when they fit beside every other
@@ -120,8 +158,9 @@ pub(crate) fn disk_held() -> Vec<(String, u64)> {
 /// all nothing is reserved (no risc0 job is claimed that way), and that is paged
 /// ([`unreadable`]): unlike a full disk, it does not pass by itself.
 pub(crate) fn try_reserve(jid: B256, need: u64, dir: &Path) -> Result<(), String> {
+    let elfs = elf_cache_beside(dir);
     with_reserved(|reserved| {
-        let others = others_of(reserved, jid);
+        let others = others_of(reserved, jid).saturating_add(elfs);
         match free_bytes(dir) {
             Ok(free) if segments_fit(need, others, free) => {
                 reserved.insert(
@@ -238,7 +277,7 @@ pub(crate) fn short_under(dir: &Path, jid: B256, need: u64) -> bool {
 /// Whether `need` bytes for `jid` do not fit under `dir` now beside the other reservations, with
 /// `credit` bytes added to its free space.
 fn short_in(dir: &Path, jid: B256, need: u64, credit: u64) -> bool {
-    let others = with_reserved(|r| others_of(r, jid));
+    let others = with_reserved(|r| others_of(r, jid)).saturating_add(elf_cache_beside(dir));
     free_bytes(dir).is_ok_and(|free| !segments_fit(need, others, free.saturating_add(credit)))
 }
 
@@ -546,16 +585,20 @@ mod verdict_tests {
         );
     }
 
-    /// The reading the verdict rests on: the job's segments beside the other reservations and the
-    /// floor, with the credit counted as room.
+    /// The reading the verdict rests on: the job's segments beside the other reservations, the ELF
+    /// cache's headroom and the floor, with the credit counted as room.
     #[test]
     fn a_disk_short_of_the_jobs_segments_reads_short_and_a_credit_is_room() {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let free = free_bytes(dir.path()).unwrap();
         let job = B256::repeat_byte(0x7c);
-        let need =
-            free.saturating_sub(super::super::witness::policy::SEGMENT_FLOOR_BYTES) + (64 << 20);
+        // The ELF cache's headroom counts beside the segments when it is on this volume.
+        let elfs = elf_cache_beside(dir.path());
+        let need = free
+            .saturating_sub(super::super::witness::policy::SEGMENT_FLOOR_BYTES)
+            .saturating_sub(elfs)
+            + (64 << 20);
         assert!(short_in(dir.path(), job, need, 0));
         assert!(!short_in(dir.path(), job, need, 128 << 20));
     }
