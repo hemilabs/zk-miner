@@ -52,13 +52,27 @@ The AMD toolchains the release builds with, each validated on the card it was me
 
 ### RISC Zero toolchain (easy to miss)
 
-Building needs `rzup`'s Rust toolchain for the guest ELFs (without it, cargo build fails):
+Building needs `rzup`'s Rust toolchain for the guest ELFs (without it, cargo build fails). Install
+it the way the release builds do (`Dockerfile.build`, `scripts/ci/macos-toolchains.sh`): `rzup`
+built from the hemilabs/risc0 commit this tree pins, with that commit's own lockfile, and then the
+guest toolchain version the release is built with. From the repository root:
 
 ```bash
-curl -sSL https://risczero.com/install | bash
+RISC0_REV=$(sed -n 's/^risc0-zkvm = { git = "https:\/\/github.com\/hemilabs\/risc0", rev = "\([0-9a-f]*\)" }.*/\1/p' Cargo.toml)
+RZUP_RUST_VERSION=$(sed -n 's/^ARG RZUP_RUST_VERSION=//p' Dockerfile.build)
+echo "rzup from hemilabs/risc0 $RISC0_REV, guest Rust $RZUP_RUST_VERSION"
+cargo install --locked --git https://github.com/hemilabs/risc0 --rev "$RISC0_REV" \
+    --no-default-features --features cli,install --root "$HOME/.risc0" rzup
 export PATH="$HOME/.risc0/bin:$PATH"
-rzup install rust
+rzup install rust "$RZUP_RUST_VERSION"
+rzup default rust "$RZUP_RUST_VERSION"
 ```
+
+The `echo` must show a 40-digit commit and a version (1.97.0 today, the version the benchmark
+guests were built and measured with); stop if either is empty. Do not use RISC Zero's one-line
+installer (its install script fetched from their site and piped into a shell) on the machine that
+will hold the key: it runs whatever that URL serves at that moment as your user, and installs
+upstream's `rzup` and its latest toolchain, not the ones this tree is built and tested with.
 
 Running needs RISC Zero's `risc0-groth16` component, version 0.3.0 for risc0 3.2 (the Groth16
 proving key of the 2026-12-01.1 setup; 6.5 GB installed), but not `rzup`: the risc0 worker installs
@@ -429,9 +443,10 @@ the limit allows is refused as ResourceExhausted instead of being swapped throug
 
 ### Prerequisites
 
-- Rust from `rust-toolchain.toml`, and RISC Zero's guest toolchain (`rzup install rust`, see
-  [above](#risc-zero-toolchain-easy-to-miss)). The fork's own `risc0-zkvm` tests also need the C++
-  guest toolchain: `rzup install cpp` (`env.sh` below then points cargo at its archiver).
+- Rust from `rust-toolchain.toml`, and RISC Zero's guest toolchain (the pinned `rzup` and
+  `rzup install rust <version>`, see [above](#risc-zero-toolchain-easy-to-miss)). The fork's own
+  `risc0-zkvm` tests also need the C++ guest toolchain: `rzup install cpp` (`env.sh` below then
+  points cargo at its archiver).
 - The **Metal shader compiler**. The Command Line Tools do not include it. With Xcode 26 or later,
   download it as a component: `xcodebuild -downloadComponent MetalToolchain`. Check with
   `xcrun --sdk macosx metal --version`; the fork's build scripts call exactly that, and stop with a
