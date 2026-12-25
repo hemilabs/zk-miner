@@ -410,7 +410,12 @@ publishes (`.github/workflows/release.yml`).
   private directory on Linux, a pipe with a new random name at every start on Windows), and a
   server from an older commit, which would listen where it always did, is declined when the
   worker starts (`sp1-gpu-server --capabilities` must list `socket-from-env`), so SP1 is not
-  offered until the server is replaced.
+  offered until the server is replaced. On Windows the server runs with a `PATH` of its own
+  folders and the system's, never yours (a helper or DLL of the same name in a `PATH` folder
+  someone else can write would otherwise run as you): a server you build yourself that took its
+  HIP or oneAPI DLLs from your `PATH` no longer finds them, and SP1 is declined. Put those DLLs
+  beside the server or in `~/.sp1/bin/<name>-lib\` (`<name>` the server's file name without
+  `.exe`), as the release does.
 - `libcudart.so.12`, the CUDA 12 runtime `sp1-gpu-server` links, ships beside it too. The worker
   puts its own directory on the server's library path, so a host needs only the NVIDIA driver,
   whatever CUDA toolkit it has, or none. Without that file the worker looks for a CUDA 12 runtime
