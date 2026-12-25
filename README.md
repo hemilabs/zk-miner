@@ -1297,7 +1297,13 @@ Worth knowing:
   the miner's account, key included. Keep a `--config` file there too, or in the account's own
   `.zkminer`. `zkminer doctor` fails when any of these, or its directory, is owned or can be
   written by anyone but SYSTEM, Administrators, TrustedInstaller and the miner's account, or
-  stands below a directory someone else owns or may rename. NSSM grants the account "Log on as a service". Its home is `C:\Users\zkminer`, so the
+  stands below a directory someone else owns or may rename. `zkminer run` itself (as a service or
+  not) refuses to start with a configuration file or key file that another account, or a
+  Low-integrity process of this one, could replace, or one below such a directory, a link others
+  can re-point or a Low label (`PAGE: CONFIG-REPLACEABLE`, naming the file and the command that
+  mends it): whoever can replace the configuration chooses the RPC endpoint and the programs the
+  miner runs. Locks it holds stay in the journal for the next start: mend it and start again
+  before their deadlines. NSSM grants the account "Log on as a service". Its home is `C:\Users\zkminer`, so the
   miner keeps its `.zkminer` there; run `zkminer` commands for it as that account (`runas
   /user:zkminer cmd`, then `zkminer init`, `zkminer doctor`, `zkminer stop`). Give it its key in
   a key file (`key_source = "file"`), never in its environment: NSSM keeps `AppEnvironmentExtra`

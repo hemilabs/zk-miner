@@ -4683,6 +4683,61 @@ pub async fn release_for_refused_account(
     refused::hold_and_release(config_path, refusal, release_held).await
 }
 
+/// Windows, on this host's file system: a configuration file another account could replace (its
+/// directory grants Authenticated Users Modify, as a folder made at a drive's root inherits) stops
+/// the start, naming the file and the command that mends it; the same file in a directory of this
+/// account's alone, and a key held in the environment, do not.
+#[cfg(all(test, windows))]
+mod config_replace_tests {
+    use super::*;
+
+    #[test]
+    fn a_configuration_others_can_replace_stops_the_start() {
+        let base = tempfile::tempdir().unwrap();
+        let (kept, open) = (base.path().join("kept"), base.path().join("open"));
+        for dir in [&kept, &open] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("config.toml"), b"").unwrap();
+        }
+        let out = std::process::Command::new("icacls")
+            .arg(&open)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let config = ZkMinerConfig::default();
+        assert_eq!(config_replace_refusal(None, &config), None);
+        // Whatever stands above the temporary directory on this host is not this test's.
+        let before = config_replace_refusal(Some(&kept.join("config.toml")), &config);
+        let why = config_replace_refusal(Some(&open.join("config.toml")), &config).unwrap();
+        assert!(why.starts_with("refusing to start with the "), "{why}");
+        if before.is_none() {
+            assert!(
+                why.contains("Authenticated Users (S-1-5-11)")
+                    && why.contains("with the configuration file")
+                    && why.contains(&format!(
+                        "icacls \"{}\"",
+                        open.join("config.toml").display()
+                    )),
+                "{why}"
+            );
+        }
+        // A key file below the open directory stops it too.
+        let mut keyed = ZkMinerConfig::default();
+        keyed.wallet.key_source = "file".to_string();
+        keyed.wallet.key_file_path = Some(open.join("config.toml").display().to_string());
+        let why = config_replace_refusal(Some(&kept.join("config.toml")), &keyed).unwrap();
+        assert!(
+            before.is_some() || why.contains("with the key file"),
+            "{why}"
+        );
+        assert!(
+            why.contains(r"keep it in `%USERPROFILE%\.zkminer`"),
+            "{why}"
+        );
+    }
+}
+
 #[cfg(all(test, windows))]
 mod refused_account_tests {
     use super::*;
@@ -4731,6 +4786,54 @@ pub(crate) fn protect_secrets(config: &ZkMinerConfig) {
         config.source.as_deref(),
         &broker_files(config),
     );
+}
+
+/// Windows: why `zkminer run` does not start with the configuration file `config_file` (the one
+/// `config` was read from) and the key file `config` names: someone else, or a Low-integrity process
+/// of this account, could replace one of them or a directory on the way to it (the rule every
+/// program the miner starts is held to, `zkminer_prover_protocol::trust::refusal`: owner, who may
+/// write, rename or delete, links on the way, the mandatory label). Whoever can replace the
+/// configuration chooses the RPC endpoint the miner sends through and the programs it runs (one of
+/// them at the miner's own integrity), and whoever can replace the key file, the key it signs with.
+/// `None` if neither can be replaced. `zkminer doctor` says the same.
+#[cfg(windows)]
+pub(crate) fn config_replace_refusal(
+    config_file: Option<&Path>,
+    config: &ZkMinerConfig,
+) -> Option<String> {
+    let key = (config.wallet.key_source == "file")
+        .then(|| config.wallet.key_file_path.as_deref().map(PathBuf::from))
+        .flatten();
+    [
+        ("configuration file", config_file.map(Path::to_path_buf)),
+        ("key file", key),
+    ]
+    .into_iter()
+    // One that is missing is said where it is read.
+    .filter_map(|(what, path)| Some((what, path?)))
+    .filter(|(_, path)| std::fs::symlink_metadata(path).is_ok())
+    .find_map(|(what, path)| {
+        let found = match zkminer_prover_protocol::trust::refusal(&path) {
+            Ok(found) => found?,
+            Err(why) => {
+                return Some(format!(
+                    "refusing to start: who can change the {what} {} could not be told ({why})",
+                    path.display()
+                ))
+            }
+        };
+        Some(format!(
+            "refusing to start with the {what} {}: {}. Whoever can replace it chooses the RPC \
+             endpoint the miner sends through, the programs it runs and the key it signs with. \
+             {}; then start the miner again",
+            path.display(),
+            found.what(),
+            found.remedy_keeping(
+                "keep it in a directory this account made",
+                "keep it in `%USERPROFILE%\\.zkminer`, which only this account can write",
+            )
+        ))
+    })
 }
 
 /// Windows: the witness broker's config file (`[broker] config`) and every key file it names
@@ -4787,6 +4890,13 @@ pub async fn run(
         tracing::info!("{why}");
     }
     config.validate_for_chain()?;
+    // Windows: nothing is started or sent with a configuration or key file that someone else, or
+    // a Low-integrity process of this account, could have replaced (`config_replace_refusal`).
+    #[cfg(windows)]
+    if let Some(why) = config_replace_refusal(config.source.as_deref(), &config) {
+        tracing::error!("PAGE: CONFIG-REPLACEABLE — {why}");
+        anyhow::bail!("{why}");
+    }
     // Windows, with Low-integrity workers: the key file, `.env` and the journal unreadable to them.
     #[cfg(windows)]
     protect_secrets(&config);

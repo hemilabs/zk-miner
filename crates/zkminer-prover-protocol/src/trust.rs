@@ -823,8 +823,19 @@ mod windows {
             }
         }
 
-        /// What the operator can do about it, as a sentence.
+        /// What the operator can do about it, as a sentence, for a program the miner runs.
         pub fn remedy(&self) -> String {
+            self.remedy_keeping(
+                "install the miner and its workers again in a directory this account made",
+                "install the workers where only this account and administrators can write \
+                 (`%USERPROFILE%\\.zkminer\\provers`, or `C:\\Program Files\\zkminer` for a \
+                 service)",
+            )
+        }
+
+        /// [`Refusal::remedy`], with what else to do where an owner (`again`) or the access list
+        /// (`elsewhere`) is the problem: for a file that is not a program, where to keep it.
+        pub fn remedy_keeping(&self, again: &str, elsewhere: &str) -> String {
             let path = self.path.display();
             let found = match &self.found {
                 Ok(found) => found,
@@ -856,8 +867,7 @@ mod windows {
                 steps.push(format!(
                     "an owner can always change who may write it: make Administrators its owner \
                      from an administrator prompt (`icacls \"{path}\" /setowner *S-1-5-32-544 /T \
-                     /C`), or install the miner and its workers again in a directory this \
-                     account made"
+                     /C`), or {again}"
                 ));
             }
             if !found.writers.is_empty() {
@@ -875,10 +885,8 @@ mod windows {
                 } else {
                     format!(
                         "take those entries off (`icacls \"{path}\" /inheritance:d`, then \
-                         `icacls \"{path}\" /remove:g {sids}`), or install the workers where only \
-                         this account and administrators can write (`%USERPROFILE%\\.zkminer\\provers`, \
-                         or `C:\\Program Files\\zkminer` for a service): a folder made at the root \
-                         of a drive inherits the drive's Modify for Authenticated Users"
+                         `icacls \"{path}\" /remove:g {sids}`), or {elsewhere}: a folder made at \
+                         the root of a drive inherits the drive's Modify for Authenticated Users"
                     )
                 });
             }

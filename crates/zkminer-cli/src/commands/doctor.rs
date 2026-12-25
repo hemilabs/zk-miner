@@ -940,6 +940,10 @@ fn replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_file: 
         paths.push(sp1_bin);
     }
     paths.extend(searched);
+    // The configuration and key files `zkminer run` refuses to start with, in its words.
+    if let Some(why) = super::run::config_replace_refusal(Some(config_file), config) {
+        report.say(Level::Fail, "who can replace the miner", why);
+    }
     // What `zkminer run` will not start, in its own words: every worker binary wherever it was
     // found (with an SP1 worker's server) and the witness binaries, held to the rule at run time
     // (`discovery::worker_refusal`).
