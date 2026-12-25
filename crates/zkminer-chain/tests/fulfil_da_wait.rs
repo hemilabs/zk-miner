@@ -11,12 +11,18 @@
 //!
 //! These drive the REAL `ChainClient::fulfill_job_hashed` against a loopback JSON-RPC stub: a chain
 //! with an unposted window, a slow `eth_getBlockReceipts`, the oracle, and a router that takes the
-//! fulfil (every send is mined at once and settles the job).
+//! fulfil (mined at its first send, or at a later one, and settling the job).
+//!
+//! The stuck detector's reading, made once a large fulfil is already pooled, is held to the same
+//! wait; there a reading that is only cut off is no evidence, so a fulfil held out of a few
+//! blocks for its tip keeps its fee ladder and is not replaced.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use alloy::consensus::{Transaction as _, TxEnvelope};
+use alloy::eips::eip2718::Decodable2718;
 use alloy::primitives::{address, keccak256, Address, Bytes, B256};
 use alloy::sol_types::SolCall;
 use serde_json::{json, Value};
@@ -38,7 +44,7 @@ const JOB: B256 = B256::repeat_byte(0x22);
 
 struct Stub {
     us: Address,
-    head: u64,
+    head: AtomicU64,
     safe: u64,
     /// How long the endpoint takes to answer one `eth_getBlockReceipts`.
     receipt_delay: Duration,
@@ -50,8 +56,15 @@ struct Stub {
     receipts_for: Mutex<Vec<u64>>,
     /// `eth_getBlockByNumber("safe")` requests: one per backlog reading.
     safe_reads: AtomicU64,
-    /// The raw transactions accepted (hex): when, and how many receipt reads had been served then.
+    /// The fulfils accepted (raw, hex): when, and how many receipt reads had been served then.
     sent: Mutex<Vec<(Instant, usize, String)>>,
+    /// Self-transfers accepted: a fulfil replaced at its nonce.
+    self_transfers: AtomicU64,
+    /// The fulfil is mined at its this-many-th send.
+    mine_at_send: usize,
+    /// Where the head moves once the first fulfil is waited for (blocks pass while it is pooled).
+    head_after_send: Option<u64>,
+    head_moved: AtomicBool,
 }
 
 impl Stub {
@@ -61,7 +74,7 @@ impl Stub {
                 .parse::<alloy::signers::local::PrivateKeySigner>()
                 .unwrap()
                 .address(),
-            head,
+            head: AtomicU64::new(head),
             safe,
             receipt_delay,
             oracle_bytes,
@@ -69,7 +82,24 @@ impl Stub {
             receipts_for: Mutex::new(Vec::new()),
             safe_reads: AtomicU64::new(0),
             sent: Mutex::new(Vec::new()),
+            self_transfers: AtomicU64::new(0),
+            mine_at_send: 1,
+            head_after_send: None,
+            head_moved: AtomicBool::new(false),
         }
+    }
+
+    fn head(&self) -> u64 {
+        self.head.load(Ordering::SeqCst)
+    }
+
+    /// Whether the fulfil is mined (and the job settled).
+    fn mined(&self) -> bool {
+        self.sends() >= self.mine_at_send
+    }
+
+    fn self_transfers(&self) -> u64 {
+        self.self_transfers.load(Ordering::SeqCst)
     }
 
     fn receipts(&self) -> usize {
@@ -157,10 +187,10 @@ fn handle(req: &Value, stub: &Stub) -> Value {
     let params = &req["params"];
     match req["method"].as_str().unwrap_or_default() {
         "eth_chainId" => reply(id, hex_u64(CHAIN_ID)),
-        "eth_blockNumber" => reply(id, hex_u64(stub.head)),
+        "eth_blockNumber" => reply(id, hex_u64(stub.head())),
         "eth_getBlockByNumber" => {
             let n = match params[0].as_str().unwrap_or("latest") {
-                "latest" | "pending" => Some(stub.head),
+                "latest" | "pending" => Some(stub.head()),
                 "safe" => {
                     stub.safe_reads.fetch_add(1, Ordering::SeqCst);
                     Some(stub.safe)
@@ -168,7 +198,7 @@ fn handle(req: &Value, stub: &Stub) -> Value {
                 t => u64::from_str_radix(t.trim_start_matches("0x"), 16).ok(),
             };
             match n {
-                Some(n) if n <= stub.head => reply(id, header(n)),
+                Some(n) if n <= stub.head() => reply(id, header(n)),
                 _ => reply(id, Value::Null),
             }
         }
@@ -186,22 +216,39 @@ fn handle(req: &Value, stub: &Stub) -> Value {
         }
         "eth_gasPrice" | "eth_maxPriorityFeePerGas" => reply(id, json!("0x3b9aca00")),
         "eth_getBalance" => reply(id, json!("0xde0b6b3a7640000")),
-        // Every accepted transaction is mined at once.
-        "eth_getTransactionCount" => reply(id, hex_u64(N + stub.sends() as u64)),
+        // The fulfil's nonce is used once it is mined.
+        "eth_getTransactionCount" => reply(id, hex_u64(N + u64::from(stub.mined()))),
         "eth_sendRawTransaction" => {
             let raw = params[0].as_str().unwrap_or_default().to_string();
             let bytes = alloy::hex::decode(raw.trim_start_matches("0x")).unwrap_or_default();
             let hash = keccak256(&bytes);
-            let served = stub.receipts();
-            stub.sent
-                .lock()
-                .unwrap()
-                .push((Instant::now(), served, raw.to_lowercase()));
+            let to = TxEnvelope::decode_2718(&mut bytes.as_slice())
+                .ok()
+                .and_then(|t| t.to());
+            if to == Some(stub.us) {
+                stub.self_transfers.fetch_add(1, Ordering::SeqCst);
+            } else {
+                let served = stub.receipts();
+                stub.sent
+                    .lock()
+                    .unwrap()
+                    .push((Instant::now(), served, raw.to_lowercase()));
+            }
             reply(id, json!(format!("{hash:#x}")))
         }
         "eth_getTransactionReceipt" => {
+            // Blocks pass while the first fulfil waits (after its acceptance was noted).
+            if let Some(h) = stub.head_after_send {
+                if !stub.head_moved.swap(true, Ordering::SeqCst) {
+                    stub.head.store(h, Ordering::SeqCst);
+                }
+            }
             let hash = params[0].as_str().unwrap_or_default();
-            reply(id, mined_receipt(hash, stub.head, stub.us))
+            if stub.mined() {
+                reply(id, mined_receipt(hash, stub.head(), stub.us))
+            } else {
+                reply(id, Value::Null)
+            }
         }
         "eth_call" => {
             let input = params[0]["input"]
@@ -218,8 +265,7 @@ fn handle(req: &Value, stub: &Stub) -> Value {
                     None => rpc_error(id, "429 Too Many Requests"),
                 }
             } else if is(IHemiProveAux::jobsCall::SELECTOR) {
-                // The first send settles the job.
-                let status = if stub.sends() > 0 {
+                let status = if stub.mined() {
                     JOB_STATUS_FULFILLED
                 } else {
                     JOB_STATUS_LOCKED
@@ -349,7 +395,7 @@ fn sp1_seal() -> Vec<u8> {
 
 /// The block of the lock's claim receipt.
 fn lock_block(stub: &Stub) -> u64 {
-    stub.head - 8
+    stub.head() - 8
 }
 
 /// One round of a lifecycle's fulfil loop, under the inline path's DA rules.
@@ -532,4 +578,57 @@ async fn the_estimate_does_not_carry_the_proof() {
         let sent = stub.sent.lock().unwrap();
         assert!(proof_pieces.iter().all(|p| sent[0].2.contains(p.as_str())));
     }
+}
+
+/// A large fulfil, pooled and not mined for 10 blocks (held out by tips, say), on an endpoint
+/// answering receipts in 600 ms, the backlog far under the throttle. The stuck detector's first
+/// reading (two headers, the parent check, ten receipts) does not finish in its 5 s, which said
+/// "unknown", which was evidence: the fulfil was replaced by a self-transfer and its fee ladder
+/// started again at the bottom. Now that reading is no evidence: the fulfil is re-sent on its
+/// ladder, the next attempt reads the window the background read meanwhile (it fits), and the
+/// fulfil is mined at its third send with no self-transfer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_reading_does_not_replace_a_pooled_fulfil() {
+    let mut stub = Stub::new(1_005, 1_000, Duration::from_millis(600), Some(650));
+    stub.mine_at_send = 3;
+    stub.head_after_send = Some(1_015);
+    let (client, stub) = start(stub, None).await;
+    fulfil(
+        &client,
+        &stub,
+        &incompressible(32, b"journal"),
+        &risc0_seal(),
+        Duration::from_secs(180),
+    )
+    .await
+    .expect("the fulfil settles the job");
+    assert_eq!(stub.self_transfers(), 0, "the pooled fulfil was replaced");
+    assert_eq!(stub.sends(), 3);
+    // The detector's first reading was cut off: the window was not read by the second send.
+    let read_by_second = stub.sent.lock().unwrap()[1].1;
+    assert!(read_by_second < 15, "{read_by_second} blocks read");
+}
+
+/// An inline large fulfil sent while the batcher has not posted for 16 minutes (an 80-block
+/// window, a cold reader whose readings the endpoint serves slowly), mined one block late. With
+/// the lag over 600 s the inline rule reads the backlog at the first missed block; that reading is
+/// cut off, which counted as unknown and replaced the fulfil at once (and held its re-send for 50
+/// blocks while the lag stayed high). Now it is no evidence, and the re-send is mined.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_reading_under_a_high_lag_does_not_replace_an_inline_fulfil() {
+    let mut stub = Stub::new(1_080, 1_000, Duration::from_millis(600), Some(650));
+    stub.mine_at_send = 2;
+    stub.head_after_send = Some(1_081);
+    let (client, stub) = start(stub, None).await;
+    fulfil(
+        &client,
+        &stub,
+        &incompressible(32, b"journal"),
+        &risc0_seal(),
+        Duration::from_secs(180),
+    )
+    .await
+    .expect("the fulfil settles the job");
+    assert_eq!(stub.self_transfers(), 0, "the pooled fulfil was replaced");
+    assert_eq!(stub.sends(), 2);
 }

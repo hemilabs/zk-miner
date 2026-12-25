@@ -431,12 +431,21 @@ pub struct FulfilDa {
 /// before it is sent anyway (the stuck detector then bounds what a filtered one costs).
 const DA_MAX_FILLS: u32 = 3;
 
+/// How many of the stuck detector's backlog readings in a row may be cut off by its wait and
+/// count as no evidence ([`ChainClient::da_stuck_step`]); the next one counts as unknown. A fulfil
+/// already pooled loses nothing by a later verdict, and the reading that was cut off goes on in
+/// the background, so the next attempt's reading finds the window read; an endpoint that never
+/// lets a reading finish must still not keep a fulfil the throttle filters from being replaced.
+const DA_DETECTOR_CUT_OFFS: u32 = 2;
+
 /// One hashed fulfil's DA state across its send loop.
 struct DaRun<'a> {
     cfg: &'a FulfilDa,
     /// The exact fulfil's estimated DA bytes ([`crate::da::estimate_fulfil_da_bytes`]).
     est: u64,
     large: bool,
+    /// The stuck detector's readings cut off in a row (see [`DA_DETECTOR_CUT_OFFS`]).
+    cut_offs: u32,
 }
 
 /// The stuck detector's step inside the send loop.
@@ -2572,7 +2581,7 @@ impl ChainClient {
         // fulfil's first send, on a backlog reading. A hold touches no nonce. The step waits at most
         // `da_wait` for the estimate and the reading together: what is not known by then is
         // unknown, which never holds a first send.
-        let da_run: Option<DaRun> = match (&call, da) {
+        let mut da_run: Option<DaRun> = match (&call, da) {
             (FulfilCall::Hashed(f), Some(cfg)) => {
                 let wait = da_wait(budget, started.elapsed());
                 let step = std::time::Instant::now();
@@ -2657,7 +2666,12 @@ impl ChainClient {
                         self.da_book().clear_replaced(job_id);
                     }
                 }
-                Some(DaRun { cfg, est, large })
+                Some(DaRun {
+                    cfg,
+                    est,
+                    large,
+                    cut_offs: 0,
+                })
             }
             _ => None,
         };
@@ -2704,7 +2718,7 @@ impl ChainClient {
             }
             // DA nonce rule: a published large fulfil that stays unmined while the head advances (or
             // the safe-head lag passes its limit) is replaced at its nonce by a self-transfer.
-            if let Some(d) = da_run.as_ref().filter(|d| d.large && published) {
+            if let Some(d) = da_run.as_mut().filter(|d| d.large && published) {
                 let wait = da_wait(budget, started.elapsed());
                 match self.da_stuck_step(job_id, nonce, d, wait).await {
                     DaStep::Continue => {}
@@ -3559,11 +3573,13 @@ impl ChainClient {
     /// observe the head, the mined count and the safe-head lag; where a trigger needs it, read the
     /// backlog (waiting at most `wait`, see [`da_wait`]) for evidence that the throttle may be what
     /// holds it; replace it by a self-transfer when [`crate::da::NonceRuleConfig::verdict`] says so.
+    /// A reading cut off by `wait` is no evidence: no verdict this attempt, up to
+    /// [`DA_DETECTOR_CUT_OFFS`] times in a row.
     async fn da_stuck_step(
         &self,
         job_id: B256,
         nonce: u64,
-        d: &DaRun<'_>,
+        d: &mut DaRun<'_>,
         wait: Duration,
     ) -> DaStep {
         let entry = self.da_book().get(nonce);
@@ -3581,12 +3597,21 @@ impl ChainClient {
         let unmined = obs.head.saturating_sub(entry.first_accepted_head);
         // Only read the backlog when it can change the verdict.
         let filter = if rule.reads_backlog(unmined, obs.safe_lag_secs) {
-            d.cfg
-                .backlog
-                .read_within(self, wait)
-                .await
-                .backlog
-                .would_filter(d.est)
+            let reading = d.cfg.backlog.read_within(self, wait).await;
+            if reading.cut_off && d.cut_offs < DA_DETECTOR_CUT_OFFS {
+                // Not an answer about the throttle: replacing on it would restart the fee ladder
+                // of a fulfil that may only be held out by tips. It goes on in the background.
+                d.cut_offs += 1;
+                tracing::debug!(
+                    "DA detector: the backlog reading for nonce {nonce} was cut off ({}); no \
+                     verdict this attempt ({}/{DA_DETECTOR_CUT_OFFS})",
+                    reading.note.as_deref().unwrap_or("no note"),
+                    d.cut_offs
+                );
+                return DaStep::Continue;
+            }
+            d.cut_offs = 0;
+            reading.backlog.would_filter(d.est)
         } else {
             None
         };

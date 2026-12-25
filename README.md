@@ -1659,15 +1659,18 @@ Worth knowing:
   the ordinary size (about 600 estimated DA bytes) is sent as before; a larger one (a long
   journal, long callback or verifier data) goes out only as the key's highest pending nonce, is
   held while the throttle would leave it out, and is replaced at its nonce if it stays unmined
-  (docs/witness-construction-jobs.md §5.5). What these rules read never holds a fulfil back for
-  long: the size estimate and the batcher backlog reading together wait at most 5 seconds before
-  a send (never into the time the fulfil's last attempt needs), and what is not read by then
-  counts as unknown, which sends; the rest of the backlog is read in the background, at the
-  lowest priority. The estimate carries no byte of the proof (the seal is sized with its proof
-  replaced by filler of its length), and when the endpoint cannot give one, a fulfil no longer
-  than an ordinary one is still treated as ordinary. A high safe-head lag (a batcher that has not
-  posted for ten minutes) replaces a large inline fulfil only when the backlog reading does not
-  show the throttle would take it. The size of an ordinary job's fulfil does not keep it
+  (docs/witness-construction-jobs.md §5.5). What these rules read never holds a first send back
+  for long: the size estimate and the batcher backlog reading together wait at most 5 seconds
+  (never into the time the fulfil's last attempt needs), and what is not read by then counts as
+  unknown, which sends; the rest of the backlog is read in the background, at the lowest
+  priority. A reading cut off that way is no reason to replace a fulfil already sent either: it
+  is read again at the next attempt. A replaced fulfil is sent again once a complete reading
+  shows the throttle would take it, or after 50 blocks. The estimate carries no byte of the proof
+  (the seal is sized with its proof replaced by filler of its length), and when the endpoint
+  cannot give one, a fulfil no longer than an ordinary one is still treated as ordinary. A high
+  safe-head lag (a batcher that has not posted for ten minutes) replaces a large inline fulfil
+  only when the backlog reading does not show the throttle would take it, and does not hold back
+  its re-send once a reading shows that. The size of an ordinary job's fulfil does not keep it
   from being claimed (the router's own limits apply: a journal of at most 32,768 bytes): if the
   batcher stays throttled for the whole of such a job's window, its large fulfil is not mined
   and the lock is released at the penalty, without holding up the key's other transactions.

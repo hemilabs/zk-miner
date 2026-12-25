@@ -489,6 +489,7 @@ async fn a_fulfils_reading_is_cut_off_and_finished_in_the_background() {
         started.elapsed()
     );
     assert_eq!(cut.backlog, Backlog::Unknown, "{cut:?}");
+    assert!(cut.cut_off, "{cut:?}");
     assert!(
         cut.note.as_deref().unwrap().contains("did not finish"),
         "{cut:?}"
@@ -526,6 +527,15 @@ async fn a_fulfils_reading_is_cut_off_and_finished_in_the_background() {
         "{next:?}"
     );
     assert_eq!(next.blocks_fetched, 0);
+    assert!(!next.cut_off);
+
+    // An unknown the chain answers (a lag past the scan cap) is not a cut-off: it is evidence.
+    let (_, client) = setup(1_000, 800).await;
+    let capped = BacklogSource::Reader(client.backlog_reader())
+        .read_within(&client, Duration::from_secs(5))
+        .await;
+    assert_eq!(capped.backlog, Backlog::Unknown);
+    assert!(!capped.cut_off, "{capped:?}");
 }
 
 /// With no time left for it, no reading is started at all.
@@ -538,6 +548,7 @@ async fn no_time_left_reads_nothing() {
         .await;
     assert_eq!(r.backlog, Backlog::Unknown);
     assert_eq!(r.safe_lag_secs, None);
+    assert!(r.cut_off);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(chain.lock().unwrap().calls, before, "a request went out");
 }

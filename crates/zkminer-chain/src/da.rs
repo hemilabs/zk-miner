@@ -606,6 +606,11 @@ pub struct BacklogReading {
     pub blocks_fetched: u64,
     /// Why the backlog is not [`Backlog::Known`], if it is not.
     pub note: Option<String>,
+    /// The caller's wait ran out before the reading finished ([`BacklogSource::read_within`]):
+    /// [`Backlog::Unknown`] for want of time, not because the chain answered so (a lag past the
+    /// scan cap, an endpoint that is not an OP Stack node, a failed read). It says nothing of the
+    /// throttle; the rest of the window is being read in the background.
+    pub cut_off: bool,
 }
 
 impl BacklogReading {
@@ -626,6 +631,7 @@ impl BacklogReading {
             backlog,
             blocks_fetched: 0,
             note: None,
+            cut_off: false,
         }
     }
 }
@@ -987,10 +993,11 @@ impl BacklogSource {
         }
     }
 
-    /// [`Self::read`] for a fulfil, which waits at most `wait` for it (see [`FULFIL_DA_WAIT`]): a
-    /// chain reading not done by then is [`Backlog::Unknown`] (no lag, a note saying so). What it
-    /// fetched stays cached, and the rest of the window is read in the background
-    /// ([`BacklogReader::read_in_background`]). The cut-off part ran in the caller's pacer lane.
+    /// [`Self::read`] for a caller that waits at most `wait` for it (see [`FULFIL_DA_WAIT`]): a
+    /// chain reading not done by then is [`Backlog::Unknown`] and [`BacklogReading::cut_off`] (no
+    /// lag, a note saying so). What it fetched stays cached, and the rest of the window is read in
+    /// the background ([`BacklogReader::read_in_background`]). The cut-off part ran in the
+    /// caller's pacer lane.
     pub async fn read_within(&self, client: &ChainClient, wait: Duration) -> BacklogReading {
         let reader = match self {
             BacklogSource::Reader(r) => r,
@@ -1000,6 +1007,7 @@ impl BacklogSource {
             let mut r = BacklogReading::fixed(Backlog::Unknown, None);
             r.own_unmined_bytes = client.da_book().unmined_bytes();
             r.note = Some(why);
+            r.cut_off = true;
             r
         };
         if wait.is_zero() {
@@ -1039,8 +1047,10 @@ pub struct NonceRuleConfig {
     /// blockspace competition keeps its fee ladder: replacing it would restart the ladder at the
     /// bottom, and make holding it out cheap (INTERACTION_GUIDE §6).
     pub require_da_evidence: bool,
-    /// The same for the safe-lag trigger. Off in §5.5's rule (the witness path's): a high lag
-    /// alone replaces there. On for inline fulfils ([`Self::inline`]).
+    /// The same for the safe-lag trigger, and after a replacement a reading that shows the fulfil
+    /// fits re-sends it whatever the lag ([`Self::resend`]). Off in §5.5's rule (the witness
+    /// path's): a high lag alone replaces there, and holds the re-send. On for inline fulfils
+    /// ([`Self::inline`]).
     pub safe_lag_requires_da_evidence: bool,
 }
 
@@ -1058,12 +1068,13 @@ impl Default for NonceRuleConfig {
 
 impl NonceRuleConfig {
     /// The rule an inline fulfil is sent under: §5.5's, except that a high safe-head lag replaces
-    /// it only with the head-advance trigger's evidence (a reading that does not show it fits). A
-    /// lag over 600 s is a batcher that has not posted for 10 minutes, which on a quiet chain leaves
-    /// the backlog far below the throttle: replacing a fulfil that missed one block then held it for
-    /// up to 50 blocks (10 minutes) each time, where a reading that shows it fits now keeps it
-    /// pooled on its fee ladder. A reading that is unknown (a lag past the 150-block scan cap, 30
-    /// minutes) still replaces it as before.
+    /// it only with the head-advance trigger's evidence (a reading that does not show it fits),
+    /// and does not hold the re-send of one a reading shows fits. A lag over 600 s is a batcher
+    /// that has not posted for 10 minutes, which on a quiet chain leaves the backlog far below the
+    /// throttle: replacing a fulfil that missed one block then held it for up to 50 blocks (10
+    /// minutes) each time, where a reading that shows it fits now keeps it pooled on its fee
+    /// ladder, or sends it again. A reading the chain answers as unknown (a lag past the 150-block
+    /// scan cap, 30 minutes) still replaces it as before.
     pub fn inline() -> Self {
         Self {
             safe_lag_requires_da_evidence: true,
@@ -1181,8 +1192,9 @@ impl NonceRuleConfig {
     }
 
     /// After a replacement at head `replaced_at`: re-send once the throttle provably clears (a known
-    /// reading that fits and a safe-head lag at or under the limit); hold while it provably filters;
-    /// otherwise re-send after [`Self::resend_backoff_blocks`].
+    /// reading that fits and, unless [`Self::safe_lag_requires_da_evidence`], a safe-head lag at or
+    /// under the limit); hold while it provably filters; otherwise re-send after
+    /// [`Self::resend_backoff_blocks`].
     pub fn resend(
         &self,
         replaced_at: u64,
@@ -1198,7 +1210,10 @@ impl NonceRuleConfig {
                      ({backlog:?})"
                 ))
             }
-            Some(false) if safe_lag_secs.is_some_and(|s| s <= self.safe_lag_secs) => {
+            Some(false)
+                if self.safe_lag_requires_da_evidence
+                    || safe_lag_secs.is_some_and(|s| s <= self.safe_lag_secs) =>
+            {
                 return Gate::Send
             }
             _ => {}
@@ -1643,6 +1658,39 @@ mod tests {
         );
         // The witness path keeps §5.5's: the lag alone replaces.
         assert!(!NonceRuleConfig::default().safe_lag_requires_da_evidence);
+    }
+
+    /// After a replacement, an inline fulfil a known reading shows fits is sent again whatever the
+    /// lag; §5.5's rule waits for the lag to come down, or the back-off. Both hold on a reading
+    /// that shows it filtered, and back off on an unknown one.
+    #[test]
+    fn an_inline_resend_follows_the_reading_not_the_lag() {
+        let (inline, witness) = (NonceRuleConfig::inline(), NonceRuleConfig::default());
+        for lag in [Some(30), Some(900), None] {
+            assert_eq!(
+                inline.resend(100, 101, 1_200, Backlog::Known(0), lag),
+                Gate::Send,
+                "{lag:?}"
+            );
+        }
+        assert!(matches!(
+            witness.resend(100, 101, 1_200, Backlog::Known(0), Some(900)),
+            Gate::Hold(_)
+        ));
+        for c in [inline, witness] {
+            assert!(matches!(
+                c.resend(100, 10_000, 1_200, Backlog::Known(12_000_000), Some(30)),
+                Gate::Hold(_)
+            ));
+            assert!(matches!(
+                c.resend(100, 149, 1_200, Backlog::Unknown, Some(900)),
+                Gate::Hold(_)
+            ));
+            assert_eq!(
+                c.resend(100, 150, 1_200, Backlog::Unknown, Some(900)),
+                Gate::Send
+            );
+        }
     }
 
     /// The detector reads the backlog exactly where a trigger needs the evidence.
