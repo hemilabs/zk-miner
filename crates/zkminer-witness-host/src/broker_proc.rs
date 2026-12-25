@@ -1052,9 +1052,10 @@ impl BrokerProcess {
             })?;
         }
         // With Low workers, then given the DACL that grants them to the miner and the broker's role
-        // and to no Low worker (`windows_sandbox::protect_broker_files`, as at the miner's start: a
-        // label would keep the broker out too, at Low in its AppContainer), whatever the grant made
-        // of the file's ACL. One that cannot be given it has refused Low workers at the start.
+        // and to no Low worker (`windows_sandbox::protect_broker_files`, as at the miner's start:
+        // the broker is at Low in its AppContainer too, and the DACL, through its grant to the
+        // broker's capability, is what tells the two apart), whatever the grant made of the file's
+        // ACL. One that cannot be given it has refused Low workers at the start.
         if zkminer_prover::windows_sandbox::low_il_workers() {
             if let Err(why) = zkminer_prover::windows_sandbox::protect_broker_files(&files) {
                 tracing::warn!("{why}");

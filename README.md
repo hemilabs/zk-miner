@@ -1583,7 +1583,8 @@ Worth knowing:
   journal, the config file (whose RPC URLs may carry a provider's key) nor PowerShell's command
   histories (which the miner labels too: a key typed at a prompt stays in them), nor the witness
   broker's config and key files (given a DACL that grants them to the miner and the broker's
-  AppContainer only: the broker runs at Low too, so a label would keep it out); a copy of the
+  AppContainer only: the broker runs at Low too, and the DACL's grant to its capability is what
+  lets it in and keeps the workers out); a copy of the
   key's variable kept in your registry environment (`setx`), which they could read, keeps them
   from starting, whatever the key source (`PAGE: SECRETS-UNLABELLED`, with the command that
   deletes it). `~/.zkminer` itself is labelled too: a worker can neither list it nor hold it

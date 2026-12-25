@@ -2099,10 +2099,11 @@ fn secret_was_open(path: &Path) -> String {
 /// [`crate::windows_snapshots`]). The key file is the one `wallet` names if the key comes from one.
 ///
 /// The miner's config file (`config`) is labelled like the key file. The witness broker's config
-/// and key files (`broker_files`) cannot be: the broker reads them in its AppContainer, which runs
-/// at Low like the workers, so a no-read-up label would keep it out too. They get a DACL that
-/// grants them to the miner and the broker and to no Low worker instead
-/// ([`protect_broker_files`]); one that cannot be given it refuses Low workers the same way.
+/// and key files (`broker_files`) are kept by their DACL instead: the broker reads them at Low in
+/// its AppContainer, and what tells it from a Low worker is the DACL's grant to its capability
+/// (which reaches an AppContainer through a Medium label too). They get a DACL that grants them to
+/// the miner and the broker and to no Low worker ([`protect_broker_files`]); one that cannot be
+/// given it refuses Low workers the same way.
 pub fn protect_secrets(
     wallet: &zkminer_config::config::WalletConfig,
     journal: &Path,
@@ -2302,8 +2303,9 @@ fn write_labelled_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// (`broker`, its capability SID, which an AppContainer process needs besides), and to the owner
 /// only `SYNCHRONIZE` (`OWNER RIGHTS`, so that the owner's implicit `READ_CONTROL` and `WRITE_DAC`
 /// cannot give a Low worker of the same user the rest). A Low worker holds the marker deny-only
-/// (`zkminer_prover_protocol::logon`) and is not the broker: it gets nothing. A label cannot do
-/// this: the broker runs at Low too.
+/// (`zkminer_prover_protocol::logon`) and is not the broker: it gets nothing. (The broker runs at
+/// Low too; what lets it in is the grant to its capability, which a Medium no-read-up label does
+/// not stop for an AppContainer: measured.)
 fn broker_file_sddl(marker_ace: &str, broker: &str) -> String {
     format!("D:P(A;;FA;;;SY){marker_ace}(A;;FR;;;{broker})(A;;0x100000;;;OW)")
 }
@@ -2382,9 +2384,9 @@ pub fn protect_broker_files(files: &[PathBuf]) -> Result<(), String> {
     }
     let one = failed.len() == 1;
     Err(format!(
-        "the witness broker's {} {} could not be made unreadable to Low-integrity workers (a \
-         label cannot do it: the broker reads {} at Low in its AppContainer): no worker is \
-         started until {} fixed. Setting the DACL needs the right to change it, which this account \
+        "the witness broker's {} {} could not be made unreadable to Low-integrity workers (their \
+         DACL keeps the workers out, as the broker reads {} at Low in its AppContainer): no \
+         worker is started until {} fixed. Setting the DACL needs the right to change it, which this account \
          has on its own files: as an administrator, make the account the owner (`icacls \"<file>\" \
          /setowner <account>`), then start the miner again",
         if one { "file" } else { "files" },

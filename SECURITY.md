@@ -987,8 +987,10 @@ escape its executor:
   copied in may keep what it had) is paged at every start (`PAGE: KEY-FILE-READABLE`, with the
   `icacls` lines that leave it to the account and SYSTEM, which work as typed in cmd and in
   PowerShell) and fails `zkminer doctor`, as on Linux. The witness broker's config and the key
-  files it names cannot be labelled: the broker
-  reads them in its AppContainer, at Low like the workers. They get a protected DACL instead,
+  files it names are kept by their DACL, not a label: the broker reads them in its AppContainer,
+  at Low like the workers, and what tells the two apart is the DACL's grant to the broker's
+  capability (an AppContainer the DACL grants reads a file even through a Medium no-read-up
+  label; a plain Low process does not: measured). They get a protected DACL,
   read back after it is set: every right to SYSTEM and to the marker (conditional on the user,
   as above: the miner, the user's own programs and the broker's process), reading to the
   broker's role, and nothing to the owner beyond waiting (`OWNER RIGHTS`, so the owner's implicit
