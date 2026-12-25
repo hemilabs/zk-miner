@@ -45,6 +45,41 @@ impl DeviceToggles {
         crate::ZkMinerConfig::default_dir().join("devices.toml")
     }
 
+    /// A file of an earlier build (a card id with no `[cards]` record) bound to cards: each such GPU
+    /// id is given the PCI bus id `known` (the cached benchmark's record of which card had that id)
+    /// says it named, and then follows that card ([`for_cards`](Self::for_cards)). An id `known` has
+    /// no card for cannot be told from its place alone (the cards may have moved since it was
+    /// switched off): it is left out of the first, and returned in the second, to be kept in the
+    /// file unapplied. `cpu` needs no card. Ids the file already records are left as they are.
+    pub fn bind_old_ids(&self, known: &BTreeMap<String, String>) -> (DeviceToggles, DeviceToggles) {
+        let mut bound = self.clone();
+        let mut unknown = DeviceToggles::default();
+        let old = |d: &str| d != "cpu" && !self.cards.contains_key(d);
+        for d in self.disabled_devices.iter().filter(|d| old(d)) {
+            match known.get(d) {
+                Some(bus) => {
+                    bound.cards.insert(d.clone(), bus.clone());
+                }
+                None => {
+                    bound.disabled_devices.remove(d);
+                    unknown.disabled_devices.insert(d.clone());
+                }
+            }
+        }
+        for (d, b) in self.disabled_pairs.iter().filter(|(d, _)| old(d)) {
+            match known.get(d) {
+                Some(bus) => {
+                    bound.cards.insert(d.clone(), bus.clone());
+                }
+                None => {
+                    bound.disabled_pairs.remove(&(d.clone(), b.clone()));
+                    unknown.disabled_pairs.insert((d.clone(), b.clone()));
+                }
+            }
+        }
+        (bound, unknown)
+    }
+
     /// The toggles as they apply among the cards found at this start (`now`: device id -> PCI bus
     /// id), and those of cards not found now (kept, to be written back with the rest). An id the file
     /// records a card for goes to wherever that card is now; an id it records none for (`cpu`, or a
@@ -332,17 +367,30 @@ mod tests {
         assert!(here.turns_off("gpu2", "risc0") && here.turns_off("gpu2", "sp1"));
         assert!(!here.turns_off("gpu1", "risc0"));
         assert!(away.is_empty());
+    }
 
-        // A file of an earlier build: by place, recorded on the next save.
+    /// A file of an earlier build is bound to cards by the benchmark's record of which card each
+    /// id named, not by place: a card that moved keeps its toggle, and an id the record does not
+    /// know is not applied to whichever card has that place now, but kept.
+    #[test]
+    fn an_earlier_builds_file_is_bound_by_the_benchmarks_record_not_by_place() {
         let old = DeviceToggles {
-            disabled_devices: ["gpu1".to_string()].into(),
+            disabled_devices: ["gpu1".to_string(), "gpu2".to_string(), "cpu".to_string()].into(),
+            disabled_pairs: [("gpu1".to_string(), "sp1".to_string())].into(),
             ..Default::default()
         };
-        let (here, away) = old.for_cards(&at_first);
-        assert!(here.turns_off("gpu1", "risc0") && away.is_empty());
-        assert_eq!(
-            here.to_save(&at_first, &away).cards,
-            cards(&[("gpu1", "0000:02:00.0")])
-        );
+        // The benchmark says gpu1 was the card at 02:00.0; it knows nothing of gpu2.
+        let known = cards(&[("gpu0", "0000:01:00.0"), ("gpu1", "0000:02:00.0")]);
+        let (bound, unknown) = old.bind_old_ids(&known);
+        assert_eq!(bound.cards, cards(&[("gpu1", "0000:02:00.0")]));
+        assert!(bound.disabled_devices.contains("cpu") && !bound.disabled_devices.contains("gpu2"));
+        assert_eq!(unknown.disabled_devices, ["gpu2".to_string()].into());
+        // Now the 02:00.0 card is gpu0 (the first one is gone): it is the one off.
+        let now = cards(&[("gpu0", "0000:02:00.0"), ("gpu1", "0000:03:00.0")]);
+        let (here, away) = bound.for_cards(&now);
+        assert!(here.turns_off("gpu0", "risc0") && here.turns_off("gpu0", "sp1"));
+        assert!(!here.turns_off("gpu1", "risc0") && !here.turns_off("gpu2", "risc0"));
+        assert!(here.turns_off("cpu", "risc0"));
+        assert!(away.is_empty());
     }
 }

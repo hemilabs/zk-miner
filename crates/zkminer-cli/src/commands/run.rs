@@ -1795,21 +1795,92 @@ fn apply_device_toggles(
     match zkminer_config::devices::DeviceToggles::load(path) {
         Ok(None) => {}
         Ok(Some(saved)) => {
-            let (t, away) = saved.for_cards(&s.device_cards);
-            if !away.is_empty() {
+            // A file of an earlier build names cards by place only: each id is bound to the card the
+            // cached benchmark recorded under it (whose hardware fingerprint must match this host's),
+            // and one it cannot be bound for is kept in the file but not applied, rather than turn
+            // off whichever card has that place now.
+            let file_cards = saved.cards.clone();
+            let needs_binding = saved
+                .disabled_devices
+                .iter()
+                .chain(saved.disabled_pairs.iter().map(|(d, _)| d))
+                .any(|d| d != "cpu" && !saved.cards.contains_key(d));
+            // Not without cards found (a mock or simulated run): nothing to bind to.
+            let (saved, unbound) = if needs_binding && !s.device_cards.is_empty() {
+                let known: std::collections::BTreeMap<String, String> =
+                    zkminer_prover::benchmark::load_cached_benchmark()
+                        .map(|suite| {
+                            suite
+                                .device_benchmarks
+                                .iter()
+                                .filter(|d| {
+                                    d.device_id.starts_with("gpu") && !d.pci_bus_id.is_empty()
+                                })
+                                .map(|d| {
+                                    (
+                                        d.device_id.clone(),
+                                        zkminer_prover::discovery::normalize_pci_bus_id(
+                                            &d.pci_bus_id,
+                                        ),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                let (bound, unbound) = saved.bind_old_ids(&known);
+                for (d, bus) in bound
+                    .cards
+                    .iter()
+                    .filter(|(d, _)| !saved.cards.contains_key(*d))
+                {
+                    let line = format!(
+                        "{}: written by an earlier build, it switches off {d}, which the benchmark \
+                         recorded as the card at {bus}: that card stays off wherever it is now. \
+                         Check the Settings screen",
+                        path.display()
+                    );
+                    tracing::warn!("{line}");
+                    s.add_log_logged(LogLevel::Warn, line);
+                }
+                if !unbound.is_empty() {
+                    let ids: std::collections::BTreeSet<&String> = unbound
+                        .disabled_devices
+                        .iter()
+                        .chain(unbound.disabled_pairs.iter().map(|(d, _)| d))
+                        .collect();
+                    let line = format!(
+                        "{}: written by an earlier build, it switches off {} by place only, and no \
+                         benchmark of this hardware says which card that was: NOT applied (the \
+                         card may have moved). Switch it off again in Settings if you want it off",
+                        path.display(),
+                        ids.into_iter().cloned().collect::<Vec<_>>().join(", ")
+                    );
+                    tracing::warn!("{line}");
+                    s.add_log_logged(LogLevel::Warn, line);
+                }
+                (bound, unbound)
+            } else {
+                (saved, Default::default())
+            };
+            let (t, mut away) = saved.for_cards(&s.device_cards);
+            // Kept in the file as they were, unapplied.
+            away.disabled_devices.extend(unbound.disabled_devices);
+            away.disabled_pairs.extend(unbound.disabled_pairs);
+            let missing: Vec<String> = away
+                .disabled_devices
+                .iter()
+                .chain(away.disabled_pairs.iter().map(|(d, _)| d))
+                .filter_map(|d| away.cards.get(d))
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !missing.is_empty() {
                 let line = format!(
                     "{}: what it turns off on {} is kept for when that card is back (not found \
                      at this start)",
                     path.display(),
-                    away.disabled_devices
-                        .iter()
-                        .chain(away.disabled_pairs.iter().map(|(d, _)| d))
-                        .filter_map(|d| away.cards.get(d))
-                        .cloned()
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .into_iter()
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    missing.join(", ")
                 );
                 tracing::info!("{line}");
                 s.add_log_logged(LogLevel::Info, line);
@@ -1819,7 +1890,7 @@ fn apply_device_toggles(
             // An earlier build's file (no card recorded for a card it names): written again with
             // the cards, so the next start finds each by its bus id.
             let rewritten = t.to_save(&s.device_cards, &s.devices_kept);
-            if rewritten.cards != saved.cards {
+            if rewritten.cards != file_cards && !s.device_cards.is_empty() {
                 if let Err(e) = rewritten.save(path) {
                     tracing::warn!(
                         "{e:#}: its toggles apply by the cards' places until it is saved"

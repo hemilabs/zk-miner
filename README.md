@@ -2321,8 +2321,11 @@ too) among the workers the config started. So the config decides what starts, an
 of that is off; a device the config leaves out cannot be turned on there. Delete the file to turn
 everything back on. The file records each card it turns off by its PCI bus id as well as its place
 (`gpu1`), so a toggle stays with its card when a card is added, removed or moved to another slot;
-a card not found at a start keeps its toggle for when it is back. A file written by a build from
-before this is applied by place once and written again with the cards.
+a card not found at a start keeps its toggle for when it is back. A file written by an earlier
+build, which names cards by place only, is bound to cards by the benchmark's record of which card
+had each place (logged as a warning, card by card) and written again with them; a place the
+benchmark of this hardware does not record is kept in the file but not applied, with a warning to
+switch that card off again in Settings.
 
 ### Dangerous overrides
 
