@@ -18956,14 +18956,11 @@ async fn process_job_lifecycle(
                 .await;
             match fetched {
                 Ok(d) => d,
-                // A permanent verdict cannot be fulfilled: release. Anything else on a lock we hold
-                // is an RPC failure, never a release reason (handoff §9).
-                Err(e)
-                    if e.downcast_ref::<zkminer_chain::descriptor::UndecodableDescriptor>()
-                        .is_some() =>
-                {
-                    return Err(e)
-                }
+                // On a lock we hold, a failure here is never a release reason (handoff §9): an RPC
+                // failure, or a "cannot be decoded" verdict, which comes from the endpoint's
+                // answers alone (this lock's descriptor decoded when it was claimed). Handed back:
+                // recovery looks again, and its room rule releases the lock in time if it never
+                // decodes.
                 Err(e) => return Err(HandBack(format!("{e:#}")).into()),
             }
         }
@@ -27022,9 +27019,12 @@ async fn recover_claimed_jobs(
         }
 
         // We need program_id to fetch the ELF — derive from the descriptor (checked fetch, handed
-        // to the lifecycle so it is fetched ONCE per recovered job). Only a PERMANENT decode verdict
-        // releases: a transient fetch failure on a lock we hold is never a release reason (handoff
-        // §9) — keep the breadcrumb and retry sooner.
+        // to the lifecycle so it is fetched ONCE per recovered job). A fetch failure on a lock we
+        // hold is never a release reason (handoff §9) — keep the breadcrumb and retry sooner. Nor
+        // is a "cannot be decoded" verdict: it is judged from the endpoint's answers alone (the
+        // transaction it returns, the logs that name it), and this lock's descriptor was decoded
+        // and checked when it was claimed. Kept and looked at again at the periodic pass; the
+        // room rule above releases it while there is still time to if it never decodes.
         let descriptor = match fetch_job_descriptor_checked(client, jid, view.descriptorHash).await
         {
             Ok(d) => d,
@@ -27032,11 +27032,17 @@ async fn recover_claimed_jobs(
                 if e.downcast_ref::<zkminer_chain::descriptor::UndecodableDescriptor>()
                     .is_some() =>
             {
-                tracing::error!(
-                    "recover: descriptor for {} can never be reconstructed ({e:#}) — releasing",
+                tracing::warn!(
+                    "recover: the endpoint's answers for {}'s descriptor do not decode ({e:#}) — \
+                     keeping the lock (an endpoint's word alone is no reason to release it); \
+                     looked at again on the next pass",
                     jid
                 );
-                actions.push((jid, RecoveryAction::Release(jid)));
+                note_kept_reason(
+                    jid,
+                    "its descriptor could not be read back from the endpoint's answers; the next \
+                     recovery pass tries again",
+                );
                 continue;
             }
             Err(e) => {
@@ -27049,11 +27055,12 @@ async fn recover_claimed_jobs(
             }
         };
         if let Err(e) = verify_descriptor_hash(&descriptor, view.descriptorHash) {
-            tracing::error!(
-                "recover: descriptor hash verify failed for {}: {e:#} — releasing",
+            // As above: a descriptor that does not hash to the job's is the endpoint's answer.
+            tracing::warn!(
+                "recover: descriptor hash verify failed for {}: {e:#} — keeping the lock; looked \
+                 at again on the next pass",
                 jid
             );
-            actions.push((jid, RecoveryAction::Release(jid)));
             continue;
         }
         // A witness lock with no breadcrumb and no pin (adopted): never proven inline (its input is
@@ -29523,6 +29530,33 @@ async fn release_and_clean_with_nonce(",
         assert!(out.unwrap_err().downcast_ref::<HandBack>().is_some());
         assert!(!crash_loop);
         supervise::lifecycle_ended_well(job);
+    }
+
+    /// A held lock is never released on a "cannot be decoded" verdict about its descriptor: it is
+    /// judged from the endpoint's answers alone. Recovery keeps the lock (its room rule, earlier
+    /// in the pass, releases it in time), and the lifecycle hands it back.
+    #[test]
+    fn an_undecodable_answer_is_no_release_of_a_held_lock() {
+        let src = include_str!("run.rs");
+        let rec = body(src, "\nasync fn recover_claimed_jobs(");
+        let room = rec.find("let drive_floor =").expect("the room rule");
+        let fetch = rec
+            .find("fetch_job_descriptor_checked(client, jid, view.descriptorHash)")
+            .expect("the descriptor fetch");
+        assert!(room < fetch);
+        let after = &rec[fetch..];
+        let witness = after
+            .find("if witness::policy::is_witness_input(&descriptor.inputData)")
+            .expect("the step after the descriptor");
+        assert!(!after[..witness].contains("RecoveryAction::Release"));
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let rebuild = job
+            .find("\"descriptor reconstruction\"")
+            .expect("the lifecycle's rebuild");
+        let next = job[rebuild..].find("verify_descriptor_hash").unwrap() + rebuild;
+        assert!(!job[rebuild..next].contains("UndecodableDescriptor"));
+        assert!(job[rebuild..next]
+            .contains("Err(e) => return Err(HandBack(format!(\"{e:#}\")).into()),"));
     }
 
     /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
