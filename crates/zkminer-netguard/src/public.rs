@@ -170,11 +170,14 @@ struct State {
     /// values, a spoofer's and the real one, learned its address again on every flip, and was
     /// refused all along).
     recent: [Vec<(u64, FamilyAnswer, Instant)>; 2],
-    /// Per family: when a round last settled it (a confirmed answer, or no route at all). A
-    /// family whose last round failed or confirmed nothing has no newer stamp, so the next round
-    /// comes [`RETRY_AFTER_FAILURE`] after the last one began ([`round_due`]). One stamp for both
-    /// families put a failed round off for [`DISCOVERY_TTL`] whenever the other family answered
-    /// or had no route.
+    /// Per family: when a round last settled it (a confirmed answer, or no route at all) on the
+    /// uplink of its answer ([`State::uplink_of`]; a confirmation restored from
+    /// [`State::recent`] brings the time it was made); `None` once an answer that confirms
+    /// nothing replaced it. A family with no stamp, or one settled on another uplink than the
+    /// host's, is unsettled: the next round comes [`RETRY_AFTER_FAILURE`] after the last one
+    /// began ([`round_due`]). One stamp for both families put a failed round off for
+    /// [`DISCOVERY_TTL`] whenever the other family answered or had no route, and a stamp that
+    /// counted on any uplink did so after every move.
     learned_at: [Option<Instant>; 2],
     attempted_at: Option<Instant>,
     running: bool,
@@ -262,6 +265,9 @@ fn restore_recent(s: &mut State, uplinks: [u64; 2], now: Instant) -> bool {
                 s.families[i] = answer.clone();
                 s.confirmed_at[i] = Some(*at);
                 s.uplink_of[i] = Some(*u);
+                // Settled when it was confirmed: refreshed DISCOVERY_TTL after that, before the
+                // confirmation lapses.
+                s.learned_at[i] = Some(*at);
             }
             None => all = false,
         }
@@ -361,14 +367,16 @@ fn learned_inner(uplink: Option<[u64; 2]>) -> Learned {
     out
 }
 
-/// Whether a background round is due at `now`: a family has no settled answer (its last round
-/// failed or confirmed nothing, [`State::learned_at`]) or one older than [`DISCOVERY_TTL`], the
-/// last round began [`RETRY_AFTER_FAILURE`] ago or more, and none is running.
+/// Whether a background round is due at `now`: a family has no answer settled on the uplink the
+/// host is on (its last round failed or confirmed nothing, or it was settled on another uplink:
+/// [`State::learned_at`]) or one older than [`DISCOVERY_TTL`], the last round began
+/// [`RETRY_AFTER_FAILURE`] ago or more, and none is running.
 fn round_due(s: &State, now: Instant) -> bool {
-    let stale = s
-        .learned_at
-        .iter()
-        .any(|t| t.is_none_or(|t| now.saturating_duration_since(t) >= DISCOVERY_TTL));
+    let stale = (0..2).any(|i| {
+        let elsewhere = s.uplink.is_some_and(|u| s.uplink_of[i] != Some(u[i]));
+        elsewhere
+            || s.learned_at[i].is_none_or(|t| now.saturating_duration_since(t) >= DISCOVERY_TTL)
+    });
     let may_retry = s
         .attempted_at
         .is_none_or(|t| now.saturating_duration_since(t) >= RETRY_AFTER_FAILURE);
@@ -483,9 +491,8 @@ fn file_round(
                 if let (Some(u), true) = (uplink, confirmed) {
                     remember_recent(s, i, u[i], &answer, now);
                 }
-                if confirmed {
-                    s.learned_at[i] = Some(now);
-                }
+                // Confirmed: settled. Not: unknown until a round confirms an address.
+                s.learned_at[i] = confirmed.then_some(now);
                 s.families[i] = answer;
                 s.warned[i] = false;
             }
@@ -1721,7 +1728,8 @@ mod tests {
             round_due(&s, later + RETRY_AFTER_FAILURE),
             "asked again soon"
         );
-        // A new address that no two reflectors confirm: refused, and the family is unknown.
+        // A new address that no two reflectors confirm: refused, and the family is unknown (and
+        // asked again soon).
         let y: IpAddr = "81.2.69.161".parse().unwrap();
         let mut s = confirmed_state();
         round(&mut s, (Ok(Some(answer(y, false))), Ok(None)), later);
@@ -1746,6 +1754,70 @@ mod tests {
         );
         assert_eq!(s.confirmed_at[0], None);
         assert_eq!(s.uplink_of[0], Some(2));
+    }
+
+    /// A family's last settled round counts on the uplink it was settled on only. After a move,
+    /// a family the new uplink's round did not settle (its reflectors failed, or confirmed
+    /// nothing) is asked again RETRY_AFTER_FAILURE after that round began, though the old
+    /// uplink's round settled it a minute before (it was asked again DISCOVERY_TTL after that,
+    /// refused all along as being learned again). Back on an uplink whose confirmation is
+    /// remembered, the family is due once that confirmation is DISCOVERY_TTL old, so it is
+    /// refreshed before the confirmation lapses (it was due DISCOVERY_TTL after the other
+    /// uplink's round).
+    #[test]
+    fn after_an_uplink_change_an_unsettled_family_is_asked_again_soon() {
+        let t0 = Instant::now();
+        let sure = |a: &str| FamilyAnswer {
+            addresses: vec![a.parse().unwrap()],
+            confirmed: vec![a.parse().unwrap()],
+            via_nat64: Vec::new(),
+        };
+        let lone = |a: &str| FamilyAnswer {
+            addresses: vec![a.parse().unwrap()],
+            confirmed: Vec::new(),
+            via_nat64: Vec::new(),
+        };
+        // A round on uplink 2 that began at `at`.
+        let moved = |s: &mut State, found: (FamilyFound, FamilyFound), at: Instant| {
+            s.uplink = Some([2, 2]);
+            s.running = true;
+            s.attempted_at = Some(at);
+            file_round(s, found, Some([2, 2]), at);
+        };
+        let t1 = t0 + Duration::from_secs(60);
+        for v4 in [
+            Err("every reflector timed out".to_string()),
+            Ok(Some(lone("81.2.69.161"))),
+        ] {
+            let mut s = fresh_state();
+            round(&mut s, (Ok(Some(sure("81.2.69.160"))), Ok(None)), t0);
+            assert!(!round_due(&s, t1));
+            // IPv6 is settled on uplink 2 (no route there), IPv4 is not.
+            moved(&mut s, (v4.clone(), Ok(None)), t1);
+            assert!(!round_due(
+                &s,
+                t1 + RETRY_AFTER_FAILURE - Duration::from_secs(1)
+            ));
+            assert!(round_due(&s, t1 + RETRY_AFTER_FAILURE), "{v4:?}");
+        }
+        // Confirmed on uplink 1 at t0, on uplink 2 at t0 + 9 min, back on uplink 1 30 s later:
+        // uplink 1's confirmation is restored, and a round is due at once (its confirmation
+        // lapses at t0 + 10 min).
+        let both = |a: &str, b: &str| -> (FamilyFound, FamilyFound) {
+            (Ok(Some(sure(a))), Ok(Some(sure(b))))
+        };
+        let mut s = fresh_state();
+        round(&mut s, both("81.2.69.160", "2001:db8::5"), t0);
+        let t2 = t0 + Duration::from_secs(540);
+        moved(&mut s, both("198.51.100.7", "2001:db8:1::5"), t2);
+        let back = t2 + Duration::from_secs(30);
+        s.uplink = Some([1, 1]);
+        assert!(restore_recent(&mut s, [1, 1], back));
+        assert_eq!(s.confirmed_at, [Some(t0); 2]);
+        assert!(
+            round_due(&s, back),
+            "refreshed before t0's confirmation lapses"
+        );
     }
 
     /// An HTTPS reflector query that connects, to something that does not speak TLS for
