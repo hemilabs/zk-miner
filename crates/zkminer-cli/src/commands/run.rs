@@ -14080,7 +14080,12 @@ async fn miner_brain(
                     let starts = {
                         let now = std::time::Instant::now();
                         let holds = measure_share::holds();
-                        measure_share::admit(&asks, &in_flight_now, &|s| holds.used_secs(s, now))
+                        measure_share::admit_known(
+                            &asks,
+                            &in_flight_now,
+                            &|s| holds.used_secs(s, now),
+                            &measure_share::was_paid,
+                        )
                     };
                     for (i, executes) in &starts {
                         let a = &measure_asks[*i];
@@ -18527,6 +18532,8 @@ async fn process_job_lifecycle(
 
     // 12. Success — drop from journal and move to completed_jobs.
     note_fulfil_success(program_id, backend);
+    // Its submitter's jobs are measured ahead of fresh addresses' beyond their share.
+    measure_share::note_paid(submitter);
     clear_preclaim_strikes(job_id);
     journal_update(journal, |j| j.remove(job_id));
     {
@@ -24432,8 +24439,12 @@ mod tests {
         assert_eq!(brain.matches("measure_asks.push(").count(), 1);
         assert_eq!(brain.matches("measure_asks.extend(").count(), 1);
         let share = brain
-            .find("measure_share::admit(&asks, &in_flight_now, &|s| holds.used_secs(s, now))")
+            .find("measure_share::admit_known(")
             .expect("the asks are shared out");
+        // By time used, and with the submitters this miner was paid by ahead beyond a share.
+        let call = &brain[share..share + 300];
+        assert!(call.contains("&|s| holds.used_secs(s, now),"), "{call}");
+        assert!(call.contains("&measure_share::was_paid,"), "{call}");
         assert!(turn < share);
         let start = brain
             .find("measure_cycles(\n")

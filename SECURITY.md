@@ -1253,13 +1253,16 @@ no second one):
   cancels them), and right after a start, before any program has been tried, the set is filled by
   price alone.
 - **Measuring a job is free to its requester.** A requester with many addresses can keep the
-  measure workers busy with jobs it never lets anyone claim, and an address that measured nothing
-  in the last hour is served before one that did. A measurement that runs out of time, runs to the
-  cycle cap, or fails after half its time limit counts against its submitter and, from several
-  submitters, its program, which are then not measured for a while (30 minutes, doubling up to a
-  day); a requester that posts each such job from a new address and a new program is not held. While
-  it keeps that up, jobs whose program and input were not measured before are not claimed, and the
-  measured results are not kept across a restart.
+  measure workers busy with jobs it never lets anyone claim. Submitters are served least-used
+  first, so an address that measured nothing in the last hour goes before one that did; only a
+  submitter this miner has been paid by in this run is protected from that: while it asks, the
+  others hold at most a quarter of a backend's measure workers (at least one) between them. A
+  measurement that runs out of time, runs to the cycle cap, or fails after half its time limit
+  counts against its submitter and, from several submitters, its program, which are then not
+  measured for a while (30 minutes, doubling up to a day); a requester that posts each such job from
+  a new address and a new program is not held. While it keeps that up, other new submitters' jobs
+  are measured slowly or not at all. What was measured, and who paid, are not kept across a
+  restart.
 
 - **DNS lookups leak, to public resolvers.** Resolving a requester's name tells the
   DNS-over-HTTPS resolver the name, and the name's own DNS servers that the resolver asked, and

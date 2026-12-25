@@ -7,7 +7,7 @@
 //! executing for good (three tries each, a rest, and again), so no other job was measured, and so
 //! none was claimed.
 //!
-//! - **A share per submitter** ([`admit`]): while jobs of several submitters ask for a
+//! - **A share per submitter** ([`admit_known`]): while jobs of several submitters ask for a
 //!   measurement, one submitter's jobs hold at most half of a backend's executes, and the next
 //!   free worker goes to the submitter that holds the fewest, then to the one whose measurements
 //!   took the least time in the last hour. A submitter alone may use every worker.
@@ -55,7 +55,7 @@ const PROGRAM_WINDOW: Duration = Duration::from_secs(24 * 3600);
 const HOLD_BASE: Duration = Duration::from_secs(30 * 60);
 /// The longest hold, and how long after a hold ended the next one starts over at [`HOLD_BASE`].
 const HOLD_MAX: Duration = Duration::from_secs(24 * 3600);
-/// The window measure time is summed over for [`admit`]'s order.
+/// The window measure time is summed over for [`admit_known`]'s order.
 const USE_WINDOW: Duration = Duration::from_secs(3600);
 /// Bound on the programs and submitters remembered.
 const MAX_ENTRIES: usize = 4096;
@@ -101,10 +101,26 @@ pub(crate) struct Ask {
 /// While another submitter is asking too, it gets no more executes than bring it to half the
 /// backend's workers, and none once it holds half. The asks that measure are shared out first,
 /// and one that sets a program up only on a worker they left ([`Reach`]).
+#[cfg(test)]
 pub(crate) fn admit(
     asks: &[Ask],
     in_flight: &[(u8, Address, usize)],
     used_secs: &dyn Fn(Address) -> u64,
+) -> Vec<(usize, usize)> {
+    admit_known(asks, in_flight, used_secs, &|_| false)
+}
+
+/// The share-out described on `admit` (which is this, with nobody paid), where `paid(s)` says
+/// whether this miner has been paid for a job of submitter `s` ([`note_paid`]). While such a
+/// submitter asks, the submitters it has not been paid by hold at
+/// most [`unknown_share`] of a backend's executes between them: an address that measured nothing in
+/// the last hour goes first by the share-out's order, and addresses cost nothing, so a stream of
+/// fresh ones took every worker on every pass ahead of every submitter with a history here.
+pub(crate) fn admit_known(
+    asks: &[Ask],
+    in_flight: &[(u8, Address, usize)],
+    used_secs: &dyn Fn(Address) -> u64,
+    paid: &dyn Fn(Address) -> bool,
 ) -> Vec<(usize, usize)> {
     let mut admitted = Vec::new();
     let mut backends: Vec<u8> = asks.iter().map(|a| a.backend).collect();
@@ -122,9 +138,14 @@ pub(crate) fn admit(
             .map_or(0, |a| a.budget);
         let mut held: HashMap<Address, usize> = HashMap::new();
         let mut executing = 0usize;
+        // What submitters this miner has not been paid by hold between them.
+        let mut unknown_held = 0usize;
         for (_, submitter, executes) in in_flight.iter().filter(|f| f.0 == backend) {
             *held.entry(*submitter).or_default() += executes;
             executing += executes;
+            if !paid(*submitter) {
+                unknown_held += executes;
+            }
         }
         let mut pending = of_backend(Reach::Measures);
         // Once nothing that measures is left to start, what sets a program up.
@@ -148,9 +169,13 @@ pub(crate) fn admit(
                 }
             }
             let others_ask = asking.len() > 1;
+            // Past their share, while a submitter this miner was paid by asks, the others wait.
+            let unknown_capped =
+                asking.iter().any(|s| paid(*s)) && unknown_held >= unknown_share(budget);
             let Some(next) = asking
                 .iter()
                 .enumerate()
+                .filter(|(_, s)| !unknown_capped || paid(**s))
                 .min_by_key(|(order, s)| {
                     (held.get(*s).copied().unwrap_or(0), used_secs(**s), *order)
                 })
@@ -175,6 +200,9 @@ pub(crate) fn admit(
             admitted.push((i, executes));
             executing += executes;
             *held.entry(next).or_default() += executes;
+            if !paid(next) {
+                unknown_held += executes;
+            }
             pending.retain(|p| *p != i);
         }
     }
@@ -204,6 +232,36 @@ pub(crate) fn charged_secs(took: Duration, cost: MeasureCost, rebuild: Duration)
     took.saturating_sub(cost.set_up_inside)
         .saturating_add(rebuild.saturating_mul(cost.workers_used))
         .as_secs()
+}
+
+/// The executes of a backend with `budget` workers that submitters this miner has not been paid by
+/// hold between them while one it has been paid by asks ([`admit_known`]): a quarter, at least one.
+pub(crate) fn unknown_share(budget: usize) -> usize {
+    (budget / 4).max(1)
+}
+
+/// The submitters this miner has been paid for a job of, in this run (bounded): their asks are not
+/// put behind fresh addresses beyond [`unknown_share`].
+static PAID: LazyLock<Mutex<HashMap<Address, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A fulfil of a job of `submitter` was paid.
+pub(crate) fn note_paid(submitter: Address) {
+    let mut m = PAID.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() >= MAX_ENTRIES && !m.contains_key(&submitter) {
+        // The one paid longest ago goes.
+        if let Some(oldest) = m.iter().min_by_key(|(_, at)| **at).map(|(s, _)| *s) {
+            m.remove(&oldest);
+        }
+    }
+    m.insert(submitter, Instant::now());
+}
+
+/// Whether this miner has been paid for a job of `submitter` in this run.
+pub(crate) fn was_paid(submitter: Address) -> bool {
+    PAID.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&submitter)
 }
 
 /// The timeouts counted against one program or submitter, and its hold.
@@ -538,6 +596,39 @@ mod tests {
             })
             .collect();
         assert_eq!(admit(&all_measure, &in_flight, &used), vec![(0, 1)]);
+    }
+
+    /// Forty fresh addresses ask, each with no measure time used, and one submitter this miner has
+    /// been paid by, with 30 s used. Before, a fresh address went first on every free worker, and
+    /// the paid one waited for as long as fresh ones came. Now the fresh ones together hold at
+    /// most their share (one of two workers) while it asks, and it gets the other.
+    #[test]
+    fn fresh_addresses_get_only_their_share_ahead_of_a_submitter_that_was_paid() {
+        let paid_one = 99;
+        let mut asks: Vec<Ask> = (1..=40).map(|s| ask(s, RISC0, 1, 2)).collect();
+        asks.push(ask(paid_one, RISC0, 1, 2));
+        let used = |s: Address| if s == who(paid_one) { 30 } else { 0 };
+        let paid = |s: Address| s == who(paid_one);
+        // One fresh address's measurement runs: the free worker is the paid submitter's.
+        let in_flight = [(RISC0, who(7), 1)];
+        assert_eq!(admit_known(&asks, &in_flight, &used, &paid), vec![(40, 1)]);
+        assert_eq!(admit(&asks, &in_flight, &used), vec![(0, 1)], "as it was");
+        // Both free: one each.
+        assert_eq!(admit_known(&asks, &[], &used, &paid), vec![(0, 1), (40, 1)]);
+        // Its own measurement running, the fresh ones may have the other worker.
+        assert_eq!(
+            admit_known(&asks, &[(RISC0, who(paid_one), 1)], &used, &paid),
+            vec![(0, 1)]
+        );
+        // With no paid submitter asking, fresh addresses use every worker, as before.
+        assert_eq!(
+            admit_known(&asks[..40], &[], &used, &paid),
+            vec![(0, 1), (1, 1)]
+        );
+        // A quarter of the workers, at least one.
+        assert_eq!([1, 2, 4, 8].map(unknown_share), [1, 1, 1, 2]);
+        note_paid(who(0xEE));
+        assert!(was_paid(who(0xEE)) && !was_paid(who(0xEF)));
     }
 
     /// A measurement is charged the replacement of every measure worker its requests used up, and
