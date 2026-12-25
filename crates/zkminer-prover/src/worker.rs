@@ -188,13 +188,166 @@ const DEVICE_VISIBILITY_ENV: &[&str] = &[
     "ZE_AFFINITY_MASK",
 ];
 
-/// The environment a worker for `backend` starts with: `inherited` minus secret-named variables,
-/// proxy settings that carry credentials ([`is_proxy_with_credentials`]) and
-/// [`GUEST_VISIBLE_ENV`], then the dispatcher's `overrides`, all without
-/// [`REMOTE_PROVER_AND_DEV_ENV`] and the workers' test hooks ([`TEST_HOOK_ENV`]); then on Windows `HOME` and `USERPROFILE` set to the miner's home,
-/// and for an SP1 worker where its stripped circuit is ([`sp1_stripped_circuit_root`]);
-/// `RISC0_PROVER=local`, and for a worker that proves jobs the witness
-/// directories (see [`set_risc0_witness_dirs`], [`NO_WITNESS_DIRS`]). Later entries win.
+/// Switches of the pinned SDKs that make a worker's proofs fail on purpose, skip a check whose
+/// absence gives invalid proofs, or write a file where the variable says. Never for a worker,
+/// whoever sets them. `SP1_WRAP_VERIFY_FAIL_INJECT`: the SP1 fork's test hook, live in every
+/// released `sp1-gpu-server` (the final wrap's check fails that many times, so every claimed SP1
+/// job failed and was released at its penalty). `RISC0_EVAL_CHECK_SKIP_SYNC`: the risc0 fork's,
+/// which by its own comment gives invalid multi-segment proofs on RDNA3 and Blackwell.
+/// `RISC0_PPROF_OUT`: the executor writes a profile to that path.
+const NOT_FOR_WORKERS_ENV: &[&str] = &[
+    "SP1_WRAP_VERIFY_FAIL_INJECT",
+    "RISC0_EVAL_CHECK_SKIP_SYNC",
+    "RISC0_PPROF_OUT",
+];
+
+/// The names a worker is given of the miner's environment ([`worker_env`]; matched without case on
+/// Windows, whose lookups ignore it): what Windows, the C runtime and the loaders read, where
+/// temporary files go, the host's proxies and certificates (a warm-up's downloads), and the Go
+/// runtime's settings (SP1's gnark). With [`WORKER_ENV_PREFIXES`], nothing else: a variable a
+/// launcher or a secrets manager put in the miner's environment (an RPC key under a name of its own,
+/// a database URL) never reaches a process that runs a requester's guest.
+const WORKER_ENV_NAMES: &[&str] = &[
+    // Windows.
+    "SystemRoot",
+    "windir",
+    "SystemDrive",
+    "ComSpec",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ALLUSERSPROFILE",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "PUBLIC",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "COMPUTERNAME",
+    "USERNAME",
+    "USERDOMAIN",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "DriverData",
+    // Both.
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    // Unix.
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    // Downloads (a proxy that carries credentials is dropped all the same).
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    // The Go runtime of SP1's gnark.
+    "GOGC",
+    "GOMAXPROCS",
+    "GOMEMLIMIT",
+    "GODEBUG",
+    "GOTRACEBACK",
+    // The GPU driver's own settings where they are not a family below.
+    "NVCC",
+];
+
+/// The families of names a worker is given ([`WORKER_ENV_NAMES`]): the processor's description and
+/// the locale, the desktop's directories (Linux), the GPU runtimes' settings (CUDA and NVIDIA's
+/// driver, ROCm/HIP and AMD's, oneAPI's Level Zero, SYCL, the unified runtime and the graphics
+/// compiler, Metal), Docker's (the risc0 Groth16 helper), the zkVM SDKs' and the miner's own, and
+/// Rust's and Rayon's. The switches in those families that fake or weaken proofs are taken out by
+/// name ([`REMOTE_PROVER_AND_DEV_ENV`], [`NOT_FOR_WORKERS_ENV`]).
+const WORKER_ENV_PREFIXES: &[&str] = &[
+    "PROCESSOR_",
+    "LC_",
+    "XDG_",
+    "CUDA_",
+    "NVIDIA_",
+    "__NV_",
+    "HIP_",
+    "HSA_",
+    "ROCR_",
+    "ROCM_",
+    "AMD_",
+    "GPU_",
+    "HCC_",
+    "ZE_",
+    "SYCL_",
+    "ONEAPI_",
+    "UR_",
+    "IGC_",
+    "NEO",
+    "OCL_",
+    "MTL_",
+    "DOCKER_",
+    "RISC0_",
+    "SP1_",
+    "ZKMINER_",
+    "RUST_",
+    "RAYON_",
+];
+
+/// Whether `a` and `b` name the same variable: without case on Windows, exactly elsewhere.
+fn same_env_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Whether an inherited variable named `name` is one a worker is given ([`WORKER_ENV_NAMES`],
+/// [`WORKER_ENV_PREFIXES`]). Proxy settings are matched without case everywhere: both spellings
+/// are in use.
+fn is_worker_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    WORKER_ENV_NAMES
+        .iter()
+        .any(|n| same_env_name(n, name) || (n.ends_with("_PROXY") && n.eq_ignore_ascii_case(name)))
+        || WORKER_ENV_PREFIXES.iter().any(|p| {
+            if cfg!(windows) {
+                upper.starts_with(p)
+            } else {
+                name.starts_with(p)
+            }
+        })
+}
+
+/// Whether `name` must never reach a worker, from the miner's environment or the dispatcher's
+/// overrides: [`REMOTE_PROVER_AND_DEV_ENV`], [`NOT_FOR_WORKERS_ENV`], the dispatcher's own marker
+/// and the workers' test hooks. Matched as the worker's own lookups match: without case on Windows.
+fn is_never_for_workers(name: &str) -> bool {
+    REMOTE_PROVER_AND_DEV_ENV
+        .iter()
+        .chain(NOT_FOR_WORKERS_ENV)
+        .any(|n| same_env_name(n, name))
+        || same_env_name(NO_WITNESS_DIRS, name)
+        || (!PASS_TEST_HOOKS && is_test_hook(name))
+}
+
+/// The environment a worker for `backend` starts with: of `inherited`, only the names it needs
+/// ([`is_worker_env_name`]), less secret-named variables, proxy settings that carry credentials
+/// ([`is_proxy_with_credentials`]) and [`GUEST_VISIBLE_ENV`]; then the dispatcher's `overrides`;
+/// none of either that must never reach it ([`is_never_for_workers`]); then on Windows `HOME` and
+/// `USERPROFILE` set to the miner's home, and for an SP1 worker where its stripped circuit is
+/// ([`sp1_stripped_circuit_root`]); `RISC0_PROVER=local`, and for a worker that proves jobs the
+/// witness directories (see [`set_risc0_witness_dirs`], [`NO_WITNESS_DIRS`]). Later entries win.
 fn worker_env(
     backend: &str,
     inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -205,24 +358,18 @@ fn worker_env(
     let pinned = overrides.contains_key(zkminer_prover_protocol::types::GPU_PCI_BUS_ID_ENV);
     let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = inherited
         .into_iter()
+        // A name that is not text is no name a worker needs.
         .filter(|(k, v)| {
-            !k.to_str().is_some_and(|k| {
-                is_secret_env_name(k)
-                    || GUEST_VISIBLE_ENV.contains(&k)
-                    || is_proxy_with_credentials(k, v)
-                    || (pinned && DEVICE_VISIBILITY_ENV.contains(&k))
+            k.to_str().is_some_and(|k| {
+                is_worker_env_name(k)
+                    && !is_secret_env_name(k)
+                    && !GUEST_VISIBLE_ENV.iter().any(|g| same_env_name(g, k))
+                    && !is_proxy_with_credentials(k, v)
+                    && !(pinned && DEVICE_VISIBILITY_ENV.iter().any(|d| same_env_name(d, k)))
             })
         })
         .chain(overrides.iter().map(|(k, v)| (k.into(), v.into())))
-        // Exact names: they are the SDKs' own, which read them case-sensitively. (And the
-        // dispatcher's own marker, which is for this function alone, and the workers' test hooks.)
-        .filter(|(k, _)| {
-            !k.to_str().is_some_and(|n| {
-                REMOTE_PROVER_AND_DEV_ENV.contains(&n)
-                    || n == NO_WITNESS_DIRS
-                    || (!PASS_TEST_HOOKS && is_test_hook(n))
-            })
-        })
+        .filter(|(k, _)| !k.to_str().is_some_and(is_never_for_workers))
         .collect();
     // Windows: a worker's home is the miner's (`dirs::home_dir`, the profile), whatever `HOME` the
     // miner was started with. The SP1 SDK runs `~/.sp1/bin`'s server from below `HOME` first; the
@@ -3972,6 +4119,75 @@ mod stripped_circuit_env_tests {
 mod secret_env_tests {
     use super::is_secret_env_name;
 
+    /// A worker is given only the inherited names it needs ([`WORKER_ENV_NAMES`],
+    /// [`WORKER_ENV_PREFIXES`]): a variable of any other name never reaches it (a secret under a
+    /// name of its own included), nor do the switches that fake or weaken proofs or write files
+    /// where they say ([`NOT_FOR_WORKERS_ENV`]), in any case on Windows, whose lookups ignore case.
+    /// What the system, the GPU runtimes, the SDKs and the miner read passes.
+    #[test]
+    fn a_worker_gets_only_the_names_it_needs() {
+        let dropped = [
+            ("ALCHEMY_KEY", "k"),
+            ("INFURA_PROJECT_ID", "p"),
+            ("WEB3_PROVIDER_URI", "https://rpc.example/k"),
+            ("HEMI_RPC", "https://rpc.example/k"),
+            ("DATABASE_URL", "postgres://u:p@db.example/db"),
+            ("SENTRY_DSN", "https://k@sentry.example/1"),
+            ("DEPLOYER_KEY", "0xdead"),
+            ("PK", "0xdead"),
+            ("KEYSTORE_PASS", "p"),
+            ("PINATA_JWT", "j"),
+            ("SP1_WRAP_VERIFY_FAIL_INJECT", "4"),
+            ("RISC0_EVAL_CHECK_SKIP_SYNC", "1"),
+            ("RISC0_PPROF_OUT", "/tmp/r0.pb"),
+            ("WITHOUT_VK_VERIFICATION", "1"),
+            ("FRI_QUERIES", "1"),
+            ("LD_PRELOAD", "/tmp/x.so"),
+            ("risc0_skip_verify", "1"),
+            ("Risc0_Dev_Mode", "1"),
+            ("sp1_wrap_verify_fail_inject", "4"),
+        ];
+        let kept = [
+            ("PATH", "/usr/bin"),
+            ("SystemRoot", r"C:\Windows"),
+            ("TEMP", "/tmp"),
+            ("CUDA_CACHE_PATH", "/tmp/cuda"),
+            ("HSA_ENABLE_SDMA", "0"),
+            ("ZE_FLAT_DEVICE_HIERARCHY", "COMPOSITE"),
+            ("SYCL_CACHE_PERSISTENT", "1"),
+            ("RISC0_KECCAK_PO2", "18"),
+            ("RISC0_HOME", "/home/miner/.risc0"),
+            ("SP1_WORKER_NUM_CORE_WORKERS", "2"),
+            ("ZKMINER_SP1_PREWARM", "1"),
+            ("RUST_LOG", "info"),
+            ("RAYON_NUM_THREADS", "8"),
+            ("GOMAXPROCS", "8"),
+            ("no_proxy", "localhost"),
+        ];
+        let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = dropped
+            .iter()
+            .chain(&kept)
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        for backend in ["risc0", "sp1"] {
+            let env = super::worker_env(
+                backend,
+                inherited.clone(),
+                &std::collections::HashMap::new(),
+            );
+            let names: Vec<_> = env.iter().map(|(k, _)| k.to_str().unwrap()).collect();
+            for (k, _) in &dropped {
+                assert!(!names.contains(k), "{backend}: {k} reached the worker");
+            }
+            for (k, _) in &kept {
+                assert!(names.contains(k), "{backend}: {k} was dropped: {names:?}");
+            }
+        }
+        // On Windows a name in another case is the same variable to every lookup.
+        assert_eq!(super::is_worker_env_name("path"), cfg!(windows));
+        assert_eq!(super::is_worker_env_name("cuda_cache_path"), cfg!(windows));
+    }
+
     /// The workers' test hooks do not reach a worker through a miner, from its environment or an
     /// override, whatever case they are written in: only through one built for the tests.
     #[test]
@@ -4286,8 +4502,6 @@ mod tests {
             ("RISC0_GROTH16_DIR", "/opt/groth16"),
             ("SP1_GPU_SERVER_NAME", "sp1-gpu-server-hip"),
             ("SP1_WORKER_NUM_CORE_WORKERS", "2"),
-            // Not the SDK's spelling: kept (the names are case-sensitive to the SDKs).
-            ("risc0_dev_mode", "1"),
         ];
         let inherited = || {
             knobs
@@ -4338,8 +4552,8 @@ mod tests {
     }
 
     /// A worker inherits neither a secret nor `DUMP_ELF_OUTPUT` (SP1's native executor aborts on a
-    /// guest's `DUMP_ELF` call when it is set), keeps everything else, and the dispatcher's own
-    /// values win over an inherited one.
+    /// guest's `DUMP_ELF` call when it is set), and the dispatcher's own values win over an
+    /// inherited one.
     #[test]
     fn worker_env_drops_secrets_and_guest_visible_variables() {
         let inherited = [

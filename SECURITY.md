@@ -511,15 +511,33 @@ executor:
   The one-time setup that downloads (the Groth16 artifacts, in `Warmup`) runs before; a `Warmup`
   after refuses to download, and the miner runs it on a fresh worker. Any failure fails closed:
   the worker answers the command with an error and runs nothing.
-- **What a worker starts with.** The miner's environment without whatever is named like a
-  secret (keys, tokens, passwords, credentials, RPC URLs), without a proxy setting that carries a
-  user name or password (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, in either case; a proxy named
-  without credentials is kept, as a worker's one-time downloads may need it: behind a proxy that
-  wants credentials, give the workers one that does not, or install what they download yourself),
-  and without the workers' own test hooks (`RISC0_TEST_INJECT_INVALID`,
-  `ZKMINER_TEST_FORCE_FAIL`), which only a worker started by hand reads. On Linux a worker
-  inherits no open file of the miner's but its three pipes: every other descriptor is closed as
-  it starts.
+- **What a worker starts with.** Of the miner's environment, only the names a worker, its SDKs
+  and its GPU runtime read (matched without case on Windows, whose lookups ignore case): the
+  system's (`SystemRoot`, `windir`, `SystemDrive`, `ComSpec`, `PATHEXT`, `APPDATA`,
+  `LOCALAPPDATA`, `ProgramData`, `ALLUSERSPROFILE`, `ProgramFiles`, `ProgramFiles(x86)`,
+  `ProgramW6432`, `CommonProgramFiles`, `CommonProgramFiles(x86)`, `CommonProgramW6432`,
+  `PUBLIC`, `OS`, `NUMBER_OF_PROCESSORS`, `COMPUTERNAME`, `USERNAME`, `USERDOMAIN`, `HOMEDRIVE`,
+  `HOMEPATH`, `DriverData`, `PATH`, `HOME`, `USERPROFILE`, `TEMP`, `TMP`, `TMPDIR`, `USER`,
+  `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `TZ`, `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`,
+  `DYLD_FALLBACK_LIBRARY_PATH`, and every `PROCESSOR_*`, `LC_*` and `XDG_*`), the proxies and
+  certificates (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` in either case,
+  `SSL_CERT_FILE`, `SSL_CERT_DIR`), the Go runtime's (`GOGC`, `GOMAXPROCS`, `GOMEMLIMIT`,
+  `GODEBUG`, `GOTRACEBACK`), `NVCC`, and the families `CUDA_*`, `NVIDIA_*`, `__NV_*`, `HIP_*`,
+  `HSA_*`, `ROCR_*`, `ROCM_*`, `AMD_*`, `GPU_*`, `HCC_*`, `ZE_*`, `SYCL_*`, `ONEAPI_*`, `UR_*`,
+  `IGC_*`, `NEO*`, `OCL_*`, `MTL_*`, `DOCKER_*`, `RISC0_*`, `SP1_*`, `ZKMINER_*`, `RUST_*` and
+  `RAYON_*`. Any other variable, a secret under a name of a launcher's or a secrets manager's
+  own included, never reaches a worker (nor does a runtime's setting of another name: report one
+  a worker needs, to have it listed). Of those, a name like a secret's (keys, tokens, passwords, credentials, RPC URLs) is
+  dropped too, as is a proxy setting that carries a user name or password (a proxy named without
+  credentials is kept, as a worker's one-time downloads may need it: behind a proxy that wants
+  credentials, give the workers one that does not, or install what they download yourself), and
+  so are the SDKs' switches that hand proving to someone else, fake or weaken proofs or write a
+  file where they say (`RISC0_SKIP_VERIFY`, `RISC0_DEV_MODE`, `RISC0_EVAL_CHECK_SKIP_SYNC`,
+  `RISC0_PPROF_OUT`, `SP1_WRAP_VERIFY_FAIL_INJECT`, `SP1_PROVER`, `SP1_CIRCUIT_MODE` and the
+  rest in `worker.rs`), and the workers' own test hooks (`RISC0_TEST_INJECT_INVALID`,
+  `ZKMINER_TEST_FORCE_FAIL`), which only a worker started by hand reads. `RISC0_KECCAK_PO2` is
+  passed: the miner reads it too, and both must agree. On Linux a worker inherits no open file
+  of the miner's but its three pipes: every other descriptor is closed as it starts.
 - **Sockets (seccomp).** The risc0 and OpenVM workers have none at all: no `socket` or
   `socketpair` of any domain, Unix included, and no `connect`, `bind`, `listen` or `accept`. (The
   CUDA driver opens a listening Unix socket at `cuInit`, so a CUDA worker initialises the driver
