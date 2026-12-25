@@ -2702,6 +2702,14 @@ fn program_vkey_mismatched_for(
     resolve_backend(proof_system_id).is_some_and(|b| program_vkey_mismatched(program_id, b))
 }
 
+/// Whether a job names no program: a zero `programId`. No ELF is that program (an image id or a
+/// verifying-key hash is never zero), and the workers are handed no program id for one, so
+/// neither the measuring execute nor the prove would hold its ELF to the job. Such a job is not
+/// measured or claimed.
+fn names_no_program(program_id: alloy::primitives::B256) -> bool {
+    program_id == alloy::primitives::B256::ZERO
+}
+
 /// Whether a job's hash-verified descriptor names another program than its `JobSubmitted` event
 /// did (`event_program_id`, which everything before the claim is keyed by).
 fn descriptor_names_another_program(
@@ -11334,6 +11342,21 @@ async fn miner_brain(
             ) {
                 continue;
             }
+            // EVICT a job that names no program (a zero programId): see `names_no_program`. The
+            // ProgramRegistry refuses to register a zero id, so such a job has no ELF source and was
+            // never measured; the miner does not rest on that. Permanent: the id is the event's.
+            if names_no_program(job.info.program_id) {
+                tracing::debug!(
+                    "Evicting {}: its programId is zero — no program to measure or prove",
+                    short_id(jid)
+                );
+                state
+                    .write()
+                    .await
+                    .open_jobs
+                    .retain(|j| j.info.job_id != jid);
+                continue;
+            }
             // EVICT a descriptor whose fulfill payload a prior measurement found to be over the
             // on-chain cap: claiming+proving it would waste a full proof on a fulfill that is
             // guaranteed to OOG-revert, then release at a penalty. over_cap is keyed by THIS
@@ -14255,6 +14278,12 @@ async fn watch_inspect(
     let Some(backend) = resolve_backend(view.proofSystemId) else {
         return Inspected::Done("not served", format!("{head}: not served by this build"));
     };
+    if names_no_program(program_id) {
+        return Inspected::Done(
+            "no program",
+            format!("{head}: its programId is zero, so it names no program to measure or prove"),
+        );
+    }
     if zkminer_chain::binding::marker(d.journalFields).is_some() {
         return Inspected::Done(
             "binding unsupported",
@@ -14648,6 +14677,18 @@ async fn process_job_lifecycle(
         return Ok(());
     }
 
+    // A job that names no program (a zero programId) is never claimed: its prove would be handed
+    // no program id to hold the ELF to. The candidate loop evicts such jobs; checked here too, the
+    // last point before anything is locked. A recovery job already holds its lock and is driven.
+    if !is_recovery && names_no_program(program_id) {
+        tracing::warn!(
+            "Dropping {} before claim: its programId is zero — nothing locked",
+            short_id(job_id)
+        );
+        let mut s = state.write().await;
+        s.open_jobs.retain(|j| j.info.job_id != job_id);
+        return Ok(());
+    }
     // This program's served ELF is known not to satisfy its on-chain programId (SP1 vkey / risc0
     // image-id mismatch: derived on a measure worker, or seen at a prior prove). The brain's claim
     // gate skips such programs, but a job can be evaluated as claimable at one tick and spawned into
@@ -15977,8 +16018,9 @@ async fn process_job_lifecycle(
             // Bind the ELF to the job's programId so a worker refuses an ELF unrelated to the
             // registered program before spending a Groth16 proof on it. risc0 compares the guest
             // image id; SP1 compares the vkey hash; both ARE the on-chain programId for
-            // their system. OpenVM ignores it (and is declined anyway). Never enforce against a
-            // zero/unknown id (mock mode) — that would reject every legitimate job.
+            // their system. OpenVM ignores it (and is declined anyway). A zero id is handed to no
+            // worker: a job that names one is refused before it is measured or claimed, so only a
+            // lock held from before that refusal existed can bring one here.
             let program_id_bytes: Option<[u8; 32]> =
                 (program_id != alloy::primitives::B256::ZERO).then_some(program_id.0);
             let mv = min_vram;
@@ -18138,6 +18180,12 @@ async fn measure_cycles(
     if job_is_undecodable(job_id) {
         return;
     }
+    // A job that names no program is never measured (the candidate loop evicts it; the watch-only
+    // inspector gets here): the execute below would be handed no program id to hold the ELF to.
+    if names_no_program(program_id) {
+        mark_job_undecodable(job_id);
+        return;
+    }
 
     // SP1 requires a program-wide registry `elf_hash` to guarantee measure-ELF == prove-ELF: SP1 has no
     // cheap programId->bytes binding (its vkey needs the minutes-long `setup`, paid once per ELF
@@ -18679,7 +18727,8 @@ async fn measure_cycles(
     };
 
     // Bind the sizing ELF to the programId so the pre-claim measurement path cannot be driven with an
-    // ELF unrelated to the registered program. Never against a zero id. risc0's worker checks the image
+    // ELF unrelated to the registered program (a zero id never gets here: refused at the top of this
+    // function). risc0's worker checks the image
     // id at execute, which binds the bytes to the programId. SP1's Execute arm does NOT check the vkey
     // (deriving it needs the minutes-long `setup`, which would blow the measure watchdog), so for SP1
     // this `program_id_bytes` is advisory: the bytes are held to the programId by their key, derived
@@ -23081,6 +23130,55 @@ mod tests {
             .unwrap()..];
         assert!(deferred.contains("return;"));
         assert!(!deferred.contains("mark_program_vkey_mismatch"));
+    }
+
+    /// A job with a zero programId is evicted before any measurement is looked up or started,
+    /// never executed by the measure path, and dropped by the lifecycle before anything it does
+    /// for a claim. A recovered lock is still driven.
+    #[test]
+    fn a_job_that_names_no_program_is_not_measured_or_claimed() {
+        assert!(names_no_program(B256::ZERO));
+        assert!(!names_no_program(B256::with_last_byte(1)));
+
+        let src = include_str!("run.rs");
+        let brain = body(src, "\nasync fn miner_brain(");
+        let evict = brain
+            .find("if names_no_program(job.info.program_id) {")
+            .expect("the candidate loop evicts it");
+        let arm = &brain[evict..brain[evict..].find("\n            }\n").unwrap() + evict];
+        assert!(arm.contains(".retain(|j| j.info.job_id != jid);\n                continue;"));
+        for later in ["match resolve_measured_at(", "measure_cycles("] {
+            let at = brain.find(later).unwrap_or_else(|| panic!("{later} moved"));
+            assert!(evict < at, "evicted before `{later}`");
+        }
+        let measure = body(src, "\nasync fn measure_cycles(");
+        let refuse = measure
+            .find("if names_no_program(program_id) {\n        mark_job_undecodable(job_id);\n        return;")
+            .expect("the measure path refuses it");
+        for later in [
+            "fetch_job_descriptor_checked(",
+            "fetch_elf_before_claim(",
+            "pool.execute_cycles(",
+        ] {
+            let at = measure
+                .find(later)
+                .unwrap_or_else(|| panic!("{later} moved"));
+            assert!(refuse < at, "refused before `{later}`");
+        }
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let drop = job
+            .find("if !is_recovery && names_no_program(program_id) {")
+            .expect("the lifecycle drops it");
+        let arm = &job[drop..job[drop..].find("\n    }\n").unwrap() + drop];
+        assert!(arm.contains("return Ok(());"));
+        for later in [
+            "fetch_job_descriptor_checked(",
+            "j.record_claim_intent(job_id",
+            ".claim_job_idempotent(job_id",
+        ] {
+            let at = job.find(later).unwrap_or_else(|| panic!("{later} moved"));
+            assert!(drop < at, "dropped before `{later}`");
+        }
     }
 
     /// A descriptor that names another program than the job's event did is found before the
