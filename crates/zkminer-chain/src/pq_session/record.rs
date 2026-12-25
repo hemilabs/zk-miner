@@ -76,6 +76,13 @@ impl TxRecord {
         Ok(env)
     }
 
+    /// The chain it was signed for (`None`: it does not decode, or names none).
+    pub fn chain_id(&self) -> Option<u64> {
+        TxEnvelope::decode_2718(&mut self.raw.as_ref())
+            .ok()?
+            .chain_id()
+    }
+
     /// `(tip, maxFee)` it was signed with.
     pub fn fees(&self) -> Result<(u128, u128)> {
         let env = self.envelope()?;
@@ -194,8 +201,12 @@ mod tests {
     use alloy::signers::local::PrivateKeySigner;
 
     fn signed(key: &PrivateKeySigner, nonce: u64, input: Vec<u8>) -> Bytes {
+        signed_for(31337, key, nonce, input)
+    }
+
+    fn signed_for(chain_id: u64, key: &PrivateKeySigner, nonce: u64, input: Vec<u8>) -> Bytes {
         let mut tx = TxEip1559 {
-            chain_id: 31337,
+            chain_id,
             nonce,
             gas_limit: 100_000,
             max_fee_per_gas: 2_000,
@@ -234,6 +245,13 @@ mod tests {
         };
         write(&root, &rec).unwrap();
         assert_eq!(rec.fees().unwrap(), (1_000, 2_000));
+        // The chain is the signed transaction's own.
+        assert_eq!(rec.chain_id(), Some(31337));
+        let elsewhere = TxRecord {
+            raw: signed_for(43111, &key, 4, vec![]),
+            ..rec.clone()
+        };
+        assert_eq!(elsewhere.chain_id(), Some(43111));
         // A legacy file of the same job, and a stray file.
         let dir = root.join(format!("{job:x}"));
         let legacy_raw = signed(&key, 3, call);

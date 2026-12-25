@@ -531,10 +531,28 @@ impl UploaderPool {
         }
         let mut records = BTreeMap::new();
         if let Some(r) = &root {
+            // The uploader keys and this directory are the same on every chain, their nonces are
+            // not: a transaction signed for another chain (the same key and home on another
+            // network) is no pending nonce here, and its bytes can never be mined here. Such
+            // records are left as they are and settle nothing.
+            let mut elsewhere = 0usize;
             for rec in record::scan(r) {
-                if addrs.contains(&rec.key) {
-                    records.insert((rec.key, rec.nonce), rec);
+                if !addrs.contains(&rec.key) {
+                    continue;
                 }
+                if rec.chain_id() != Some(client.chain_id) {
+                    elsewhere += 1;
+                    continue;
+                }
+                records.insert((rec.key, rec.nonce), rec);
+            }
+            if elsewhere > 0 {
+                tracing::warn!(
+                    "Keccak STARK: {elsewhere} recorded session transaction(s) under {} were \
+                     signed for another chain than {}: left as they are, not sent here",
+                    r.display(),
+                    client.chain_id
+                );
             }
         }
         let top_ups = Ledger::open(
@@ -3730,5 +3748,59 @@ mod stub_chain_tests {
             "{finals:?}"
         );
         one_payload_per_nonce(&c, w.key);
+    }
+
+    /// Records another chain's run left under the same home (the uploader keys are the same on
+    /// every chain) are not this chain's pending nonces: the pool settles nothing for them, the
+    /// session starts at the chain's own count, and the files stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn records_signed_for_another_chain_are_not_pending_here() {
+        let root = std::env::temp_dir().join(format!("pq-chains-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let operator = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x22)).unwrap();
+        let uploader = derive_uploader(&operator, 0).unwrap();
+        let old_job = B256::repeat_byte(0x0d);
+        let record_for = |chain_id: u64, nonce: u64| {
+            let mut tx = TxEip1559 {
+                chain_id,
+                nonce,
+                gas_limit: 21_000,
+                max_fee_per_gas: 20_000_000,
+                max_priority_fee_per_gas: 10_000_000,
+                to: To::Call(uploader.address()),
+                value: U256::ZERO,
+                access_list: Default::default(),
+                input: Bytes::new(),
+            };
+            let sig = uploader.sign_transaction_sync(&mut tx).unwrap();
+            TxRecord {
+                job_id: old_job,
+                key: uploader.address(),
+                nonce,
+                kind: TxKind::Fill,
+                what: "self-transfer".into(),
+                mask: 0,
+                session_id: B256::ZERO,
+                raw: TxEnvelope::from(tx.into_signed(sig)).encoded_2718().into(),
+            }
+        };
+        // Three from another network, one of this chain's own.
+        for nonce in 0..3 {
+            record::write(&root, &record_for(1, nonce)).unwrap();
+        }
+        record::write(&root, &record_for(CHAIN_ID, 5)).unwrap();
+        let w = world_with(
+            Some(root.clone()),
+            |_| {},
+            |c, key| {
+                c.counts.insert(key, 0);
+            },
+        )
+        .await;
+        assert_eq!(w.key, uploader.address());
+        let kept: Vec<u64> = w.pool.recorded().iter().map(|r| r.nonce).collect();
+        assert_eq!(kept, vec![5], "only this chain's record is pending");
+        assert_eq!(record::scan(&root).len(), 4, "the others stay on disk");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
