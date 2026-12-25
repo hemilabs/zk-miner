@@ -103,7 +103,8 @@ both sides (`methods/tests/keccak_batches.rs`, and `simulate_adversarial.rs`'s
 ## The guest lints (plan §21.1 item 4)
 
 No host input may reach the journal or a selection: no default-seeded `HashMap`/`HashSet`
-(`sys_rand` seeds them), `env::exit`/`pause`, environment, arguments, cycle count, `sys_rand`, the
+(`sys_rand` seeds them), early halt (`env::exit`/`pause` however they are imported, or the
+platform's `sys_halt`/`sys_pause` under them), environment, arguments, cycle count, `sys_rand`, the
 raw keccak permutation's status (it shows the host's keccak po2), a file descriptor other than
 stdin, or any syscall made around the platform's wrappers (the raw `syscall_*_nr` entry points,
 `asm!`). And no `static`, `thread_local!` or interior-mutable type (`Cell`, `RefCell`,
@@ -120,17 +121,28 @@ and decodes it where it derives the slots.
   and the raw entry points called only by those wrappers; `sys_rand` only from risc0's `env::init`
   (the memory-image entropy every risc0 guest draws, which never reaches the journal); `sys_keccak`
   only from the batcher; nothing calling `sys_getenv`, `sys_argv`, `sys_argc`, `sys_cycle_count`,
-  `env::exit` or `env::pause`; the syscall name strings (`nr::SYS_*`) referenced only by their
+  `env::exit` or `env::pause`; `sys_halt` and `sys_pause` called only from risc0's `env::finalize`,
+  and that only from `__start` once `main` has returned (and from `env::exit` and `env::pause`
+  themselves), so a halt in any other function is reported, in whichever crate it is, also when it
+  is an `env::exit` the compiler inlined there; the syscall name strings
+  (`nr::SYS_*`) referenced only by their
   wrappers, and `SYS_GETENV`, `SYS_ARGV`, `SYS_ARGC`, `SYS_CYCLE_COUNT` by nothing; no hash-map seed
-  linked. It also scans the sources of the guest, the statement and the prelude for the banned names,
+  linked. It also scans the sources of the guest, the statement and the prelude for the banned names
+  (`exit` and `pause` as bare names too: a brace import, a glob or an alias of `env` hides the path
+  `env::exit`, but has to spell the name; and `sys_halt`, `sys_pause`),
   the `syscall_`/`SYS_`/`Atomic` prefixes, `asm!`, `send_recv`, `FdReader`, `static`,
   `thread_local`, `Cell`, `RefCell`, `UnsafeCell`, `OnceCell`, `OnceLock`, `LazyCell`, `LazyLock`,
   `Mutex`, `RwLock` and a `sys_read` of any fd but `fileno::STDIN`. Both are shown to catch the lint control,
-  which also reaches every host input around the names (a reviewer's bypass guest, folded in).
+  which also reaches every host input around the names (a reviewer's bypass guest, folded in). The
+  early halts the control does not make (an imported or aliased `exit` or `pause`, `sys_halt`,
+  `sys_pause`) are shown on source text and on call sites by unit tests in the same file.
 - What no lint sees: a host input the guest reads by an `ecall` inside one of the platform's own
   wrappers it is allowed to call, if the platform changed what that wrapper does. Pin the platform
   crate, and `simulate --adversarial` reruns the guest under two `sys_rand` seeds (the rule's and a
-  random one), two po2s and two keccak po2s.
+  random one), two po2s and two keccak po2s. And the ELF check names a call by the function the
+  compiler left it in: a halt in code inlined into `__start` itself (a guest built with LTO may
+  have its `main` there) is the runtime's own to that check, and only the source scan and clippy
+  see it, in the sources they cover.
 
 The guest is `no_std`, so the standard hash maps, `std::env` and `std::process::exit` do not exist
 for it at all.

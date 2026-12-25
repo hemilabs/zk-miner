@@ -15,6 +15,9 @@
 //!      `env::pause` or `env::cycle_count`; `sys_rand` called only by risc0's `env::init` (the
 //!      memory-image entropy every risc0 guest draws, which never reaches the journal); `sys_keccak`
 //!      only by the batcher, which keeps its status to itself;
+//!    - `sys_halt` and `sys_pause` called only by risc0's `env::finalize`, and that only by
+//!      `__start` (after `main` returned): any other caller ends the guest early, whichever crate
+//!      it is in, and an `env::exit` the compiler inlined shows as its caller calling one of them;
 //!    - the syscall name strings (`risc0_zkvm_platform::syscall::nr::SYS_*`, which every syscall
 //!      passes) referenced only by their wrappers: `SYS_GETENV`, `SYS_ARGV`, `SYS_ARGC` and
 //!      `SYS_CYCLE_COUNT` by nothing, `SYS_RANDOM` by `sys_rand` alone;
@@ -26,8 +29,9 @@
 //!    `RefCell`, `UnsafeCell`, `OnceCell`, `OnceLock`, `LazyCell`, `LazyLock`, `Mutex`, `RwLock`,
 //!    `Atomic*`): a function the guards accept as a derivation captures nothing, but could read one
 //!    kept in a `static`, and the guard types refuse to hold one. This covers what the
-//!    ELF cannot show: an early `env::exit(0)`, which halts like a return from `main`, and the fd a
-//!    read names.
+//!    ELF cannot show: an early `env::exit(0)`, which halts like a return from `main` (banned as
+//!    the bare names `exit` and `pause` too, which every import of them has to spell, and as the
+//!    platform's `sys_halt` and `sys_pause`), and the fd a read names.
 //!
 //! The third, clippy with `guest/clippy.toml`, is `../check-guest-lints.sh` (it needs the risc0
 //! toolchain's clippy and its own target dir).
@@ -133,7 +137,7 @@ fn the_source_scan_catches_the_control_and_ignores_comments() {
     let one = |s: &str| banned_names(s).into_iter().collect::<Vec<_>>();
     assert_eq!(
         one("fn main() { risc0_zkvm::guest::env::exit(0) }"),
-        ["env::exit"]
+        ["env::exit", "exit"]
     );
     assert_eq!(
         one("x\n#[cfg(test)]\nmod tests { use std::collections::HashMap; }"),
@@ -190,5 +194,134 @@ fn the_source_scan_catches_the_control_and_ignores_comments() {
     assert_eq!(
         one("use std::sync::atomic::{AtomicUsize, Ordering};"),
         ["Atomic…"]
+    );
+}
+
+/// The ELF check's rule for the calls that end a guest, on call sites as a disassembly gives them
+/// (caller, target): risc0's runtime may make them, nothing else.
+#[test]
+fn only_the_runtime_may_end_the_guest() {
+    let (exit, pause) = (
+        "risc0_zkvm::guest::env::exit",
+        "risc0_zkvm::guest::env::pause",
+    );
+    let platform_halt = "risc0_zkvm_platform::syscall::sys_halt";
+    // The runtime's own, as every guest has them: `__start` calls `finalize`, which calls the
+    // wrappers; `env::exit` and `env::pause` call `finalize` too (calling those is banned by name).
+    for (function, target) in [
+        ("__start", FINALIZE),
+        (FINALIZE, "sys_halt"),
+        (FINALIZE, "sys_pause"),
+        (FINALIZE, platform_halt),
+        (exit, FINALIZE),
+        (pause, FINALIZE),
+        // `finalize` inlined into its callers.
+        ("__start", "sys_halt"),
+        (exit, platform_halt),
+        (pause, "sys_pause"),
+        // Not this rule's: other calls, a function of another crate with the wrapper's name, a
+        // jump inside the wrapper.
+        ("main", "sys_read"),
+        (FINALIZE, "sys_rand"),
+        ("main", "my_crate::sys_halt"),
+        ("sys_halt", "sys_halt"),
+        (platform_halt, "sys_halt"),
+    ] {
+        assert_eq!(early_halt(function, target), None, "{function} -> {target}");
+    }
+    // Guest code that halts on its own: the guest, a library it links, or either through an
+    // `env::exit` or `env::pause` the compiler inlined into it.
+    for (function, target) in [
+        ("main", "sys_halt"),
+        ("main", "sys_pause"),
+        ("hemiprove_proxy_slots::run", platform_halt),
+        (
+            "some_dependency::check",
+            "risc0_zkvm_platform::syscall::sys_pause",
+        ),
+        ("main", FINALIZE),
+        ("hemiprove_eth_prelude::scheme1::Reader::finish", FINALIZE),
+        // Not the runtime's functions, whatever they are called.
+        ("my_crate::__start", "sys_halt"),
+        ("risc0_zkvm::guest::env::init", FINALIZE),
+        ("sys_read", "sys_halt"),
+    ] {
+        assert_eq!(
+            early_halt(function, target),
+            Some(format!("{function} calls {target}")),
+            "{function} -> {target}"
+        );
+    }
+}
+
+/// An early halt ends the guest like a return from `main`, with whatever it has committed so far
+/// and none of the checks after it. The scan catches `env::exit` and `env::pause` however they are
+/// imported and named, and the platform's wrappers they end in.
+#[test]
+fn the_source_scan_catches_an_early_halt_under_any_import() {
+    let one = |s: &str| banned_names(s).into_iter().collect::<Vec<_>>();
+    // A brace import, then the bare name: no `env::exit` anywhere.
+    assert_eq!(
+        one("use risc0_zkvm::guest::env::{self, exit};\nfn f() { exit(0) }"),
+        ["exit"]
+    );
+    assert_eq!(
+        one("use risc0_zkvm::{guest::env::{commit_slice, pause}};\nfn f() { pause(0) }"),
+        ["pause"]
+    );
+    // An alias of the module, or of the crate.
+    assert_eq!(
+        one("use risc0_zkvm::guest::env as e;\nfn f() { e::exit(0) }"),
+        ["exit"]
+    );
+    assert_eq!(
+        one("extern crate risc0_zkvm as z;\nfn f() { z::guest::env::pause(0) }"),
+        ["env::pause", "pause"]
+    );
+    // A glob.
+    assert_eq!(
+        one("use risc0_zkvm::guest::env::*;\nfn f() { exit(0) }"),
+        ["exit"]
+    );
+    // Two steps: the module, then the name out of it (no `use` of the second kind names risc0).
+    assert_eq!(
+        one("use risc0_zkvm::guest::env;\nuse env::{exit};\nfn f() { exit(0) }"),
+        ["exit"]
+    );
+    // The function under another name, and as a value.
+    assert_eq!(
+        one("use risc0_zkvm::guest::env::{exit as leave};\nfn f() { leave(0) }"),
+        ["exit"]
+    );
+    assert_eq!(
+        one("use risc0_zkvm::guest::env as e;\nfn f() { let leave: fn(u8) -> ! = e::exit; leave(0) }"),
+        ["exit"]
+    );
+    // The standard library's, by import as well.
+    assert_eq!(
+        one("use std::process::{self, exit};\nfn f() { exit(0) }"),
+        ["exit"]
+    );
+    assert_eq!(
+        one("fn f() { std::process::exit(0) }"),
+        ["exit", "process::exit"]
+    );
+    // The platform's wrappers, around `env`.
+    assert_eq!(one("unsafe { sys_halt(0, &d) }"), ["sys_halt"]);
+    assert_eq!(
+        one("unsafe { risc0_zkvm_platform::syscall::sys_pause(0, &d) }"),
+        ["sys_pause"]
+    );
+    assert_eq!(
+        one("use risc0_zkvm_platform::syscall::{sys_halt as stop, sys_read};"),
+        ["sys_halt"]
+    );
+    // Other identifiers, a loop label, comments and strings are none of these.
+    assert_eq!(
+        one(
+            "// exit(0)\nlet exit_code = 0; let paused = \"pause\"; fn on_exit() {}\n\
+             fn my_sys_halt() {} 'exit: loop { break 'exit; }"
+        ),
+        Vec::<String>::new()
     );
 }

@@ -26,6 +26,17 @@ pub const KECCAK_BATCHER: &[&str] = &[
     "<risc0_zkvm::guest::env::batcher::KeccakBatcher>::update",
     "risc0_keccak_update",
 ];
+/// risc0's guest runtime ends a guest in one place: `env::finalize` halts (`sys_halt`) or pauses
+/// (`sys_pause`) with the journal's digest. `__start` calls it once `main` has returned; so do
+/// `env::exit` and `env::pause`, which no guest code may call.
+pub const FINALIZE: &str = "risc0_zkvm::guest::env::finalize";
+/// [`FINALIZE`]'s only callers, and, where the compiler inlined it into them, the only other
+/// functions that may call `sys_halt` or `sys_pause`.
+pub const FINALIZE_CALLERS: &[&str] = &[
+    "__start",
+    "risc0_zkvm::guest::env::exit",
+    "risc0_zkvm::guest::env::pause",
+];
 /// Symbols whose presence means a default-seeded hash map is linked.
 pub const BANNED_SYMBOLS: &[&str] = &["hashmap_random_keys", "RandomState"];
 /// The prefix of every syscall name string (`risc0_zkvm_platform::syscall::nr`).
@@ -100,6 +111,23 @@ pub fn is_wrapper(f: &str) -> bool {
     f.starts_with("sys_") || f.starts_with("syscall_")
 }
 
+/// Why `function` may not call `target`, when that call ends the guest: `sys_halt` and `sys_pause`
+/// are [`FINALIZE`]'s to call (or its callers', where it is inlined), and it is theirs alone. A
+/// call from anywhere else halts before `main` returns, with whatever was committed until then: a
+/// library that calls the wrappers, or an `env::exit` the compiler inlined into its caller (which
+/// leaves no call to `env::exit` to see).
+pub fn early_halt(function: &str, target: &str) -> Option<String> {
+    let runtime = FINALIZE_CALLERS.contains(&function);
+    let allowed = match platform_name(target) {
+        // A jump inside the wrapper to its own start is no call.
+        callee if callee == platform_name(function) => return None,
+        "sys_halt" | "sys_pause" => runtime || function == FINALIZE,
+        FINALIZE => runtime,
+        _ => return None,
+    };
+    (!allowed).then(|| format!("{function} calls {target}"))
+}
+
 /// The `.rodata` addresses of the syscall name strings in `elf` (a 32-bit little-endian ELF):
 /// `address → SYS_…`.
 pub fn syscall_names(elf: &[u8]) -> BTreeMap<u32, String> {
@@ -148,8 +176,9 @@ pub fn syscall_names(elf: &[u8]) -> BTreeMap<u32, String> {
     out
 }
 
-/// What the ELF breaks: banned calls and callers, `ecall`s and syscall name strings outside the
-/// wrappers, and banned symbols present.
+/// What the ELF breaks: banned calls and callers (a halt outside risc0's runtime among them:
+/// [`early_halt`]), `ecall`s and syscall name strings outside the wrappers, and banned symbols
+/// present.
 pub fn elf_violations(program: &[u8]) -> BTreeSet<String> {
     let user = user_elf(program);
     let names = syscall_names(&user);
@@ -264,6 +293,7 @@ pub fn elf_violations(program: &[u8]) -> BTreeSet<String> {
         if callee.starts_with("syscall_") && !is_wrapper(&function) {
             violations.insert(format!("{function} calls {target}"));
         }
+        violations.extend(early_halt(&function, target));
     }
     for s in &symbols {
         if BANNED_SYMBOLS.iter().any(|b| s.contains(b)) {
@@ -296,6 +326,14 @@ pub const BANNED_NAMES: &[&str] = &[
     "env::exit",
     "env::pause",
     "process::exit",
+    // The same exits by their bare names: a brace import (`env::{self, exit}`), a glob, an alias of
+    // the module (`env as e`, then `e::exit(0)`) or a `use` from an imported module spells none of
+    // the paths above, but each has to spell the name to call it.
+    "exit",
+    "pause",
+    // The platform's wrappers `env::exit` and `env::pause` end in: an early halt as well.
+    "sys_halt",
+    "sys_pause",
     "env::var",
     "env::args",
     "std::env",

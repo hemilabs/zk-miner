@@ -61,5 +61,7 @@ disallowed-methods = [
     { path = "std::env::var", reason = "the prover's host answers it" },
     { path = "std::env::var_os", reason = "the prover's host answers it" },
     { path = "std::env::args", reason = "the prover's host answers it" },
+    { path = "sp1_zkvm::syscalls::syscall_halt", reason = "a guest ends only by returning from main", allow-invalid = true },
+    { path = "sp1_lib::syscall_halt", reason = "a guest ends only by returning from main", allow-invalid = true },
     { path = "std::process::exit", reason = "a guest ends only by returning from main" },
 ]
