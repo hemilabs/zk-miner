@@ -19231,6 +19231,8 @@ async fn measure_cycles(
         })
         .collect();
     let mut elf_cached = false;
+    // Whether an execute did not run at all, for a reason that is this host's.
+    let mut not_run = false;
     for (po2, run) in runs {
         let res = run.await;
         // risc0 bytes reach the on-disk cache only once the worker has image-id-verified them: an
@@ -19420,6 +19422,16 @@ async fn measure_cycles(
                 }
             }
             Ok((Err(e), _)) => {
+                // Nothing ran, for a reason that is this host's (each is handled below): the ELF is
+                // kept for the next attempt (after the loop).
+                {
+                    use zkminer_prover_protocol::types as t;
+                    not_run |= e.downcast_ref::<t::HostMemoryShortage>().is_some()
+                        || e.downcast_ref::<t::MeasureSlotsBusy>().is_some()
+                        || e.downcast_ref::<t::WorkerDeclined>().is_some()
+                        || is_measure_preempted(&e)
+                        || is_measure_setup_failed(&e);
+                }
                 // A host-RAM admission refusal from the measure path (the shared ledger would be
                 // over-committed) is TRANSIENT — nothing ran, the program is fine — so never strike or
                 // negative-cache it; skip and let a later tick retry once memory frees. Must precede
@@ -19642,6 +19654,16 @@ async fn measure_cycles(
             }
         }
     }
+    // risc0 bytes are cached on disk only once a worker has verified them, which no execute did
+    // here: kept in memory for the next attempt, so that it does not download them again.
+    if capture_risc0_keccak && !elf_cached && not_run {
+        let _ = tokio::task::spawn_blocking(move || {
+            if !zkminer_chain::programs::ElfCache::new().contains(&program_id) {
+                stash_unverified_elf(program_id, &elf);
+            }
+        })
+        .await;
+    }
 }
 
 pub(crate) async fn fetch_or_download_elf(
@@ -19828,6 +19850,13 @@ async fn fetch_elf(
     if !allow_download {
         return Err(ElfNotCached.into());
     }
+    // A measurement's risc0 bytes, downloaded a moment ago for an attempt that then did not run
+    // (see `UNVERIFIED_ELF_STASH`): as unverified as the download they save.
+    if before_claim && integrity_hash.is_none() && !honor_registry_hash {
+        if let Some(elf) = take_stashed_elf(program_id) {
+            return Ok(elf);
+        }
+    }
     {
         let mut s = state.write().await;
         s.add_log(LogLevel::Info, elf_download_note(program_id, &info));
@@ -19869,6 +19898,54 @@ async fn fetch_elf(
     .await
     .map_err(|e| anyhow::anyhow!("ELF cache-write task failed: {e}"))?;
     Ok(elf)
+}
+
+/// A kept ELF and when it was downloaded.
+type StashedElf = (Arc<Vec<u8>>, std::time::Instant);
+
+/// risc0 ELFs downloaded for a measurement that then did not run (no host memory, no free worker,
+/// preempted by a claimed proof), by program, for the next attempt a tick later. risc0 bytes reach
+/// the on-disk cache only once a measure worker has verified their image id, so until a first
+/// execute ran, every attempt downloaded the ELF again: on a host short of memory while it proves,
+/// such attempts would spend an honest program's download allowance for the day
+/// (`zkminer_chain::programs::FetchLedger`) within minutes, and the program would then be held.
+/// The bytes are as unverified as a fresh download and go where one would: to a worker that checks
+/// their image id. Bounded: [`ELF_STASH_BYTES`] in all (a larger ELF is not kept: real guests are
+/// a few megabytes), each for [`ELF_STASH_TTL`].
+static UNVERIFIED_ELF_STASH: Mutex<Option<HashMap<B256, StashedElf>>> = Mutex::new(None);
+const ELF_STASH_BYTES: usize = 64 * 1024 * 1024;
+const ELF_STASH_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Keep `elf` for `program_id`'s next measurement attempt (see [`UNVERIFIED_ELF_STASH`]).
+fn stash_unverified_elf(program_id: B256, elf: &Arc<Vec<u8>>) {
+    if elf.is_empty() || elf.len() > ELF_STASH_BYTES {
+        return;
+    }
+    let mut g = UNVERIFIED_ELF_STASH
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    let now = std::time::Instant::now();
+    m.retain(|_, (_, at)| now.saturating_duration_since(*at) < ELF_STASH_TTL);
+    m.remove(&program_id);
+    // The oldest go until it fits.
+    while m.values().map(|(e, _)| e.len()).sum::<usize>() + elf.len() > ELF_STASH_BYTES {
+        let Some(oldest) = m.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) else {
+            break;
+        };
+        m.remove(&oldest);
+    }
+    m.insert(program_id, (elf.clone(), now));
+}
+
+/// The ELF kept for `program_id`, if there is one and it is not too old. It is taken out.
+fn take_stashed_elf(program_id: B256) -> Option<Vec<u8>> {
+    let (elf, at) = UNVERIFIED_ELF_STASH
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_mut()?
+        .remove(&program_id)?;
+    (at.elapsed() < ELF_STASH_TTL).then(|| Arc::try_unwrap(elf).unwrap_or_else(|a| (*a).clone()))
 }
 
 /// The dashboard's line for an ELF fetch. A program with no download address is not fetched at all
@@ -23560,6 +23637,49 @@ mod tests {
             .unwrap()..];
         assert!(deferred.contains("return;"));
         assert!(!deferred.contains("mark_program_vkey_mismatch"));
+    }
+
+    /// risc0 bytes downloaded for a measurement that did not run are kept for the next attempt:
+    /// taken once, within a byte bound, read only by a fetch before a claim of bytes no hash
+    /// binds, and before any download.
+    #[test]
+    fn an_unverified_elf_is_kept_for_the_next_measurement_attempt() {
+        let id = |n: u8| B256::repeat_byte(n);
+        let elf = |len: usize, b: u8| Arc::new(vec![b; len]);
+        assert_eq!(take_stashed_elf(id(0xE1)), None);
+        stash_unverified_elf(id(0xE1), &elf(1_000, 7));
+        assert_eq!(take_stashed_elf(id(0xE1)), Some(vec![7u8; 1_000]));
+        assert_eq!(take_stashed_elf(id(0xE1)), None, "taken once");
+        // Too large an ELF is not kept, and neither is an empty one.
+        stash_unverified_elf(id(0xE2), &elf(ELF_STASH_BYTES + 1, 1));
+        stash_unverified_elf(id(0xE3), &Arc::new(Vec::new()));
+        assert_eq!(take_stashed_elf(id(0xE2)), None);
+        assert_eq!(take_stashed_elf(id(0xE3)), None);
+        // Four that fit two at a time: the newest stays, and two in all.
+        let third = ELF_STASH_BYTES / 3 + 1;
+        for n in 0xE4..=0xE7u8 {
+            stash_unverified_elf(id(n), &elf(third, n));
+        }
+        let kept: Vec<u8> = (0xE4..=0xE7u8)
+            .filter(|n| take_stashed_elf(id(*n)).is_some())
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept.contains(&0xE7), "{kept:?}");
+
+        let src = include_str!("run.rs");
+        let fetch = body(src, "\nasync fn fetch_elf(");
+        let hook = fetch
+            .find("if let Some(elf) = take_stashed_elf(program_id) {")
+            .expect("the fetch reads the kept bytes");
+        assert!(fetch[..hook].ends_with(
+            "if before_claim && integrity_hash.is_none() && !honor_registry_hash {\n        "
+        ));
+        let download = fetch
+            .find("download_elf_bounded(")
+            .expect("the bounded download");
+        assert!(hook < download, "read before anything is downloaded");
+        let measure = body(src, "\nasync fn measure_cycles(");
+        assert!(measure.contains("if capture_risc0_keccak && !elf_cached && not_run {"));
     }
 
     /// A prove worker's verdict that an ELF is not the job's program marks the program only when
