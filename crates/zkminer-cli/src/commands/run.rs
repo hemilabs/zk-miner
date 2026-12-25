@@ -9919,6 +9919,58 @@ fn queue_wait_at_margin(wait: u64, margin: f64) -> u64 {
     (secs.ceil() as u64).max(wait)
 }
 
+/// Seconds of an SP1 proof that its planned cycles leave out, and that a job queued behind it on
+/// its card waits for too: the server's set-up, the Groth16 wrap, and the wait for the host-wide
+/// final-wrap slot. The queue model is told them with the proof's finish, as it is the risc0
+/// execute allowance: told the STARK seconds alone, it admitted a third 30 s SP1 job behind two
+/// others into a window it missed at exact estimates. Never less than the allowance the proof's own
+/// window was cut by (`fixed_proving_allowance_secs`, which holds the wrap and one other card's
+/// wrap ahead of it in the slot); more where the benchmark shows a longer wait: the set-up, this
+/// card's wrap (`card_wrap`, else the longest), and one wrap at the longest of the cards'
+/// (`longest_wrap`) for each other SP1 proof that can run here at the same time (`sp1_at_once`),
+/// as if the slot took one at a time. 0 for other backends, which have no fixed allowance.
+fn queued_fixed_secs(
+    backend: &str,
+    card_wrap: Option<f64>,
+    longest_wrap: Option<f64>,
+    sp1_at_once: usize,
+) -> u64 {
+    if backend != zkminer_prover_protocol::BACKEND_SP1 {
+        return 0;
+    }
+    let allowance = fixed_proving_allowance_secs(backend);
+    let measured = |w: Option<f64>| w.filter(|w| w.is_finite() && *w > 0.0);
+    let Some(longest) = measured(longest_wrap).or(measured(card_wrap)) else {
+        return allowance;
+    };
+    let card = measured(card_wrap).unwrap_or(longest);
+    let others = sp1_at_once.saturating_sub(1) as f64;
+    // `as` saturates: a figure past what a u64 holds keeps the work behind it waiting.
+    ((SP1_PROOF_SETUP_SECS + card + others * longest).ceil() as u64).max(allowance)
+}
+
+/// The benchmark's SP1 wrap on `device` (a benchmark device id) and the longest on any card, for
+/// `queued_fixed_secs`.
+fn sp1_wraps(
+    suite: &zkminer_prover::benchmark::BenchmarkSuite,
+    device: &str,
+) -> (Option<f64>, Option<f64>) {
+    let cards = || {
+        suite.device_benchmarks.iter().filter(|d| {
+            d.prover_backend == zkminer_prover_protocol::BACKEND_SP1
+                && d.device_id.starts_with("gpu")
+        })
+    };
+    let card = cards()
+        .find(|d| d.device_id == device)
+        .and_then(|d| d.wrap_secs());
+    let longest = cards()
+        .filter_map(|d| d.wrap_secs())
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .reduce(f64::max);
+    (card, longest)
+}
+
 /// The card an attempt tries first: the one an SP1 retry is pinned to (`retry_pin_after`), else the
 /// card the job was planned for (`planned`). A card that refused it admission moves to the back of
 /// the order instead (`job_card_order`).
@@ -12803,7 +12855,13 @@ async fn miner_brain(
                 if let Some((device, finishes_in)) =
                     zkminer_strategy::queue::place(&slots, cycles, queue_horizon)
                 {
-                    queue_model.commit(jid.0, &device, finishes_in);
+                    // An SP1 proof's set-up and wrap too, as for a job the planner admits.
+                    let (card_wrap, longest_wrap) = sp1_wraps(&benchmarks, &device);
+                    let at_once = zkminer_prover::engine::worker_pool()
+                        .map_or(usize::MAX, |p| p.backend_side_by_side(backend))
+                        .min(slots.len().max(1));
+                    let fixed = queued_fixed_secs(backend, card_wrap, longest_wrap, at_once);
+                    queue_model.commit(jid.0, &device, finishes_in + Duration::from_secs(fixed));
                 }
             }
         }
@@ -15110,7 +15168,19 @@ async fn miner_brain(
                     // Its execute allowance too, which the planner's cycle estimate leaves out (its
                     // window had it taken off): a later job queues behind all of it.
                     let finishes_in = a.finishes_in + Duration::from_secs(execute_allowance);
-                    queue_model.commit(jid.0, &a.device_id, finishes_in);
+                    // And an SP1 proof's set-up and wrap, which its cycles leave out as well.
+                    let (card_wrap, longest_wrap) = sp1_wraps(&benchmarks, &a.device_id);
+                    let fixed = queued_fixed_secs(
+                        backend_name,
+                        card_wrap,
+                        longest_wrap,
+                        side_by_side.min(genuine_rows.len().max(1)),
+                    );
+                    queue_model.commit(
+                        jid.0,
+                        &a.device_id,
+                        finishes_in + Duration::from_secs(fixed),
+                    );
                     // Prefer the planner's per-device, backlog-aware device over the fastest-eligible
                     // hint set above; dispatch tries it first, with the same graceful fallback.
                     snapshot.preferred_device = Some(a.device_id.clone());
@@ -26654,6 +26724,71 @@ mod tests {
         assert_eq!(queue_wait_at_margin(0, f64::NAN), 0);
         assert_eq!(queue_wait_at_margin(100, f64::NAN), u64::MAX);
         assert_eq!(queue_wait_at_margin(100, f64::INFINITY), u64::MAX);
+    }
+
+    /// The fixed part of each SP1 proof queued ahead on a card (set-up, the Groth16 wrap, a wait
+    /// for the host-wide wrap slot) is in what the queue model is told, as the risc0 execute
+    /// allowance is: three SP1 jobs of 30 s of STARK work each on one card, each claimed at the
+    /// shortest window the planner admits, all meet their deadlines when every proof takes
+    /// 30 s + 65 s. Told only the STARK seconds, the model admitted the third into a window it
+    /// missed at exact estimates.
+    #[test]
+    fn a_queued_sp1_job_is_charged_the_fixed_part_of_the_proofs_ahead() {
+        use zkminer_strategy::queue::{plan_admission, QueueModel};
+        let (rate, stark, fixed_real, margin) = (1e9, 30u64, 65u64, 1.5);
+        let devs = vec![("gpu0".to_string(), rate)];
+        let mut model = QueueModel::new();
+        let mut free_at = 0;
+        for i in 0..3u8 {
+            let slots = model.slots(&devs);
+            // The planner's window: the job's own 120 s allowance and the fulfil margin are already
+            // off it. The shortest whole-second one it is admitted with.
+            let (window, a) = (1..10_000)
+                .find_map(|w| {
+                    plan_admission(
+                        &slots,
+                        Duration::from_secs(1800),
+                        stark * 1_000_000_000,
+                        Duration::from_secs(w),
+                        margin,
+                        rate,
+                    )
+                    .ok()
+                    .map(|a| (w, a))
+                })
+                .expect("admitted");
+            let fixed = queued_fixed_secs(
+                zkminer_prover_protocol::BACKEND_SP1,
+                Some(50.0),
+                Some(50.0),
+                1,
+            );
+            model.commit(
+                [i; 32],
+                &a.device_id,
+                a.finishes_in + Duration::from_secs(fixed),
+            );
+            free_at += stark + fixed_real;
+            let deadline =
+                window + fixed_proving_allowance_secs(zkminer_prover_protocol::BACKEND_SP1);
+            assert!(
+                free_at <= deadline,
+                "job {i} ends at {free_at} s, its deadline is {deadline} s"
+            );
+        }
+        // Never less than the allowance its own window was cut by; more for each other SP1 proof
+        // that can wrap at the same time, at the longest wrap; nothing for risc0.
+        let sp1 = zkminer_prover_protocol::BACKEND_SP1;
+        assert_eq!(queued_fixed_secs(sp1, None, None, 4), 120);
+        assert_eq!(queued_fixed_secs(sp1, Some(50.0), Some(50.0), 2), 120);
+        assert_eq!(queued_fixed_secs(sp1, Some(60.0), Some(60.0), 2), 135);
+        assert_eq!(queued_fixed_secs(sp1, Some(30.0), Some(50.0), 4), 195);
+        assert_eq!(queued_fixed_secs(sp1, None, Some(50.0), 3), 165);
+        assert_eq!(queued_fixed_secs(sp1, Some(f64::NAN), Some(-1.0), 3), 120);
+        assert_eq!(
+            queued_fixed_secs(zkminer_prover_protocol::BACKEND_RISC0, Some(50.0), None, 4),
+            0
+        );
     }
 
     /// A shortage the proof did not cause (`ShortageFromOutside`) is read through its marker: the

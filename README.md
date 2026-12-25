@@ -1228,8 +1228,10 @@ Worth knowing:
   (look-ahead's queue, `[prover] queue_horizon_secs`, or a backend that proves fewer jobs at once
   here than there are GPUs, such as SP1 on a Windows host with about 100 GB of RAM) is claimed only
   if `[prover] deadline_safety_margin` (default 1.5) times the wait and its own proof together fits
-  its window: the work ahead is an estimate too, and a GPU that runs slow is late on both. With
-  look-ahead on, a GPU whose job has run past even that margin takes no queued job until it ends.
+  its window: the work ahead is an estimate too, and a GPU that runs slow is late on both. Each SP1
+  proof ahead also counts its set-up and Groth16 wrap: at least the 120 s its own window allows for
+  them, more where several SP1 proofs here may wait their turn for the shared wrap. With look-ahead
+  on, a GPU whose job has run past even that margin takes no queued job until it ends.
 - **Stopping can cost locks, so choose how.** Releasing a lock costs 5% of its collateral
   at its deadline and up to 30% with the whole fulfilment window left. There are three ways
   to stop:
