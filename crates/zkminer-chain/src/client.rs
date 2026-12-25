@@ -399,6 +399,44 @@ pub fn fee_ceiling_wei(fee_ceiling_gwei: Option<f64>, gas_price: Option<u128>) -
         .max(MIN_FEE_CEILING_WEI)
 }
 
+/// What a fixed `[chain] gas_price_gwei` at or above the fee ceiling does, if one is set: the
+/// ceiling is raised to that price ([`fee_ceiling_wei`]), so every transaction's first bid is
+/// already the ceiling and no unmined one can be re-sent at a higher fee. Said once at start and
+/// by `zkminer doctor`. Not refused: a miner that will not start leaves the locks it holds
+/// undriven, which costs more than a fee ladder with no steps.
+pub fn fixed_price_at_ceiling(
+    gas_price_gwei: Option<f64>,
+    fee_ceiling_gwei: Option<f64>,
+) -> Option<String> {
+    let price = gas_price_gwei?;
+    // As the client converts it.
+    let price_wei = (price * 1e9).round().max(0.0) as u128;
+    if price_wei < fee_ceiling_wei(fee_ceiling_gwei, None) {
+        return None;
+    }
+    let ceiling = match fee_ceiling_gwei {
+        Some(c) => format!("{c}"),
+        None => format!("unset: the default, {DEFAULT_FEE_CEILING_GWEI}"),
+    };
+    Some(format!(
+        "[chain] gas_price_gwei ({price}) is at or above [chain] fee_ceiling_gwei ({ceiling}): the \
+         ceiling is raised to that price, so every transaction is first sent at the ceiling and \
+         none can be re-sent at a higher fee. A claim not mined at its first rung (about 48 s) is \
+         given up, and a fulfil or release that higher tips keep out of blocks is never out-bid, \
+         which can cost a lock. Remove gas_price_gwei (fees then follow the chain's base fee) or \
+         set fee_ceiling_gwei above it"
+    ))
+}
+
+/// Say, once per process, what a fixed price at or above the fee ceiling does
+/// ([`fixed_price_at_ceiling`]).
+fn warn_of_fixed_price_at_ceiling(gas_price_gwei: Option<f64>, fee_ceiling_gwei: Option<f64>) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if let Some(warning) = fixed_price_at_ceiling(gas_price_gwei, fee_ceiling_gwei) {
+        SAID.call_once(|| tracing::warn!("{warning}"));
+    }
+}
+
 /// Say, once per process, what about the configured endpoint lets someone other than its operator
 /// read or answer the miner's chain requests: a plain-http URL to another host, and a proxy
 /// setting that carries the requests. Neither is refused (a node on the LAN over http and a proxy
@@ -721,6 +759,7 @@ impl ChainClient {
         });
         // Never below a fixed gas price the operator configured.
         let fee_ceiling = fee_ceiling_wei(config.chain.fee_ceiling_gwei, gas_price);
+        warn_of_fixed_price_at_ceiling(config.chain.gas_price_gwei, config.chain.fee_ceiling_gwei);
 
         Ok(Self {
             provider: Arc::new(provider),
@@ -2142,6 +2181,26 @@ mod fee_ceiling_tests {
         assert_eq!(fee_ceiling_wei(Some(1.0), Some(5 * GWEI)), 5 * GWEI);
         assert_eq!(fee_ceiling_wei(Some(6.0), Some(GWEI)), 6 * GWEI);
         assert_eq!(fee_ceiling_wei(Some(0.001), None), MIN_FEE_CEILING_WEI);
+        // A fixed price at or above the ceiling it would raise is said, naming both settings.
+        assert_eq!(fixed_price_at_ceiling(None, None), None);
+        assert_eq!(fixed_price_at_ceiling(None, Some(1.0)), None);
+        assert_eq!(fixed_price_at_ceiling(Some(1.0), None), None);
+        assert_eq!(fixed_price_at_ceiling(Some(3.999_999_999), None), None);
+        assert_eq!(fixed_price_at_ceiling(Some(5.0), Some(6.0)), None);
+        for (price, ceiling) in [(Some(4.0), None), (Some(5.0), None), (Some(2.0), Some(2.0))] {
+            let said = fixed_price_at_ceiling(price, ceiling).expect("said");
+            assert!(
+                said.contains("gas_price_gwei") && said.contains("fee_ceiling_gwei"),
+                "{said}"
+            );
+        }
+        let said = fixed_price_at_ceiling(Some(5.0), None).unwrap();
+        assert!(
+            said.contains("(5)") && said.contains("the default, 4"),
+            "{said}"
+        );
+        let said = fixed_price_at_ceiling(Some(2.5), Some(1.0)).unwrap();
+        assert!(said.contains("(2.5)") && said.contains("(1)"), "{said}");
         for ceiling in [MIN_FEE_CEILING_WEI, 4 * GWEI] {
             for suggested in [0, 1, ceiling / 2, ceiling, u128::MAX] {
                 // `base_fees`' clamp of the endpoint's suggestion.

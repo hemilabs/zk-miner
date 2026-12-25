@@ -306,6 +306,13 @@ fn cloud_key_file_finding(key_file: &str, folder: Option<String>) -> Option<Stri
 
 async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
     report.section("Chain and funds");
+    // A fixed price at or above the fee ceiling: the ladder has no step (what `run` says at start).
+    if let Some(warning) = zkminer_chain::client::fixed_price_at_ceiling(
+        config.chain.gas_price_gwei,
+        config.chain.fee_ceiling_gwei,
+    ) {
+        report.say(Level::Warn, "fees", warning);
+    }
     // Before the key is loaded: a copy kept in the registry is there whether or not this
     // process was given the variable.
     #[cfg(windows)]
