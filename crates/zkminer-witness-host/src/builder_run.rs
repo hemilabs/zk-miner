@@ -434,7 +434,7 @@ fn run_blocking<S: WitnessSink>(
     // could read there (a `setx` copy), as no Low worker is.
     if let Err(why) = zkminer_prover::windows_sandbox::secrets_closed_to_sandboxes() {
         raw.spawn_error = Some(format!(
-            "the builder runner is not started beside an open copy of the key: {why}"
+            "the builder runner is not started: something the witness sandboxes could read is open to them: {why}"
         ));
         return (raw, sink);
     }

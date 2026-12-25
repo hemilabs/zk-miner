@@ -1115,7 +1115,7 @@ impl BrokerProcess {
         // The broker's AppContainer reads this user's registry environment: never beside a copy
         // of the key it could read there (a `setx` copy), as no Low worker is.
         zkminer_prover::windows_sandbox::secrets_closed_to_sandboxes().map_err(|why| {
-            anyhow::anyhow!("the broker is not started beside an open copy of the key: {why}")
+            anyhow::anyhow!("the broker is not started: something the witness sandboxes could read is open to them: {why}")
         })?;
         let (miner_end, broker_end) = winpipe::pair().context("control pipe")?;
         // Buffering a few answers toward the broker, so one that stops reading them is cut off

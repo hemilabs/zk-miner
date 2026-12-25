@@ -1416,8 +1416,7 @@ impl WitnessRuntime {
             .unwrap_or_else(|e| Err(format!("{e:#}")))
         {
             return self.disable(format!(
-                "a secret is open to the witness sandboxes, which read this user's registry \
-                 environment: {why}"
+                "something the witness sandboxes could read is open to them: {why}"
             ));
         }
         #[cfg(target_os = "linux")]
