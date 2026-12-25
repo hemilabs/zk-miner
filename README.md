@@ -936,6 +936,15 @@ and `zkminer doctor` print the need at today's fees; `zkminer stake` refuses bef
 when the ETH cannot pay the approve and the stake, and warns after a stake when the balance is below
 one claim's need.
 
+That guide is the contracts' own, kept here as it was published, and where it sends a transaction
+by hand (its manual `releaseJob` step) it shows `cast send --private-key "$PK"`. Never send with
+the prover's key that way: a command's arguments are visible to every user of the host (`ps`,
+`/proc/<pid>/cmdline`) for as long as `cast` waits for the receipt, and the key is the stake. Give
+`cast` the key through a keystore it decrypts itself: `cast wallet import <name> --interactive`
+once (it asks for the key and a password at a prompt), then `cast send --account <name> ...` with
+the rest of the guide's arguments. As the guide says, stop the miner first (`zkminer stop
+--keep-locks`): one sender per key.
+
 `[chain] fee_ceiling_gwei` (default 4) is a hard limit: no transaction of the key carries a priority
 fee (tip) above it, whatever the RPC endpoint reports. A transaction that stays unmined is re-sent
 with a higher tip, up to the ceiling and no further (a fulfil stops at about 79% of it, so that the
