@@ -6,7 +6,8 @@
 //! A host with only its GPU driver has no `rzup` to install it with, so the worker installs it
 //! itself, in its one-time setup (`WorkerCommand::Warmup`, which the miner runs before claiming any
 //! risc0 job): the archive rzup itself downloads, from RISC Zero's artifact store, where it is named
-//! by its SHA-256, which is pinned here and checked; unpacked beside the final directory and renamed
+//! by its SHA-256, which is pinned here with its length and checked (a download stops at that
+//! length, and a failed one leaves nothing behind); unpacked beside the final directory and renamed
 //! into place, so no proof ever sees half of it. A lock file (rzup's own) keeps two workers from
 //! installing it at once. The download is the worker's only use of the network, and only before it
 //! runs any requester's guest (see `confine` in main.rs).
@@ -35,6 +36,10 @@ pub(crate) const GRAPH_SHA256_PREFIX: &str = "9cb7521a5fcf7d52";
 /// (rzup's signed manifest, 2026-12-16: 0.3.0 = this blob, 2,634,710,428 bytes; 0.2.0 was 173354ab...,
 /// 0.1.0 4b4f2b2f...).
 const ARCHIVE_SHA256: &str = "ad8fee543b31e26b98b4eafee99d0ff6ed94391ff4cf2e7e759f797a051c1417";
+/// That archive's length, from the same manifest: the most a download may come to. The hash can
+/// only be checked once the last byte is on disk, so without it a server could send bytes until
+/// the disk is full.
+const ARCHIVE_BYTES: u64 = 2_634_710_428;
 /// Served from `artifacts.risczero.net`, rzup's current download host: the old S3 bucket
 /// (risc0-artifacts.s3.us-west-2.amazonaws.com) now refuses anonymous reads (403). It is the same
 /// blob (checked against ARCHIVE_SHA256 on 2026-12-16), and the hash is checked after every download.
@@ -160,27 +165,40 @@ pub fn ensure_installed(report: &mut Progress<'_>) -> Result<String> {
         },
     );
     let _ = fs::remove_file(&archive);
-    unpacked.with_context(|| {
-        format!(
-            "cannot unpack the risc0-groth16 archive into {}",
-            staging.display()
-        )
-    })?;
-    ensure!(
-        complete(&staging),
-        "the risc0-groth16 archive does not hold {}",
-        FILES.join(", ")
-    );
-    fs::create_dir_all(dir.parent().expect("a component directory has a parent"))?;
-    if dir.exists() {
-        fs::remove_dir_all(&dir).with_context(|| format!("cannot replace {}", dir.display()))?;
+    let moved = unpacked
+        .with_context(|| {
+            format!(
+                "cannot unpack the risc0-groth16 archive into {}",
+                staging.display()
+            )
+        })
+        .and_then(|()| move_into_place(&staging, &dir));
+    if moved.is_err() {
+        // Up to 6.5 GB, named by this process: no later install would find it to remove, and a
+        // failure here is most often a full disk.
+        let _ = fs::remove_dir_all(&staging);
     }
-    fs::rename(&staging, &dir).with_context(|| format!("cannot move it to {}", dir.display()))?;
+    moved?;
     Ok(format!(
         "installed the risc0-groth16 component in {} in {:.0} s",
         dir.display(),
         start.elapsed().as_secs_f64()
     ))
+}
+
+/// Moves the unpacked component `staging` to `dir`, where risc0 looks for it, once it holds every
+/// file.
+fn move_into_place(staging: &Path, dir: &Path) -> Result<()> {
+    ensure!(
+        complete(staging),
+        "the risc0-groth16 archive does not hold {}",
+        FILES.join(", ")
+    );
+    fs::create_dir_all(dir.parent().expect("a component directory has a parent"))?;
+    if dir.exists() {
+        fs::remove_dir_all(dir).with_context(|| format!("cannot replace {}", dir.display()))?;
+    }
+    fs::rename(staging, dir).with_context(|| format!("cannot move it to {}", dir.display()))
 }
 
 /// Whether the component is already complete where [ensure_installed] would look for it, without
@@ -232,8 +250,10 @@ fn risc0_home() -> Result<PathBuf> {
         .context("cannot locate the risc0-groth16 component: no home directory")
 }
 
-/// Downloads the archive to `to`, checking its SHA-256 on the way.
-/// `total` is set to the archive's size once the server says it.
+/// Downloads the archive to `to`: exactly its pinned length ([`ARCHIVE_BYTES`]) with its pinned
+/// SHA-256, or nothing. A server that announces another length is not asked for the body, one that
+/// sends more is cut off at the first byte past it, and whatever fails, no partial file stays.
+/// `total` is set to the archive's size.
 fn download(to: &Path, total: &AtomicU64) -> Result<()> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
@@ -245,35 +265,82 @@ fn download(to: &Path, total: &AtomicU64) -> Result<()> {
         .and_then(reqwest::blocking::Response::error_for_status)
         .with_context(|| format!("cannot download {ARCHIVE_URL}"))?;
     if let Some(bytes) = response.content_length() {
-        total.store(bytes, Ordering::Relaxed);
+        ensure!(
+            bytes == ARCHIVE_BYTES,
+            "{ARCHIVE_URL} announces {bytes} bytes, not the risc0-groth16 archive's \
+             {ARCHIVE_BYTES}: not downloaded"
+        );
     }
+    total.store(ARCHIVE_BYTES, Ordering::Relaxed);
     let part = to.with_extension("xz.part");
-    let mut out =
-        File::create(&part).with_context(|| format!("cannot write {}", part.display()))?;
+    write_part(&part, |out| {
+        copy_archive(&mut response, out, ARCHIVE_BYTES, ARCHIVE_SHA256)
+    })?;
+    if let Err(e) = fs::rename(&part, to) {
+        let _ = fs::remove_file(&part);
+        return Err(e).with_context(|| format!("cannot move the archive to {}", to.display()));
+    }
+    Ok(())
+}
+
+/// Creates the file `part`, runs `fill` on it and syncs it; removes it again if any of that fails.
+/// A partial archive is of no use (a download starts over), and a write that fails is most often a
+/// full disk, which the partial file would keep full.
+fn write_part(part: &Path, fill: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let mut out = File::create(part).with_context(|| format!("cannot write {}", part.display()))?;
+    let filled = fill(&mut out).and_then(|()| {
+        out.sync_all()
+            .with_context(|| format!("cannot write {}", part.display()))
+    });
+    // Closed first: Windows does not remove an open file.
+    drop(out);
+    if filled.is_err() {
+        let _ = fs::remove_file(part);
+    }
+    filled
+}
+
+/// Copies `body` to `out`. The body must be exactly `expect_bytes` long with SHA-256
+/// `expect_sha256`; reading stops at the first byte past `expect_bytes`, which is never written.
+fn copy_archive(
+    body: &mut impl Read,
+    out: &mut impl Write,
+    expect_bytes: u64,
+    expect_sha256: &str,
+) -> Result<()> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     let mut total = 0u64;
     loop {
-        let n = match response.read(&mut buf) {
+        // One byte more than is still expected: enough to tell a longer body, at its first byte.
+        let room = (expect_bytes - total)
+            .saturating_add(1)
+            .min(buf.len() as u64) as usize;
+        let n = match body.read(&mut buf[..room]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                let _ = fs::remove_file(&part);
-                return Err(e).context("the risc0-groth16 download was cut short");
-            }
+            Err(e) => return Err(e).context("the risc0-groth16 download was cut short"),
         };
+        ensure!(
+            total + n as u64 <= expect_bytes,
+            "the risc0-groth16 download is longer than the archive's {expect_bytes} bytes: \
+             stopped, and nothing of it is kept"
+        );
         hasher.update(&buf[..n]);
-        out.write_all(&buf[..n])?;
+        out.write_all(&buf[..n])
+            .context("cannot write the risc0-groth16 archive")?;
         total += n as u64;
     }
-    out.sync_all()?;
+    ensure!(
+        total == expect_bytes,
+        "the risc0-groth16 download ended after {total} of the archive's {expect_bytes} bytes"
+    );
     let got = hex(&hasher.finalize());
-    if got != ARCHIVE_SHA256 {
-        let _ = fs::remove_file(&part);
-        bail!("the risc0-groth16 archive ({total} bytes) has SHA-256 {got}, not {ARCHIVE_SHA256}");
-    }
-    fs::rename(&part, to)?;
+    ensure!(
+        got == expect_sha256,
+        "the risc0-groth16 archive ({total} bytes) has SHA-256 {got}, not {expect_sha256}"
+    );
     Ok(())
 }
 
@@ -384,5 +451,131 @@ mod tests {
     fn the_pinned_url_names_the_pinned_hash() {
         assert!(ARCHIVE_URL.ends_with(ARCHIVE_SHA256));
         assert!(!ARCHIVE_URL.contains(char::is_whitespace));
+    }
+
+    /// A reader that counts the bytes read from it.
+    struct Counted<R>(R, u64);
+
+    impl<R: Read> Read for Counted<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1 += n as u64;
+            Ok(n)
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        hex(&Sha256::digest(bytes))
+    }
+
+    fn part_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zkminer-groth16-part-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("archive.tar.xz.part")
+    }
+
+    /// The archive's length is pinned with its hash. A body that goes on past it (a server that
+    /// never ends its answer would otherwise fill the disk before any hash is checked) is cut off
+    /// at the first byte too many, and nothing of it stays on disk.
+    #[test]
+    fn a_body_longer_than_the_archive_is_cut_off_and_not_kept() {
+        // Longer than one read buffer, and not a multiple of it.
+        let expect = (3 << 20) + 5;
+        let part = part_path("long");
+        let mut endless = Counted(io::repeat(7), 0);
+        let err =
+            write_part(&part, |out| copy_archive(&mut endless, out, expect, "00")).unwrap_err();
+        assert!(format!("{err:#}").contains("longer than"), "{err:#}");
+        assert_eq!(
+            endless.1,
+            expect + 1,
+            "read one byte past the pinned length"
+        );
+        assert!(!part.exists(), "the partial file is removed");
+        // Nothing past the pinned length is ever written, whatever the writer.
+        let mut written = Vec::new();
+        let mut endless = Counted(io::repeat(7), 0);
+        assert!(copy_archive(&mut endless, &mut written, expect, "00").is_err());
+        assert!(written.len() as u64 <= expect, "{}", written.len());
+        let _ = fs::remove_dir_all(part.parent().unwrap());
+    }
+
+    /// Exactly the pinned bytes are kept; a body that ends early, or has another hash, is not.
+    #[test]
+    fn only_the_pinned_bytes_are_kept() {
+        let bytes: Vec<u8> = (0..(1u32 << 20) + 77).map(|i| (i % 251) as u8).collect();
+        let (len, sha) = (bytes.len() as u64, sha256_hex(&bytes));
+        let part = part_path("exact");
+        write_part(&part, |out| copy_archive(&mut &bytes[..], out, len, &sha)).unwrap();
+        assert_eq!(fs::read(&part).unwrap(), bytes);
+
+        let short = write_part(&part, |out| {
+            copy_archive(&mut &bytes[..bytes.len() - 1], out, len, &sha)
+        })
+        .unwrap_err();
+        assert!(format!("{short:#}").contains("ended after"), "{short:#}");
+        assert!(!part.exists());
+
+        let other = write_part(&part, |out| {
+            copy_archive(&mut &bytes[..], out, len, &sha256_hex(b"another archive"))
+        })
+        .unwrap_err();
+        assert!(format!("{other:#}").contains("has SHA-256"), "{other:#}");
+        assert!(!part.exists());
+        let _ = fs::remove_dir_all(part.parent().unwrap());
+    }
+
+    /// A write that fails (a full disk) leaves no partial file behind, and neither does a read
+    /// that fails part-way.
+    #[test]
+    fn a_failed_write_or_read_leaves_no_partial_file() {
+        struct Full(usize);
+        impl Write for Full {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.0 < buf.len() {
+                    return Err(io::Error::other("no space left on device"));
+                }
+                self.0 -= buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let bytes = vec![1u8; 3 << 20];
+        let sha = sha256_hex(&bytes);
+        let err = copy_archive(&mut &bytes[..], &mut Full(1 << 20), 3 << 20, &sha).unwrap_err();
+        assert!(format!("{err:#}").contains("no space left"), "{err:#}");
+
+        let part = part_path("failed");
+        let err = write_part(&part, |out| {
+            out.write_all(b"half an archive")?;
+            copy_archive(&mut &bytes[..], &mut Full(1 << 20), 3 << 20, &sha)
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("cannot write"), "{err:#}");
+        assert!(!part.exists(), "the partial file is removed");
+
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("connection reset"))
+            }
+        }
+        let mut body = (&bytes[..1 << 20]).chain(Broken);
+        let err = write_part(&part, |out| copy_archive(&mut body, out, 3 << 20, &sha)).unwrap_err();
+        assert!(format!("{err:#}").contains("cut short"), "{err:#}");
+        assert!(!part.exists());
+        let _ = fs::remove_dir_all(part.parent().unwrap());
+    }
+
+    /// The pinned length is the one rzup's manifest lists for the pinned archive.
+    #[test]
+    fn the_pinned_length_is_the_archives() {
+        assert_eq!(ARCHIVE_BYTES, 2_634_710_428);
     }
 }
