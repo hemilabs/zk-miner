@@ -818,11 +818,13 @@ such a worker can make the miner believe, on every platform:
   its measure workers are set up: with the default two, at most about three SP1 measurements a
   minute on an idle host with five or more free cores (a set-up then takes about 40 s), and fewer
   than one a minute while proofs leave a single core free (about three minutes each). A new SP1
-  program's set-up (its key derived, below) uses up a worker the same way. The submitter whose
+  program's set-up (its ELF's verifying key derived before any of its jobs is measured or
+  claimed, as README's SP1 section describes) uses up a worker the same way. The submitter whose
   request used a worker up is charged its replacement, at what this host last took for one, in
   the share of the measure workers between submitters, so jobs whose guests end at once no
   longer go ahead of others while they keep the workers being rebuilt; a request that finds a
-  replacement still starting waits for it rather than start a second, and an ELF the SP1 worker
+  replacement still starting does not start a second (it asks again on a later pass), and an ELF
+  the SP1 worker
   would refuse from its program headers alone is refused without a worker.
   `ZKMINER_SP1_MEASURE_WORKERS` (default 2, 1 on macOS, at most 8) raises the rate on a host with
   cores and memory to spare.
