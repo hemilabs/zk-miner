@@ -2782,6 +2782,10 @@ pub(crate) fn spawn_worker(
             Some(root) => Some(root.join("home")),
             None => dirs::home_dir(),
         };
+        let local = match &test_root {
+            Some(root) => Some(root.join("local")),
+            None => dirs::data_local_dir(),
+        };
         let failed = |e: String| {
             let why =
                 format!("a directory the Low-integrity workers write could not be prepared: {e}");
@@ -2796,9 +2800,24 @@ pub(crate) fn spawn_worker(
             dirs.iter()
                 .map(|(var, dir)| (OsString::from(var), dir.into())),
         );
-        if backend == "sp1" {
+        // Its server's progress file, where no other Low process looks (`lowdir::progress_dir`).
+        let progress = if backend == "sp1" {
+            let base = local
+                .ok_or("no local application data directory")
+                .map_err(|e| failed(e.to_string()))?
+                .join("zkminer")
+                .join("worker");
+            let dir = lowdir::progress_dir(&base, &low_dir_descriptor().map_err(failed)?)
+                .map_err(failed)?;
+            env.push((
+                SP1_PROGRESS_FILE_ENV.into(),
+                dir.join("progress.txt").into(),
+            ));
             install_sp1_server(program, &env);
-        }
+            Some(dir)
+        } else {
+            None
+        };
         // Its warm-up installs nothing in the profile, which the miner does at Medium
         // (`worker::install_artifacts_at_medium`).
         env.push((
@@ -2807,18 +2826,31 @@ pub(crate) fn spawn_worker(
         ));
         #[cfg(test)]
         TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
-        return spawn(program, &[], &env, low).inspect_err(|e| {
-            low_il_worker_failed(
-                backend,
-                program,
-                &format!("it could not be started at Low: {e}"),
-            );
-        });
+        return spawn(program, &[], &env, low)
+            .inspect(|child| {
+                if let Some(dir) = &progress {
+                    lowdir::remove_when_gone(dir.clone(), child.process());
+                }
+            })
+            .inspect_err(|e| {
+                if let Some(dir) = progress {
+                    lowdir::remove_later(dir);
+                }
+                low_il_worker_failed(
+                    backend,
+                    program,
+                    &format!("it could not be started at Low: {e}"),
+                );
+            });
     }
     #[cfg(test)]
     TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
     spawn(program, &[], &env, low)
 }
+
+/// Where an SP1 worker's server writes its progress (the fork's `PROGRESS_FILE_ENV`): the worker
+/// keeps a value it is given.
+const SP1_PROGRESS_FILE_ENV: &str = "SP1_PROGRESS_FILE";
 
 /// A Low worker of `backend` (`program`) was not started because a directory it writes could not
 /// be prepared (`why` names it, what is wrong and what to do). Paged as any failed Low worker start
@@ -5789,6 +5821,64 @@ mod tests {
         let own = root.path().join("own");
         label_env_dirs(&env(&own), Some(&home)).unwrap();
         assert!(own.is_dir());
+    }
+
+    /// An SP1 worker's server writes its progress to a file only that worker is told of, in a
+    /// directory of its own that no Low process can find by listing (the shared `tmp`, where it
+    /// was, let any Low process write a worker's progress by its pid). The directory goes once
+    /// the worker has ended.
+    #[test]
+    fn an_sp1_worker_gets_a_progress_file_of_its_own() {
+        use std::io::Write;
+        if skipped_when_elevated("a directory's label") {
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("zkminer-low-progress-{}", std::process::id()));
+        remove_test_tree(&root);
+        TEST_LOW_ROOT.with(|r| *r.borrow_mut() = Some(root.clone()));
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let cmd = system.join("System32").join("cmd.exe");
+        let env: Vec<(OsString, OsString)> = vec![("SystemRoot".into(), system.into())];
+        let spawned = spawn_worker("sp1", &cmd, env);
+        TEST_LOW_ROOT.with(|r| *r.borrow_mut() = None);
+        let mut child = spawned.unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"echo PROGRESS=%SP1_PROGRESS_FILE%\r\necho 1/2> \"%SP1_PROGRESS_FILE%\"\r\nexit\r\n")
+            .unwrap();
+        let out = read_all(&mut child);
+        let _ = child.wait();
+        let file = out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("PROGRESS="))
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let written = std::fs::read(&file).is_ok();
+        let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+        let listed = low_dir_run(&[("list", dir.parent().unwrap_or(&dir))]);
+        drop(child);
+        let mut gone = false;
+        for _ in 0..100 {
+            lowdir::clean_up_now();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if !dir.exists() {
+                gone = true;
+                break;
+            }
+        }
+        let tmp = root
+            .join("local")
+            .join("zkminer")
+            .join("worker")
+            .join("tmp");
+        remove_test_tree(&root);
+        assert!(written, "{out}");
+        assert!(!file.starts_with(&tmp), "{}", file.display());
+        low_dir_result(&listed, 0, "Err(Some(5))");
+        assert!(gone, "{} is still there", dir.display());
     }
 
     /// A directory that has the label asked for already is left as it is: setting an inheritable

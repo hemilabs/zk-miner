@@ -567,6 +567,70 @@ fn held(found: &str, e: &io::Error) -> String {
     )
 }
 
+/// The label of the directory the SP1 workers' progress directories are made in: Medium, no write,
+/// read or execute up, on the object alone. A Low process can neither list it nor add to it; it
+/// reaches a progress directory in it only by its full name (every token bypasses traverse
+/// checking), which only that directory's worker is told.
+const PROGRESS_PARENT_LABEL: &str = "S:(ML;;NWNRNX;;;ME)";
+
+/// A directory of its own for the SP1 worker about to be started, for its server's progress file
+/// (`SP1_PROGRESS_FILE`): `<base>\progress\<pid>-<start>-<random>` (`base` the directory the Low
+/// directories are in; `pid` and `start` this miner's), a Low directory of its own ([`make`]) in
+/// [`PROGRESS_PARENT_LABEL`]'s parent. In the Low workers' shared `tmp`, where it was (named by the
+/// worker's pid), any other Low worker could write a worker's progress, keeping a busy card "free
+/// soon" or failing a long proof with stage changes; here one has to be told its name. Removed once
+/// its worker has ended ([`remove_when_gone`]); those of miners that are gone, at the first one.
+pub(super) fn progress_dir(base: &Path, dacl: &Descriptor) -> Result<PathBuf, String> {
+    use std::hash::{BuildHasher, Hasher};
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    let parent = base.join("progress");
+    if let Some(note) = prepare_medium(&parent, PROGRESS_PARENT_LABEL)? {
+        super::page_low_dir_repaired(&note);
+    }
+    SWEPT.call_once(|| queue(Chore::SweepProgressDirs(parent.clone())));
+    let me = std::process::id();
+    let random = || {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    };
+    let dir = parent.join(format!(
+        "{me}-{}-{:016x}{:016x}",
+        own_start().unwrap_or(0),
+        random(),
+        random()
+    ));
+    make(&dir, dacl)?;
+    Ok(dir)
+}
+
+/// This process's start time, as `zkminer_prover_protocol::liveness` reads one.
+fn own_start() -> Option<u64> {
+    use zkminer_prover_protocol::liveness::{liveness, Liveness};
+    match liveness(std::process::id()) {
+        Liveness::Running(start) => start,
+        Liveness::Gone => None,
+    }
+}
+
+/// Whether the miner that made the progress directory `name` (`<pid>-<start>-<random>`) is gone:
+/// no process runs under its pid, or one started at another time. One not named so is kept.
+fn progress_owner_gone(name: &str) -> bool {
+    use zkminer_prover_protocol::liveness::{liveness, Liveness};
+    let mut parts = name.splitn(3, '-');
+    let (Some(pid), Some(start), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(pid), Ok(start)) = (pid.parse::<u32>(), start.parse::<u64>()) else {
+        return false;
+    };
+    match liveness(pid) {
+        Liveness::Gone => true,
+        Liveness::Running(Some(now)) => start != 0 && now != start,
+        Liveness::Running(None) => false,
+    }
+}
+
 /// Gives a directory the operator named for the Low workers (`dir`: an operator's own
 /// `SP1_GROTH16_QUEUE_DIR`), which the miner made private if it was missing, the access list and the
 /// label of a Low directory. It is the operator's, so nothing there is removed or set aside: one
@@ -621,8 +685,12 @@ fn named_plain_dir(dir: &Path, what: &str) -> Result<(), String> {
 enum Chore {
     /// Remove this tree (a set-aside directory, a dead worker's progress directory).
     Remove(PathBuf),
+    /// Remove this directory once the worker whose handle this is has ended.
+    RemoveWhenGone(PathBuf, std::sync::Weak<OwnedHandle>),
     /// Remove the SP1 progress files dead workers of older versions left in the shared `tmp`.
     SweepProgressFiles(PathBuf),
+    /// Remove the progress directories ([`progress_dir`]) of miners that are gone.
+    SweepProgressDirs(PathBuf),
 }
 
 /// At most this many entries are removed per chore, and a chore stops starting new deletes after
@@ -664,6 +732,12 @@ pub(super) fn remove_later(path: PathBuf) {
     queue(Chore::Remove(path));
 }
 
+/// Removes `dir` on the background clean-up thread once the worker `worker` (its process handle)
+/// has ended.
+pub(super) fn remove_when_gone(dir: PathBuf, worker: std::sync::Weak<OwnedHandle>) {
+    queue(Chore::RemoveWhenGone(dir, worker));
+}
+
 /// Removes, on the background clean-up thread, the progress files (`zkminer-sp1-progress-<pid>.txt`)
 /// of SP1 workers that are gone from `tmp`, the Low workers' shared temporary directory, where
 /// workers of older versions wrote them.
@@ -671,14 +745,36 @@ pub(super) fn sweep_progress_files(tmp: PathBuf) {
     queue(Chore::SweepProgressFiles(tmp));
 }
 
-/// The background clean-up: each chore as it comes.
+/// The background clean-up: each chore as it comes, and every minute the directories of workers
+/// that have ended since.
 fn clean_up(rx: std::sync::mpsc::Receiver<Chore>) {
-    while let Ok(chore) = rx.recv() {
-        match chore {
-            Chore::Remove(path) => remove_tree(&path),
-            Chore::SweepProgressFiles(tmp) => sweep_dead_progress_files(&tmp),
+    let mut waiting: Vec<(PathBuf, std::sync::Weak<OwnedHandle>, u32)> = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Chore::Remove(path)) => remove_tree(&path),
+            Ok(Chore::RemoveWhenGone(dir, worker)) => waiting.push((dir, worker, 0)),
+            Ok(Chore::SweepProgressFiles(tmp)) => sweep_dead_progress_files(&tmp),
+            Ok(Chore::SweepProgressDirs(parent)) => sweep_dead_progress_dirs(&parent),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
         }
+        waiting.retain_mut(|(dir, worker, tries)| {
+            if worker.upgrade().is_some_and(|h| !ended(&h)) {
+                return true;
+            }
+            remove_tree(dir);
+            *tries += 1;
+            // Its server may still be closing the file: tried again a few times, then left.
+            std::fs::symlink_metadata(&*dir).is_ok() && *tries < 5
+        });
     }
+}
+
+/// Whether the process `handle` has ended.
+fn ended(handle: &OwnedHandle) -> bool {
+    const WAIT_OBJECT_0: u32 = 0;
+    // SAFETY: a valid process handle; a wait of no time.
+    unsafe { super::WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
 }
 
 /// Removes the tree at `path`, never following a link in it, within [`CHORE_ENTRIES`] and
@@ -739,9 +835,32 @@ fn sweep_dead_progress_files(tmp: &Path) {
     }
 }
 
+/// The progress directories in `parent` of miners that are gone ([`progress_owner_gone`]), removed
+/// within [`CHORE_ENTRIES`] and [`CHORE_BUDGET`].
+fn sweep_dead_progress_dirs(parent: &Path) {
+    let Ok(read) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let start = Instant::now();
+    for entry in read.flatten().take(CHORE_ENTRIES) {
+        if start.elapsed() > CHORE_BUDGET {
+            return;
+        }
+        if entry.file_name().to_str().is_some_and(progress_owner_gone) {
+            remove_tree(&entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn sweep_dead_progress_files_now(tmp: &Path) {
     sweep_dead_progress_files(tmp)
+}
+
+/// Tests: has the background clean-up look at the directories of workers that ended, now.
+#[cfg(test)]
+pub(super) fn clean_up_now() {
+    queue(Chore::Remove(PathBuf::new()));
 }
 
 #[cfg(test)]
