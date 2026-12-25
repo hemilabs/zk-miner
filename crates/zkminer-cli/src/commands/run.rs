@@ -2375,21 +2375,61 @@ async fn check_pq_unit() {
         return;
     }
     let expected = pq::host_pq_params();
-    let ready = tokio::task::spawn_blocking(move || pool.pq_unit().ensure_ready(expected))
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .and_then(|r| r);
-    let was = PQ_UNIT_READY.swap(ready.is_ok(), std::sync::atomic::Ordering::SeqCst);
-    match ready {
-        Ok(()) if !was => tracing::info!(
-            "Keccak STARK: the CPU unit answers this build's parameters — hash ids can be claimed"
-        ),
-        Err(e) => tracing::error!(
-            "PAGE: Keccak STARK: the CPU unit is not ready ({e:#}) — NOT claiming \
-             risczero.keccak-stark.v1.r2 or risczero.groth16+keccak-stark.v1.r2 jobs"
-        ),
-        _ => {}
+    run_unit_check(
+        &PQ_UNIT_CHECKING,
+        move || pool.pq_unit().ensure_ready(expected),
+        PQ_UNIT_CHECK_WAIT,
+    )
+    .await;
+}
+
+/// A readiness check of the Keccak STARK CPU unit is running ([`run_unit_check`]).
+static PQ_UNIT_CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long a caller of [`check_pq_unit`] waits for its answer: an idle unit answers at once. One
+/// busy with a Rewrap holds its lock for up to 600 s, and the brain (claims, recovery, the nonce
+/// watchdog) must never wait that out: the check then finishes on its own and sets
+/// [`PQ_UNIT_READY`] when it does.
+const PQ_UNIT_CHECK_WAIT: Duration = Duration::from_secs(5);
+
+/// Run the unit readiness `check` on a blocking thread in a task of its own, one at a time (`running`;
+/// a call while one runs returns at once), and wait for it at most `wait`. Its answer sets
+/// [`PQ_UNIT_READY`] whenever it comes.
+async fn run_unit_check(
+    running: &'static std::sync::atomic::AtomicBool,
+    check: impl FnOnce() -> Result<()> + Send + 'static,
+    wait: Duration,
+) {
+    use std::sync::atomic::Ordering;
+    if running.swap(true, Ordering::SeqCst) {
+        return;
     }
+    struct Done(&'static std::sync::atomic::AtomicBool);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let task = tokio::spawn(async move {
+        let _done = Done(running);
+        let ready = tokio::task::spawn_blocking(check)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .and_then(|r| r);
+        let was = PQ_UNIT_READY.swap(ready.is_ok(), Ordering::SeqCst);
+        match ready {
+            Ok(()) if !was => tracing::info!(
+                "Keccak STARK: the CPU unit answers this build's parameters — hash ids can be claimed"
+            ),
+            Err(e) => tracing::error!(
+                "PAGE: Keccak STARK: the CPU unit is not ready ({e:#}) — NOT claiming \
+                 risczero.keccak-stark.v1.r2 or risczero.groth16+keccak-stark.v1.r2 jobs"
+            ),
+            _ => {}
+        }
+    });
+    // Dropped at the deadline, the task runs on.
+    let _ = tokio::time::timeout(wait, task).await;
 }
 
 /// The first 4 bytes of every SP1 circuit v6.1.0 Groth16 seal (`VERIFIER_HASH()[0:4]`), which the SP1
@@ -31518,6 +31558,51 @@ mod r2_sizing_tests {
             .get()
             .and_then(|m| m.lock().ok().and_then(|m| m.get(&jid).copied()));
         assert_eq!(k, None);
+    }
+
+    /// The brain never waits for a Keccak unit busy with a Rewrap (its lock held up to 600 s): the
+    /// check returns at its short wait, a second check while one runs returns at once, and the
+    /// answer still lands when the unit lets go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_keccak_unit_check_never_holds_the_brain_behind_a_busy_unit() {
+        static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let unit = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let held = unit.lock().unwrap();
+        let u = unit.clone();
+        let t = std::time::Instant::now();
+        PQ_UNIT_READY.store(false, std::sync::atomic::Ordering::SeqCst);
+        run_unit_check(
+            &RUNNING,
+            move || {
+                let _g = u.lock().unwrap();
+                Ok(())
+            },
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(RUNNING.load(std::sync::atomic::Ordering::SeqCst));
+        let t = std::time::Instant::now();
+        run_unit_check(&RUNNING, || Ok(()), Duration::from_secs(10)).await;
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "one at a time: no queueing"
+        );
+        drop(held);
+        for _ in 0..100 {
+            if !RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!RUNNING.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(PQ_UNIT_READY.load(std::sync::atomic::Ordering::SeqCst));
+        let src = include_str!("run.rs");
+        let f = &src[src.find("\nasync fn check_pq_unit()").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        assert!(
+            f.contains("run_unit_check(") && !f.contains("ensure_ready(expected))\n        .await")
+        );
     }
 
     /// The breaker's marks, its failures and its hold come back after a restart (kept in the slash
