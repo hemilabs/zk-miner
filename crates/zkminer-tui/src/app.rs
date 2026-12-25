@@ -1127,6 +1127,9 @@ pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
     tokio::spawn(async move {
         // Run in a task of its own: a panic in it ends that task, not this one, and the hold it
         // put on claims is lifted here either way. It used to stay for the process's life.
+        // MERGE NOTE: where this body moves into a function that every start path spawns (a
+        // start with kept locks runs the benchmark after their proofs), this catch and
+        // `startup_benchmark_failed` go inside that function, so every path has them.
         let ran = tokio::spawn(run_streaming_gpu_benchmark(state.clone())).await;
         let mut s = state.write().await;
         if let Some(why) = startup_benchmark_failed(&mut s, ran) {
