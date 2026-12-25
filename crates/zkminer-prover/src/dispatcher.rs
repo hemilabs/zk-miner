@@ -11641,6 +11641,21 @@ impl WorkerPool {
                 entry.intentional_kill.clone(),
             )
         });
+        // Windows: what the host's commit and this worker's job do while it measures, so that a
+        // death the host's shortage caused is told from one the measurement caused
+        // (`memory::measure_death_is_the_hosts`). Only on a measure worker, whose job holds this
+        // measurement and nothing else.
+        #[cfg(windows)]
+        let low_water = self.measure_workers.contains_key(backend).then(|| {
+            let pid = entry.pid.load(Ordering::Acquire);
+            (
+                crate::memory::job_commit_of(pid),
+                crate::memory::LowWater::start(Some((
+                    pid,
+                    entry.pid_starttime.load(Ordering::Acquire),
+                ))),
+            )
+        });
         let sent = handle.send(&WorkerCommand::Execute {
             request_id,
             elf: elf.to_vec(),
@@ -11700,7 +11715,8 @@ impl WorkerPool {
                 // that (a Rust allocation that fails aborts). The guest's doing, never the host's:
                 // a death like any other below, which the caller strikes as Linux strikes a
                 // measure worker its cgroup ended.
-                let e = match handle.memory_limit_hit() {
+                let limit_hit = handle.memory_limit_hit();
+                let e = match limit_hit {
                     Some(limit) => {
                         note_measure_limit_hit(key, limit);
                         e.context(measure_limit_context(key, limit))
@@ -11750,17 +11766,52 @@ impl WorkerPool {
                     // which may have chosen it (`WorkerHandle::exited_declined`), so the slot is not
                     // declined and the (program, input) answers for the death like any other.
                     //
-                    // NOTE (D-A / finding C, DEFERRED to D-B): a measure-worker death caused by a HOST
-                    // OOM is environmental, not slot ill-health, and ideally would not count against
-                    // the slot (like `prove_on_slot`'s `died_of_host_oom` path). A v3 attempt to
-                    // reclassify it here via `mark_slot_dead` + `HostMemoryShortage{attempted:true}`
-                    // was REVERTED: `died_of_host_oom` is subtree-wide (it cannot attribute the OOM to
-                    // this worker vs. a co-resident balloon), and removing the `mark_slot_failed`
-                    // retire removes the only bound on a rotating balloon-OOM storm — making it
-                    // unbounded and invisible, strictly worse than this behaviour. Correct handling
-                    // needs D-B's per-process balloon bound first; until then, keeping the retire is
-                    // the safer choice (it throttles an OOM storm, and a retired measure pool now
-                    // surfaces via `measure_pool_live` / the headless health log).
+                    // Windows: a death in a commit shortage the measurement did not cause (its job,
+                    // read whole, held no more than its charge, and no limit refused it) is the
+                    // host's: `HostMemoryShortage { attempted }`, which the caller strikes with a
+                    // verdict that ends, not the permanent one. Sound here because the job limit
+                    // bounds each measurement's own growth and its charge was set aside for it: a
+                    // storm of such deaths needs the host itself short, and then new measurements
+                    // are refused their charge before they start.
+                    #[cfg(windows)]
+                    if let Some((held_at_start, low_water)) = &low_water {
+                        let code = handle.exit_code(Duration::from_secs(1));
+                        if limit_hit.is_none()
+                            && crate::memory::measure_death_is_the_hosts(
+                                code,
+                                low_water.started_at(),
+                                low_water.lowest(),
+                                *held_at_start,
+                                low_water.tree_peak(),
+                                low_water.tree_complete(),
+                                measure_commit,
+                            )
+                        {
+                            tracing::warn!(
+                                "measure worker {key} died while the host was out of commit \
+                                 (least free {} MiB), within what the measurement was charged: \
+                                 the host's shortage, not the job's",
+                                low_water.lowest().unwrap_or(0) >> 20
+                            );
+                            Self::mark_slot_dead(&mut slot, entry);
+                            return Err(anyhow::Error::new(
+                                zkminer_prover_protocol::types::HostMemoryShortage {
+                                    kind: zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
+                                    attempted: true,
+                                    slot_key: key.to_string(),
+                                    needed: measure_commit,
+                                    reserved: self.reserved_host_memory(),
+                                    available: crate::memory::mem_available_bytes().unwrap_or(0),
+                                },
+                            ));
+                        }
+                    }
+                    // Elsewhere a measure-worker death to a HOST OOM still counts against the slot
+                    // and the (program, input): `died_of_host_oom` is subtree-wide (it cannot
+                    // attribute the OOM to this worker vs. a co-resident balloon), and removing the
+                    // `mark_slot_failed` retire removes the only bound on a rotating balloon-OOM
+                    // storm. Keeping the retire throttles such a storm, and a retired measure pool
+                    // surfaces via `measure_pool_live` / the headless health log.
                     Self::mark_slot_failed(&mut slot, entry);
                     return Err(e);
                 }

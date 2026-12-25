@@ -24044,8 +24044,9 @@ async fn measure_cycles(
                 }
             }
             Ok((Err(e), _)) => {
-                // Nothing ran, for a reason that is this host's (each is handled below): the ELF is
-                // kept for the next attempt (after the loop).
+                // Nothing ran, for a reason that is this host's, or (a shortage it ran into) the
+                // host's memory ran out under it (each is handled below): the ELF is kept for the
+                // next attempt (after the loop).
                 {
                     use zkminer_prover_protocol::types as t;
                     not_run |= e.downcast_ref::<t::HostMemoryShortage>().is_some()
@@ -24058,13 +24059,49 @@ async fn measure_cycles(
                 // over-committed) is TRANSIENT — nothing ran, the program is fine — so never strike or
                 // negative-cache it; skip and let a later tick retry once memory frees. Must precede
                 // the strike logic below, which would otherwise treat it as a repeatable execute
-                // failure and eventually negative-cache a perfectly measurable program. (A
-                // measure-worker death to a HOST OOM is NOT surfaced as HostMemoryShortage from the
-                // measure path — see the dispatcher note on finding C deferred to D-B — so it flows
-                // through the generic strike path below, exactly as at HEAD.)
-                if e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
-                    .is_some()
+                // failure and eventually negative-cache a perfectly measurable program.
+                if let Some(shortage) =
+                    e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
                 {
+                    // Except a measurement that ran: on Windows the dispatcher reads a measure
+                    // worker's death as the host's when the host ran short of commit while its job
+                    // held no more than its charge (`memory::measure_death_is_the_hosts`; elsewhere
+                    // a death to a host OOM is not told apart and is struck below). A guest that
+                    // runs the host short within its charge reads the same, so it is struck still,
+                    // but the verdict three bring ends (`insert_unmeasurable`, as for a
+                    // timeout), never the permanent one: an honest input is measured again once
+                    // the host has memory, and no submitter is held for the host's state.
+                    if shortage.attempted {
+                        let strikes = bump_measure_strikes(
+                            measure_strikes,
+                            backend,
+                            po2,
+                            program_id,
+                            input_hash,
+                        );
+                        if strikes >= MEASURE_TIMEOUT_STRIKES {
+                            tracing::warn!(
+                                "measure {} ({backend}): its measure worker died while the host was \
+                                 out of memory {strikes} times — not measured again for a while",
+                                short_id(program_id)
+                            );
+                            insert_unmeasurable(measured, backend, po2, program_id, input_hash);
+                            clear_measure_strikes(
+                                measure_strikes,
+                                backend,
+                                po2,
+                                program_id,
+                                input_hash,
+                            );
+                        } else {
+                            tracing::debug!(
+                                "measure {} ({backend}): its measure worker died while the host was \
+                                 out of memory (#{strikes})",
+                                short_id(program_id)
+                            );
+                        }
+                        continue;
+                    }
                     tracing::debug!(
                         "measure {}: deferred — host RAM is committed, not sizing now (transient)",
                         short_id(program_id)
@@ -31584,6 +31621,36 @@ mod r2_sizing_tests {
         // Unsized: floored, never zero.
         assert_eq!(est(1, None), FALLBACK_ESTIMATED_CYCLES);
         assert_eq!(est(0, None), FALLBACK_ESTIMATED_CYCLES);
+    }
+
+    /// A measurement whose worker died while the host was out of memory (the dispatcher's
+    /// `HostMemoryShortage { attempted }`) is struck, and three such set its input aside for the
+    /// timeout's while (`insert_unmeasurable`), never for good; a refusal before anything ran is
+    /// not struck at all.
+    #[test]
+    fn a_measurement_the_host_ran_short_under_is_struck_with_a_verdict_that_ends() {
+        let src = include_str!("run.rs");
+        let measure = src
+            .split_once("\nasync fn measure_cycles(")
+            .expect("measure_cycles moved; move this test with it")
+            .1;
+        let measure = &measure[..measure.find("\nasync fn ").unwrap_or(measure.len())];
+        let arm = measure
+            .find("if shortage.attempted {")
+            .expect("a shortage a measurement ran into has an arm");
+        let arm = &measure[arm..];
+        let arm = &arm[..arm.find("continue;").expect("and ends there")];
+        assert!(arm.contains("bump_measure_strikes("));
+        assert!(
+            arm.contains("insert_unmeasurable(measured, backend, po2, program_id, input_hash);")
+        );
+        assert!(!arm.contains("UNMEASURABLE_CYCLES"));
+        // The refusal's transient handling comes after the arm, so only a refusal reaches it.
+        let at = measure.find("if shortage.attempted {").unwrap();
+        let starved = measure
+            .find(".refused(backend, std::time::Instant::now());")
+            .unwrap();
+        assert!(at < starved);
     }
 
     #[test]

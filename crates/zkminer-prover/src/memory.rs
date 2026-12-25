@@ -3468,6 +3468,37 @@ pub fn windows_failure_is_host_shortage(
     windows_failure_is_host_shortage_needing(exit_code, start, lowest, 0)
 }
 
+/// Windows: did a measurement whose worker died without answering die of the HOST's commit
+/// shortage, rather than of its own doing? Only if the host ran short while it ran
+/// (`windows_failure_is_host_shortage`, the miner's own samples), and its worker's job, read whole at
+/// the start (`held_at_start`) and at every sample (`job_peak`, `job_complete`), never held more
+/// than it held at the start plus what the measurement was charged (`charge`): it then took no
+/// commit it had not been set aside, so what ran the host short was something else.
+///
+/// A measurement that took more than its charge, whose job could not be read whole, or whose job
+/// limit refused it (asked by the caller) caused the shortage or may have: its own failure, struck
+/// as any death is. A guest that runs the host short within its charge is not told apart from an
+/// honest heavy one; the caller gives such a death a verdict that ends (`run.rs`), never a
+/// permanent one, nor one free of strikes.
+pub fn measure_death_is_the_hosts(
+    exit_code: Option<i32>,
+    start: Option<u64>,
+    lowest: Option<u64>,
+    held_at_start: Option<CommitHeld>,
+    job_peak: Option<u64>,
+    job_complete: bool,
+    charge: u64,
+) -> bool {
+    let Some(held) = held_at_start.filter(|h| h.complete) else {
+        return false;
+    };
+    let Some(peak) = job_peak.filter(|_| job_complete) else {
+        return false;
+    };
+    peak <= held.commit().saturating_add(charge)
+        && windows_failure_is_host_shortage(exit_code, start, lowest)
+}
+
 /// [`windows_failure_is_host_shortage`] for a proof that had `still_to_take` bytes of its commit
 /// charge still to take (its charge less what its worker was seen to commit at most): an exit code
 /// that says it could not get memory counts while free commit was below that too, not only at the
@@ -5433,6 +5464,50 @@ mod windows_commit_tests {
         let mut same = LearnedPeaks::new();
         learn_peak(&mut same, None, 37 * GIB, published);
         assert!(!learn_peak(&mut same, None, 37 * GIB, published));
+    }
+
+    /// A measurement that died while the host was short is the host's only if its job, read whole,
+    /// stayed within what it held at the start plus its charge; one that took more caused the
+    /// shortage (the guest that runs the host short gets its own failure), and a reading that is
+    /// not whole proves nothing.
+    #[test]
+    fn a_measurement_that_ran_the_host_short_is_its_own_failure() {
+        let whole = |commit: u64| CommitHeld {
+            private: commit,
+            shared: 0,
+            ram: 0,
+            complete: true,
+        };
+        let short = (Some(20 * GIB), Some(GIB));
+        let charge = 44 * GIB;
+        let at_start = Some(whole(8 * GIB));
+        let host = |peak: u64, complete: bool, held: Option<CommitHeld>, (start, low)| {
+            measure_death_is_the_hosts(None, start, low, held, Some(peak), complete, charge)
+        };
+        // Within its charge while the host ran short: another's doing.
+        assert!(host(30 * GIB, true, at_start, short));
+        assert!(host(52 * GIB, true, at_start, short));
+        // Past it: its own, however short the host was.
+        assert!(!host(52 * GIB + 1, true, at_start, short));
+        // Not read whole, at the start or at a sample: its own.
+        assert!(!host(30 * GIB, false, at_start, short));
+        let partial = Some(CommitHeld {
+            complete: false,
+            ..whole(8 * GIB)
+        });
+        assert!(!host(30 * GIB, true, partial, short));
+        assert!(!host(30 * GIB, true, None, short));
+        // The host never short: its own.
+        assert!(!host(
+            30 * GIB,
+            true,
+            at_start,
+            (Some(20 * GIB), Some(18 * GIB))
+        ));
+        // No reading at all.
+        assert!(!measure_death_is_the_hosts(
+            None, short.0, short.1, at_start, None, true, charge
+        ));
     }
 
     /// An exit code that says the worker could not get memory counts as the host's also while free
