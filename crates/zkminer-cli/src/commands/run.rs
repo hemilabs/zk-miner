@@ -30461,7 +30461,6 @@ mod tests {",
         assert!(code.contains(
             "if e.downcast_ref::<zkminer_prover_protocol::types::ShortageOutsideTheJob>()"
         ));
-        assert!(code.contains("&& !host_short_outside\n                        {"));
         // A lock no card of its backend can ever be admitted for here waits, free, for the host to
         // change, never given up as hopeless, and a budget that runs out meanwhile marks nobody.
         assert!(code.contains(
@@ -30470,7 +30469,7 @@ mod tests {",
         assert!(code.contains(
             "&& !host_too_small\n                            && !pool.fits_when_ours_finish("
         ));
-        assert!(code.contains("&& !waiting_for_host\n                        {"));
+        assert!(code.contains("&& !waiting_for_host\n                            && !host_short_outside\n                        {"));
     }
 
     /// The same property for the host-memory class, where a forgery buys the opposite prize:
