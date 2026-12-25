@@ -212,8 +212,9 @@ fn second_open_is_refused_while_the_lock_is_held() {
     );
 }
 
-/// Windows: `.lock` refuses read and write up, so no Low-integrity process of the user can take it
-/// while the miner does not hold it.
+/// Windows: `.lock` refuses read, write and execute up, so no Low-integrity process of the user can
+/// take it while the miner does not hold it, nor open it for execute with no sharing (which no-read
+/// and no-write-up alone allow) and keep the store from opening.
 #[cfg(windows)]
 #[test]
 fn the_lock_file_is_closed_to_low_integrity() {
@@ -225,7 +226,7 @@ fn the_lock_file_is_closed_to_low_integrity() {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains(r"Mandatory Label\Medium Mandatory Level:(NW,NR)"),
+        text.contains(r"Mandatory Label\Medium Mandatory Level:(NW,NR,NX)"),
         "{text}"
     );
 }

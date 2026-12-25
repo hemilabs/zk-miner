@@ -1573,7 +1573,8 @@ mod tests {
                 sacl.iter().any(|ace| {
                     let f: Vec<&str> = ace.split(';').collect();
                     f.first() == Some(&"ML")
-                        && f.get(2).is_some_and(|p| p.contains("NR"))
+                        && f.get(2)
+                            .is_some_and(|p| p.contains("NR") && p.contains("NX"))
                         && f.get(5) == Some(&"ME")
                 }),
                 "{}: {sddl}",

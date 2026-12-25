@@ -1236,10 +1236,12 @@ pub(crate) fn clear_nonblock(_f: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// Labels the open file `f` Medium, refusing read and write up: no Low-integrity process of the
-/// user (a GPU worker) can open it with the access `LockFileEx` takes, so none can hold `.lock`
-/// while the miner does not and keep the store from opening. Through a second handle to the same
-/// file object (`ReOpenFile`, never a path), with the right a label needs.
+/// Labels the open file `f` Medium, refusing read, write and execute up: no Low-integrity process
+/// of the user (a GPU worker) can open it with the access `LockFileEx` takes, so none can hold
+/// `.lock` while the miner does not and keep the store from opening, nor open it at all (read and
+/// write up alone leave it the execute rights, and a handle opened with them and no sharing keeps
+/// the store from opening the file). Through a second handle to the same file object
+/// (`ReOpenFile`, never a path), with the right a label needs.
 pub(crate) fn label_no_read_up(f: &File) -> io::Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1279,7 +1281,7 @@ pub(crate) fn label_no_read_up(f: &File) -> io::Result<()> {
     }
     // SAFETY: just opened.
     let h = unsafe { OwnedHandle::from_raw_handle(h as _) };
-    let sddl: Vec<u16> = "S:(ML;;NWNR;;;ME)".encode_utf16().chain([0]).collect();
+    let sddl: Vec<u16> = "S:(ML;;NWNRNX;;;ME)".encode_utf16().chain([0]).collect();
     let mut sd = std::ptr::null_mut();
     // SAFETY: a NUL-terminated string; the descriptor is freed below.
     if unsafe {

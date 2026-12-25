@@ -6,17 +6,21 @@
 //! snapshotted before the miner labelled the file (the key file between `zkminer init` and the
 //! first run, an old `.env`, a PowerShell history from before the miner labelled histories) or
 //! before the key was removed from it (`NTUSER.DAT` with a `setx` copy of the key's variable) has
-//! no label, and its DACL grants this user, whose SID a Low worker's token also holds. A Low process
-//! reads it through `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy<N>\<path>`.
+//! no label, and its DACL grants this user, whose SID a Low worker's token also holds. Nor does a
+//! copy labelled by a build before this release keep it out: those labelled no-read-up without
+//! no-execute-up, and a Low process reads such a file through an execute-only mapping. A Low
+//! process reads either through `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy<N>\<path>`.
 //!
 //! [`inspect`] lists the snapshot devices in the object manager's `\Device` directory (any user may)
 //! and looks at each copy of the key file, `~/.zkminer/.env`, PowerShell's command histories and the
 //! user's registry hive in the snapshots of the volume that holds them:
 //!
-//! - an unlabelled copy of the key file this account can read is an exposure;
-//! - an unlabelled `.env` or history copy is read here (the miner, at Medium, is trusted with the
-//!   key) and searched for the key variable's *name* only; a hit is an exposure. The value is never
-//!   looked at or logged, and the buffers are zeroed;
+//! - a copy of the key file this account can read, with no label that keeps Low processes from
+//!   reading it (no-read-up and no-execute-up: `windows_sandbox::label_keeps_low_from_reading`),
+//!   is an exposure;
+//! - such a `.env` or history copy is read here (the miner, at Medium, is trusted with the key) and
+//!   searched for the key variable's *name* only; a hit is an exposure. The value is never looked
+//!   at or logged, and the buffers are zeroed;
 //! - the hive is copied (with its `.LOG1`/`.LOG2`) to a fresh directory Low processes cannot read,
 //!   loaded as an application hive (`RegLoadAppKeyW`, no privilege), and `Environment\<variable>`
 //!   is checked for existence; the copies are then deleted.
@@ -176,8 +180,9 @@ impl SnapshotReport {
                 "old copies of the key are kept in Volume Shadow Copies (restore points), where a \
                  Low-integrity worker can read them: {}. A snapshot keeps a file as it was, label \
                  included, so a copy taken before the miner labelled the file (or before the key \
-                 was removed from it) is open to the workers. No Low worker is started until they \
-                 are gone: as an administrator, run `vssadmin list shadows` to find the snapshot \
+                 was removed from it), or labelled by a build before this release (no-read-up \
+                 without no-execute-up, which a Low process reads through an execute mapping), is \
+                 open to the workers. No Low worker is started until they are gone: as an administrator, run `vssadmin list shadows` to find the snapshot \
                  whose \"Shadow Copy Volume\" is the device named above and `vssadmin delete \
                  shadows /shadow={{id}}` (or System Protection > Configure > Delete, which deletes \
                  every restore point of that drive; either way those restore points are lost). \
@@ -400,9 +405,9 @@ enum Verdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Label {
     Absent,
-    /// One that keeps Low processes from reading it.
+    /// One that keeps Low processes from reading it (no-read-up and no-execute-up).
     NoReadUp,
-    /// None, or one Low processes read through.
+    /// None, or one Low processes read through (no-read-up alone among them).
     Open,
     Unreadable(String),
 }
@@ -423,12 +428,16 @@ fn verdict(kind: Kind, label: Label, look: impl FnOnce() -> Content) -> Verdict 
         Label::NoReadUp => Verdict::Safe,
         Label::Unreadable(e) => Verdict::Unknown(format!("its label could not be read: {e}")),
         Label::Open => match (kind, look()) {
-            (Kind::KeyFile, Content::Hit) => {
-                Verdict::Exposed("an unlabelled copy of the key file".to_string())
-            }
-            (Kind::Text, Content::Hit) => {
-                Verdict::Exposed("an unlabelled copy that names the key's variable".to_string())
-            }
+            (Kind::KeyFile, Content::Hit) => Verdict::Exposed(
+                "a copy of the key file a Low process can read (no label, or one without \
+                 no-execute-up)"
+                    .to_string(),
+            ),
+            (Kind::Text, Content::Hit) => Verdict::Exposed(
+                "a copy a Low process can read (no label, or one without no-execute-up) that names \
+                 the key's variable"
+                    .to_string(),
+            ),
             (Kind::Hive, Content::Hit) => Verdict::Exposed(
                 "the user's registry environment kept the key's variable (setx)".to_string(),
             ),
@@ -472,7 +481,8 @@ fn label_of(path: &Path) -> Label {
     }
 }
 
-/// [`Label`] from a label's SDDL (`S:(ML;;NWNR;;;ME)`, or nothing for none).
+/// [`Label`] from a label's SDDL (`S:(ML;;NWNRNX;;;ME)`, or nothing for none): `NoReadUp` only for one
+/// with no-read-up and no-execute-up, the only label a Low process cannot read a file through.
 fn label_from_sddl(sddl: &str) -> Label {
     if crate::windows_sandbox::label_keeps_low_from_reading(sddl) {
         Label::NoReadUp
@@ -1055,10 +1065,20 @@ mod tests {
 
     #[test]
     fn labels_and_verdicts() {
-        assert_eq!(label_from_sddl("S:(ML;;NWNR;;;ME)"), Label::NoReadUp);
+        assert_eq!(label_from_sddl("S:(ML;;NWNRNX;;;ME)"), Label::NoReadUp);
+        // What builds before this release set: a Low process reads it through an execute view.
+        assert_eq!(label_from_sddl("S:(ML;;NWNR;;;ME)"), Label::Open);
+        assert_eq!(label_from_sddl("S:(ML;;NWNX;;;ME)"), Label::Open);
         assert_eq!(label_from_sddl("S:(ML;;NW;;;ME)"), Label::Open);
-        assert_eq!(label_from_sddl("S:(ML;;NWNR;;;LW)"), Label::Open);
+        assert_eq!(label_from_sddl("S:(ML;;NWNRNX;;;LW)"), Label::Open);
         assert_eq!(label_from_sddl(""), Label::Open);
+        // So a key file copy so labelled, readable here, is an exposure.
+        assert!(matches!(
+            verdict(Kind::KeyFile, label_from_sddl("S:(ML;;NWNR;;;ME)"), || {
+                Content::Hit
+            }),
+            Verdict::Exposed(_)
+        ));
 
         let never = || -> Content { panic!("a labelled or missing copy is never read") };
         assert_eq!(

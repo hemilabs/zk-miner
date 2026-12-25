@@ -2362,9 +2362,11 @@ impl Drop for Descriptor {
     }
 }
 
-/// Gives directory `dir` a Medium label refusing read and write up, inherited by what is created in
-/// it: no Low process of the user (a GPU worker) can read the files the miner writes there, though
-/// the user's own temp directory lets it (only write up is refused by the implicit label).
+/// Gives directory `dir` a Medium label refusing read, write and execute up, inherited by what is
+/// created in it: no Low process of the user (a GPU worker) can read the files the miner writes
+/// there, though the user's own temp directory lets it (only write up is refused by the implicit
+/// label). Execute up too: with read up refused alone, a Low process still opens a file for
+/// execute and reads it through an execute-only mapping.
 pub fn label_no_read_up(dir: &Path) -> Result<(), SandboxError> {
     #[link(name = "advapi32")]
     extern "system" {
@@ -2376,7 +2378,7 @@ pub fn label_no_read_up(dir: &Path) -> Result<(), SandboxError> {
         ) -> i32;
     }
     const LABEL_SECURITY_INFORMATION: u32 = 0x10;
-    let sd = Descriptor::new("S:(ML;OICI;NWNR;;;ME)")?;
+    let sd = Descriptor::new("S:(ML;OICI;NWNRNX;;;ME)")?;
     let (mut present, mut defaulted) = (0i32, 0i32);
     let mut sacl: *mut ACL = std::ptr::null_mut();
     // SAFETY: a valid descriptor; the SACL points into it, which lives until the end.

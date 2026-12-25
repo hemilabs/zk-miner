@@ -1457,12 +1457,15 @@ pub(crate) fn has_no_read_up_label(path: &Path) -> io::Result<bool> {
 }
 
 /// The policy of the label in `sddl` (`S:(ML;<flags>;<policy>;;;<level>)`) when its level is
-/// Medium or above.
+/// Medium or above (the label that applies to the object: an inherit-only one does not).
 fn label_policy_from_medium(sddl: &str) -> Option<&str> {
     sddl.split('(').skip(1).find_map(|ace| {
         let fields: Vec<&str> = ace.trim_end_matches(')').split(';').collect();
         match fields.as_slice() {
-            ["ML", _, policy, _, _, level] if matches!(*level, "ME" | "MP" | "HI" | "SI") => {
+            ["ML", flags, policy, _, _, level]
+                if matches!(*level, "ME" | "MP" | "HI" | "SI")
+                    && !sddl_tokens(flags).contains("IO") =>
+            {
                 Some(*policy)
             }
             _ => None,
@@ -1470,10 +1473,15 @@ fn label_policy_from_medium(sddl: &str) -> Option<&str> {
     })
 }
 
-/// Whether the label in `sddl` has no-read-up at Medium or above: what keeps a Low process from
-/// reading a copy no one replaces (one kept in a restore point).
+/// Whether the label in `sddl` keeps a Low process from reading the file: no-read-up AND
+/// no-execute-up at Medium or above, what keeps one from reading a copy no one replaces (one kept
+/// in a restore point). No-read-up alone does not: it withholds the generic read rights only, and a
+/// Low process the DACL grants still opens the file for execute, maps it with an execute-only view
+/// and reads every byte (measured). Builds before this release labelled the key file, `.env`, the
+/// journal and the config so.
 pub(crate) fn label_keeps_low_from_reading(sddl: &str) -> bool {
-    label_policy_from_medium(sddl).is_some_and(|policy| policy.contains("NR"))
+    label_policy_from_medium(sddl)
+        .is_some_and(|policy| ["NR", "NX"].iter().all(|part| policy.contains(part)))
 }
 
 /// Whether the label in `sddl` gives a Low process nothing of a file: no-write-up, no-read-up and
@@ -4486,12 +4494,27 @@ mod tests {
         assert!(!label_closes_file_to_low("S:(ML;;NRNX;;;ME)"));
         assert!(!label_closes_file_to_low("S:(ML;;NWNRNX;;;LW)"));
         assert!(!label_closes_file_to_low("S:"));
-        assert!(label_keeps_low_from_reading("S:(ML;;NWNR;;;ME)"));
-        assert!(label_keeps_low_from_reading("S:(ML;;NRNW;;;HI)"));
-        assert!(!label_keeps_low_from_reading("S:(ML;;NW;;;ME)"));
-        assert!(!label_keeps_low_from_reading("S:(ML;;NWNR;;;LW)"));
-        assert!(!label_keeps_low_from_reading("S:"));
-        assert!(!label_keeps_low_from_reading(""));
+        // What keeps a Low process from reading a copy: no-read-up and no-execute-up. No-read-up
+        // alone (what builds before this release set) does not: an execute view reads the file.
+        for (sddl, reads_stopped) in [
+            ("S:(ML;;NWNRNX;;;ME)", true),
+            ("S:(ML;;NRNX;;;ME)", true),
+            ("S:AI(ML;ID;NXNRNW;;;HI)", true),
+            ("S:(ML;;NWNR;;;ME)", false),
+            ("S:(ML;;NRNW;;;HI)", false),
+            ("S:(ML;;NR;;;ME)", false),
+            ("S:(ML;;NWNX;;;ME)", false),
+            ("S:(ML;;NX;;;ME)", false),
+            ("S:(ML;;NW;;;ME)", false),
+            ("S:(ML;;NWNRNX;;;LW)", false),
+            // An inherit-only label does not apply to the object it is on.
+            ("S:(ML;OIIO;NWNRNX;;;ME)", false),
+            ("S:", false),
+            ("", false),
+        ] {
+            assert_eq!(label_keeps_low_from_reading(sddl), reads_stopped, "{sddl}");
+        }
+        assert!(!label_closes_file_to_low("S:(ML;OIIO;NWNRNX;;;ME)"));
     }
 
     /// The same process at Medium: its environment and pipes work, it gets no handle it was not

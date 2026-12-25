@@ -1553,8 +1553,10 @@ Worth knowing:
   worker can read an unlabelled copy through the snapshot: the key file as it was between `zkminer
   init` and the first run, an old `.env`, a PowerShell history from before the miner labelled it,
   or `NTUSER.DAT` from while a `setx` copy of the key's variable existed. At start (and in
-  `zkminer doctor`) the miner looks at the snapshots of those files' drive: an unlabelled copy of
-  the key file, or an unlabelled `.env` or history copy, or a snapshot hive's `Environment`, that
+  `zkminer doctor`) the miner looks at the snapshots of those files' drive: a copy of the key
+  file a Low process can read (no label, or the label builds before this release set: no-read-up
+  without no-execute-up, which a Low process reads through an execute mapping), or such a `.env`
+  or history copy, or a snapshot hive's `Environment`, that
   names the key's variable (it looks for the name only, in plain text and in UTF-16, which
   PowerShell's `>` writes) keeps the workers from starting (`PAGE:
   SECRETS-IN-SNAPSHOT`); a copy it cannot check is only paged (`PAGE: SNAPSHOT-UNCHECKED`) and
@@ -2061,6 +2063,18 @@ Check these before restarting a miner (or a script) on this version:
   lock near its cutoff unless you fix it and restart first. Fix the file and start again to claim.
   `zkminer stop --keep-locks` checks the config first and refuses to stop a miner whose next start
   would not drive the locks it keeps.
+- **Windows: a key used with Low-integrity workers on a build before this one may have been
+  readable to them.** Those builds labelled the key file, `.env`, the job journal and the config
+  no-read-up without no-execute-up, and a Low process reads such a file through an execute
+  mapping (measured). If that host ran requesters' jobs, a guest that broke out of a worker could
+  have read the key: treat it as exposed and move to a new one. `zkminer stop`, `zkminer unstake
+  --all`, `zkminer withdraw` 7 days later; make the new key in a config of its own (`zkminer -c
+  <new folder>\config.toml init --generate-key`: an existing key file is never overwritten); move
+  the HEMI and the ETH to its address with a wallet that holds the old key; `zkminer -c
+  <new folder>\config.toml stake <amount>`; keep the old key until nothing is left on its address.
+  Restore points taken on those builds keep the old label: this build starts no Low worker while
+  one holds a copy of the key (`PAGE: SECRETS-IN-SNAPSHOT`, with the `vssadmin` lines that delete
+  it).
 
 ## Upgrading from a version without `zkminer stop`
 

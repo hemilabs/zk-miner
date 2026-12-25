@@ -934,7 +934,13 @@ escape its executor:
   unpack, a command history PowerShell started since) is put back and paged (`PAGE:
   SECRET-WAS-OPEN`), as a worker that ran meanwhile could have read the file; `zkminer doctor`
   fails while one is unlabelled. A copy elsewhere (an editor's backup beside it, a copy made for a
-  backup) carries no label. A file the account can
+  backup) carries no label. No-execute-up is what makes the label keep a reader out: with
+  no-read-up alone a Low process still opens the file for execute and reads it through an
+  execute-only mapping (measured). Builds before this release labelled the key file, `.env`, the
+  journal and the config that way, so a key used with Low workers on one of them may have been
+  read by a guest that escaped a worker: move the stake to a new key (README, "Upgrading").
+  Every judgement of a label that is to stop a read (the read-back here, the restore-point check)
+  requires both. A file the account can
   neither label nor, as its owner, open to labelling (one another account owns and made private to
   it without `WO`) is paged (`PAGE: SECRETS-UNLABELLED`), and no Low worker starts until it is
   fixed. The label keeps out this user's Low-integrity processes only: what another account of
