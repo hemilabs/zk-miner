@@ -7463,6 +7463,7 @@ pub async fn run(
                     // A fall held for the chain's events (also one carried over a restart): one
                     // small eth_getLogs, outside every lock; nothing when none is pending.
                     slash_latch::explain_pending(&refresh_client).await;
+                    slash_latch::confirm_newest(&refresh_client).await;
                     let mut s = state_refresh.write().await;
                     // Apply each field only if its sub-call succeeded; a single
                     // failed read never wipes the others (they share one snapshot).

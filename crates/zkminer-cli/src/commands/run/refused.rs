@@ -335,6 +335,7 @@ pub(super) async fn hold_and_release(
             if let Ok(data) = client.get_refresh_batch().await {
                 slash_latch::observe(data.stats.as_ref(), data.stake.as_ref());
                 slash_latch::explain_pending(&client).await;
+                slash_latch::confirm_newest(&client).await;
             }
             slash_latch::page_again_if_due();
         }

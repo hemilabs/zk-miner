@@ -256,12 +256,29 @@ pub(crate) struct ProverLatch {
 pub(crate) struct Marks {
     /// The newest reading's block, until a later reading at or above it confirms it.
     newest: Option<u64>,
-    /// A reading far below the confirmed block ([`MARK_LAG_BLOCKS`]): a second one in a row moves
-    /// the mark down to it.
-    far_below: Option<u64>,
+    /// Readings far below the confirmed block ([`MARK_LAG_BLOCKS`]) with none near or above it
+    /// between them: when they last [`MOVE_DOWN_AFTER_SECS`] over [`MOVE_DOWN_READINGS`] readings,
+    /// the mark moves down.
+    far_below: Option<FarBelow>,
+    /// Readings an unconfirmed newest block held back (skipped as older): its block is then asked
+    /// of the node ([`confirm_newest`]).
+    held_back: u32,
     /// What to page for a mark moved down, until the run pages it.
     moved_down: Option<String>,
 }
+
+/// A run of readings far below the confirmed block: since when (unix seconds) and how many.
+#[derive(Debug, Clone, Copy)]
+struct FarBelow {
+    since: u64,
+    readings: u32,
+}
+
+/// How long, and over how many readings, readings must stay far below the confirmed block before
+/// the mark moves down: a pool with one backend far behind serves current readings in between,
+/// which keep the mark; a reset chain or a mark from a wrong answer never does.
+const MOVE_DOWN_AFTER_SECS: u64 = 600;
+const MOVE_DOWN_READINGS: u32 = 4;
 
 /// Two latches that differ only in what a run has seen of block numbers hold the same record: a
 /// change there alone is never a reason to write the file.
@@ -311,7 +328,7 @@ impl ProverLatch {
         // A replica behind the last reading would show an older stake, and then the newer one
         // again as a fall; and an older `jobsSlashed`, and then the newer one again as a slash.
         let after = match obs.block {
-            Some(b) => match self.place(b) {
+            Some(b) => match self.place(b, now) {
                 Placed::Use { after } => after,
                 Placed::Older => return None,
             },
@@ -372,10 +389,12 @@ impl ProverLatch {
     /// the newest it is judged, and confirms the newest (the one written from then on); a little
     /// below (a replica lagging behind, [`MARK_LAG_BLOCKS`]) it is skipped. Far below an unconfirmed
     /// newest, that one was a single answer from far ahead (another chain's, a lie): forgotten.
-    /// Far below the confirmed block, twice in a row, the confirmed block was wrong (a reset test
-    /// chain, a local fork mined ahead): the mark moves down, said in [`Marks::moved_down`], rather
-    /// than every later reading being skipped for good.
-    fn place(&mut self, b: u64) -> Placed {
+    /// Far below the confirmed block for [`MOVE_DOWN_AFTER_SECS`] and [`MOVE_DOWN_READINGS`] with no
+    /// reading near or above it between, the confirmed block was wrong (a reset test chain, a local
+    /// fork mined ahead, a wrong answer): the mark moves down, said in [`Marks::moved_down`], rather
+    /// than every later reading being skipped for good. The reading that moves it is not judged
+    /// (`after: None`: it lowers no count and takes no stake); the readings after it are.
+    fn place(&mut self, b: u64, now: u64) -> Placed {
         let unconfirmed = self.marks.newest.filter(|n| Some(*n) > self.block_seen);
         let Some(newest) = unconfirmed.or(self.block_seen) else {
             self.marks.newest = Some(b);
@@ -385,35 +404,64 @@ impl ProverLatch {
             self.block_seen = Some(newest);
             self.marks.newest = Some(b);
             self.marks.far_below = None;
+            self.marks.held_back = 0;
             return Placed::Use {
                 after: Some(newest),
             };
         }
         if newest - b <= MARK_LAG_BLOCKS {
+            if unconfirmed.is_some() {
+                self.marks.held_back = self.marks.held_back.saturating_add(1);
+            }
+            self.marks.far_below = None;
             return Placed::Older;
         }
         if unconfirmed.is_some() {
             self.marks.newest = None;
-            return self.place(b);
+            self.marks.held_back = 0;
+            return self.place(b, now);
         }
-        match self.marks.far_below {
-            Some(first) if b >= first => {
-                self.marks.moved_down = Some(format!(
-                    "two readings in a row (blocks {first} and {b}) are far below block {newest}, \
-                     the newest the slash latch had seen for this prover: the chain was reset, a \
-                     local fork was mined ahead of it, or that block came from a wrong answer. The \
-                     latch now counts from block {first}; check that `[chain] rpc_url` serves the \
-                     configured chain"
-                ));
-                self.block_seen = Some(first);
-                self.marks.newest = Some(b);
-                self.marks.far_below = None;
-                Placed::Use { after: Some(first) }
-            }
-            _ => {
-                self.marks.far_below = Some(b);
-                Placed::Older
-            }
+        let run = self.marks.far_below.get_or_insert(FarBelow {
+            since: now,
+            readings: 0,
+        });
+        run.readings = run.readings.saturating_add(1);
+        if run.readings < MOVE_DOWN_READINGS || now.saturating_sub(run.since) < MOVE_DOWN_AFTER_SECS
+        {
+            return Placed::Older;
+        }
+        let minutes = now.saturating_sub(run.since) / 60;
+        self.marks.moved_down = Some(format!(
+            "the readings of the last {minutes} min (now block {b}) are all far below block \
+             {newest}, the newest the slash latch had seen for this prover: the chain was reset, a \
+             local fork was mined ahead of it, or that block came from a wrong answer. The latch now \
+             counts from block {b}; check that `[chain] rpc_url` serves the configured chain"
+        ));
+        self.block_seen = None;
+        self.marks.newest = Some(b);
+        self.marks.far_below = None;
+        Placed::Use { after: None }
+    }
+
+    /// The newest reading's block when no later reading confirmed it and it has held readings
+    /// back: the block to ask the node for ([`confirm_newest`]).
+    fn newest_holding_back(&self) -> Option<u64> {
+        self.marks
+            .newest
+            .filter(|n| Some(*n) > self.block_seen && self.marks.held_back > 0)
+    }
+
+    /// The node answered for block `n` (`exists`): a block it has is confirmed; one it has not came
+    /// from a wrong answer and is forgotten, so it holds no reading back.
+    fn newest_checked(&mut self, n: u64, exists: bool) {
+        if self.marks.newest != Some(n) {
+            return;
+        }
+        self.marks.held_back = 0;
+        if exists {
+            self.block_seen = Some(n);
+        } else {
+            self.marks.newest = None;
         }
     }
 
@@ -1156,6 +1204,33 @@ pub(crate) async fn explain_pending(client: &zkminer_chain::client::ChainClient)
         None => Err(anyhow::anyhow!("the block of the fall is not known")),
     };
     with_live(|live| live.explained(&queried, read));
+}
+
+/// Ask the node for the newest reading's block when no later reading confirmed it and it holds
+/// readings back as older (W7-PR-1): a block the node has is confirmed; one it does not have came
+/// from a wrong answer (up to [`MARK_LAG_BLOCKS`] ahead, which would otherwise keep every honest
+/// reading out for up to a day) and is forgotten. Call after [`observe`], outside any lock; it
+/// returns at once unless a reading was held back, so the common cost is nothing. A read that fails
+/// or times out decides nothing.
+pub(crate) async fn confirm_newest(client: &zkminer_chain::client::ChainClient) {
+    use alloy::providers::Provider;
+    let Some(n) = with_live(|live| live.latch.newest_holding_back()).flatten() else {
+        return;
+    };
+    let read = client
+        .provider
+        .get_block_by_number(alloy::eips::BlockNumberOrTag::Number(n));
+    let exists = match tokio::time::timeout(EVENT_READ_TIMEOUT, read).await {
+        Ok(Ok(block)) => block.is_some(),
+        _ => return,
+    };
+    if !exists {
+        tracing::warn!(
+            "slash latch: the node has no block {n}, which one reading came with: that reading's \
+             block is forgotten, and the readings after it are judged"
+        );
+    }
+    with_live(|live| live.latch.newest_checked(n, exists));
 }
 
 /// A release of ours on `job_id` is about to be sent, at `penalty` wei (its job's snapshotted
@@ -2281,41 +2356,96 @@ mod tests {
         );
     }
 
-    /// W7-PR-1: a mark far ahead of the chain (written by a build before the confirmation, or a
-    /// reset test chain) moves down at the second reading in a row far below it, and says so;
-    /// a single one is skipped.
+    /// W7-PR-1, review F1: a mark far ahead of the chain (written by a build before the
+    /// confirmation, or a reset test chain) moves down only once readings have stayed far below it
+    /// for ten minutes and four readings, and says so; the reading that moves it is not judged (it
+    /// lowers no count and takes no stake), the ones after it are.
     #[test]
-    fn a_mark_far_ahead_of_the_chain_moves_down_after_two_readings() {
+    fn a_mark_far_ahead_of_the_chain_moves_down_once_readings_stay_below_it() {
         let mut l = ProverLatch {
-            jobs_slashed_seen: Some(0),
+            jobs_slashed_seen: Some(1),
             total_staked_seen: Some(1_000 * H),
             unstake_seen: Some(0),
             block_seen: Some(10u64.pow(12)),
             ..ProverLatch::default()
         };
-        assert_eq!(l.observe(&reading(1, 1_000 * H, 0, 7_500_000), 100), None);
-        assert!(l.marks.moved_down.is_none());
-        let e = l
-            .observe(&reading(1, 1_000 * H, 0, 7_500_001), 115)
-            .expect("judged again: the slash trips");
-        assert_eq!(e.kind, "SLASHED");
+        for (i, at) in [100, 300, 500, 650].into_iter().enumerate() {
+            assert_eq!(
+                l.observe(&reading(0, 900 * H, 0, 7_500_000 + i as u64), at),
+                None
+            );
+            assert!(l.marks.moved_down.is_none(), "not yet at {at}");
+        }
+        assert_eq!(l.observe(&reading(0, 900 * H, 0, 7_500_010), 700), None);
         let msg = l.marks.moved_down.take().expect("said");
-        assert!(msg.contains("7500000") && msg.contains("rpc_url"), "{msg}");
-        assert_eq!(l.block_seen, Some(7_500_000));
-        // Through a file: the page is the run's.
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join(FILE_NAME);
-        let mut file = LatchFile::default();
-        let mut stale = ProverLatch::default();
-        stale.observe(&reading(0, H, 0, 5), 1);
-        stale.block_seen = Some(10u64.pow(12));
-        file.provers.insert("k".into(), stale);
-        save(&p, &file).unwrap();
-        let mut live = Live::open(p.clone(), "k".into(), true);
-        live.observe(&reading(0, H, 0, 100));
-        live.observe(&reading(0, H, 0, 101));
-        assert!(live.latch.marks.moved_down.is_none(), "taken by the page");
-        assert_eq!(live.latch.block_seen, Some(100));
+        assert!(msg.contains("7500010") && msg.contains("rpc_url"), "{msg}");
+        assert_eq!(
+            (
+                l.jobs_slashed_seen,
+                l.total_staked_seen,
+                l.pending_fall.is_none()
+            ),
+            (Some(1), Some(1_000 * H), true),
+            "the reading that moved it is not judged"
+        );
+        // The next one is placed and judged: a slash trips.
+        let e = l
+            .observe(&reading(2, 1_000 * H, 0, 7_500_011), 715)
+            .expect("a slash");
+        assert_eq!(e.kind, "SLASHED");
+        assert_eq!(l.block_seen, Some(7_500_010));
+    }
+
+    /// Review F1: a pool with one backend a day behind, serving readings between current ones,
+    /// never moves the mark and trips on nothing: neither a stake topped up since nor a slash
+    /// already resumed is seen again.
+    #[test]
+    fn a_backend_a_day_behind_in_a_pool_trips_nothing() {
+        let mut l = ProverLatch::default();
+        l.observe(&reading(1, 1_100 * H, 0, 10_000_000), 100);
+        l.observe(&reading(1, 1_100 * H, 0, 10_000_001), 115);
+        let mut at = 130;
+        for _ in 0..40 {
+            for obs in [
+                reading(0, 1_000 * H, 0, 9_990_000),
+                reading(0, 1_000 * H, 0, 9_990_001),
+                reading(1, 1_100 * H, 0, 10_000_010),
+            ] {
+                assert_eq!(l.observe(&obs, at), None);
+                at += 15;
+            }
+        }
+        assert!(l.tripped.is_none() && l.pending_fall.is_none());
+        assert!(l.marks.moved_down.is_none());
+        assert_eq!(l.jobs_slashed_seen, Some(1));
+    }
+
+    /// W7-PR-1: one answer just under the lag window ahead holds readings back only until the node
+    /// is asked for its block: one it does not have is forgotten (the readings after it are judged);
+    /// one it has is confirmed.
+    #[test]
+    fn a_block_the_node_does_not_have_is_forgotten() {
+        let mut l = ProverLatch::default();
+        l.observe(&reading(0, 1_000 * H, 0, 1_000), 100);
+        l.observe(&reading(0, 1_000 * H, 0, 1_001), 115);
+        assert_eq!(l.observe(&reading(0, 1_000 * H, 0, 8_000), 130), None);
+        assert_eq!(l.newest_holding_back(), None, "nothing held back yet");
+        assert_eq!(l.observe(&reading(1, 1_000 * H, 0, 1_002), 145), None);
+        assert_eq!(l.newest_holding_back(), Some(8_000));
+        l.newest_checked(8_000, false);
+        assert_eq!(l.newest_holding_back(), None);
+        let e = l
+            .observe(&reading(1, 1_000 * H, 0, 1_003), 160)
+            .expect("judged again");
+        assert_eq!(e.kind, "SLASHED");
+        // A block the node has: confirmed, and a reading below it is a replica behind.
+        l.observe(&reading(1, 1_000 * H, 0, 1_010), 175);
+        l.observe(&reading(1, 1_000 * H, 0, 1_005), 190);
+        assert_eq!(l.newest_holding_back(), Some(1_010));
+        l.newest_checked(1_010, true);
+        assert_eq!(l.block_seen, Some(1_010));
+        assert_eq!(l.observe(&reading(0, 2_000 * H, 0, 1_006), 205), None);
+        assert_eq!(l.jobs_slashed_seen, Some(1));
     }
 
     /// A reading that carries no block number cannot be placed and is judged as it comes, whatever
