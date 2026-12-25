@@ -236,18 +236,68 @@ pub enum OwnedHealOutcome {
     RefusedNotOurs,
 }
 
-/// The best chain-time observation so far: the block timestamp that implies the LATEST chain time
-/// now, and the monotonic instant it was read. Every on-chain window (fulfil <= D+G, release < D+G)
-/// is judged by `block.timestamp`, not by this host's clock. A header from a lagging or
-/// load-balanced replica implies an EARLIER chain time and is ignored (only a header that moves the
-/// estimate forward replaces it), so one stale sample can never push the deadline guards late.
-static CHAIN_CLOCK: std::sync::Mutex<Option<(u64, std::time::Instant)>> =
-    std::sync::Mutex::new(None);
+/// How many of the latest header observations the chain clock is read from.
+const CHAIN_CLOCK_WINDOW: usize = 5;
 
-/// The chain time implied by the best observation, if any.
+/// The chain's clock as the last few headers read imply it. Every on-chain window (fulfil <= D+G,
+/// release < D+G) is judged by `block.timestamp`, not by this host's clock.
+///
+/// Each observation (a block timestamp, and when it was read) implies a chain time now: the
+/// timestamp plus the time since. The estimate is the MEDIAN of the last [`CHAIN_CLOCK_WINDOW`]
+/// (the lower of two middle ones; none from a single header), so that no one header decides it:
+/// - a header from a lagging or load-balanced replica implies an EARLIER time; while the others are
+///   fresh it cannot push the deadline guards late;
+/// - a header stamped far AHEAD (a faulty endpoint, a party on the path) cannot push them early
+///   either. The estimate used to be the highest ever implied: one such header made every guard
+///   see no time left for the rest of the process, and held locks were released at the penalty
+///   instead of proven;
+/// - a host clock that really is behind the chain's is still corrected: every header says so, and
+///   from the second one on the estimate follows them.
+///
+/// Wrong headers leave with the window. An endpoint that stamps every header wrong is not what
+/// this guards against.
+#[derive(Debug)]
+struct ChainClock {
+    seen: std::collections::VecDeque<(u64, std::time::Instant)>,
+}
+
+impl ChainClock {
+    const fn new() -> Self {
+        Self {
+            seen: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn note(&mut self, block_timestamp: u64, at: std::time::Instant) {
+        self.seen.push_back((block_timestamp, at));
+        while self.seen.len() > CHAIN_CLOCK_WINDOW {
+            self.seen.pop_front();
+        }
+    }
+
+    /// The chain time at `now`, once two headers were read.
+    fn implied(&self, now: std::time::Instant) -> Option<u64> {
+        if self.seen.len() < 2 {
+            return None;
+        }
+        let mut implied: Vec<u64> = self
+            .seen
+            .iter()
+            .map(|(ts, at)| ts.saturating_add(now.saturating_duration_since(*at).as_secs()))
+            .collect();
+        implied.sort_unstable();
+        Some(implied[(implied.len() - 1) / 2])
+    }
+}
+
+static CHAIN_CLOCK: std::sync::Mutex<ChainClock> = std::sync::Mutex::new(ChainClock::new());
+
+/// The chain time the last headers imply, if any ([`ChainClock`]).
 fn observed_chain_now() -> Option<u64> {
-    let g = CHAIN_CLOCK.lock().unwrap_or_else(|p| p.into_inner());
-    g.map(|(ts, at)| ts.saturating_add(at.elapsed().as_secs()))
+    CHAIN_CLOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .implied(std::time::Instant::now())
 }
 
 /// The latest header read (its timestamp, and when it was read), whatever it implies: the chain's
@@ -256,23 +306,21 @@ fn observed_chain_now() -> Option<u64> {
 static LAST_HEADER: std::sync::Mutex<Option<(u64, std::time::Instant)>> =
     std::sync::Mutex::new(None);
 
-/// Record a freshly-read block timestamp (kept only if it implies a later chain time than the
-/// current estimate — see [`CHAIN_CLOCK`]).
+/// Record a freshly-read block timestamp ([`ChainClock`]).
 pub fn note_chain_time(block_timestamp: u64) {
-    *LAST_HEADER.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some((block_timestamp, std::time::Instant::now()));
-    let mut g = CHAIN_CLOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let current = g.map(|(ts, at)| ts.saturating_add(at.elapsed().as_secs()));
-    if current.is_none_or(|c| block_timestamp > c) {
-        *g = Some((block_timestamp, std::time::Instant::now()));
-    }
+    let now = std::time::Instant::now();
+    *LAST_HEADER.lock().unwrap_or_else(|p| p.into_inner()) = Some((block_timestamp, now));
+    CHAIN_CLOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .note(block_timestamp, now);
 }
 
 fn wall_now() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
 }
 
-/// The current chain time, estimated from ABOVE: `max(wall clock, best observed header + elapsed)`.
+/// The current chain time, estimated from ABOVE: `max(wall clock, what the last headers imply)`.
 /// Use it for every decision to STOP or START something before an on-chain deadline (stop proving,
 /// stop fulfilling, start releasing): over-estimating the time there only gives up a little early,
 /// while under-estimating it lands a release after D+G (a 100% slash) or publishes a late seal.
@@ -281,7 +329,7 @@ pub fn chain_now() -> u64 {
     observed_chain_now().map_or(wall, |c| c.max(wall))
 }
 
-/// The current chain time, estimated from BELOW: `min(wall clock, best observed header + elapsed)`.
+/// The current chain time, estimated from BELOW: `min(wall clock, what the last headers imply)`.
 /// Use it only to decide that a deadline has ALREADY passed (skip a release that "would revert",
 /// drop a breadcrumb as dead): there an over-estimate abandons a lock that could still be saved.
 pub fn chain_now_floor() -> u64 {
@@ -2194,29 +2242,82 @@ mod foreign_pending_tests {
 mod chain_clock_tests {
     use super::*;
 
-    /// One test owns the process-wide clock (tests run concurrently; splitting this would race).
+    /// One header stamped a day ahead (a faulty endpoint, a party on the path) does not move the
+    /// clock the deadline guards read: before, every guard saw no time left for the rest of the
+    /// run, and held locks were released at the penalty instead of proven. (On the process-wide
+    /// clock: other tests only ever note headers at or behind the wall clock.)
     #[test]
-    fn a_lagging_header_never_moves_the_chain_clock_back() {
-        let wall = wall_now();
-        // A fresh header 3 s "ahead" of this host (a host clock running slow).
-        note_chain_time(wall + 3);
-        let after_fresh = chain_now();
+    fn one_far_future_header_does_not_move_the_chain_clock() {
+        note_chain_time(wall_now() + 86_400);
         assert!(
-            after_fresh >= wall + 3,
-            "the upper estimate follows a header ahead of the wall clock"
+            chain_now() < wall_now() + 3_600,
+            "one header moved the chain clock {} s ahead",
+            chain_now() - wall_now()
+        );
+    }
+
+    /// No one header decides the chain clock: not one stamped far ahead (nor two in a row), not a
+    /// stale one from a lagging replica; a host clock that is really behind the chain's is still
+    /// corrected, from the second header on.
+    #[test]
+    fn the_chain_clock_is_the_median_of_the_last_headers() {
+        let t0 = std::time::Instant::now();
+        let at = |secs: u64| t0 + std::time::Duration::from_secs(secs);
+        let base = 1_800_000_000u64;
+        let mut c = ChainClock::new();
+        assert_eq!(c.implied(at(0)), None);
+        // One header alone moves nothing, however it is stamped.
+        c.note(base + 86_400, at(0));
+        assert_eq!(c.implied(at(1)), None);
+        // Honest headers follow (each stamped with the time it is read at): the far one never
+        // decides, and neither does a second one after it.
+        for secs in [12, 24, 36, 48] {
+            c.note(base + secs, at(secs));
+            assert_eq!(c.implied(at(secs)), Some(base + secs), "at {secs}");
+        }
+        c.note(base + 86_400, at(50));
+        c.note(base + 90_000, at(52));
+        assert_eq!(c.implied(at(52)), Some(base + 52));
+        // Between headers the estimate runs on.
+        assert_eq!(c.implied(at(100)), Some(base + 100));
+        // Wrong headers leave with the window.
+        for secs in [60, 72, 84, 96, 108] {
+            c.note(base + secs, at(secs));
+        }
+        assert!(c.seen.iter().all(|(ts, _)| *ts < base + 1_000));
+
+        // Stale headers (a replica five minutes behind) among fresh ones do not pull it back.
+        let mut c = ChainClock::new();
+        for (secs, behind) in [
+            (1_000, 0),
+            (1_012, 300),
+            (1_024, 0),
+            (1_036, 300),
+            (1_048, 0),
+        ] {
+            c.note(base + secs - behind, at(secs));
+        }
+        assert_eq!(c.implied(at(1_048)), Some(base + 1_048));
+
+        // A host clock five minutes behind the chain's: every header says so, and from the second
+        // one the estimate is the chain's time.
+        let mut c = ChainClock::new();
+        c.note(base + 300, at(0));
+        c.note(base + 312, at(12));
+        assert_eq!(c.implied(at(20)), Some(base + 320));
+    }
+
+    /// The two estimates stay on their sides of the wall clock whatever headers were read.
+    #[test]
+    fn the_estimates_stay_on_their_sides_of_the_wall_clock() {
+        let before = wall_now();
+        assert!(
+            chain_now() >= before,
+            "the upper estimate is never below the wall clock"
         );
         assert!(
             chain_now_floor() <= wall_now(),
-            "the lower estimate never exceeds the wall clock"
+            "the lower one never above it"
         );
-        // A lagging replica's header, 300 s behind: ignored.
-        note_chain_time(wall.saturating_sub(300));
-        assert!(
-            chain_now() >= after_fresh,
-            "a stale header must not pull the deadline guards' clock back"
-        );
-        // The upper estimate is never below the wall clock.
-        assert!(chain_now() >= wall_now().min(chain_now()));
-        assert!(chain_now() >= wall);
     }
 }
