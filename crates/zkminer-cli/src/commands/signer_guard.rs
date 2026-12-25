@@ -61,6 +61,7 @@ fn deployment_warning(e: &anyhow::Error) -> String {
 /// Pure so it can actually be tested: the previous test asserted only that the scan does not
 /// match itself, which was vacuous — the test binary's comm is `zkminer-<hash>`, rejected by
 /// the name check before the self-skip ever mattered.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn shares_our_signer(comm: &str, cmdline: &[u8]) -> bool {
     if comm != "zkminer" {
         return false;
@@ -81,6 +82,7 @@ pub(crate) fn shares_our_signer(comm: &str, cmdline: &[u8]) -> bool {
 /// invoking shell's own command line (this footgun killed the operator's shell twice in
 /// this project), and `comm` is the exact executable name, so it cannot self-match a
 /// pattern. Own PID is excluded.
+#[cfg(not(windows))]
 pub(crate) fn other_running_miners() -> Vec<i32> {
     let me = std::process::id() as i32;
     let mut found = Vec::new();
@@ -109,6 +111,15 @@ pub(crate) fn other_running_miners() -> Vec<i32> {
         }
     }
     found
+}
+
+/// Windows has no `/proc`: none seen, as before (the miner lock and the mempool check cover it).
+/// Not scanned: there a path rooted at `/` is relative to the current drive, whose root any local
+/// account may create folders in, and an entry there would refuse `stake`, `unstake` and
+/// `withdraw` (after the prompt even with `--force`) for a miner that does not exist.
+#[cfg(windows)]
+pub(crate) fn other_running_miners() -> Vec<i32> {
+    Vec::new()
 }
 
 fn pids(p: &[i32]) -> String {

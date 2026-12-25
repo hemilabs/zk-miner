@@ -1750,6 +1750,7 @@ fn print_published(p: &Published) {
     println!("Read back at the safe head with the miner's checks. Submit the job only now.");
 }
 
+#[cfg(not(windows))]
 fn confirm(question: &str) -> Result<()> {
     use std::io::{BufRead, Write};
     let mut tty = std::fs::OpenOptions::new()
@@ -1767,6 +1768,14 @@ fn confirm(question: &str) -> Result<()> {
     Ok(())
 }
 
+/// Windows has no `/dev/tty`: no terminal to confirm on, as before. Not opened: there a path
+/// rooted at `/` is relative to the current drive, whose root any local account may create
+/// folders in, and a file there would answer the question for the operator.
+#[cfg(windows)]
+fn confirm(_question: &str) -> Result<()> {
+    bail!("no terminal to confirm on: pass --yes after reading the preview")
+}
+
 #[cfg(test)]
 mod anvil_tests;
 #[cfg(test)]
@@ -1775,6 +1784,15 @@ mod test_contracts;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows has no terminal device to read the answer from: the question is refused (pass
+    /// `--yes`) without opening anything, whatever lies at the current drive's root.
+    #[cfg(windows)]
+    #[test]
+    fn windows_answers_no_question_without_yes() {
+        let e = confirm("Publication is permanent and public. Send?").unwrap_err();
+        assert!(e.to_string().contains("pass --yes"), "{e:#}");
+    }
 
     #[test]
     fn the_send_floor_is_the_block_time_whatever_the_rpc_reports() {
