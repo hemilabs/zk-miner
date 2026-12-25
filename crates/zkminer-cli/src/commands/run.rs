@@ -25104,6 +25104,13 @@ async fn release_and_clean_with_nonce(
                     "ended after its deadline (slashed, or its end could not be read)"
                 }
                 Some(MinerJobStatus::Fulfilled { .. }) => "fulfilled",
+                // A lock this miner held (its claim confirmed) that reads Open now was released
+                // or reopened, not "never locked".
+                Some(MinerJobStatus::Released { .. })
+                    if view.prover == alloy::primitives::Address::ZERO =>
+                {
+                    "no longer locked (it reads Open: released or reopened)"
+                }
                 _ if not_ours => {
                     if view.prover == alloy::primitives::Address::ZERO {
                         "never locked on-chain"
