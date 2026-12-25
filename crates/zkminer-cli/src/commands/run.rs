@@ -3623,9 +3623,41 @@ fn open_key(j: &TrackedJob) -> (u128, bool) {
 }
 
 /// Whether nothing of `j` can be measured now, so it cannot be claimed: its program's registry
-/// entry lists no ELF source, or (SP1) names no `elf_hash` yet ([`open_rank`]).
+/// entry lists no ELF source, or (SP1) names no `elf_hash` yet ([`open_rank`]). Not a source that
+/// is only backing off (a storage outage, the download allowance): that heals when it answers,
+/// and ranked last and aged out, a program's jobs were dropped for an outage of a few hours.
 fn open_unmeasurable(j: &TrackedJob) -> bool {
-    program_has_no_elf_source(j.info.program_id) || sp1_elf_hash_missing_recently(j.info.program_id)
+    program_lists_no_source(j.info.program_id) || sp1_elf_hash_missing_recently(j.info.program_id)
+}
+
+/// Programs whose registry entry was read and lists no ELF source (not registered, or no URIs),
+/// and when it was last read so ([`open_unmeasurable`]). A fetch that succeeds clears it.
+static NO_SOURCE_LISTED: std::sync::Mutex<
+    Option<std::collections::HashMap<B256, std::time::Instant>>,
+> = std::sync::Mutex::new(None);
+
+/// How long a registry read that listed no source stands: past the no-source mark's own lifetime,
+/// after which the next measure attempt reads the registry again.
+const NO_SOURCE_LISTED_TTL: Duration = Duration::from_secs(2 * 600);
+
+fn note_program_lists_no_source(program_id: B256) {
+    let mut g = NO_SOURCE_LISTED.lock().unwrap_or_else(|p| p.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    bounded_insert(
+        m,
+        program_id,
+        std::time::Instant::now(),
+        MEASURED_CYCLES_CAP,
+    );
+}
+
+fn program_lists_no_source(program_id: B256) -> bool {
+    NO_SOURCE_LISTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&program_id))
+        .is_some_and(|at| at.elapsed() < NO_SOURCE_LISTED_TTL)
 }
 
 /// Programs whose ELF this run fetched (`note_registry_fetch_ok`): ones it can measure, unless its
@@ -3634,6 +3666,13 @@ static PROGRAMS_WITH_SOURCE: std::sync::Mutex<Option<std::collections::HashMap<B
     std::sync::Mutex::new(None);
 
 fn note_program_has_source(program_id: B256) {
+    if let Some(m) = NO_SOURCE_LISTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_mut()
+    {
+        m.remove(&program_id);
+    }
     let mut g = PROGRAMS_WITH_SOURCE
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -20867,6 +20906,7 @@ async fn measure_cycles(
                     .is_some()
             {
                 mark_program_no_elf_source(program_id);
+                note_program_lists_no_source(program_id);
             }
             // Held by the download allowance, or by its sources' back-offs: no job of the program
             // takes a measure slot to ask again before the fetch can do more.
@@ -22210,6 +22250,7 @@ fn schedule_elf_prefetch(
                     .is_some() =>
             {
                 mark_program_no_elf_source(program_id);
+                note_program_lists_no_source(program_id);
             }
             // Held by the download allowance or its sources' back-offs: no strike, and no other
             // fetch of the program before this one could do more.
@@ -28465,8 +28506,20 @@ mod r2_sizing_tests {
         // Eight unregistered programs, 512 jobs each from eight addresses, at price 2.
         let unregistered = |n: u32| keccak256(format!("w5-unregistered-{}", n % 8));
         for n in 0..8 {
-            mark_program_no_elf_source(unregistered(n));
+            note_program_lists_no_source(unregistered(n));
         }
+        // A program whose source is only backing off (a storage outage) keeps its jobs' rank, and
+        // they do not age out: the outage heals when the source answers.
+        let backing_off = keccak256(b"w5-backing-off");
+        mark_program_no_elf_source_for(backing_off, Duration::from_secs(4 * 3600));
+        let outage = job(full + 10, 9_990, backing_off, 7);
+        assert_eq!(open_rank(&outage), 7);
+        assert!(!open_unmeasurable(&outage));
+        // The registry read again lists no source; then a fetch succeeds: it can be measured.
+        note_program_lists_no_source(backing_off);
+        assert!(open_unmeasurable(&outage));
+        note_registry_fetch_ok(backing_off);
+        assert!(!open_unmeasurable(&outage));
         let honest = job(full, 9_999, keccak256(b"w5-honest"), 1);
         let decoys: Vec<TrackedJob> = (0..full)
             .map(|n| job(n, n % 8, unregistered(n), 2))
