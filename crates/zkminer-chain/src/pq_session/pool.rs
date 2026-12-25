@@ -1491,11 +1491,20 @@ impl UploaderPool {
                 .map(|(_, v)| v.clone())
                 .collect()
         };
+        // Up to the pending count too: a transaction of the key with no record (a previous run's
+        // whose record was lost, or a node's) holds every later nonce until it is settled. At most
+        // 64 above the mined count; an unread pending count settles what the records name.
+        let pending = self
+            .count(addr, true)
+            .await
+            .unwrap_or(mined)
+            .min(mined.saturating_add(64));
         let top = recs
             .last()
             .map_or(mined, |r| r.nonce + 1)
             .max(st.next.unwrap_or(mined))
-            .max(mined);
+            .max(mined)
+            .max(pending);
         for n in mined..top {
             let rec = recs.iter().find(|r| r.nonce == n);
             // Below the next nonce this process left, with no record: this process saw it
@@ -3229,6 +3238,9 @@ mod stub_chain_tests {
         taken_then_refused: BTreeSet<(Address, u64)>,
         /// The block parameter of every simulated session call (`null` when none was given).
         simulated_at: Vec<serde_json::Value>,
+        /// Transactions of a sender pooled at its next nonces that no record names (a previous
+        /// run's): counted pending, displaced one by one by what mines at those nonces.
+        unknown_pending: HashMap<Address, u64>,
         /// Every send reaches the pool and its answer is lost (`lost_answers`: a transport
         /// error), or is refused with this message (`refuse`).
         lost_answers: bool,
@@ -3353,8 +3365,9 @@ mod stub_chain_tests {
                 let who: Address = params[0].as_str().unwrap_or_default().parse().unwrap();
                 let c = stub.chain();
                 let count = c.counts.get(&who).copied().unwrap_or(0);
+                let unknown = c.unknown_pending.get(&who).copied().unwrap_or(0);
                 let shown = match params[1].as_str().unwrap_or("latest") {
-                    "pending" => count.saturating_sub(c.pending_lag),
+                    "pending" => (count + unknown).saturating_sub(c.pending_lag),
                     _ => count.saturating_sub(c.latest_lag),
                 };
                 reply(id, hex(shown))
@@ -3439,6 +3452,9 @@ mod stub_chain_tests {
                     return reply(id, json!(format!("{hash:#x}")));
                 }
                 c.pooled.remove(&(from, nonce));
+                if let Some(u) = c.unknown_pending.get_mut(&from) {
+                    *u = u.saturating_sub(1);
+                }
                 *c.counts.entry(from).or_default() += 1;
                 c.receipts.insert(hash, (head, from, nonce));
                 if let (Some(to), false) = (tx.to(), tx.value().is_zero()) {
@@ -4276,6 +4292,30 @@ mod stub_chain_tests {
         let m = w.client.reserve_nonce().await.unwrap();
         assert!(w.client.send_call(m, send(m, 1_000_000)).await.is_err());
         assert!(w.client.live_send(m).is_none());
+    }
+
+    /// At start a transaction of the key that no record names and the node shows pending (a
+    /// previous run's whose record was lost) is settled too: waited for, then displaced by a
+    /// self-transfer, so that it holds no later nonce of the key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_nonce_with_no_record_is_settled_at_start() {
+        let w = world_with(
+            None,
+            |p| p.settle_timeout = Duration::from_secs(2),
+            |c, key| {
+                c.counts.insert(key, 0);
+                c.unknown_pending.insert(key, 1);
+            },
+        )
+        .await;
+        w.pool.recover().await;
+        let c = w.stub.chain();
+        assert_eq!(c.counts.get(&w.key).copied(), Some(1), "nonce 0 settled");
+        assert_eq!(c.unknown_pending.get(&w.key).copied(), Some(0));
+        assert!(c
+            .sent
+            .iter()
+            .any(|(from, n, .., input)| *from == w.key && *n == 0 && input.is_empty()));
     }
 
     /// A recorded session transaction of a lock already past its exit point (a start long after
