@@ -318,35 +318,7 @@ impl Descriptor {
 
     /// The parts `information` names, as SDDL.
     fn to_sddl(&self, information: u32) -> io::Result<String> {
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor: *mut c_void,
-                revision: u32,
-                information: u32,
-                sddl: *mut *mut u16,
-                length: *mut u32,
-            ) -> i32;
-        }
-        let (mut text, mut length) = (std::ptr::null_mut(), 0u32);
-        // SAFETY: a valid descriptor and out-pointers; the string is read (its length is in UTF-16
-        // units, the NUL included) and freed here.
-        unsafe {
-            if ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                self.0,
-                SDDL_REVISION_1,
-                information,
-                &mut text,
-                &mut length,
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let units = std::slice::from_raw_parts(text, length.saturating_sub(1) as usize);
-            let sddl = String::from_utf16_lossy(units);
-            LocalFree(text.cast());
-            Ok(sddl.trim_end_matches('\0').to_string())
-        }
+        sddl_of(self.0, information)
     }
 
     /// Kept for the life of the process (the thread hook below reads it from any thread).
@@ -361,6 +333,39 @@ impl Drop for Descriptor {
     fn drop(&mut self) {
         // SAFETY: allocated by the SDDL conversion, used by nothing any more.
         unsafe { LocalFree(self.0) };
+    }
+}
+
+/// The parts `information` names of the security descriptor at `descriptor`, as SDDL.
+fn sddl_of(descriptor: *mut c_void, information: u32) -> io::Result<String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor: *mut c_void,
+            revision: u32,
+            information: u32,
+            sddl: *mut *mut u16,
+            length: *mut u32,
+        ) -> i32;
+    }
+    let (mut text, mut length) = (std::ptr::null_mut(), 0u32);
+    // SAFETY: a valid descriptor (the caller's) and out-pointers; the string is read (its length is
+    // in UTF-16 units, the NUL included) and freed here.
+    unsafe {
+        if ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            information,
+            &mut text,
+            &mut length,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let units = std::slice::from_raw_parts(text, length.saturating_sub(1) as usize);
+        let sddl = String::from_utf16_lossy(units);
+        LocalFree(text.cast());
+        Ok(sddl.trim_end_matches('\0').to_string())
     }
 }
 
@@ -4145,6 +4150,156 @@ fn low_worker_descriptors() -> io::Result<LowWorkerDescriptors> {
     })
 }
 
+/// What this user keeps on a process a Low worker starts (SP1's `sp1-gpu-server`, a probe): see it,
+/// wait for it, end it. Its default DACL, from the worker's token, grants this user everything, so
+/// every other Low worker could read its memory, take its handles (another worker's end of the
+/// miner's pipes) or name it as the parent of a process of its own, which then joins that worker's
+/// job (and is counted and ended as that worker's). `OWNER RIGHTS` too, or the owner's implicit
+/// `WRITE_DAC` would let a Low process take the rest back.
+const LOW_CHILD_USER_RIGHTS: u32 = PROCESS_USER_RIGHTS;
+
+/// Starts the watch that narrows the DACL of every process that joins `workers` (the job all
+/// workers share, `windows_job::workers_job`) at Low integrity, as soon as it joins: a worker's own
+/// process carries the miner's Medium label and descriptor already (`spawn`), and is left alone.
+/// The job's completion port hears of every process of its nested jobs too (measured). A process
+/// can be opened in the moment before the watch narrows it; a handle taken then is kept. Its threads
+/// keep the worker's default DACL (SECURITY.md says what a Low worker can still do to them).
+pub(crate) fn watch_worker_children(workers: Handle) -> io::Result<()> {
+    const JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION: i32 = 7;
+    const JOB_OBJECT_MSG_NEW_PROCESS: u32 = 6;
+    const INFINITE: u32 = u32::MAX;
+    #[repr(C)]
+    struct AssociatePort {
+        key: *mut c_void,
+        port: Handle,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateIoCompletionPort(
+            file: Handle,
+            existing: Handle,
+            key: usize,
+            threads: u32,
+        ) -> Handle;
+        fn GetQueuedCompletionStatus(
+            port: Handle,
+            bytes: *mut u32,
+            key: *mut usize,
+            overlapped: *mut *mut c_void,
+            milliseconds: u32,
+        ) -> i32;
+        // As `windows_job` declares it (one signature per symbol in a crate).
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            length: u32,
+        ) -> i32;
+    }
+    let user = zkminer_config::wallet::current_user_sid()?;
+    let dacl = Descriptor::from_sddl(&locked_dacl(
+        &user,
+        LOW_CHILD_USER_RIGHTS,
+        PROCESS_ALL_ACCESS,
+    ))?;
+    // SAFETY: plain kernel32 calls; the port is owned at once, and `associate` outlives its call.
+    let port = unsafe {
+        let port = CreateIoCompletionPort(-1isize as Handle, std::ptr::null_mut(), 0, 1);
+        if port.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let port = OwnedHandle::from_raw_handle(port);
+        let associate = AssociatePort {
+            key: workers,
+            port: port.as_raw_handle(),
+        };
+        if SetInformationJobObject(
+            workers,
+            JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION,
+            (&associate as *const AssociatePort).cast(),
+            std::mem::size_of::<AssociatePort>() as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        port
+    };
+    let (workers, dacl) = (workers as usize, dacl.leak() as usize);
+    crate::worker::guard_thread("worker-children-watch".into(), move || loop {
+        let (mut message, mut key, mut pid) = (0u32, 0usize, std::ptr::null_mut());
+        // SAFETY: a port this thread owns and out-pointers that outlive the call.
+        let got = unsafe {
+            GetQueuedCompletionStatus(
+                port.as_raw_handle(),
+                &mut message,
+                &mut key,
+                &mut pid,
+                INFINITE,
+            )
+        };
+        if got != 0 && message == JOB_OBJECT_MSG_NEW_PROCESS {
+            narrow_low_child(pid as usize as u32, workers as Handle, dacl as *mut c_void);
+        }
+    })?;
+    Ok(())
+}
+
+/// [`watch_worker_children`]: narrows process `pid`'s DACL to `dacl` if it is a Low process in
+/// `workers` (looked at through the handle opened for it, so a pid given meanwhile to another
+/// process is left alone).
+fn narrow_low_child(pid: u32, workers: Handle, dacl: *mut c_void) {
+    const READ_CONTROL: u32 = 0x0002_0000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        // As the tests declare them (one signature per symbol in a crate).
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetKernelObjectSecurity(
+            handle: Handle,
+            information: u32,
+            descriptor: *mut c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+    // SAFETY: plain kernel32/advapi32 calls on a handle owned here, into a buffer of the size given.
+    unsafe {
+        let process = OpenProcess(
+            READ_CONTROL | WRITE_DAC | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if process.is_null() {
+            return;
+        }
+        let process = OwnedHandle::from_raw_handle(process);
+        let mut in_workers = 0;
+        if IsProcessInJob(process.as_raw_handle(), workers, &mut in_workers) == 0 || in_workers == 0
+        {
+            return;
+        }
+        let mut buf = [0u64; 64];
+        let mut needed = 0u32;
+        if GetKernelObjectSecurity(
+            process.as_raw_handle(),
+            LABEL_SECURITY_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf) as u32,
+            &mut needed,
+        ) == 0
+        {
+            return;
+        }
+        let label = sddl_of(buf.as_mut_ptr().cast(), LABEL_SECURITY_INFORMATION);
+        if label.is_ok_and(|sddl| sddl.contains(";;;LW)")) {
+            let _ = set_dacl(process.as_raw_handle(), dacl);
+        }
+    }
+}
+
 /// The token a Low worker is created with: this process's, with one rarely granted group of it
 /// deny-only (`zkminer_prover_protocol::logon`). The objects the witness sandbox creates are granted
 /// to that SID (and not this user) until they are locked down, which a label cannot do for a
@@ -6204,6 +6359,7 @@ mod tests {
             ("TERMINATE", PROCESS_TERMINATE),
             ("SYNCHRONIZE", SYNCHRONIZE),
             ("WRITE_DAC", WRITE_DAC),
+            ("CREATE_PROCESS", 0x0080),
             ("QUERY", PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE),
         ] {
             println!("OPEN {what} {:?}", open_process(target, access));
@@ -6321,6 +6477,75 @@ mod tests {
         assert!(out.contains("OWN_THREAD Ok(())"), "{out}");
         assert!(out.contains("KILL_CHILD Ok(())"), "{out}");
         assert!(out.contains("WAIT_CHILD Some(false)"), "{out}");
+    }
+
+    /// A process a Low worker starts (as SP1's worker starts its server) is closed to another Low
+    /// worker as it joins the workers' job: no reading its memory, no taking its handles, no naming
+    /// it as the parent of a process (which would join that worker's job), no changing that back;
+    /// only seeing it and ending it, as SECURITY.md says.
+    #[test]
+    fn a_process_a_low_worker_starts_is_closed_to_its_siblings() {
+        let mut worker = low_helper_child(
+            "windows_sandbox::tests::low_later_helper",
+            &[(HELPER, "later".into())],
+        );
+        let mut stdout = std::io::BufReader::new(worker.stdout.take().unwrap());
+        let mut out = String::new();
+        let mut line = String::new();
+        while !line.contains("READY") {
+            line.clear();
+            assert!(
+                stdout.read_line(&mut line).unwrap() > 0,
+                "the helper ended early:\n{out}"
+            );
+            out.push_str(&line);
+        }
+        let child: u32 = line
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("child="))
+            .unwrap_or_else(|| panic!("no child pid in {line:?}"))
+            .parse()
+            .unwrap();
+        // The watch acts as the child joins; give it a moment.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut probe = low_helper_child(
+            "windows_sandbox::tests::low_probing_helper",
+            &[
+                (HELPER, "probe".into()),
+                ("ZKMINER_TEST_TARGET", child.to_string()),
+            ],
+        );
+        let probed_out = read_all(&mut probe);
+        let probed = probe.wait().unwrap();
+        drop(worker.stdin.take());
+        stdout.read_to_string(&mut out).unwrap();
+        let status = worker.wait().unwrap();
+        assert!(status.success(), "{status:?}\n{out}");
+        assert!(probed.success(), "{probed:?}\n{probed_out}");
+        assert!(
+            probed_out.contains("LEVEL 0x1000"),
+            "the probe is not at Low:\n{probed_out}"
+        );
+        for what in [
+            "VM_READ",
+            "VM_WRITE",
+            "CREATE_THREAD",
+            "DUP_HANDLE",
+            "WRITE_DAC",
+            "CREATE_PROCESS",
+        ] {
+            assert!(
+                probed_out.contains(&format!("OPEN {what} Err({ERROR_ACCESS_DENIED})")),
+                "{what} was not refused on the worker's child:\n{probed_out}"
+            );
+        }
+        for what in ["TERMINATE", "QUERY"] {
+            assert!(
+                probed_out.contains(&format!("OPEN {what} Ok(())")),
+                "{probed_out}"
+            );
+        }
+        assert!(out.contains("KILL_CHILD Ok(())"), "{out}");
     }
 
     /// The ids of this process's threads that it may open to see, found through its own process

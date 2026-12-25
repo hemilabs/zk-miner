@@ -160,7 +160,9 @@ pub(crate) fn end_with_this_process(process: RawHandle, pid: u32) {
 
 /// A job for one worker, which the worker is created in (`windows_sandbox::spawn`). It nests in
 /// the miner's job, so the worker still ends with the miner. It ends everything in it when its
-/// handle closes (the worker's handle holds it), lets nothing in it break away, ends a process on an
+/// handle closes (the worker's handle holds it), refuses a process in it that asks to break away (a
+/// process a worker starts as another process's child, naming that one as its parent, is in that
+/// one's jobs instead: SECURITY.md), ends a process on an
 /// unhandled exception rather than waiting on an error dialog, and keeps its processes from the
 /// desktop: other processes' windows and hooks, the clipboard, the global atom table, other
 /// desktops, display and system settings, and logging off or shutting down. A prover needs none of
@@ -245,9 +247,13 @@ pub(crate) fn workers_job() -> std::io::Result<RawHandle> {
             // SAFETY: a plain kernel32 call.
             let cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
             // Kept for the life of the process: the system closes it when the miner ends, which
-            // ends every worker still in it.
+            // ends every worker still in it. What a worker starts is closed to the other workers
+            // as it joins (`windows_sandbox::watch_worker_children`).
             capped_job(workers_cpu_rate(cpus))
-                .map(|job| job.into_raw_handle() as usize)
+                .and_then(|job| {
+                    crate::windows_sandbox::watch_worker_children(job.as_raw_handle())?;
+                    Ok(job.into_raw_handle() as usize)
+                })
                 .map_err(|e| e.to_string())
         })
         .clone()

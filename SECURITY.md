@@ -1151,10 +1151,18 @@ escape its executor:
 - **What an escaped guest in a Low worker can still do.** Use the network: a Low process has it,
   and no firewall rule is installed. Read what the user's files grant Everyone or Users and the
   user's files without a label or the DACL above (the operator's documents, any other file in the
-  profile that holds a keyed URL, unless they are kept elsewhere or labelled). Open, read and end the processes another Low
-  worker starts (SP1's `sp1-gpu-server`) and their threads, which keep the token's default DACL
-  (and that server's pipe once it listens: the pipe is open to this user, whom the guest runs as),
-  (through that server it can also report false progress for that worker's proof), and tamper with
+  profile that holds a keyed URL, unless they are kept elsewhere or labelled). See and end the processes another Low
+  worker starts (SP1's `sp1-gpu-server`): the miner narrows each as it joins the workers' job to
+  seeing, waiting for and ending it, so their memory, their handles and naming them as the parent
+  of a process are closed to the others but in the moment before that, and their threads keep the
+  token's default DACL, through which code can be run in them (and that server's pipe once it
+  listens: the pipe is open to this user, whom the guest runs as). Run code in any other Low
+  process of this user that keeps the default DACL (another Low program), by opening it or by
+  naming it as the parent of a new process: such a process is in that program's jobs, none of
+  the miner's, so it is not counted, nor ended with the worker or the miner, and outlives both;
+  nothing at Low integrity with one user SID can stop that (a worker's own child-process policy
+  does not: measured, it refuses a plain child but not one that names another parent).
+  Through that server it can also report false progress for that worker's proof. Tamper with
   what is in the temporary and cache directories every Low worker shares (a poisoned kernel cache,
   or a full disk), which can fail other jobs' proofs (a full disk also holds new claims,
   and a proof that fails on it waits up to 5 minutes for room before its attempts count; a lock
@@ -1219,7 +1227,8 @@ escape its executor:
   crashes and every held lock runs to a slash. The miner pages that (`PAGE: CHAIN-UNREACHABLE`;
   with no lock held after 10 minutes, then hourly: the miner then claims nothing), and once no
   chain read has succeeded for 10 minutes with workers running, locks held or not, it counts
-  the sockets each worker's processes hold (its job's, so a child is counted too). A worker past
+  the sockets each worker's processes hold (its job's: a child it starts as its own is counted,
+  one it starts naming another process as the parent is not). A worker past
   the limits (more than 8 TCP or 4 UDP after its first 2 minutes; an honest one holds none while it
   proves) is stopped, busy or not (`PAGE: WORKERS-RECYCLED`, with its slot, pids and sockets), and
   its proof is retried without counting an attempt, twice per job at most. With no worker past

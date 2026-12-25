@@ -347,8 +347,9 @@ mod sys {
     }
 
     /// The pids of every process in worker `pid`'s job now (empty if it has none, or it cannot be
-    /// read): everything the worker started and that still runs, whoever its parent was and
-    /// whatever it lets others see of itself, as the job allows no breaking away.
+    /// read): everything the worker started as its own child and that still runs, whatever it lets
+    /// others see of itself (the job refuses a process that asks to break away). Not a process it
+    /// started naming another process as the parent, which is in that one's jobs instead.
     pub(crate) fn job_pids_of(pid: u32) -> Vec<u32> {
         job_of(pid)
             .and_then(|job| job_pids(&job).ok())
