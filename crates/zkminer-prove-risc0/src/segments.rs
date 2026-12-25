@@ -34,6 +34,17 @@
 //!
 //! A witness proof writes its segments to a directory of its own inside this worker's
 //! (`witness.rs`): the worker's confinement lets it write this directory and no other worker's.
+//!
+//! A job's segments are kept masked ([`execute_masked`]): a segment holds the guest's memory pages
+//! and the input it read, byte for byte, so written as risc0 writes them (`FileSegmentRef`, plain
+//! bincode) a requester could put any byte pattern it likes on this host's disk, written only when
+//! the proof runs, after the claim: a pattern a real-time scanner acts on would have the file
+//! locked or removed in the middle of the proof, and the lock released at its penalty. Each file is
+//! XORed with a keystream from a key of its own drawn when it is written (in its header): no
+//! secrecy, only no byte on disk the guest chose. Versioned ([`MASKED_VERSION`]), so a file of
+//! another format is refused, never misread. The cost is one pass over each segment's bytes in
+//! memory on the way out and one on the way in (a few megabytes a segment, at memory speed:
+//! milliseconds, against the hundreds of milliseconds to seconds that proving one takes).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -151,6 +162,121 @@ fn spill_to(env: &mut risc0_zkvm::ExecutorEnvBuilder<'_>, dir: Option<&Path>) ->
         env.segment_path(dir);
     }
     Emptied(dir.map(Path::to_path_buf))
+}
+
+/// A masked segment file's mark, then its format ([`MASKED_VERSION`]), a zero byte and its key.
+const MASKED_MAGIC: [u8; 6] = *b"ZKMSEG";
+
+/// The masked format this worker writes and reads: 1, a SplitMix64 keystream from the header's key.
+const MASKED_VERSION: u8 = 1;
+
+/// The header's length: the mark (6), the version (1), a zero (1), the key (8, little-endian).
+const MASKED_HEADER: usize = 16;
+
+/// A masked segment file's extension: not `.bincode`, risc0's plain one.
+pub(crate) const MASKED_EXT: &str = "seg";
+
+/// A job's segment, kept in a file of a proof's segment directory, masked (see the module docs).
+struct MaskedSegmentRef {
+    path: PathBuf,
+}
+
+impl risc0_zkvm::SegmentRef for MaskedSegmentRef {
+    fn resolve(&self) -> anyhow::Result<risc0_zkvm::Segment> {
+        use anyhow::Context;
+        let mut bytes = std::fs::read(&self.path)
+            .with_context(|| format!("read segment {}", self.path.display()))?;
+        let body =
+            unmask(&mut bytes).with_context(|| format!("segment file {}", self.path.display()))?;
+        Ok(bincode::deserialize(body)?)
+    }
+}
+
+/// The executor's callback for a job's proof: `segment` kept in `dir`, masked.
+fn store_masked(
+    segment: risc0_zkvm::Segment,
+    dir: &Path,
+) -> anyhow::Result<Box<dyn risc0_zkvm::SegmentRef>> {
+    let path = dir.join(format!("{}.{MASKED_EXT}", segment.index));
+    let bytes = mask(&segment, file_key())?;
+    std::fs::write(&path, &bytes)?;
+    Ok(Box::new(MaskedSegmentRef { path }))
+}
+
+/// `segment` as a masked file's bytes under `key`.
+fn mask(segment: &risc0_zkvm::Segment, key: u64) -> anyhow::Result<Vec<u8>> {
+    let size = usize::try_from(bincode::serialized_size(segment)?)?;
+    let mut bytes = Vec::with_capacity(MASKED_HEADER.saturating_add(size));
+    bytes.extend_from_slice(&MASKED_MAGIC);
+    bytes.push(MASKED_VERSION);
+    bytes.push(0);
+    bytes.extend_from_slice(&key.to_le_bytes());
+    bincode::serialize_into(&mut bytes, segment)?;
+    keystream_xor(&mut bytes[MASKED_HEADER..], key);
+    Ok(bytes)
+}
+
+/// The plain bytes of a masked file (unmasked in place), or why it is not one this worker reads.
+fn unmask(bytes: &mut [u8]) -> anyhow::Result<&[u8]> {
+    anyhow::ensure!(
+        bytes.len() >= MASKED_HEADER && bytes[..MASKED_MAGIC.len()] == MASKED_MAGIC,
+        "not a masked segment file"
+    );
+    anyhow::ensure!(
+        bytes[6] == MASKED_VERSION,
+        "a masked segment file of format {}, and this worker reads format {MASKED_VERSION}",
+        bytes[6]
+    );
+    let key = u64::from_le_bytes(bytes[8..MASKED_HEADER].try_into()?);
+    keystream_xor(&mut bytes[MASKED_HEADER..], key);
+    Ok(&bytes[MASKED_HEADER..])
+}
+
+/// XORs `bytes` with SplitMix64's output from `key`, eight bytes a step (its own inverse).
+fn keystream_xor(bytes: &mut [u8], key: u64) {
+    let mut state = key;
+    let mut next = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut words = bytes.chunks_exact_mut(8);
+    for word in &mut words {
+        let w = u64::from_le_bytes([
+            word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+        ]) ^ next();
+        word.copy_from_slice(&w.to_le_bytes());
+    }
+    let rest = words.into_remainder();
+    if !rest.is_empty() {
+        for (b, k) in rest.iter_mut().zip(next().to_le_bytes()) {
+            *b ^= k;
+        }
+    }
+}
+
+/// A key the guest cannot foresee, for one file: a SipHash, under this process's random keys
+/// (`RandomState`, which std draws from the OS), of a counter.
+fn file_key() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FILES: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(FILES.fetch_add(1, Ordering::Relaxed));
+    h.finish()
+}
+
+/// Executes a job's guest for its proof, as `ExecutorImpl::run` does, with its segments kept in
+/// `dir` masked rather than in risc0's plain files (see the module docs).
+pub fn execute_masked(
+    env: risc0_zkvm::ExecutorEnv<'_>,
+    elf: &[u8],
+    dir: &Path,
+) -> anyhow::Result<risc0_zkvm::Session> {
+    risc0_zkvm::ExecutorImpl::from_elf(env, elf)?
+        .run_with_callback(|segment| store_masked(segment, dir))
 }
 
 /// Refuses to start a proof while this worker's segment filesystem has less than
@@ -469,6 +595,96 @@ fn start_time(pid: u32) -> Option<u64> {
 #[cfg(not(any(target_os = "linux", windows)))]
 fn start_time(_pid: u32) -> Option<u64> {
     None
+}
+
+#[cfg(test)]
+mod masked_tests {
+    use super::*;
+
+    fn find(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// A job's segments are written masked (`.seg`, one key per file) and read back whole: no
+    /// stretch of their plain bytes (the guest's memory pages among them) is on disk, and a file of
+    /// another format, risc0's plain one included, is refused, never misread.
+    #[test]
+    fn a_segment_is_kept_masked_and_read_back_whole() {
+        let _serial = crate::serial_guest_execution();
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = risc0_zkvm::ExecutorEnv::builder();
+        env.write_slice(&2000u32.to_le_bytes())
+            .segment_limit_po2(16);
+        let session =
+            execute_masked(env.build().unwrap(), crate::FIBONACCI_ELF, dir.path()).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let mut want: Vec<String> = (0..session.segments.len())
+            .map(|i| format!("{i}.{MASKED_EXT}"))
+            .collect();
+        want.sort();
+        assert_eq!(names, want);
+        let mut keys = std::collections::HashSet::new();
+        for (i, s) in session.segments.iter().enumerate() {
+            let segment = s.resolve().unwrap();
+            let plain = bincode::serialize(&segment).unwrap();
+            let file = dir.path().join(format!("{i}.{MASKED_EXT}"));
+            let on_disk = std::fs::read(&file).unwrap();
+            assert_eq!(on_disk.len(), MASKED_HEADER + plain.len());
+            assert!(
+                keys.insert(on_disk[8..MASKED_HEADER].to_vec()),
+                "a key of its own"
+            );
+            for at in (0..plain.len().saturating_sub(64)).step_by(2048) {
+                assert!(
+                    !find(&on_disk, &plain[at..at + 64]),
+                    "plain bytes at {at} of segment {i} are on disk"
+                );
+            }
+            // Read back, the same segment.
+            let mut again = on_disk.clone();
+            assert_eq!(unmask(&mut again).unwrap(), plain.as_slice());
+            // Another format, or risc0's plain file, is refused.
+            let mut newer = on_disk.clone();
+            newer[6] = MASKED_VERSION + 1;
+            assert!(format!("{:#}", unmask(&mut newer).unwrap_err()).contains("format 2"));
+            let mut bare = plain.clone();
+            assert!(unmask(&mut bare).is_err());
+            assert!(unmask(&mut on_disk[..10].to_vec()).is_err());
+        }
+    }
+
+    /// A byte pattern of the guest's choosing, repeated through its pages, is not on disk masked;
+    /// unmasking gives it back. The cost: one XOR pass at memory speed.
+    #[test]
+    fn a_pattern_the_guest_chose_is_not_on_disk() {
+        let pattern = b"A-PATTERN-OF-THE-GUESTS-CHOOSING-0123456789";
+        let page: Vec<u8> = pattern.iter().copied().cycle().take(1024 * 64).collect();
+        let mut masked = page.clone();
+        keystream_xor(&mut masked, file_key());
+        assert!(!find(&masked, &pattern[..16]));
+        // Two files never share a key.
+        assert_ne!(file_key(), file_key());
+        // Undone by the same key.
+        let k = 0x1234_5678_9ABC_DEF0;
+        let mut b = page.clone();
+        keystream_xor(&mut b, k);
+        keystream_xor(&mut b, k);
+        assert_eq!(b, page);
+        // Odd lengths too.
+        let mut odd = page[..1023].to_vec();
+        keystream_xor(&mut odd, k);
+        keystream_xor(&mut odd, k);
+        assert_eq!(odd, page[..1023]);
+        let mut big = vec![0u8; 64 << 20];
+        let started = std::time::Instant::now();
+        keystream_xor(&mut big, k);
+        let secs = started.elapsed().as_secs_f64().max(1e-9);
+        eprintln!("masking: {:.0} MiB/s in this build", 64.0 / secs);
+    }
 }
 
 #[cfg(all(test, windows))]

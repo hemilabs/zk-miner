@@ -383,10 +383,10 @@ fn execute_witness_session(
         tracing::info!("Setting session_limit = {limit} cycles (operator override)");
         env_builder.session_limit(Some(limit));
     }
-    env_builder.segment_path(dir);
     let env = env_builder.build()?;
     let started = Instant::now();
-    let session = risc0_zkvm::ExecutorImpl::from_elf(env, elf)?.run()?;
+    // Under `dir`, masked (`segments::execute_masked`): no byte the guest chose on disk.
+    let session = crate::segments::execute_masked(env, elf, dir)?;
     tracing::info!(
         "Executed the witness session: {} segments, {} cycles in {:.2}s",
         session.segments.len(),
@@ -1548,7 +1548,7 @@ mod tests {
                 .collect();
             written.sort();
             let mut want: Vec<String> = (0..session.segments.len())
-                .map(|i| format!("{i}.bincode"))
+                .map(|i| format!("{i}.{}", crate::segments::MASKED_EXT))
                 .collect();
             want.sort();
             assert_eq!(written, want);

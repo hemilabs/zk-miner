@@ -2444,7 +2444,12 @@ fn prove_reporting_segments(
         segments: None,
     });
     report_stage(zkminer_prover_protocol::ProveStage::Execute, 0, 0);
-    let mut session = risc0_zkvm::ExecutorImpl::from_elf(env, elf)?.run()?;
+    // The guest's memory goes to this worker's segment directory masked (`segments`), never in the
+    // plain files risc0 writes; risc0's default only where there is no directory.
+    let mut session = match segments::dir() {
+        Some(dir) => segments::execute_masked(env, elf, dir)?,
+        None => risc0_zkvm::ExecutorImpl::from_elf(env, elf)?.run()?,
+    };
     let total = u32::try_from(session.segments.len()).unwrap_or(u32::MAX);
     report_stage(zkminer_prover_protocol::ProveStage::Prove, 0, total);
     session.add_hook(SegmentProgress { total });
