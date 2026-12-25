@@ -5243,16 +5243,32 @@ pub(crate) fn refused_account_mode(
     refusal: String,
     journal: Option<Result<JobJournal, crate::journal::JournalLoadError>>,
 ) -> std::result::Result<String, String> {
+    const ALLOW: &str = zkminer_prover::windows_sandbox::ALLOW_PRIVILEGED_ACCOUNT_ENV;
     match journal {
         None => Err(refusal),
         Some(Err(e)) => Err(format!(
             "{refusal}\n\nThe job journal could not be read ({e}), so the locks it records (if \
              any) are not released: start this build as a dedicated standard user, or the build \
-             that wrote it with {ALLOW}=1, to drive them",
-            ALLOW = zkminer_prover::windows_sandbox::ALLOW_PRIVILEGED_ACCOUNT_ENV
+             that wrote it with {ALLOW}=1, to drive them"
         )),
-        Some(Ok(j)) if j.entries.is_empty() => Err(refusal),
-        Some(Ok(_)) => Ok(refusal),
+        Some(Ok(j)) => {
+            // Entries this build cannot read may be locks too: neither held nor released here.
+            let refusal = match j.unparsed.len() {
+                0 => refusal,
+                n => format!(
+                    "{refusal}\n\nThe job journal also holds {n} entr{} this build cannot read \
+                     (kept as written), whose locks, if any, are neither held nor released here: \
+                     start this build as a dedicated standard user, or the build that wrote them \
+                     with {ALLOW}=1, to drive them",
+                    if n == 1 { "y" } else { "ies" }
+                ),
+            };
+            if j.entries.is_empty() {
+                Err(refusal)
+            } else {
+                Ok(refusal)
+            }
+        }
     }
 }
 
@@ -5355,6 +5371,20 @@ mod refused_account_tests {
             text.starts_with(&refusal()) && text.contains("not released"),
             "{text}"
         );
+        // W1-CC-3: entries this build cannot read are said, not taken for none; with held locks
+        // beside them, the hold says so too.
+        let mut unread = JobJournal::default();
+        unread
+            .unparsed
+            .insert(B256::repeat_byte(8).to_string(), serde_json::Value::Null);
+        let text = refused_account_mode(refusal(), Some(Ok(unread.clone()))).unwrap_err();
+        assert!(
+            text.starts_with(&refusal()) && text.contains("1 entry this build cannot read"),
+            "{text}"
+        );
+        unread.record_claim_intent(B256::repeat_byte(9), 1_900_000_000, None);
+        let text = refused_account_mode(refusal(), Some(Ok(unread))).unwrap();
+        assert!(text.contains("neither held nor released"), "{text}");
     }
 }
 

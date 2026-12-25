@@ -685,9 +685,9 @@ struct Early {
     /// `artifact publish --password-fd N`, checked and owned.
     #[cfg(target_os = "linux")]
     password_fd: Option<std::os::fd::OwnedFd>,
-    /// Windows: `run` refused its account with locks in the journal (the refusal): it holds them,
-    /// starting no worker, releases each near its cutoff, then exits with it
-    /// (`commands::run::release_for_refused_account`).
+    /// Windows: `run` refused its account (the refusal). With locks in the journal, read once
+    /// logging is up, it holds them, starting no worker, releases each near its cutoff, then exits
+    /// with it (`commands::run::release_for_refused_account`); without, it exits with it at once.
     #[cfg(windows)]
     refused_account: Option<String>,
 }
@@ -799,23 +799,11 @@ fn run_cli() -> Result<()> {
             sandbox::privileged_account_allowed(),
         ) {
             // Locks in the journal (a LocalSystem service upgraded in place to this build): released
-            // first, with no worker started, rather than stranded until slashed. A run that holds
-            // none (watch-only, mock) is refused at once.
-            let holds = matches!(
-                cli.command,
-                Commands::Run {
-                    watch_only: false,
-                    mock: false,
-                    ..
-                }
-            );
-            refused_account = Some(
-                commands::run::refused_account_mode(
-                    refusal,
-                    holds.then(journal::JobJournal::load_checked),
-                )
-                .map_err(|refusal| anyhow::anyhow!("{refusal}"))?,
-            );
+            // first, with no worker started, rather than stranded until slashed; a run that holds
+            // none (watch-only, mock) is refused at once. Decided in `run`, once logging is up: the
+            // journal's own pages (a corrupt file moved aside, an entry that does not parse) must
+            // reach the log.
+            refused_account = Some(refusal);
         }
         // Every privilege but traverse checking and two GPU runtimes may use, removed for good
         // before any thread or child starts: a service logon's SeImpersonatePrivilege (the SERVICE
@@ -833,22 +821,8 @@ fn run_cli() -> Result<()> {
                     sandbox::ALLOW_PRIVILEGED_ACCOUNT_ENV
                 );
                 // Review 6 M6-3: locks in the journal are held and released as a refused
-                // account's are, rather than stranded.
-                let holds = matches!(
-                    cli.command,
-                    Commands::Run {
-                        watch_only: false,
-                        mock: false,
-                        ..
-                    }
-                );
-                refused_account = Some(
-                    commands::run::refused_account_mode(
-                        refusal,
-                        holds.then(journal::JobJournal::load_checked),
-                    )
-                    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?,
-                );
+                // account's are, rather than stranded (decided in `run`, as above).
+                refused_account = Some(refusal);
             }
         }
     }
@@ -1048,9 +1022,23 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
     let config_path = cli.config.as_deref().map(std::path::Path::new);
 
     // Windows: a refused account's held locks, each released near its cutoff (no worker, no
-    // claim), then the refusal.
+    // claim), then the refusal; with none, the refusal at once. The journal is read here, with
+    // logging up, so that its own pages are not lost.
     #[cfg(windows)]
     if let Some(refusal) = &early.refused_account {
+        let holds = matches!(
+            cli.command,
+            Commands::Run {
+                watch_only: false,
+                mock: false,
+                ..
+            }
+        );
+        let refusal = commands::run::refused_account_mode(
+            refusal.clone(),
+            holds.then(journal::JobJournal::load_checked),
+        )
+        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
         let release_held = matches!(
             cli.command,
             Commands::Run {
@@ -1058,7 +1046,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 ..
             }
         );
-        return commands::run::release_for_refused_account(config_path, refusal, release_held)
+        return commands::run::release_for_refused_account(config_path, &refusal, release_held)
             .await;
     }
 
@@ -1465,6 +1453,23 @@ fn simulate_bound(flag: &str, secs: u64) -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W1-CC-3: a refused account's journal is read only once logging is up (in `run`, after the
+    /// subscriber is installed), never in `run_cli` before it: a corrupt file is moved aside with
+    /// its page, and an entry that does not parse is paged.
+    #[test]
+    fn a_refused_accounts_journal_is_read_once_logging_is_up() {
+        let src = include_str!("main.rs");
+        let load = ["journal::JobJournal::", "load_checked"].concat();
+        let first = src.find(&load).expect("read");
+        let subscriber = src
+            .find("commands::run::supervise::install_panic_hook();")
+            .unwrap();
+        let run_cli = src.find("fn run_cli()").unwrap();
+        let run = src.find("async fn run(cli: Cli, early: Early)").unwrap();
+        assert!(run_cli < run && run < subscriber && subscriber < first);
+        assert_eq!(src.matches(&load).count(), 1);
+    }
 
     /// `-v` wins; without it RUST_LOG is honoured when it parses, else the default with a warning.
     #[test]
