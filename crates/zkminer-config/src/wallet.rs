@@ -1246,11 +1246,91 @@ pub fn key_env_delete_step(var: &str, location: &str) -> String {
 pub fn cloud_synced_folder(path: &std::path::Path) -> Option<String> {
     // Without case on Windows and macOS, whose default volumes are case-insensitive: there
     // `~/dropbox/key` is the same file as `~/Dropbox/key`.
-    cloud_synced_root(
+    let named = cloud_synced_root(
         path,
         &cloud_sync_roots(),
         cfg!(any(windows, target_os = "macos")),
-    )
+    );
+    #[cfg(windows)]
+    let named = named.or_else(|| cloud_files_sync_root(path));
+    named
+}
+
+/// Windows: the sync root of a Cloud Files provider (OneDrive's own folder, and the SharePoint and
+/// Teams libraries it syncs, which no variable names: `C:\Users\<user>\<organisation>\<site> -
+/// Documents`; any other provider that registers one) holding `path` or, for one not made yet,
+/// its nearest existing folder, as `CfGetSyncRootInfoByPath` finds it on the file itself (a
+/// junction, a `subst` drive or a short name leads to it all the same). `cldapi.dll` is loaded from
+/// System32 when it is there (Windows 10 1709 and later), never linked: without it there are no
+/// such roots. Opens no file of the miner's for reading.
+#[cfg(windows)]
+fn cloud_files_sync_root(path: &std::path::Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    type GetSyncRootInfoByPath =
+        unsafe extern "system" fn(*const u16, i32, *mut std::ffi::c_void, u32, *mut u32) -> i32;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(
+            name: *const u16,
+            file: *mut std::ffi::c_void,
+            flags: u32,
+        ) -> *mut std::ffi::c_void;
+        fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+    }
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    const CF_SYNC_ROOT_INFO_PROVIDER: i32 = 2;
+    let absolute = std::path::absolute(path).ok()?;
+    let existing = absolute.ancestors().find(|p| p.exists())?;
+    static FUNCTION: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let function = *FUNCTION.get_or_init(|| {
+        let name: Vec<u16> = "cldapi.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated name, loaded from System32 only; the module is never freed.
+        unsafe {
+            let module = LoadLibraryExW(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if module.is_null() {
+                return 0;
+            }
+            GetProcAddress(module, c"CfGetSyncRootInfoByPath".as_ptr().cast()) as usize
+        }
+    });
+    if function == 0 {
+        return None;
+    }
+    // SAFETY: the address of CfGetSyncRootInfoByPath, whose signature this is.
+    let get: GetSyncRootInfoByPath = unsafe { std::mem::transmute(function) };
+    let wide: Vec<u16> = existing.as_os_str().encode_wide().chain([0]).collect();
+    // CF_SYNC_ROOT_PROVIDER_INFO: a status, then the provider's name and version (256 UTF-16 each).
+    let mut info = vec![0u16; 2 + 2 * 256];
+    let mut returned = 0u32;
+    // SAFETY: a NUL-terminated path, a buffer of the size given, and an out-pointer.
+    let status = unsafe {
+        get(
+            wide.as_ptr(),
+            CF_SYNC_ROOT_INFO_PROVIDER,
+            info.as_mut_ptr().cast(),
+            (info.len() * 2) as u32,
+            &mut returned,
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    let name: String = String::from_utf16_lossy(&info[2..2 + 256])
+        .trim_end_matches('\0')
+        .to_string();
+    Some(format!(
+        "{} (a folder it syncs: {})",
+        if name.is_empty() {
+            "a cloud sync client"
+        } else {
+            &name
+        },
+        existing.display()
+    ))
 }
 
 /// The roots of folders a sync client uploads: OneDrive's (`%OneDrive%`, `%OneDriveConsumer%`,
@@ -1334,6 +1414,68 @@ fn cloud_synced_root(
         (named && path_parts.starts_with(&parts(root)))
             .then(|| format!("{name} ({})", root.display()))
     })
+}
+
+/// `GetProfileType`'s flags: a temporary profile (deleted at sign-out), a roaming one (copied to
+/// the profile server at sign-out), a mandatory one (every change discarded at sign-out), and a
+/// roaming one that already existed on this PC.
+pub const PROFILE_TEMPORARY: u32 = 0x1;
+pub const PROFILE_ROAMING: u32 = 0x2;
+pub const PROFILE_MANDATORY: u32 = 0x4;
+pub const PROFILE_ROAMING_PREEXISTING: u32 = 0x8;
+
+/// Windows: this account's profile kind (`GetProfileType`'s flags), or `None` when it cannot be
+/// told (no profile loaded).
+#[cfg(windows)]
+pub fn profile_type() -> Option<u32> {
+    #[link(name = "userenv")]
+    extern "system" {
+        fn GetProfileType(flags: *mut u32) -> i32;
+    }
+    let mut flags = 0u32;
+    // SAFETY: an out-pointer to a u32.
+    (unsafe { GetProfileType(&mut flags) } != 0).then_some(flags)
+}
+
+/// What a profile of the kind `flags` (`GetProfileType`) at `home` means for the miner, whose key,
+/// config and journal live in `~/.zkminer`: `Err` for a temporary or mandatory one, which Windows
+/// deletes or resets at sign-out (`zkminer init` would write a key there, after saying to fund
+/// and stake it; the real profile's held locks are not there to be proven); a warning for a
+/// roaming one, which carries them to a server and every PC the account signs in to.
+pub fn profile_verdict(
+    flags: u32,
+    home: &std::path::Path,
+) -> std::result::Result<Option<String>, String> {
+    let home = home.display();
+    if flags & PROFILE_TEMPORARY != 0 {
+        return Err(format!(
+            "Windows signed this account in with a temporary profile ({home}), which it deletes at \
+             sign-out: the miner's key, config and journal of held locks are in the account's own \
+             profile, not here, and what is written here is lost. Sign out and in again (Windows \
+             uses a temporary profile when it cannot load the account's own; if it keeps doing so, \
+             have the profile repaired), then start the miner: locks its journal holds are proven \
+             only from there"
+        ));
+    }
+    if flags & PROFILE_MANDATORY != 0 {
+        return Err(format!(
+            "this account's profile ({home}) is a mandatory one: Windows discards every change to \
+             it at sign-out, the miner's key, config and journal of held locks included. Run the \
+             miner as an account with a profile of its own (the README's service set-up makes one)"
+        ));
+    }
+    if flags & (PROFILE_ROAMING | PROFILE_ROAMING_PREEXISTING) != 0 {
+        return Ok(Some(format!(
+            "this account's profile ({home}) roams: at every sign-out Windows copies .zkminer (the \
+             key file, the config, .env, the job journal), .sp1 and .risc0 (about 20 GB of proving \
+             artifacts) and AppData\\Roaming (PowerShell's histories) to the profile server, its \
+             backups, and every PC the account signs in to, where no miner labels them and a \
+             second miner with the same key could start. Run the miner as a local account (the \
+             README's service set-up), or have an administrator add .zkminer;.sp1;.risc0;.cache to \
+             \"Exclude directories in roaming profile\""
+        )));
+    }
+    Ok(None)
 }
 
 /// What `init` says about backing the key file up: offline or in a password manager, never a
@@ -2088,6 +2230,51 @@ mod tests {
             account_of("S-1-15-3-1024-1"),
             "S-1-15-3-1024-1 (an AppContainer capability)"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A temporary or a mandatory profile is refused (Windows deletes or resets it at sign-out),
+    /// a roaming one is warned of with what roams and the remedy, a local one says nothing.
+    #[test]
+    fn profiles_that_do_not_keep_the_miners_files_are_named() {
+        let home = std::path::Path::new(r"C:\Users\TEMP");
+        let temporary = profile_verdict(PROFILE_TEMPORARY, home).unwrap_err();
+        assert!(
+            temporary.contains("temporary profile (C:\\Users\\TEMP)")
+                && temporary.contains("Sign out and in again"),
+            "{temporary}"
+        );
+        // A temporary profile is said as one, whatever else it is.
+        assert!(profile_verdict(PROFILE_TEMPORARY | PROFILE_ROAMING, home)
+            .unwrap_err()
+            .contains("temporary"));
+        let mandatory = profile_verdict(PROFILE_MANDATORY | PROFILE_ROAMING, home).unwrap_err();
+        assert!(mandatory.contains("mandatory"), "{mandatory}");
+        for roaming in [PROFILE_ROAMING, PROFILE_ROAMING_PREEXISTING] {
+            let warning = profile_verdict(roaming, home).unwrap().unwrap();
+            assert!(
+                warning.contains("roams")
+                    && warning.contains("the key file")
+                    && warning.contains(".zkminer;.sp1;.risc0;.cache"),
+                "{warning}"
+            );
+        }
+        assert_eq!(profile_verdict(0, home), Ok(None));
+        // This PC's own: told without failing.
+        #[cfg(windows)]
+        assert!(profile_type().is_some());
+    }
+
+    /// A folder outside every sync root (a temporary one), one not made yet and one below a file
+    /// are no cloud folder: the sync-root look finds nothing and fails nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_outside_every_sync_root_is_no_cloud_folder() {
+        let dir = temp_dir("not-synced");
+        assert_eq!(cloud_files_sync_root(&dir), None);
+        assert_eq!(cloud_files_sync_root(&dir.join("new").join("key")), None);
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        assert_eq!(cloud_files_sync_root(&dir.join("file").join("key")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

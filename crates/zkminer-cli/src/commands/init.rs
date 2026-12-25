@@ -286,6 +286,17 @@ pub fn run(
     req: KeyRequest,
     leave_held_locks: bool,
 ) -> Result<()> {
+    // Windows: no key or config in a profile Windows deletes or resets at sign-out; a roaming one
+    // is said before a key is made in it.
+    #[cfg(windows)]
+    if let Some(flags) = zkminer_config::wallet::profile_type() {
+        let home = dirs::home_dir().unwrap_or_default();
+        match zkminer_config::wallet::profile_verdict(flags, &home) {
+            Err(why) => anyhow::bail!("{why}"),
+            Ok(Some(warning)) => eprintln!("Warning: {warning}"),
+            Ok(None) => {}
+        }
+    }
     let path = config_path
         .map(|p| p.to_path_buf())
         .unwrap_or_else(ZkMinerConfig::default_path);

@@ -1741,7 +1741,17 @@ Worth knowing:
   and keeps old versions and deleted files for weeks, and on Windows a plain copy there has no
   label keeping the Low-integrity workers from reading it. `zkminer init` refuses to make a key
   file inside OneDrive (`%OneDrive%`, `%OneDriveCommercial%`), Dropbox, Google Drive, iCloud
-  Drive or Nextcloud folders, and `zkminer doctor` fails one that is there.
+  Drive or Nextcloud folders, or (Windows) any folder a sync client registers, such as the
+  SharePoint and Teams libraries OneDrive syncs; `zkminer doctor` fails one that is there, and
+  `zkminer run` pages it (`PAGE: KEY-IN-CLOUD-FOLDER`) when a key file was moved there later.
+- **Windows: a profile of the account's own.** `zkminer init` and `zkminer run` refuse a
+  temporary profile (Windows signs in with one when the account's own cannot be loaded, and
+  deletes it at sign-out: the key and the journal of held locks are in the real profile) and a
+  mandatory one (every change discarded at sign-out); for a roaming profile they warn, and doctor
+  too: the key file, the config, `.env`, the journal and some 20 GB of proving artifacts go to
+  the profile server and every PC the account signs in to. Run the miner as a local account
+  (the service set-up above), or have `.zkminer;.sp1;.risc0;.cache` added to "Exclude
+  directories in roaming profile".
 - **The journal belongs to one key.** `~/.zkminer/job_journal.json` records the address whose
   locks it holds. A miner started with another key while it holds locks refuses to start
   (`PAGE: KEY-CHANGED`): start it with the old key to drive them, or pass `zkminer run

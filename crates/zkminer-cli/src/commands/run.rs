@@ -6072,6 +6072,23 @@ pub(crate) fn config_replace_refusal(
     })
 }
 
+/// The page of a `file` key whose key file is in a folder a sync client uploads
+/// (`wallet::cloud_synced_folder`): `KEY-IN-CLOUD-FOLDER`.
+fn key_in_cloud_folder_page(wallet: &zkminer_config::config::WalletConfig) -> Option<String> {
+    let path = wallet
+        .key_file_path
+        .as_deref()
+        .filter(|_| wallet.key_source == "file")?;
+    let folder = zkminer_config::wallet::cloud_synced_folder(Path::new(path))?;
+    Some(format!(
+        "PAGE: KEY-IN-CLOUD-FOLDER — the key file {path} is in {folder}: it is uploaded, kept in \
+         the service's version history and recycle bin, and reachable from every device of whoever \
+         holds that account. Consider the key exposed: move the stake to a new key made outside \
+         such folders (README, \"Upgrading\", has the steps), then delete this file and its copies \
+         in the service"
+    ))
+}
+
 /// Every command that starts another process (a worker, a probe, `nvidia-smi`, PowerShell) calls
 /// this as soon as it has its config, before it starts one: the key's variables, by every name the
 /// key is or was given as, leave this process's environment (`wallet::take_key_env`; an `env` key's
@@ -6285,6 +6302,18 @@ pub async fn run(
     headless: bool,
     watch: Option<WatchOnly>,
 ) -> Result<()> {
+    // Windows: a temporary or mandatory profile keeps nothing of the miner's (refused before its
+    // "no config: run `zkminer init`", which would make a key Windows deletes); a roaming one
+    // carries the key to a server and every PC the account signs in to (warned).
+    #[cfg(windows)]
+    if let Some(flags) = zkminer_config::wallet::profile_type() {
+        let home = dirs::home_dir().unwrap_or_default();
+        match zkminer_config::wallet::profile_verdict(flags, &home) {
+            Err(why) => anyhow::bail!("{why}"),
+            Ok(Some(warning)) => tracing::warn!("{warning}"),
+            Ok(None) => {}
+        }
+    }
     // Windows: a click in a classic console window must not hold the miner's console output
     // (QuickEdit off until it exits; `console::before_exit` puts the mode back).
     #[cfg(windows)]
@@ -6427,6 +6456,13 @@ pub async fn run(
                 );
             }
         }
+    }
+    // A key file in a folder a sync client uploads (OneDrive, a SharePoint library, Dropbox...):
+    // `init` refuses one, but a key file moved there later was uploaded with no word. Paged; not a
+    // refusal (the key is loaded already, and refusing would leave held locks undriven).
+    if let Some(msg) = key_in_cloud_folder_page(&config.wallet) {
+        tracing::error!("{msg}");
+        note_page(msg);
     }
     // Windows: a key file other accounts of this PC can open (its DACL: the label set on it keeps
     // out only this user's Low-integrity workers). Paged as on Linux; not a refusal.

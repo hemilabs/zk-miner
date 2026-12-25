@@ -151,6 +151,7 @@ pub fn event_id(code: &str) -> u32 {
         "SECRET-WAS-OPEN" => 163,
         "CONFIG-READABLE" => 164,
         "PROVIDER-KEYS-IN-SNAPSHOT" => 165,
+        "KEY-IN-CLOUD-FOLDER" => 166,
         _ => 199,
     }
 }
@@ -948,6 +949,7 @@ mod tests {
         assert_eq!(event_id("SEGMENT-DISK-UNREADABLE"), 157);
         assert_eq!(event_id("CONFIG-READABLE"), 164);
         assert_eq!(event_id("PROVIDER-KEYS-IN-SNAPSHOT"), 165);
+        assert_eq!(event_id("KEY-IN-CLOUD-FOLDER"), 166);
         assert_eq!(event_id("PAGES-UNWRITABLE"), 158);
         assert_eq!(event_id("LOG-FILE-UNWRITABLE"), 159);
         assert_eq!(event_id("PAGE"), 199);

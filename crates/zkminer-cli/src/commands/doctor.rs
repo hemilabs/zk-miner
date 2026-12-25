@@ -505,6 +505,17 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
     }
     // The state directory (or what it links to): this account's alone, or the miner refuses to
     // start (`wallet::ensure_private_state_dir`, which repairs one this account owns).
+    // Windows: a profile Windows deletes or resets at sign-out keeps nothing of the miner's; a
+    // roaming one carries the key to a server and every PC the account signs in to.
+    #[cfg(windows)]
+    if let Some(flags) = zkminer_config::wallet::profile_type() {
+        let home = dirs::home_dir().unwrap_or_default();
+        match zkminer_config::wallet::profile_verdict(flags, &home) {
+            Err(why) => report.say(Level::Fail, "profile", why),
+            Ok(Some(warning)) => report.say(Level::Warn, "profile", warning),
+            Ok(None) => {}
+        }
+    }
     #[cfg(windows)]
     {
         let state = ZkMinerConfig::default_dir();
