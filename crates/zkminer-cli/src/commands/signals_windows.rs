@@ -119,12 +119,13 @@ async fn say_placed(state: &SharedState, msg: String) -> Option<u64> {
     }
 }
 
-/// Whether the journal holds a lock a stop could keep or release (a live one).
+/// Whether the journal holds a lock a stop could keep or release (a live one). A journal that
+/// cannot be used counts as holding one (`JobJournal::report`), so the first interrupt keeps the
+/// locks rather than drain past them.
 fn locks_held() -> bool {
     let now = zkminer_chain::client::chain_now_floor();
-    crate::journal::JobJournal::peek()
-        .iter()
-        .any(|e| e.lock_deadline == 0 || e.lock_deadline > now)
+    let held = crate::journal::JobJournal::report();
+    held.caveat().is_some() || !held.live(now).is_empty()
 }
 
 /// An interrupt at a console a person is at ([`console_press`]).
