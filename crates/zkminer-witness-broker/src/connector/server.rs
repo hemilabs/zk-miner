@@ -30,7 +30,9 @@ use zkminer_netguard::{canonical_ip, NetMode, NetPolicy, Prefix};
 use zkminer_witness::ipc::SelfTestCheck;
 
 #[cfg(windows)]
-use super::relay::{held_bound, relay, Relays, MAX_RELAYS};
+use super::relay::{
+    held_bound, relay, ByteBudget, Relays, MAX_RELAYS, RELAY_BURST_BYTES, RELAY_BYTES_PER_SEC,
+};
 use super::{
     request_budget, Malformed, Request, Response, Status, MAX_INFLIGHT, MAX_MISUSE, MISUSE_WINDOW,
     RATE_BURST, RATE_PER_SEC, REQUEST_LEN, RESOLVE_BUDGET, RESPONSE_LEN,
@@ -772,7 +774,8 @@ impl Connector {
         #[cfg(unix)]
         let mut writer = tokio::spawn(write_answers(sock.clone(), rx, in_flight.clone(), stall));
         // Windows: the connections this session relays for the broker, counted against each
-        // endpoint's bound and the session's (`connector::relay`). Ended with the session.
+        // endpoint's bound and the session's, and copying out of one byte budget
+        // (`connector::relay`). Ended with the session.
         #[cfg(windows)]
         let relays = Arc::new(Mutex::new(Relays::new(
             self.endpoints
@@ -780,6 +783,7 @@ impl Connector {
                 .map(|e| held_bound(e.ep.max_concurrency))
                 .collect(),
             MAX_RELAYS,
+            ByteBudget::new(RELAY_BYTES_PER_SEC, RELAY_BURST_BYTES),
         )));
         #[cfg(windows)]
         let mut held_limit_logged = false;
@@ -1074,7 +1078,7 @@ impl Connector {
         let session = tokio::spawn(self.clone().serve_session(ours, false));
         // This process stands in for the broker: no socket is handed over in this session.
         #[cfg(windows)]
-        let Ok((ours, theirs)) = crate::winpipe::pair() else {
+        let Ok((ours, theirs)) = crate::winpipe::connector_pair() else {
             return (false, false);
         };
         #[cfg(windows)]
@@ -1239,9 +1243,11 @@ async fn write_answers(
 /// How soon after a failed answer write the requests of a broker that exited reach end-of-file.
 const EXITED_WITHIN: Duration = Duration::from_secs(1);
 
-/// Windows: a pipe's buffer is fixed when it is made ([`crate::winpipe::BUFFER_BYTES`]); there is
-/// nothing to shrink. No socket is parked in it either: an answer carries only the value of a pipe
-/// end, which is in the broker's process from the moment its answer is written.
+/// Windows: a pipe's buffer is fixed when it is made: the connector's
+/// ([`crate::winpipe::connector_pair`]) holds a few answers toward the broker, as the Linux
+/// socket's minimum does, so there is nothing to shrink. No socket is parked in it either: an
+/// answer carries only the value of a pipe end, which is in the broker's process from the moment
+/// its answer is written.
 #[cfg(windows)]
 fn shrink_send_buffer(_sock: &Sock) -> io::Result<()> {
     Ok(())
@@ -1410,7 +1416,9 @@ fn start_relay(
     let tcp = tokio::net::TcpStream::from_std(tcp)?;
     let value = crate::fdpass::duplicate_into(peer, client.as_handle())?;
     drop(client);
-    lock(relays).start(relay(tcp, server, drain_within, slot));
+    let mut relays = lock(relays);
+    let budget = relays.budget();
+    relays.start(relay(tcp, server, drain_within, slot, budget));
     Ok(value)
 }
 

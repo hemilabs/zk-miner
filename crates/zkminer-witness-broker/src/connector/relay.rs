@@ -23,30 +23,39 @@
 //! yet. [`RelayedStream`] reads that as a byte stream, the empty chunk as its end; a pipe that ends
 //! without one is a connection that broke or was cut, an error to read.
 //!
-//! **Ends.** The broker closing its end of the pipe (or exiting) shuts the socket's sending side
-//! after the broker's last bytes, and the relay ends. The endpoint closing the connection is passed
-//! on after the last byte before it; the broker, once it has read it, closes its end, and the relay
-//! ends then, or `drain_within` after it passed the end on, whichever is first (the connector's
-//! answer-stall bound: an honest broker reads what it is sent). A connection that breaks (a reset)
-//! ends the relay at once. When a relay ends, its socket is closed and its pipe disconnected, which
-//! fails whatever still waits on it there; every relay of a session ends with the session.
+//! **Ends.** Each side's end reaches the other after the last byte it sent. The broker closing its
+//! end of the pipe (or exiting) shuts the socket's sending side after the broker's last bytes, and
+//! the relay ends: nobody reads what the endpoint still sends. The endpoint ending its sending side
+//! is passed on after its last byte; what the broker sends after that still goes to the endpoint,
+//! which may still read, until the broker closes its end (an honest one does once it has read the
+//! end). So does what the broker sent just before it closed, when the pipe refuses the endpoint's
+//! next chunk first. Either way the broker has `drain_within` from then (the connector's
+//! answer-stall bound) before the relay is cut. A connection that breaks (a reset) ends the relay
+//! at once. When a relay ends, its socket is closed and its pipe disconnected, which fails
+//! whatever still waits on it there; every relay of a session ends with the session.
 //!
 //! **Bounds.** A relay holds two buffers of about [`RELAY_CHUNK`] and at most one write of that size
 //! in flight to the pipe (tokio's pipe driver copies a write and keeps one at a time, and reads into
-//! a 4 KiB buffer of its own); the kernel holds the pipe's quota ([`crate::winpipe::BUFFER_BYTES`]
-//! each way) and the socket's buffers. What does not fit waits where it is, so a side that stops
-//! reading stops the other side's sending, and a relay whose broker stops reading lasts until the
-//! broker reads, closes or the session ends: counted all along. A broker may have at most
-//! [`held_bound`] relayed connections to one endpoint at once and [`MAX_RELAYS`] in all; past either
-//! its requests are answered `RateLimited`, with nothing connected, until one of its relays ends.
-//! So a broker holds at most about `MAX_RELAYS × 44 KiB` (44 MiB) of the miner's memory this way.
+//! a 4 KiB buffer of its own): about 44 KiB of the miner's memory. The kernel holds the socket's
+//! buffers, and up to the pipe's quota ([`crate::winpipe::BUFFER_BYTES`]) queued in the pipe toward
+//! a broker that does not read, which it charges to the miner (measured: about 65 KiB a relay).
+//! What does not fit waits where it is, so a side that stops reading stops the other side's
+//! sending, and a relay whose broker stops reading lasts until the broker reads, closes or the
+//! session ends: counted all along. A broker may have at most [`held_bound`] relayed connections
+//! to one endpoint at once and [`MAX_RELAYS`] in all; past either its requests are answered
+//! `RateLimited`, with nothing connected, until one of its relays ends. So relays cost the miner
+//! about 110 MiB at the very most (each socket's own buffers on top, as they always were).
 //!
-//! **Throughput.** Witness RPC traffic is JSON-RPC answers, blobs and artifacts, each under its cap
-//! and the broker's in-flight budget, at the rate the endpoints and the host's link deliver: tens of
-//! MB/s at the very most. A relay copies each byte once each way on the miner's runtime, all of it
-//! asynchronous I/O that blocks no thread. Measured on loopback (a debug build on a busy host,
-//! `relayed_bytes_arrive_intact_both_ways`), one connection moved about 120 MB/s to the broker
-//! while 140 MB/s went the other way.
+//! **Pace.** The relays of a session pay for every chunk they pass on from one [`ByteBudget`]:
+//! [`RELAY_BYTES_PER_SEC`] both ways together, [`RELAY_BURST_BYTES`] held for a burst. The miner's
+//! runtime also runs the chain watch and the fulfils, and without the budget a broker taken over by
+//! what it parses could keep several of its threads copying as fast as a local node takes bytes.
+//! Witness RPC traffic (JSON-RPC answers, blobs, artifacts, each under its cap and the broker's
+//! in-flight budget) needs a small part of the budget. The copying itself is asynchronous I/O that
+//! blocks no thread. Measured on loopback (a debug build on a busy host,
+//! `relayed_bytes_arrive_intact_both_ways`, no budget), one relay moved 80 to 140 MB/s each way at
+//! the same time, on one thread at a time: the budget holds a session's relays to under half of one
+//! thread.
 
 use std::future::Future;
 use std::io;
@@ -57,6 +66,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::winpipe::Pipe;
 
@@ -120,13 +130,15 @@ impl Drop for Slot {
 /// The connections one broker session relays.
 pub(super) struct Relays {
     counts: Arc<Mutex<Counts>>,
+    budget: Arc<ByteBudget>,
     tasks: JoinSet<()>,
     ended: bool,
 }
 
 impl Relays {
-    /// For endpoints that may each have `bounds[index]` relays at once, and `total_bound` in all.
-    pub fn new(bounds: Vec<usize>, total_bound: usize) -> Self {
+    /// For endpoints that may each have `bounds[index]` relays at once, and `total_bound` in all,
+    /// all of them copying out of `budget`.
+    pub fn new(bounds: Vec<usize>, total_bound: usize, budget: ByteBudget) -> Self {
         Self {
             counts: Arc::new(Mutex::new(Counts {
                 held: vec![0; bounds.len()],
@@ -134,9 +146,15 @@ impl Relays {
                 total: 0,
                 total_bound,
             })),
+            budget: Arc::new(budget),
             tasks: JoinSet::new(),
             ended: false,
         }
+    }
+
+    /// The byte budget the session's relays share.
+    pub fn budget(&self) -> Arc<ByteBudget> {
+        self.budget.clone()
     }
 
     /// Whether the broker may have another connection to endpoint `index` relayed.
@@ -183,6 +201,52 @@ impl Relays {
     }
 }
 
+/// The bytes the relays of one broker session may copy a second, both ways together. Witness
+/// traffic needs a small part of it: its largest transfers (artifacts and blobs, within the
+/// broker's 256 MiB in-flight budget) take seconds at this rate, against deadlines of minutes.
+pub const RELAY_BYTES_PER_SEC: u64 = 64 << 20;
+/// What the byte budget holds at once: a burst of this much goes through at the link's speed.
+pub const RELAY_BURST_BYTES: u64 = 16 << 20;
+
+/// The byte budget the relays of a session share: every chunk a relay passes on is paid for first.
+/// One that finds the budget spent waits its turn, and its relay reads nothing meanwhile, so the
+/// side it reads from waits too.
+pub(super) struct ByteBudget {
+    per_sec: f64,
+    burst: f64,
+    /// The bytes held (below 0: owed by the payers waiting) and when that was counted.
+    state: Mutex<(f64, Instant)>,
+}
+
+impl ByteBudget {
+    /// `per_sec` bytes a second, `burst` held at once (both above 0).
+    pub fn new(per_sec: u64, burst: u64) -> Self {
+        Self {
+            per_sec: per_sec as f64,
+            burst: burst as f64,
+            state: Mutex::new((burst as f64, Instant::now())),
+        }
+    }
+
+    /// Pays for `n` bytes: at once while the budget holds them, else once everything paid for
+    /// before them is covered. Each payer takes its share as it asks, so payers wait in turn,
+    /// each once, and none spins.
+    pub async fn pay(&self, n: usize) {
+        let owed = {
+            let mut s = lock(&self.state);
+            let now = Instant::now();
+            let earned = now.saturating_duration_since(s.1).as_secs_f64() * self.per_sec;
+            *s = ((s.0 + earned).min(self.burst) - n as f64, now);
+            -s.0
+        };
+        if owed > 0.0 {
+            let wait =
+                Duration::try_from_secs_f64(owed / self.per_sec).unwrap_or(Duration::from_secs(1));
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
 /// The miner's end of a relay's pipe: disconnected when dropped, which ends the broker's end at
 /// once and fails a write still waiting for the broker to read it.
 struct ServerEnd(Pipe);
@@ -193,44 +257,64 @@ impl Drop for ServerEnd {
     }
 }
 
-/// Relays one connection: `tcp`, the connection the connector made, and `pipe`, the server end of
-/// the pipe whose other end the broker holds, until either ends (see the module doc). `slot` is
-/// given back when it returns.
-pub(super) async fn relay(
-    mut tcp: tokio::net::TcpStream,
+/// How the endpoint-to-broker direction of a relay ended.
+enum Down {
+    /// The endpoint ended the connection: everything it sent, and then its end, was passed on.
+    Ended,
+    /// The broker's end of the pipe closed: what the endpoint still sends has no reader.
+    BrokerGone,
+    /// The connection broke (a reset).
+    Broken,
+}
+
+/// Relays one connection: `endpoint`, the connection the connector made, and `pipe`, the server
+/// end of the pipe whose other end the broker holds (see the module doc). Each chunk is paid for
+/// from `budget` before it is passed on; `slot` is given back when it returns.
+pub(super) async fn relay<S>(
+    endpoint: S,
     pipe: Pipe,
     drain_within: Duration,
     slot: Slot,
-) {
+    budget: Arc<ByteBudget>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let _slot = slot;
     let pipe = ServerEnd(pipe);
-    let (mut endpoint_reads, mut endpoint_writes) = tcp.split();
-    let mut down = vec![0u8; HEADER + RELAY_CHUNK];
-    let mut up = vec![0u8; RELAY_CHUNK];
-    // Endpoint to broker, in chunks: `true` once the endpoint ended the connection, every byte
-    // before its end written to the pipe; `false` when the connection or the pipe broke.
-    let to_broker = async {
+    let budget = &*budget;
+    let (mut endpoint_reads, mut endpoint_writes) = tokio::io::split(endpoint);
+    let mut down_buf = vec![0u8; HEADER + RELAY_CHUNK];
+    let mut up_buf = vec![0u8; RELAY_CHUNK];
+    // Endpoint to broker, in chunks, then the end.
+    let down = async {
         loop {
-            match endpoint_reads.read(&mut down[HEADER..]).await {
-                Ok(0) => return true,
-                Err(_) => return false,
+            match endpoint_reads.read(&mut down_buf[HEADER..]).await {
+                Ok(0) => {
+                    return match pipe.0.send_all(&END).await {
+                        Ok(()) => Down::Ended,
+                        Err(_) => Down::BrokerGone,
+                    }
+                }
+                Err(_) => return Down::Broken,
                 Ok(n) => {
-                    down[..HEADER].copy_from_slice(&(n as u32).to_be_bytes());
-                    if pipe.0.send_all(&down[..HEADER + n]).await.is_err() {
-                        return false;
+                    budget.pay(n).await;
+                    down_buf[..HEADER].copy_from_slice(&(n as u32).to_be_bytes());
+                    if pipe.0.send_all(&down_buf[..HEADER + n]).await.is_err() {
+                        return Down::BrokerGone;
                     }
                 }
             }
         }
     };
-    // Broker to endpoint, as it is: once the broker has ended, its last bytes go out and then the
-    // end.
-    let to_endpoint = async {
+    // Broker to endpoint, as it is, then the end: done once the broker has ended (or the
+    // endpoint's side broke).
+    let up = async {
         loop {
-            match pipe.0.recv(&mut up).await {
+            match pipe.0.recv(&mut up_buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if endpoint_writes.write_all(&up[..n]).await.is_err() {
+                    budget.pay(n).await;
+                    if endpoint_writes.write_all(&up_buf[..n]).await.is_err() {
                         return;
                     }
                 }
@@ -238,26 +322,35 @@ pub(super) async fn relay(
         }
         let _ = endpoint_writes.shutdown().await;
     };
-    let endpoint_ended = tokio::select! {
-        ended = to_broker => ended,
-        () = to_endpoint => false,
-    };
-    if !endpoint_ended {
-        return;
-    }
-    // The end, after everything before it; the broker closes its end once it has read it. What it
-    // still sends meanwhile goes nowhere: the endpoint has gone.
-    let passed_on = tokio::time::timeout(drain_within, async {
-        if pipe.0.send_all(&END).await.is_ok() {
-            let mut discard = [0u8; 512];
-            while matches!(pipe.0.recv(&mut discard).await, Ok(n) if n > 0) {}
+    tokio::pin!(down, up);
+    // Set once the endpoint has ended, or the broker's end closed under a write: the broker's
+    // direction then has `drain_within` to finish, its end included.
+    let drain = tokio::time::sleep(Duration::from_secs(365 * 86_400));
+    tokio::pin!(drain);
+    let mut draining = false;
+    loop {
+        tokio::select! {
+            // The broker has ended: what it sent and its end reached the endpoint, and nobody
+            // reads what the endpoint still sends.
+            () = &mut up => return,
+            ended = &mut down, if !draining => match ended {
+                Down::Broken => return,
+                // The endpoint may still read what the broker sends (it ended only its sending
+                // side), and the broker's last bytes may still be in the pipe: the broker's
+                // direction goes on, until the broker ends.
+                Down::Ended | Down::BrokerGone => {
+                    draining = true;
+                    drain.as_mut().reset(tokio::time::Instant::now() + drain_within);
+                }
+            },
+            () = &mut drain, if draining => {
+                tracing::debug!(
+                    "connector: the broker did not end a relayed connection in time after the \
+                     endpoint's end; cut"
+                );
+                return;
+            }
         }
-    })
-    .await;
-    if passed_on.is_err() {
-        tracing::debug!(
-            "connector: the broker did not read the end of a relayed connection in time; cut"
-        );
     }
 }
 
@@ -407,11 +500,29 @@ mod tests {
         out
     }
 
+    /// A budget that never makes a test's relay wait.
+    fn unlimited() -> ByteBudget {
+        ByteBudget::new(u64::MAX, u64::MAX)
+    }
+
     /// A relay between a loopback connection and a pipe pair, as the connector starts one: the
     /// endpoint's end of the connection, the broker's end of the pipe, the relay's task and the
     /// table its slot is in (one place, so whether it was given back shows).
     async fn relayed(
         drain_within: Duration,
+    ) -> (
+        std::net::TcpStream,
+        RelayedStream,
+        tokio::task::JoinHandle<()>,
+        Relays,
+    ) {
+        relayed_with(drain_within, unlimited()).await
+    }
+
+    /// [`relayed`], its relay paying from `budget`.
+    async fn relayed_with(
+        drain_within: Duration,
+        budget: ByteBudget,
     ) -> (
         std::net::TcpStream,
         RelayedStream,
@@ -426,9 +537,29 @@ mod tests {
         let (server, client) = crate::winpipe::pair().unwrap();
         let server = Pipe::from_handle(server).unwrap();
         let broker = RelayedStream::new(Pipe::from_handle(client).unwrap());
-        let relays = Relays::new(vec![1], 1);
+        let relays = Relays::new(vec![1], 1, budget);
         let slot = relays.reserve(0).unwrap();
-        let task = tokio::spawn(relay(miner, server, drain_within, slot));
+        let task = tokio::spawn(relay(miner, server, drain_within, slot, relays.budget()));
+        (endpoint, broker, task, relays)
+    }
+
+    /// [`relayed`] over an in-memory connection, for the ends a socket muddles (one closed with
+    /// bytes still unread is reset, which drops what its peer has not read either).
+    fn relayed_in_memory(
+        drain_within: Duration,
+    ) -> (
+        tokio::io::DuplexStream,
+        RelayedStream,
+        tokio::task::JoinHandle<()>,
+        Relays,
+    ) {
+        let (endpoint, miner) = tokio::io::duplex(64 << 10);
+        let (server, client) = crate::winpipe::pair().unwrap();
+        let server = Pipe::from_handle(server).unwrap();
+        let broker = RelayedStream::new(Pipe::from_handle(client).unwrap());
+        let relays = Relays::new(vec![1], 1, unlimited());
+        let slot = relays.reserve(0).unwrap();
+        let task = tokio::spawn(relay(miner, server, drain_within, slot, relays.budget()));
         (endpoint, broker, task, relays)
     }
 
@@ -697,6 +828,153 @@ mod tests {
         );
     }
 
+    /// An endpoint that ends only its sending side still reads what the broker sends after that,
+    /// until the broker ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_endpoint_that_ends_its_side_still_gets_what_the_broker_sends() {
+        let (mut endpoint, mut broker, task, relays) = relayed(Duration::from_secs(10)).await;
+        endpoint.write_all(b"the answer").unwrap();
+        endpoint.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        broker.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"the answer");
+        let late = pattern(300 << 10, 6);
+        broker.write_all(&late).await.unwrap();
+        drop(broker);
+        let read = tokio::task::spawn_blocking(move || {
+            let mut b = Vec::new();
+            endpoint.read_to_end(&mut b).unwrap();
+            b
+        })
+        .await
+        .unwrap();
+        assert!(
+            read == late,
+            "the broker's bytes after the endpoint's end: {} of {}",
+            read.len(),
+            late.len()
+        );
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the relay ends with the broker")
+            .unwrap();
+        assert!(relays.has_room(0));
+    }
+
+    /// A broker that sends its last bytes and closes while the endpoint is still sending (which it
+    /// does not read): its bytes all reach the endpoint, then its end, though the pipe refuses the
+    /// endpoint's next chunk before the relay has read the broker's last ones.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_broker_s_last_bytes_reach_the_endpoint_while_the_endpoint_sends() {
+        let (endpoint, mut broker, task, relays) = relayed_in_memory(Duration::from_secs(10));
+        let (mut endpoint_reads, mut endpoint_writes) = tokio::io::split(endpoint);
+        let sending = tokio::spawn(async move {
+            let chunk = pattern(64 << 10, 7);
+            while endpoint_writes.write_all(&chunk).await.is_ok() {}
+        });
+        let last = pattern(512 << 10, 8);
+        broker.write_all(&last).await.unwrap();
+        drop(broker);
+        let mut got = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            endpoint_reads.read_to_end(&mut got),
+        )
+        .await
+        .expect("the broker's end in time")
+        .unwrap();
+        assert!(
+            got == last,
+            "the broker's last bytes: {} of {}",
+            got.len(),
+            last.len()
+        );
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the relay ends with the broker")
+            .unwrap();
+        assert!(relays.has_room(0));
+        tokio::time::timeout(Duration::from_secs(5), sending)
+            .await
+            .expect("the endpoint's sending fails once the relay has gone")
+            .unwrap();
+    }
+
+    /// The byte budget: what it holds goes at once, the rest at its rate; payers that come
+    /// together wait in turn, each for its own share and those before it.
+    #[tokio::test(start_paused = true)]
+    async fn the_byte_budget_holds_its_rate() {
+        let b = ByteBudget::new(1000, 500);
+        let t0 = Instant::now();
+        b.pay(500).await;
+        assert_eq!(t0.elapsed(), Duration::ZERO, "the burst");
+        b.pay(1000).await;
+        let one = t0.elapsed();
+        assert!(
+            one >= Duration::from_secs(1) && one < Duration::from_millis(1010),
+            "{one:?}"
+        );
+        let t1 = Instant::now();
+        let (x, y) = tokio::join!(
+            async {
+                b.pay(250).await;
+                t1.elapsed()
+            },
+            async {
+                b.pay(250).await;
+                t1.elapsed()
+            }
+        );
+        let (first, second) = (x.min(y), x.max(y));
+        assert!(first >= Duration::from_millis(250), "{first:?}");
+        assert!(second >= Duration::from_millis(500), "{second:?}");
+        assert!(second < Duration::from_millis(520), "{second:?}");
+        // Time not spent is saved up to the burst, not past it.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let t2 = Instant::now();
+        b.pay(500).await;
+        assert_eq!(t2.elapsed(), Duration::ZERO);
+        b.pay(100).await;
+        assert!(
+            t2.elapsed() >= Duration::from_millis(100),
+            "{:?}",
+            t2.elapsed()
+        );
+    }
+
+    /// A relay copies no faster than its session's budget: past the burst, the endpoint's bytes
+    /// reach the broker at the budget's rate, all of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_copies_no_faster_than_its_budget() {
+        let (mut endpoint, mut broker, task, _relays) =
+            relayed_with(Duration::from_secs(10), ByteBudget::new(1 << 20, 64 << 10)).await;
+        let sent = pattern(512 << 10, 9);
+        let writer = std::thread::spawn({
+            let sent = sent.clone();
+            move || {
+                endpoint.write_all(&sent).unwrap();
+                endpoint.shutdown(std::net::Shutdown::Write).unwrap();
+                endpoint
+            }
+        });
+        let t = std::time::Instant::now();
+        let mut got = Vec::new();
+        broker.read_to_end(&mut got).await.unwrap();
+        let took = t.elapsed();
+        assert!(got == sent, "{} of {} bytes", got.len(), sent.len());
+        // (512 KiB − 64 KiB) at 1 MiB/s, with a little room for the clock.
+        assert!(
+            took >= std::time::Duration::from_millis(400),
+            "512 KiB in {took:?} at 1 MiB/s"
+        );
+        drop(broker);
+        let _endpoint = writer.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the relay ends")
+            .unwrap();
+    }
+
     #[test]
     fn the_bound_is_twice_the_concurrency_and_some() {
         assert_eq!(held_bound(8), 24);
@@ -709,7 +987,7 @@ mod tests {
     /// back at once.
     #[test]
     fn relays_are_bounded_per_endpoint_and_in_all() {
-        let relays = Relays::new(vec![2, 3], 4);
+        let relays = Relays::new(vec![2, 3], 4, unlimited());
         let a: Vec<Slot> = (0..2).map(|_| relays.reserve(0).expect("room")).collect();
         assert!(
             !relays.has_room(0) && relays.reserve(0).is_none(),
@@ -736,7 +1014,7 @@ mod tests {
     /// place with it), and the relays still running are handed back to be shut down.
     #[tokio::test]
     async fn the_end_of_the_session_ends_every_relay() {
-        let mut relays = Relays::new(vec![4], MAX_RELAYS);
+        let mut relays = Relays::new(vec![4], MAX_RELAYS, unlimited());
         let slot = relays.reserve(0).unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         relays.start(async move {
@@ -751,7 +1029,7 @@ mod tests {
         assert_eq!(relays.len(), 0, "the shut down relay gave its place back");
         assert!(tx.is_closed(), "and was dropped");
 
-        let mut relays = Relays::new(vec![4], MAX_RELAYS);
+        let mut relays = Relays::new(vec![4], MAX_RELAYS, unlimited());
         let slot = relays.reserve(0).unwrap();
         let _ = relays.end();
         relays.start(async move {

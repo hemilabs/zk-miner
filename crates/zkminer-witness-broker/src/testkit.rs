@@ -554,7 +554,7 @@ pub type ChannelEnd = std::os::windows::io::OwnedHandle;
 #[cfg(windows)]
 pub async fn connector_end(config: &BrokerConfig, hooks: &Hooks) -> ChannelEnd {
     let connector = test_connector(config, hooks).await;
-    let (conn_miner, conn_broker) = crate::winpipe::pair().expect("pipe pair");
+    let (conn_miner, conn_broker) = crate::winpipe::connector_pair().expect("pipe pair");
     tokio::spawn(connector.serve(
         conn_miner,
         crate::fdpass::BrokerPeer::current().expect("this process"),
@@ -575,7 +575,7 @@ pub async fn spawn_broker_with_connector(
 ) {
     let peer = crate::fdpass::BrokerPeer::current().expect("this process");
     let connector = test_connector(&config, &hooks).await;
-    let (conn_miner, conn_broker) = crate::winpipe::pair().expect("pipe pair");
+    let (conn_miner, conn_broker) = crate::winpipe::connector_pair().expect("pipe pair");
     let session = tokio::spawn(connector.clone().serve(conn_miner, peer.clone()));
     let (miner, broker) = crate::winpipe::pair().expect("pipe pair");
     let task = tokio::spawn(crate::serve_with(config, broker, conn_broker, hooks));

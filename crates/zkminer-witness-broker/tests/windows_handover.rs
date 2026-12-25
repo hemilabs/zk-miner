@@ -53,11 +53,14 @@ fn own_handles() -> i64 {
     handles_of(unsafe { GetCurrentProcess() })
 }
 
-/// A process that does nothing for ten minutes: what the pipe ends are duplicated into.
+/// A process that does nothing at all: what the pipe ends are duplicated into. It is created
+/// suspended, so no handle of its own comes or goes while the test counts its handles.
 struct Idle(Child);
 
 impl Idle {
     fn start() -> Self {
+        use std::os::windows::process::CommandExt;
+        const CREATE_SUSPENDED: u32 = 0x4;
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let ping = std::path::Path::new(&root)
             .join("System32")
@@ -67,6 +70,7 @@ impl Idle {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .creation_flags(CREATE_SUSPENDED)
             .spawn()
             .expect("an idle process");
         Idle(child)
@@ -192,7 +196,7 @@ async fn claims_nothing() {
     // A first session with this process as its own broker, so that everything made once (Winsock,
     // the runtime's threads) is made before the handles are counted.
     {
-        let (ours, theirs) = winpipe::pair().unwrap();
+        let (ours, theirs) = winpipe::connector_pair().unwrap();
         let session = tokio::spawn(
             connector
                 .clone()
@@ -211,7 +215,7 @@ async fn claims_nothing() {
 
     let idle = Idle::start();
     let peer = BrokerPeer::new(idle.0.as_raw_handle(), idle.0.id()).unwrap();
-    let (ours, theirs) = winpipe::pair().unwrap();
+    let (ours, theirs) = winpipe::connector_pair().unwrap();
     let broker = Pipe::from_handle(theirs).unwrap();
     // Let the runtime's threads settle before the count. This process's own handles are counted
     // without the endpoint's accepted connections.

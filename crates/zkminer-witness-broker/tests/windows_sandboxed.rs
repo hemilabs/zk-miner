@@ -60,7 +60,7 @@ async fn start_sandboxed(
     grant(&work, &sid, Access::ReadWriteTree).unwrap();
 
     let (control_miner, control_broker) = winpipe::pair().unwrap();
-    let (connector_miner, connector_broker) = winpipe::pair().unwrap();
+    let (connector_miner, connector_broker) = winpipe::connector_pair().unwrap();
     let child = spawn(
         Path::new(BROKER),
         Role::Broker,
@@ -131,7 +131,7 @@ fn the_broker_refuses_to_serve_outside_a_confining_job() {
     grant_program(Path::new(BROKER), &sid).unwrap();
     let config = dir.path().join("broker.toml");
     let (control_miner, control_broker) = winpipe::pair().unwrap();
-    let (connector_miner, connector_broker) = winpipe::pair().unwrap();
+    let (connector_miner, connector_broker) = winpipe::connector_pair().unwrap();
     let (mut said_read, said_write) = std::io::pipe().unwrap();
     let child = zkminer_witness_winsandbox::spawn_with_stderr(
         Path::new(BROKER),

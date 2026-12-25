@@ -58,7 +58,9 @@
 //! in-flight bound and reads every answer). A request stays in flight until its answer is handed
 //! to the socket, so a broker that stops reading cannot make the miner hold more than
 //! [`MAX_INFLIGHT`] connected sockets (and the one being written); the socket's send buffer is the
-//! kernel's minimum, so the kernel holds only a few written answers it has not read either. After a
+//! kernel's minimum (on Windows the pipe is made to buffer five answers:
+//! [`crate::winpipe::connector_pair`]), so the kernel holds only a few written answers it has not
+//! read either. After a
 //! failed answer write the broker's requests are still judged by every rule above but nothing is
 //! connected or answered: a broker that exited reaches end-of-file within a second and its session
 //! ends closed; one that keeps its end open is cut off. Requests still being served when a session

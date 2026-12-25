@@ -56,11 +56,15 @@ pub const MAX_REFRESH_ENTRIES: usize = 16_000;
 /// The version of the control channel, which a broker reports with its `SelfTest` answer and the
 /// miner requires to be its own before it serves a witness job
 /// (`zkminer_witness_broker::client::BrokerClient::self_test`): the two ship together, and a
-/// request one of them understands otherwise than the other is not always refused.
+/// request one of them understands otherwise than the other is not always refused. Any change to
+/// what either side reads on the control channel or on the connector's socket bumps it.
 /// 1: `RefreshPrefixes` in parts (`part`, `more`). A broker from before reports no version (read
 /// as 0), ignores both fields and takes every part for a whole list, so that its floor would end
 /// up with the last part only.
-pub const CONTROL_VERSION: u32 = 1;
+/// 2: on Windows a connector answer carries the value of the pipe end a connection is relayed over
+/// (48 bytes), not a socket's protocol info (668 bytes). A broker of version 1 reads its answers
+/// out of frame and gets no connection.
+pub const CONTROL_VERSION: u32 = 2;
 /// The fd at which the broker finds its end of the control socketpair.
 pub const BROKER_CONTROL_FD: i32 = 3;
 /// The fd at which the broker finds its end of the socketpair to the miner's connector, which

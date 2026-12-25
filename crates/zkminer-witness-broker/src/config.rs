@@ -46,7 +46,7 @@
 //! key_file = "/etc/zkminer-broker/base.key"
 //! # key_header = "x-api-key"                    # ...or sent in this header instead
 //! cidrs = ["198.51.100.0/24"]                   # optional: the role entry (default: below)
-//! max_concurrency = 8
+//! max_concurrency = 8                           # requests at once, 1..=1024 (Windows: below)
 //! max_requests_per_sec = 50                     # optional pacing
 //! max_units_per_minute = 6000                   # optional operator budget (status 2 when spent)
 //!
@@ -143,6 +143,14 @@
 //! `..` in it). The miner refuses more before it starts the broker, with what only it knows (its
 //! own directory, the retention store, the segment directory, the temporary directories):
 //! `zkminer_witness_host::broker_proc::check_spool_dir`.
+//!
+//! # `max_concurrency` on Windows
+//!
+//! On Windows the miner relays each of the broker's connections (`connector::relay`), and a broker
+//! may hold at most twice an endpoint's `max_concurrency` plus eight connections to it at once, and
+//! 1024 in all. So a `max_concurrency` above 508, or endpoints whose bounds add up to more than
+//! 1024, meet the total first: past it the broker's further connections are refused
+//! (`RateLimited`) until one closes. Witness traffic comes nowhere near either.
 //!
 //! # Who loads this file
 //!

@@ -1086,7 +1086,10 @@ impl BrokerProcess {
             .context("granting the broker's own spool directory to its AppContainer")?;
 
         let (miner_end, broker_end) = winpipe::pair().context("control pipe")?;
-        let (connector_end, broker_connector_end) = winpipe::pair().context("connector pipe")?;
+        // Buffering a few answers toward the broker, so one that stops reading them is cut off
+        // after a few (the connector's stall bound), as on Linux.
+        let (connector_end, broker_connector_end) =
+            winpipe::connector_pair().context("connector pipe")?;
         let log_stop = crate::winio::StopReads::new().context("the broker log pipe")?;
         let (log_read, log_write) =
             crate::winio::pipe(&log_stop, 64 << 10).context("the broker log pipe")?;

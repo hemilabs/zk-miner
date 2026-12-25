@@ -46,7 +46,7 @@ fn evm(alias: &str, url: &str, extra: &str) -> String {
 
 /// A session on a fresh pipe pair, this process as the broker: the broker's end and the result.
 fn session(c: &Arc<Connector>) -> (Pipe, tokio::task::JoinHandle<SessionEnd>) {
-    let (ours, theirs) = crate::winpipe::pair().unwrap();
+    let (ours, theirs) = crate::winpipe::connector_pair().unwrap();
     let peer = BrokerPeer::current().unwrap();
     (
         Pipe::from_handle(theirs).unwrap(),
@@ -452,6 +452,30 @@ async fn a_malformed_frame_cuts_the_broker_off() {
     ));
     let mut buf = [0u8; 8];
     assert!(matches!(b.recv(&mut buf).await, Ok(0) | Err(_)));
+}
+
+/// A broker that stops reading its answers stalls the connector's writer after a few of them (its
+/// channel holds a few, as the Linux socket does), and is cut off once one has waited the request
+/// budget. With a pipe's whole buffer it took some 1,365 unread answers first.
+#[tokio::test(start_paused = true)]
+async fn a_broker_that_stops_reading_its_answers_is_cut_off() {
+    let (c, _d) = connector_for(
+        &evm("n", "http://127.0.0.1:9", "cidrs = [\"127.0.0.1/32\"]"),
+        NetMode::DevPrivate,
+        vec![],
+    );
+    let (b, s) = session(&c);
+    let mut frames = Vec::new();
+    for id in 0..20u64 {
+        frames.extend_from_slice(&req(id, 0, 9).encode());
+    }
+    b.send_all(&frames).await.unwrap();
+    let limit = request_budget(c.connect_timeout) + Duration::from_secs(60);
+    let end = tokio::time::timeout(limit, s)
+        .await
+        .expect("cut off in time")
+        .unwrap();
+    assert_eq!(end, SessionEnd::CutOff(CutOff::AnswersStalled));
 }
 
 /// A request id still in flight, and more requests in flight than the bound, cut the broker off.

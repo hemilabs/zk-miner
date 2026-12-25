@@ -1181,12 +1181,18 @@ every connection it makes and relays its bytes over a pipe pair of its own, made
 connection like the miner's other channels to the broker (first instance only, one instance,
 connected by the miner before the broker gets its end), and puts only the pipe's client end into
 the broker's process. A pipe end cannot be pointed anywhere. TLS stays in the broker (the miner
-copies ciphertext), and the miner sets the socket's options: the broker can set none. A relayed
-connection ends when either side ends it, the other side getting everything sent before the end,
-and every one ends with the broker's session. A broker may have at most twice an endpoint's
-`max_concurrency` plus eight connections to it relayed at once, and 1024 in all; further requests
-are answered `RateLimited` until one ends. Each relay holds two 8 KiB buffers and a few KiB in the
-pipe driver, so this costs the miner about 44 MiB at the very most. See
+copies ciphertext), and the miner sets the socket's options: the broker can set none. Each side's
+end reaches the other after everything it sent (an endpoint that ends only its sending side still
+gets what the broker sends, until the broker ends), and every relayed connection ends with the
+broker's session. A broker may have at most twice an endpoint's `max_concurrency` plus eight
+connections to it relayed at once, and 1024 in all (so a `max_concurrency` above 508, or endpoints
+whose bounds add up past 1024, meet the total first); further requests are answered `RateLimited`
+until one ends. Each relay holds two 8 KiB buffers and a few KiB in the pipe driver in the miner,
+and up to 64 KiB queued in its pipe in kernel memory charged to the miner: about 110 MiB at the
+very most for 1024 relays (each socket's own buffers come on top, as they always did). The relays
+of one broker copy at most 64 MiB a second, both ways together (16 MiB may go at once): far more
+than witness traffic needs, and it keeps a broker that is taken over from tying up the miner's
+runtime with copying. See
 [docs/witness-construction-jobs.md](docs/witness-construction-jobs.md) §10.5 for the whole mapping
 and what is weaker.
 
@@ -1242,7 +1248,8 @@ the connection is relayed over: above). The connector:
   such a socket must not outlive the broker in the runner;
 - holds at most 64 sockets for a broker that stops reading: a request counts as in flight until
   its answer is handed to the socket, and the socket's send buffer is the kernel's minimum (about
-  six written answers the broker has not read).
+  six written answers the broker has not read; on Windows the connector's pipe is made to buffer
+  five, so a broker that stops reading is cut off as soon).
 
 So a broker an attacker controls can reach only the operator's configured endpoints, at addresses
 the miner's floor admits — the same set an honest broker reaches. The broker still checks every
@@ -1295,7 +1302,8 @@ no second one):
   mode) and a malformed request. With its answer the broker reports the version of the control
   channel it speaks. The miner and the broker ship together, and a broker of another build may
   take a request otherwise than the miner means it (one from before long refreshes were sent in
-  parts would keep only the last part as the host's refused prefixes), so the miner fails the
+  parts would keep only the last part as the host's refused prefixes; on Windows, one from before
+  connections were relayed reads the connector's answers out of frame), so the miner fails the
   self-test of a broker that reports another version, or none, and serves no witness job with
   it: `PAGE: WITNESS-DISABLED` says to install the `zkminer-witness-broker` the miner came with.
 - **Keys** (`key_file`) travel only over `https` in public mode. In developer mode they may also
@@ -1724,7 +1732,8 @@ no second one):
   once and 1024 in all (the connector relays them and counts them), on Linux as many as its
   process may hold descriptors (the limit the miner was started with). On Windows the miner copies
   every byte of them, so a compromised broker can make it copy as fast as those endpoints send
-  and take bytes (asynchronous I/O on the miner's runtime; no thread waits on it).
+  and take bytes, up to the relays' 64 MiB a second (asynchronous I/O on the miner's runtime; no
+  thread waits on it).
   So an endpoint's own exposure (an operator node with admin APIs, a provider account's quota)
   is reachable by a broker compromise; keep endpoint nodes minimal (§11.1 of the design: `eth`,
   `net`, `web3` only) and keys scoped. It can lie to the miner about fetch results (the guest

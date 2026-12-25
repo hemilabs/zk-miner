@@ -72,6 +72,24 @@ pub(crate) fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
 /// caller makes the end it hands to a child inheritable for that spawn only (the spawn's handle
 /// list) or duplicates it into the other process.
 pub fn pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    pair_buffering(BUFFER_BYTES)
+}
+
+/// The bytes the connector's channel buffers from the miner toward the broker: a few answers
+/// ([`crate::connector::WIRE_RESPONSE_LEN`] each), as the Linux socket's minimum send buffer holds.
+pub const CONNECTOR_ANSWER_BUFFER_BYTES: u32 = 256;
+
+/// The connector's channel: a [`pair`] whose server (the miner's) end buffers only
+/// [`CONNECTOR_ANSWER_BUFFER_BYTES`] toward the client. A broker that stops reading its answers so
+/// stalls the connector's writer after a few of them, which the writer's stall bound then cuts off,
+/// as it does on Linux; with a full buffer it would take some 1,300 unread answers first.
+pub fn connector_pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    pair_buffering(CONNECTOR_ANSWER_BUFFER_BYTES)
+}
+
+/// A [`pair`] whose server end buffers `server_to_client` bytes toward the client (and
+/// [`BUFFER_BYTES`] the other way).
+fn pair_buffering(server_to_client: u32) -> io::Result<(OwnedHandle, OwnedHandle)> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     // SAFETY: plain FFI.
@@ -92,7 +110,7 @@ pub fn pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            BUFFER_BYTES,
+            server_to_client,
             BUFFER_BYTES,
             0,
             security.attributes(),
@@ -400,6 +418,40 @@ mod tests {
             "a disconnected end reads end of file"
         );
         assert!(client.send_all(b"x").await.is_err());
+    }
+
+    /// How many connector answers the server end of `pair` takes while nobody reads the other end
+    /// (the last of them waiting for room: the pipe driver keeps one write at a time).
+    async fn answers_taken(pair: (OwnedHandle, OwnedHandle)) -> usize {
+        let (server, _client) = pair;
+        let server = Pipe::from_handle(server).unwrap();
+        let answer = [0u8; crate::connector::WIRE_RESPONSE_LEN];
+        let mut taken = 0;
+        while taken <= 3000 {
+            let room =
+                tokio::time::timeout(std::time::Duration::from_millis(300), server.writable())
+                    .await;
+            if room.is_err() {
+                break;
+            }
+            match server.try_write(&answer) {
+                Ok(_) => taken += 1,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        taken
+    }
+
+    /// The connector's channel buffers a few answers toward the broker (measured: five, and a
+    /// sixth waiting, as a Linux socket's minimum send buffer holds), a full pair some 1,365: a
+    /// broker that stops reading its answers stalls the connector's writer after a few.
+    #[tokio::test]
+    async fn the_connector_channel_buffers_a_few_answers() {
+        let few = answers_taken(connector_pair().unwrap()).await;
+        assert!((1..=8).contains(&few), "{few}");
+        let many = answers_taken(pair().unwrap()).await;
+        assert!(many > 1000, "{many}");
     }
 
     #[test]
