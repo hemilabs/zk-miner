@@ -77,12 +77,15 @@
 //! every requester connection (said once at startup: [`warn_if_unsupported`]).
 //!
 //! **Windows** (review r3 G1/G2) keeps retrying a SYN an ICMP error answered, so each probe sets
-//! `TCP_FAIL_CONNECT_ON_ICMP_ERROR` (Windows 10 1903 and later) and, once its connect fails,
-//! reads the ICMP error Windows matched to the connection from `TCP_ICMP_ERROR_INFO` (type, code,
-//! sender), judged by the same rule. In practice Windows TCP does not end a connect on a Time
-//! Exceeded at all (measured on Windows 11: SYNs with hop limits 1 to 5 to public IPv4 and IPv6
-//! hosts all time out, while an unprivileged `tracert` from the same host, and the ICMPv6
-//! firewall rule, show the routers do answer: the firewall is not the cause). So the far
+//! `TCP_FAIL_CONNECT_ON_ICMP_ERROR` and, once its connect fails, reads the ICMP error Windows
+//! matched to the connection from `TCP_ICMP_ERROR_INFO` (type, code, sender), judged by the same
+//! rule. The option is documented from Windows 10 version 2004 ([`FAIL_CONNECT_BUILD`]): on an
+//! older Windows (LTSC 2019, Server 2019 or 2016) every probe fails as it opens, so every
+//! requester connection is refused; [`supported`] sets it on a socket once, and says so with the
+//! build. In practice Windows TCP does not end a connect on a Time Exceeded at all (measured on
+//! Windows 11: SYNs with hop limits 1 to 5 to public IPv4 and IPv6 hosts all time out, while an
+//! unprivileged `tracert` from the same host, and the ICMPv6 firewall rule, show the routers do
+//! answer: the firewall is not the cause). So the far
 //! evidence on Windows comes from a second probe at each hop limit ([`with_echoes`]): an ICMP echo
 //! with the same hop limit, to the same destination, from the same source address, sent through
 //! the ICMP API (`IcmpSendEcho2Ex`, `Icmp6SendEcho2`; unprivileged, as `tracert` sends them),
@@ -454,13 +457,16 @@ const NO_TURN: &str = "no turn to probe before the check's time ran out (too man
 /// (every requester connection is then refused as no evidence).
 pub fn warn_if_unsupported() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        if let Err(why) = supported() {
-            tracing::warn!(
-                "network guard: the near-hop check cannot work on this host, so every requester \
-                 connection will be refused: {why}"
-            );
+    ONCE.call_once(|| match supported() {
+        Ok(()) => {}
+        // A reason that already says what is refused: not twice.
+        Err(why) if why.contains("refuses every requester connection") => {
+            tracing::warn!("network guard: {why}");
         }
+        Err(why) => tracing::warn!(
+            "network guard: the near-hop check cannot work on this host, so every requester \
+             connection will be refused: {why}"
+        ),
     });
 }
 
@@ -500,10 +506,10 @@ pub fn supported() -> Result<(), String> {
     // `TCP_FAIL_CONNECT_ON_ICMP_ERROR` (measured on Windows 11 26300: SYNs with hop limits 1 to 5
     // to public hosts, whose routers answer tracert, all time out, both families); the far
     // evidence comes from ICMP echoes of the same hop limits ([`with_echoes`]), which need an ICMP
-    // handle.
+    // handle. Each TCP probe sets the option, which an older Windows does not have.
     #[cfg(windows)]
     {
-        win::echoes_supported()
+        win::probes_supported()
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -514,6 +520,41 @@ pub fn supported() -> Result<(), String> {
     {
         Err(UNSUPPORTED.into())
     }
+}
+
+/// The first Windows build with `TCP_FAIL_CONNECT_ON_ICMP_ERROR`, which each TCP probe sets:
+/// Windows 10 version 2004 (its wrapper `WSASetFailConnectOnIcmpError` is documented from it).
+pub const FAIL_CONNECT_BUILD: u32 = 19041;
+
+/// Windows: what setting `TCP_FAIL_CONNECT_ON_ICMP_ERROR` on a socket gave (`set`), on build
+/// `build` (`None`: not readable), means for [`supported`]. Below [`FAIL_CONNECT_BUILD`] the
+/// option does not exist: every probe fails as it opens, so every requester connection is
+/// refused, and the reason says which build this is and what it needs. Pure.
+#[cfg(any(test, windows))]
+fn fail_connect_support(set: io::Result<()>, build: Option<u32>) -> Result<(), String> {
+    let Err(e) = set else {
+        return Ok(());
+    };
+    let refused = "public mode refuses every requester connection on this host (ELF, IPFS and \
+                   Arweave downloads, artifact publish), so the miner measures and claims no job \
+                   whose ELF it must download";
+    Err(match build {
+        Some(b) if b < FAIL_CONNECT_BUILD => format!(
+            "this Windows (build {b}) is too old for the network guard: its near-hop check needs \
+             the TCP option TCP_FAIL_CONNECT_ON_ICMP_ERROR, which Windows 10 version 2004 (build \
+             {FAIL_CONNECT_BUILD}) and later have ({e}); {refused}. Run the miner on Windows 10 \
+             version 2004 or later (22H2, LTSC 2021), Windows 11 or Windows Server 2022"
+        ),
+        Some(b) => format!(
+            "the TCP option TCP_FAIL_CONNECT_ON_ICMP_ERROR, which the near-hop check needs, could \
+             not be set on this Windows (build {b}): {e}; {refused}"
+        ),
+        None => format!(
+            "the TCP option TCP_FAIL_CONNECT_ON_ICMP_ERROR, which the near-hop check needs \
+             (Windows 10 version 2004, build {FAIL_CONNECT_BUILD}, and later), could not be set \
+             ({e}), and this Windows's build could not be read; {refused}"
+        ),
+    })
 }
 
 /// A probe that answers the same every time, run through the real [`rule`], and records what it
@@ -1965,12 +2006,45 @@ mod win {
         }
     }
 
-    /// Whether this host can send the echoes (an ICMP handle of each family opens).
-    pub(super) fn echoes_supported() -> Result<(), String> {
+    /// Whether this host can send the probes: the TCP option each sets ([`Probe::open`], on a
+    /// socket that is never connected) and an ICMP handle of each family for the echoes.
+    pub(super) fn probes_supported() -> Result<(), String> {
+        let sock = new_socket(SocketAddr::from(([192, 0, 2, 1], 9))).map_err(|e| e.to_string())?;
+        super::fail_connect_support(fail_connect_on_icmp(&sock), windows_build())?;
         IcmpHandle::open(false).map_err(|e| format!("IcmpCreateFile: {e}"))?;
         // An IPv6 handle where IPv6 is off is no loss: no IPv6 probe is sent then.
         let _ = IcmpHandle::open(true);
         Ok(())
+    }
+
+    /// This Windows's build number, as `RtlGetVersion` gives it (no compatibility shim changes
+    /// it, unlike `GetVersionEx`), or `None` if it cannot be read.
+    pub(super) fn windows_build() -> Option<u32> {
+        /// `OSVERSIONINFOW`.
+        #[repr(C)]
+        struct OsVersionInfo {
+            size: u32,
+            major: u32,
+            minor: u32,
+            build: u32,
+            platform: u32,
+            service_pack: [u16; 128],
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+        }
+        let mut info = OsVersionInfo {
+            size: std::mem::size_of::<OsVersionInfo>() as u32,
+            major: 0,
+            minor: 0,
+            build: 0,
+            platform: 0,
+            service_pack: [0; 128],
+        };
+        // SAFETY: `info` is an OSVERSIONINFOW whose size field is set, written by the call.
+        let status = unsafe { RtlGetVersion(&mut info) };
+        (status == 0 && info.build != 0).then_some(info.build)
     }
 
     /// One ICMP echo to `addr`'s address with hop limit `ttl`, from `source` (the stack's choice
@@ -2107,8 +2181,9 @@ mod win {
         io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
     }
 
-    /// Ends the socket's connect on an ICMP error (Windows 10 1903 and later); without it Windows
-    /// keeps retrying a SYN an ICMP error answered.
+    /// Ends the socket's connect on an ICMP error (Windows 10 version 2004 and later:
+    /// [`super::FAIL_CONNECT_BUILD`]); without it Windows keeps retrying a SYN an ICMP error
+    /// answered.
     fn fail_connect_on_icmp(sock: &socket2::Socket) -> io::Result<()> {
         let on: u32 = 1;
         // SAFETY: a valid socket, and a DWORD option value of the size given.
@@ -2827,11 +2902,45 @@ mod tests {
         );
     }
 
-    /// Windows: the ICMP API this host would send the echoes through is there.
+    /// Windows: this host has what the probes need, the TCP option each sets (its build is
+    /// Windows 10 version 2004 or later) and the ICMP API the echoes go through.
     #[cfg(windows)]
     #[test]
-    fn windows_can_send_the_echoes() {
+    fn windows_can_send_the_probes() {
         assert_eq!(supported(), Ok(()));
+        let build = win::windows_build().expect("RtlGetVersion");
+        assert!(build >= FAIL_CONNECT_BUILD, "{build}");
+    }
+
+    /// A Windows before 10 version 2004 has no TCP_FAIL_CONNECT_ON_ICMP_ERROR, so every probe
+    /// fails as it opens and every requester connection is refused: the reason names the build,
+    /// what the guard needs and what is refused, in one text (the start-up warning, doctor and
+    /// status print it as it is). A failure on a newer build is not called too old.
+    #[test]
+    fn an_old_windows_is_named_with_what_the_guard_needs() {
+        // WSAENOPROTOOPT: the option is unknown to this Windows.
+        let no_option = || -> io::Result<()> { Err(io::Error::from_raw_os_error(10042)) };
+        assert_eq!(fail_connect_support(Ok(()), Some(17763)), Ok(()));
+        let old = fail_connect_support(no_option(), Some(17763)).unwrap_err();
+        for part in [
+            "this Windows (build 17763) is too old",
+            "Windows 10 version 2004 (build 19041)",
+            "refuses every requester connection",
+            "claims no job whose ELF it must download",
+        ] {
+            assert!(old.contains(part), "{part}: {old}");
+        }
+        let new = fail_connect_support(no_option(), Some(26100)).unwrap_err();
+        assert!(!new.contains("too old"), "{new}");
+        assert!(
+            new.contains("build 26100") && new.contains("refuses every requester"),
+            "{new}"
+        );
+        let unknown = fail_connect_support(no_option(), None).unwrap_err();
+        assert!(
+            unknown.contains("could not be read") && unknown.contains("19041"),
+            "{unknown}"
+        );
     }
 
     /// Windows, live (sends probes to a public address; run by hand): a host on the internet is

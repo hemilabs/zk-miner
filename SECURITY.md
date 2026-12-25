@@ -257,7 +257,11 @@ Every connection a requester can cause goes through one guard
   only where the SYN of the same hop limit got no answer, and nothing answered at that hop limit
   or below. What this adds to the assumptions above: a router that expires the echo but forwards
   the SYN of the same hop limit to a near destination that drops it silently, while the real
-  connection gets through. Developer mode (`[dev]
+  connection gets through. Each SYN sets `TCP_FAIL_CONNECT_ON_ICMP_ERROR`, documented from
+  Windows 10 version 2004 (build 19041): on an older Windows (LTSC 2019, Server 2019 or 2016)
+  no probe can be sent, so every requester connection is refused and no job whose ELF must be
+  downloaded is claimed; the miner says so at start, in `zkminer doctor` and in `zkminer status`,
+  naming the build. Developer mode (`[dev]
   private_network`) is no substitute on a shared market, the Hemi testnet included: it lets
   every requester reach this host's network (below). See "The near-hop probe's own limits" below and
   [docs/netguard-hardening.md](docs/netguard-hardening.md), "Near-hop rule: positive evidence".

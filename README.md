@@ -946,7 +946,11 @@ route names (a Network Extension VPN) is refused. A `utun` or `ppp` default rout
 [docs/netguard-macos.md](docs/netguard-macos.md). On Windows, whose TCP never reports a router's
 "time exceeded", the near-hop check sends an ICMP echo beside each hop-limited SYN (through the
 ICMP API, unprivileged, as `tracert` does) and takes a router's "time exceeded" for it as the
-evidence, only where the SYN of the same hop limit got no answer (see SECURITY.md).
+evidence, only where the SYN of the same hop limit got no answer (see SECURITY.md). Each SYN sets
+`TCP_FAIL_CONNECT_ON_ICMP_ERROR`, which Windows has from Windows 10 version 2004 (build 19041):
+on an older Windows (LTSC 2019, Server 2019 or 2016) every requester connection is refused, so
+no job whose ELF must be downloaded is claimed, and the miner says so at start, in `zkminer
+doctor` and in `zkminer status`, naming the build.
 
 *Troubleshooting (macOS):* if every requester connection is refused with `this host's network
 facts ... could not be read again`, the message names what failed. A file in `/etc/resolver`
