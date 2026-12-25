@@ -270,8 +270,9 @@ the file, its libraries or its directory, rename or delete a directory above, or
 the way (a junction, a symbolic link, a mount point) somewhere else; and none of them may carry a
 Low integrity label, which lets every Low-integrity process of this account (a worker that ran a
 requester's guest among them) change it. A program on a network drive is refused too. One that
-fails this is not started, with a warning that names the path, what is wrong and the command that
-mends it; its backend then has no worker, before anything is claimed. The profile passes (the
+fails this is not started, with `PAGE: WORKER-REPLACEABLE` (once per program) naming the path,
+what is wrong and the command that mends it; its backend then has no worker, before anything is
+claimed, and a lock already held for it waits for one as for any backend that cannot run here. The profile passes (the
 layout below); a folder made at the root of another drive (`D:\zk`) does not, as it inherits
 Modify for Authenticated Users from the drive: install the workers below your profile, or in
 `C:\Program Files\zkminer` for a service. `zkminer doctor` reports the same, in the same words,

@@ -3399,8 +3399,8 @@ fn sp1_server_paths(worker: &Path) -> Vec<PathBuf> {
 /// change it. On Windows every binary, wherever it was found, is held to the rule
 /// ([`worker_refusal`]); elsewhere one found on `PATH` is
 /// (`zkminer_prover_protocol::trust::replace_refusal`), and `zkminer doctor` reports on the rest.
-/// One that fails is skipped, with a warning (once per path) naming what is wrong and what to do:
-/// its backend then has no worker before anything is claimed.
+/// One that fails is skipped, with a warning (once per path; on Windows `PAGE: WORKER-REPLACEABLE`)
+/// naming what is wrong and what to do: its backend then has no worker before anything is claimed.
 fn trusted_worker(candidate: &Path, source: WorkerSource) -> bool {
     #[cfg(windows)]
     let why = worker_refusal(candidate);
@@ -3424,6 +3424,17 @@ fn trusted_worker(candidate: &Path, source: WorkerSource) -> bool {
         .unwrap_or_else(|p| p.into_inner())
         .insert(candidate.to_path_buf())
     {
+        // Windows: a page (once per program), as every such program used to run: its backend has
+        // no worker on this host until it is mended, and nothing else says so in `pages.log`. A
+        // lock held for that backend is then one the host cannot prove (no worker of it is
+        // registered), not the job's fault.
+        #[cfg(windows)]
+        tracing::error!(
+            "PAGE: WORKER-REPLACEABLE — not running {} ({}): {why}",
+            candidate.display(),
+            source.said()
+        );
+        #[cfg(not(windows))]
         tracing::warn!(
             "not running {} ({}): {why}",
             candidate.display(),
