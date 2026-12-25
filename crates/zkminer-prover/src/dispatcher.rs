@@ -7627,8 +7627,8 @@ impl WorkerPool {
             // at all, unlike the spawn-FAILURE path below which registers one with `handle: None`
             // precisely so `ensure_alive` can retry. So a transient dip — a `cargo build`, a
             // browser — silently cost that backend for the whole process lifetime, with no
-            // re-discovery; and with every backend refused, `backend_sources` reports Simulated,
-            // `sim_mode` turns on, and the miner claims jobs it has no prover for.
+            // re-discovery; and with every backend refused, the miner proves (and claims) nothing
+            // for the rest of the run.
             //
             // Concurrent PROOFS are what froze this box, and the ledger in `prove_on_slot` is the
             // layer that bounds them, with the PSI brake ahead of it and `oom_score_adj` plus the
@@ -15697,9 +15697,8 @@ impl WorkerPool {
 
     /// The reason a backend DECLINED, if every slot serving it declined.
     ///
-    /// A declined backend must not be reported as `Simulated` either: that is the
-    /// demo-mode signal, and the pre-claim gate deliberately no-ops in demo mode. A host
-    /// whose only worker declined would otherwise look like a demo and resume claiming.
+    /// `engine::backend_sources` reports nothing for a declined backend, in a simulated market
+    /// too: its worker has said it cannot prove here, and the pre-claim gate declines its jobs.
     pub fn backend_declined(&self, backend: &str) -> Option<String> {
         let mut reason = None;
         let mut saw_any = false;
@@ -25947,6 +25946,94 @@ mod declined_backend_tests {
         assert!(
             reason.contains("libcudart"),
             "reason should carry the cause: {reason}"
+        );
+    }
+
+    /// Every card refused at spawn (`spawn_refusal`: a card the build carries no GPU code for, under
+    /// a backend's VRAM floor): `discover_and_spawn` registers no prove slot, starts the measure
+    /// workers from the discovered paths all the same, and nothing declined. The sources the claim
+    /// gate reads must name no backend in a real run (each is unavailable, so its jobs are not
+    /// claimed); only a simulated market (`zkminer run --mock`) shows them simulated.
+    #[test]
+    fn a_pool_with_no_prove_slot_advertises_no_backend_outside_a_simulated_market() {
+        let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+        for backend in ["risc0", "sp1"] {
+            let measure = || {
+                let mut s = slot(None, 0);
+                s.backend = backend.to_string();
+                s.gpu_tag = "measure".to_string();
+                measure_entry(s)
+            };
+            pool.measure_workers
+                .insert(backend.to_string(), vec![measure(), measure()]);
+            pool.slot_checks.push(SlotCheck {
+                backend: backend.to_string(),
+                gpu_tag: "rocm".to_string(),
+                device_index: Some(0),
+                gpu_name: Some("AMD Radeon RX 6600".to_string()),
+                vram_bytes: Some(8 << 30),
+                path: PathBuf::from("/nonexistent"),
+                outcome: SlotOutcome::Refused(
+                    "carries GPU code for gfx1100, gfx1201 only".to_string(),
+                ),
+            });
+        }
+        // The state the claim gate met: measure workers up, no prove slot, nothing declined.
+        assert_eq!(pool.measure_pool_live("sp1"), Some(true));
+        assert_eq!(pool.measure_pool_live("risc0"), Some(true));
+        for backend in ["risc0", "sp1", "openvm"] {
+            assert!(!pool.is_backend_healthy(backend), "{backend}");
+            assert!(pool.backend_declined(backend).is_none(), "{backend}");
+        }
+        assert!(
+            pool.worker_survey()
+                .slots
+                .iter()
+                .all(|s| matches!(s.outcome, SlotOutcome::Refused(_))),
+            "every slot check refused"
+        );
+
+        assert_eq!(
+            crate::engine::backend_sources_for(Some(&pool), false),
+            Vec::new(),
+            "a real run with no prove slot has no backend to claim for, simulated or not"
+        );
+        // The mock run's view is the one it always had.
+        assert_eq!(
+            crate::engine::backend_sources_for(Some(&pool), true),
+            vec![
+                ("risc0", crate::engine::BackendSource::Simulated),
+                ("sp1", crate::engine::BackendSource::Simulated),
+                ("openvm", crate::engine::BackendSource::Simulated),
+            ]
+        );
+    }
+
+    /// Every prove slot of the only backend retired (three failed starts or deaths): for the
+    /// cooldown it is unavailable, not simulated; once a slot may start again it is a prover again.
+    #[test]
+    fn a_backend_whose_prove_slots_are_all_retired_is_unavailable_until_one_may_start_again() {
+        let retired = pool_with(vec![
+            ("sp1:cuda:0", slot(None, MAX_RESPAWN_FAILURES)),
+            ("sp1:cuda:1", slot(None, MAX_RESPAWN_FAILURES)),
+        ]);
+        assert!(!retired.is_backend_healthy("sp1"));
+        assert!(retired.backend_declined("sp1").is_none());
+        assert_eq!(
+            crate::engine::backend_sources_for(Some(&retired), false),
+            Vec::new(),
+            "retired for the moment is unavailable, not a demo"
+        );
+
+        let mut cooled = slot(None, MAX_RESPAWN_FAILURES);
+        cooled.last_failure = Some(Instant::now() - (RETIRE_COOLDOWN + Duration::from_secs(1)));
+        let back = pool_with(vec![
+            ("sp1:cuda:0", cooled),
+            ("sp1:cuda:1", slot(None, MAX_RESPAWN_FAILURES)),
+        ]);
+        assert_eq!(
+            crate::engine::backend_sources_for(Some(&back), false),
+            vec![("sp1", crate::engine::BackendSource::Subprocess)]
         );
     }
 

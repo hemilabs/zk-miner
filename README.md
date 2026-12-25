@@ -1599,7 +1599,12 @@ Worth knowing:
   found (with the directories searched) or isn't executable, a card the build has no GPU code
   for, too little VRAM. The ones that need attention also go to the dashboard's activity log.
   `zkminer doctor` prints the same table on demand, with the config, chain, gas and stake
-  checks, and starts nothing.
+  checks, and starts nothing. A zkVM with no prove worker up here (every card refused, its
+  worker declined, or each of its workers set aside for 5 minutes after 3 failures in a row) gets
+  none of its jobs claimed, though its measure workers may still be up ("no worker here proves
+  it" on the job's row). When that is true of every zkVM the miner serves it claims nothing and
+  pages `nothing on this host can prove a job this miner claims`, at start and again each time
+  it happens while it runs; locks it already holds are still driven to a fulfil or a release.
 - **11 GB NVIDIA cards prove SP1 too** (measured on an RTX 2080 Ti): at the smaller shard size,
   from about 9.3 GiB free, at 3.3M cycles/s. SP1's server now carries code for RTX 20 series
   (Turing) cards as well.

@@ -817,6 +817,15 @@ such a worker can make the miner believe, on every platform:
   and given up to a claimed proof that needs the memory), so SP1 jobs are measured no faster than
   its measure workers are set up: `ZKMINER_SP1_MEASURE_WORKERS` (default 2, 1 on macOS, at most
   8) raises that on a host with cores and memory to spare.
+- **No prove worker, no claim.** A job is claimed only for a zkVM with a prove worker here that
+  is up or may start again. One whose cards were all refused at start, whose worker declined, or
+  whose prove workers have each failed 3 times in a row (a guest can make its worker do that;
+  each is then set aside for 5 minutes) gets none of its jobs claimed meanwhile, whatever its
+  measure workers can still measure; with no zkVM left, the miner pages that nothing on this
+  host can prove a job it claims. Before, a miner with no prove worker at all read itself as a
+  demo and claimed the SP1 jobs its measure workers had sized, each then released at the
+  penalty. Only `zkminer run --mock`, which signs and sends nothing, shows a zkVM with no worker
+  as simulated.
 - **A prove worker that answers without a proof is replaced.** A worker that answers a proof
   request with anything but a proof (an error of any kind: the guest failed, its input or its
   program was refused; or a witness run that did not reproduce its bundle) is ended, and the next

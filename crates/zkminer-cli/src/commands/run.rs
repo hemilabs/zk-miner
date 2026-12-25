@@ -5193,6 +5193,8 @@ pub async fn run(
     }
     let found = zkminer_tui::splash::found_summary(&pool.started_provers());
     let mut startup_problems = pool.startup_problems().to_vec();
+    // Whether the start pages that nothing here proves (below; `NO_PROVER_AT_START`).
+    let mut nothing_proves_paged = false;
     // What each card can prove, and why not, in every mode: the log has every row, the dashboard's
     // activity log and the splash the ones that need attention.
     {
@@ -5227,6 +5229,7 @@ pub async fn run(
             }
         }
         if !super::capability::anything_proves(&rows) && !watch_only() {
+            nothing_proves_paged = true;
             tracing::error!(
                 "PAGE: nothing on this host can prove a job this miner claims, so it will claim \
                  none. See the lines above, or run `zkminer doctor`."
@@ -5253,6 +5256,12 @@ pub async fn run(
         }
     }
     init_worker_pool(pool);
+    // The brain pages again when no prover is left here while it runs (`NoProverPage`): not for
+    // the state this page already stands for.
+    NO_PROVER_AT_START.store(
+        nothing_proves_paged && provers_here(&backend_sources(), &served_backends()).is_empty(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
     // The Keccak STARK CPU unit, now that the pool that holds it exists (its ids' adapters were
     // checked above).
     check_pq_unit().await;
@@ -9288,6 +9297,88 @@ fn prove_watchdog(cycles: u64, planning_cps: Option<f64>, fixed: u64, cap: Durat
     Duration::from_secs(est.clamp((MIN_PROVING_TIMEOUT_SECS + fixed).min(cap), cap))
 }
 
+/// How the pre-claim gate takes a job of a backend, from the backend sources read for it
+/// (`engine::backend_sources`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendGate {
+    /// Compiled in, or served by a prove slot that is up or may start again: every gate applies.
+    Real,
+    /// A simulated market's backend (`engine::simulated_market`): the gates only a real prover
+    /// needs (its one-time set-up, its job sizes, host memory) are skipped.
+    Simulated,
+    /// No prover for it here: its jobs are not claimed ("no worker here proves it").
+    NoProver,
+}
+
+/// [`BackendGate`] of `backend`, from `sources`, in a run that simulates its market or not. A
+/// `Simulated` entry counts as one only in a simulated market; anywhere else it is no prover.
+fn backend_gate(
+    sources: &[(&'static str, BackendSource)],
+    backend: &str,
+    simulated_market: bool,
+) -> BackendGate {
+    match sources
+        .iter()
+        .find(|(name, _)| *name == backend)
+        .map(|(_, source)| *source)
+    {
+        Some(BackendSource::InProcess | BackendSource::Subprocess) => BackendGate::Real,
+        Some(BackendSource::Simulated) if simulated_market => BackendGate::Simulated,
+        _ => BackendGate::NoProver,
+    }
+}
+
+/// The backends this miner serves (`served`) that have a prover here, by `sources`
+/// (`engine::backend_sources`): compiled in, or a prove slot that is up or may start again. A
+/// simulated one is none.
+fn provers_here(sources: &[(&'static str, BackendSource)], served: &[&str]) -> Vec<&'static str> {
+    sources
+        .iter()
+        .filter(|(b, s)| served.contains(b) && !matches!(s, BackendSource::Simulated))
+        .map(|(b, _)| *b)
+        .collect()
+}
+
+/// Set at start when its `nothing on this host can prove` page stood for there being no prover
+/// here at all (`provers_here`), so the brain's page ([`NoProverPage`]) does not say it again.
+static NO_PROVER_AT_START: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The run-time half of the `nothing on this host can prove a job this miner claims` page: raised
+/// when no backend this miner serves has a prover here any more (every prove slot retired for the
+/// moment, or declined), once, and again each time that returns after a prover came back.
+#[derive(Debug, Default)]
+struct NoProverPage {
+    /// The page stands for the state now.
+    raised: bool,
+}
+
+/// What [`NoProverPage::observe`] asks to be said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoProverChange {
+    /// No prover here now: page.
+    Raise,
+    /// A prover here again, after the page.
+    Cleared,
+}
+
+impl NoProverPage {
+    /// This pass's reading: whether `provers_here` names any.
+    fn observe(&mut self, any_prover: bool) -> Option<NoProverChange> {
+        match (any_prover, self.raised) {
+            (false, false) => {
+                self.raised = true;
+                Some(NoProverChange::Raise)
+            }
+            (true, true) => {
+                self.raised = false;
+                Some(NoProverChange::Cleared)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Whether a job may be admitted without look-ahead: fewer jobs in flight than `max_concurrent`, and
 /// for a risc0 job fewer risc0 jobs (all in flight but `other_backend` ones) than `risc0_cards`, or a
 /// risc0 card none of them can go to (`card_left_free`, see `risc0_card_left_free`). A job is admitted
@@ -9879,6 +9970,10 @@ async fn miner_brain(
     // not idleness: a BUSY or briefly-respawning pool is still live.)
     let mut measure_pool_down: std::collections::HashMap<&'static str, bool> =
         std::collections::HashMap::new();
+    // The page that nothing here proves, as the start left it (`NoProverPage`).
+    let mut no_prover_page = NoProverPage {
+        raised: NO_PROVER_AT_START.load(std::sync::atomic::Ordering::SeqCst),
+    };
 
     // When the last pass began: a pass a freed card triggers waits out the rest of
     // `MIN_EARLY_PASS_SPACING` after it, so a burst of finishing jobs cannot spin the brain.
@@ -9953,6 +10048,26 @@ async fn miner_brain(
                     }
                     measure_pool_down.insert(backend, down);
                 }
+            }
+        }
+        // No backend this miner serves has a prover here (each prove slot refused at start,
+        // declined, or retired for the moment): no job is claimed meanwhile (the pre-claim gate's
+        // `BackendGate::NoProver`), locks already held are still driven, and the operator is paged
+        // once each time that begins. Not when watching, as at start.
+        if !watch_only() {
+            let provers = provers_here(&backend_sources(), &served_backends());
+            match no_prover_page.observe(!provers.is_empty()) {
+                Some(NoProverChange::Raise) => tracing::error!(
+                    "PAGE: nothing on this host can prove a job this miner claims, so it will claim \
+                     none: no prove worker here is up or may start again (each was refused at \
+                     start, declined, or is set aside for 5 minutes after 3 failures in a row). \
+                     Locks already held are still driven. See the log, or run `zkminer doctor`."
+                ),
+                Some(NoProverChange::Cleared) => tracing::info!(
+                    "A prove worker is up here again ({}): jobs are claimed again.",
+                    provers.join(", ")
+                ),
+                None => {}
             }
         }
 
@@ -11781,8 +11896,8 @@ async fn miner_brain(
             // Claiming an unsupported/unbuilt system would force a release later —
             // and a voluntary release burns a penalty (RELEASE_PENALTY_FLOOR_BPS
             // minimum), so a job we can never prove is a guaranteed loss. Skipping
-            // costs nothing. In pure-simulated mode every backend reports present,
-            // so this gate is a no-op there and doesn't break demo/test flows.
+            // costs nothing. Only a run that simulates its market has simulated backends
+            // (`engine::simulated_market`); the miner's own run never does.
             if !DEPLOYMENT_VERIFIED.load(std::sync::atomic::Ordering::SeqCst) {
                 // Whatever its proof system: the deployment it would be claimed on failed (or has not
                 // passed) verification.
@@ -11864,25 +11979,21 @@ async fn miner_brain(
                         declines.note(jid, "window too short to claim");
                         continue;
                     }
-                    // Snapshot the backend sources ONCE so `available` and `sim_mode`
-                    // are computed from a single consistent view (a health flip between
-                    // two separate calls could otherwise disagree).
+                    // Snapshot the backend sources ONCE so this job's gate is read from a single
+                    // consistent view (a health flip between two separate calls could otherwise
+                    // disagree).
                     let sources = zkminer_prover::engine::backend_sources();
-                    let available = sources.iter().any(|(name, source)| {
-                        *name == backend && !matches!(source, BackendSource::Simulated)
-                    });
-                    // `available` is false only when some real backend IS compiled
-                    // in (so we're not in pure-sim mode) yet THIS backend is neither
-                    // in-process nor served by a healthy worker.
-                    // `all()` on an EMPTY list is true, which would read a host with no
-                    // advertisable backend at all as demo mode and claim freely. A
-                    // declined backend is now reported as nothing rather than Simulated,
-                    // so the empty case is reachable: require a non-empty list.
-                    //
-                    // And a host where something DECLINED is not a demo host, however the rest of
-                    // the list looks. A declined backend contributes no entry, so the remainder
-                    // can be all-`Simulated` while a real worker has just said it cannot prove —
-                    // and `sim_mode` would then wave through the very jobs it cannot serve.
+                    // A backend with no prover here (every card refused at spawn, every prove slot
+                    // retired for the moment, or declined) is `NoProver`, however the rest of the
+                    // list looks, and its job is declined below. "Simulated" is taken only from a
+                    // run that simulates its market, never from the pool's state: read from an
+                    // all-`Simulated` list, it made a miner whose cards were all refused claim the
+                    // SP1 jobs its CPU measure workers had sized, with no worker to prove them.
+                    let gate = backend_gate(
+                        &sources,
+                        backend,
+                        zkminer_prover::engine::simulated_market(),
+                    );
                     // The operator switched this backend OFF. Honoured by mock mode and by
                     // nothing else: the dashboard struck the row out, mock stopped claiming, and
                     // production carried on. That made it a no-op exactly where it matters — it is
@@ -11915,11 +12026,19 @@ async fn miner_brain(
                         }
                     }
 
-                    let sim_mode = !sources.is_empty()
-                        && !zkminer_prover::engine::any_backend_declined()
-                        && sources
-                            .iter()
-                            .all(|(_, source)| matches!(source, BackendSource::Simulated));
+                    // A simulated market's backend skips the gates only a real prover needs.
+                    let sim_mode = gate == BackendGate::Simulated;
+                    // Ahead of those gates, which would otherwise say a set-up is still running or
+                    // memory is short for a backend no worker here proves.
+                    if gate == BackendGate::NoProver {
+                        tracing::debug!(
+                            "Skipping {}: no {} backend available to prove it",
+                            short_id(jid),
+                            backend
+                        );
+                        declines.note(jid, "no worker here proves it");
+                        continue;
+                    }
 
                     // Memory feasibility, beside the deadline and collateral gates and for the
                     // same reason: a job we cannot FIT is a guaranteed loss, not merely a crash
@@ -11929,8 +12048,7 @@ async fn miner_brain(
                     // AFTER `sim_mode`, and skipped in it. A simulated proof allocates nothing, so
                     // charging it 18 GiB made the demo claim nothing at all on any box with under
                     // 21 GiB free, and report "the box cannot fit it right now" about a proof that
-                    // never runs. The `available` gate below states the same no-op-in-demo rule for
-                    // itself; this one sat above it and silently did not honour it.
+                    // never runs.
                     // Not before the backend's one-time setup is done. SP1's first proof would
                     // otherwise download ~8 GB of circuit artifacts inside its 90 s watchdog, be
                     // killed mid-way, and leave an install that fails every later proof. See
@@ -11958,7 +12076,7 @@ async fn miner_brain(
                     // 6.5 GiB, or an AMD or Intel one under 14, needs calibrating or a size set for
                     // it), or each one that has is
                     // switched off. The job could only be released. (With no risc0 card at all, the
-                    // availability check below says so.)
+                    // availability check above says so.)
                     if !sim_mode
                         && backend == "risc0"
                         && risc0_sizes.is_empty()
@@ -12209,15 +12327,6 @@ async fn miner_brain(
                                 continue;
                             }
                         }
-                    }
-                    if !available && !sim_mode {
-                        tracing::debug!(
-                            "Skipping {}: no {} backend available to prove it",
-                            short_id(jid),
-                            backend
-                        );
-                        declines.note(jid, "no worker here proves it");
-                        continue;
                     }
                 }
             }
@@ -28383,6 +28492,96 @@ mod r2_sizing_tests {
         // A risc0 card no job in flight can go to takes one more, within the total.
         assert!(risc0_bypass_room(2, 0, 4, true, 2, true, false));
         assert!(!risc0_bypass_room(4, 0, 4, true, 2, true, false));
+    }
+
+    /// A pool with no prove slot and nothing declined: every card refused at spawn. (Its measure
+    /// workers are no prove slot; the dispatcher's test
+    /// `a_pool_with_no_prove_slot_advertises_no_backend_outside_a_simulated_market` has them.) In a
+    /// real run the pre-claim gate declines every job, of every proof system, rather than read the
+    /// host as a demo and claim.
+    #[test]
+    fn a_run_with_no_prove_slot_claims_no_job() {
+        let pool = zkminer_prover::dispatcher::WorkerPool::new(HashMap::new(), Vec::new(), None);
+        let sources = zkminer_prover::engine::backend_sources_for(Some(&pool), false);
+        for backend in ["risc0", "sp1", "openvm"] {
+            assert_eq!(
+                backend_gate(&sources, backend, false),
+                BackendGate::NoProver,
+                "{backend}: sources {sources:?}"
+            );
+        }
+        // And nothing proves here: the brain's page reads it so.
+        assert!(provers_here(&sources, &served_backends()).is_empty());
+        // A simulated market's view of the same pool, as `zkminer run --mock` shows it.
+        let simulated = zkminer_prover::engine::backend_sources_for(Some(&pool), true);
+        assert_eq!(
+            backend_gate(&simulated, "sp1", true),
+            BackendGate::Simulated
+        );
+        assert!(provers_here(&simulated, &served_backends()).is_empty());
+    }
+
+    /// A `Simulated` entry is taken for a backend to claim for only in a simulated market; a real
+    /// prover is one in either; a backend the sources do not name is none.
+    #[test]
+    fn a_simulated_backend_is_claimed_for_only_in_a_simulated_market() {
+        let sources = [
+            ("risc0", BackendSource::Subprocess),
+            ("sp1", BackendSource::Simulated),
+            ("openvm", BackendSource::InProcess),
+        ];
+        for simulated_market in [false, true] {
+            assert_eq!(
+                backend_gate(&sources, "risc0", simulated_market),
+                BackendGate::Real
+            );
+            assert_eq!(
+                backend_gate(&sources, "openvm", simulated_market),
+                BackendGate::Real
+            );
+            assert_eq!(
+                backend_gate(&sources[..2], "openvm", simulated_market),
+                BackendGate::NoProver
+            );
+        }
+        assert_eq!(backend_gate(&sources, "sp1", false), BackendGate::NoProver);
+        assert_eq!(backend_gate(&sources, "sp1", true), BackendGate::Simulated);
+    }
+
+    /// Every prove slot retired for a while, then one back, then all retired again: the page is
+    /// raised once each time that state begins, and not every pass it lasts.
+    #[test]
+    fn the_no_prover_page_is_raised_once_each_time_no_prover_is_left() {
+        let served = ["risc0", "sp1"];
+        let up = [
+            ("risc0", BackendSource::Simulated),
+            ("sp1", BackendSource::Subprocess),
+            ("openvm", BackendSource::Subprocess),
+        ];
+        // A backend this miner does not serve proves nothing it claims, nor does a simulated one.
+        assert_eq!(provers_here(&up, &served), vec!["sp1"]);
+        assert!(provers_here(&up[..1], &served).is_empty());
+        assert!(provers_here(&[], &served).is_empty());
+
+        let mut page = NoProverPage::default();
+        assert_eq!(page.observe(!provers_here(&up, &served).is_empty()), None);
+        // Every slot retired: paged once, however many passes it lasts.
+        assert_eq!(
+            page.observe(!provers_here(&[], &served).is_empty()),
+            Some(NoProverChange::Raise)
+        );
+        assert_eq!(page.observe(false), None);
+        assert_eq!(page.observe(false), None);
+        // A slot cooled down.
+        assert_eq!(page.observe(true), Some(NoProverChange::Cleared));
+        assert_eq!(page.observe(true), None);
+        // And again.
+        assert_eq!(page.observe(false), Some(NoProverChange::Raise));
+
+        // A start that paged it already (no prover at all): not said twice for one state.
+        let mut page = NoProverPage { raised: true };
+        assert_eq!(page.observe(false), None);
+        assert_eq!(page.observe(true), Some(NoProverChange::Cleared));
     }
 
     /// A job kept off the card it failed on waits for the other: the card it left is free for a new

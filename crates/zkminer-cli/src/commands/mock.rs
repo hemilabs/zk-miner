@@ -149,6 +149,9 @@ pub async fn run(config_path: Option<&std::path::Path>, headless: bool) -> Resul
         }
         let found = zkminer_tui::splash::found_summary(&pool.started_provers());
         let startup_problems = pool.startup_problems().to_vec();
+        // A simulated market: a backend with no worker here is shown as simulated, as it always
+        // was here. Only this mode says so; in the miner's run such a backend is unavailable.
+        zkminer_prover::engine::set_simulated_market();
         zkminer_prover::engine::init_worker_pool(pool);
         (found, startup_problems)
     };
@@ -947,4 +950,102 @@ fn estimate_job_cycles(job: &TrackedJob) -> u64 {
     let hash_factor = (h[0] as u64 + h[1] as u64 * 256) % 200 + 50; // 50–249
 
     (base_cycles * hash_factor / 100).clamp(500_000, 50_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The simulated market claims as it always did, with no prover here at all: its brain prices
+    /// a job on the benchmark's cards and never asks the worker pool, which in the miner's run now
+    /// declines every job while no prove worker is up. (It waits 5 s before its first pass.)
+    #[tokio::test]
+    async fn the_simulated_market_claims_with_no_prover_here() {
+        // No worker pool is set up here, nor the simulated-market flag (process-wide, and other
+        // tests share the process): the brain reads neither.
+        let state = new_shared_state();
+        let job_id = B256::repeat_byte(0x42);
+        {
+            let mut s = state.write().await;
+            seed_state(&mut s);
+            s.mock = true;
+            s.benchmark_results = Some(BenchmarkSuite {
+                device_benchmarks: vec![DeviceBenchmark {
+                    device_id: "gpu0".to_string(),
+                    device_label: "GPU0".to_string(),
+                    prover_backend: "sp1".to_string(),
+                    throughput: 10_000_000.0,
+                    power_watts: 300.0,
+                    optimal_po2: 21,
+                    memory_usage_bytes: 0,
+                    max_feasible_po2: 21,
+                    program_throughputs: HashMap::new(),
+                    po2_samples: Vec::new(),
+                    program_stages: Vec::new(),
+                    pci_bus_id: "0000:01:00.0".to_string(),
+                    host_peak_bytes: None,
+                    benchmark_po2: None,
+                    highest_proved_po2: None,
+                }],
+                ..Default::default()
+            });
+            let now = s.block_number * 2;
+            s.open_jobs.push(TrackedJob {
+                info: JobInfo {
+                    job_id,
+                    program_id: B256::ZERO,
+                    caller: Address::repeat_byte(0x11),
+                    status: 0,
+                    reopen_count: 0,
+                    descriptor_hash: B256::repeat_byte(0x11),
+                    deposited_amount: 240 * ETHER,
+                    bonus_amount: 0,
+                    lock_deadline: 0,
+                    prover: Address::ZERO,
+                    locked_collateral: 0,
+                    ramp_up_start: now,
+                    elapsed_at_lock: 0,
+                    settled_price: 0,
+                    min_price: 200 * ETHER,
+                    max_price: 200 * ETHER,
+                    ramp_up_period: 600,
+                    curve_type: 0,
+                    fulfillment_timeout: 1800,
+                    lock_collateral_bps: 15_000,
+                    speed_premium: 0,
+                    exclusivity_duration: 0,
+                },
+                status: MinerJobStatus::Open,
+                current_price: 200 * ETHER,
+                gpu_bus_id: None,
+                prover_backend: "sp1".to_string(),
+                estimated_cycles: 0,
+            });
+        }
+        let brain = tokio::spawn(miner_brain(state.clone()));
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        let claimed = loop {
+            if state
+                .read()
+                .await
+                .active_jobs
+                .iter()
+                .any(|j| j.info.job_id == job_id)
+            {
+                break true;
+            }
+            if std::time::Instant::now() > until {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        brain.abort();
+        assert!(claimed, "the simulated market claimed nothing");
+        let s = state.read().await;
+        assert!(s.open_jobs.is_empty());
+        assert!(s
+            .activity_log
+            .iter()
+            .any(|e| e.message.starts_with("Claimed job")));
+    }
 }
