@@ -922,10 +922,7 @@ fn render_score_and_controls(
             format!("Benchmarking{dots}"),
             Style::default().fg(theme::yellow()),
         ),
-        Span::styled(
-            "  new claims wait until it ends (it cannot be cancelled)",
-            theme::placeholder(),
-        ),
+        Span::styled("  no cancel: claims wait for it", theme::placeholder()),
     ];
     let controls = Paragraph::new(vec![Line::from(ctrl_spans)]).block(
         Block::default()
@@ -1022,7 +1019,7 @@ mod tests {
         assert!(screen.contains("Did not start"), "{screen}");
         // No key is offered that nothing handles.
         assert!(!screen.contains("[Esc]"), "{screen}");
-        assert!(screen.contains("it cannot be cancelled"), "{screen}");
+        assert!(screen.contains("no cancel: claims wait for it"), "{screen}");
         assert!(screen.contains(&problem), "{screen}");
         assert_eq!(state.activity_log.back().unwrap().message, problem);
     }
