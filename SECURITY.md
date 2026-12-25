@@ -1044,6 +1044,9 @@ escape its executor:
   journal so it is not claimed again, so a guest that ends the miner each time cannot hold every
   lock past its deadline. A proof is not started while its start cannot be recorded (a full disk:
   `PAGE: DISK-LOW`, `PAGE: JOURNAL-UNWRITABLE`), which would keep that count from ever rising.
+  The count itself is saved when a worker accepts the proof; if that save fails, the proof goes on
+  (stopping it would only cost the lock) and the save is tried again every 30 s while it runs, so
+  a crash in that window is not counted.
 - **Other workers.** A Low worker cannot open another's process or first thread (the same
   label), nor the threads it starts later (each worker narrows its own, as the miner does).
 - **The SP1 server's pipe.** An SP1 worker and the `sp1-gpu-server` it starts talk over a named

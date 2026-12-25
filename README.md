@@ -1727,7 +1727,10 @@ Worth knowing:
   than proven again, and is not claimed again for a week (nor its submitter's jobs of the same
   program for a day). No job is claimed and no proof started while the journal cannot be saved or
   `~/.zkminer`'s disk has less than 2 GiB free (`PAGE: JOURNAL-UNWRITABLE`, `PAGE: DISK-LOW`):
-  a proof whose start is not recorded would never reach that limit. If a zkVM
+  a proof whose start is not recorded would never reach that limit. A lock already held waits for
+  room, except within about 22 minutes of its cutoff, where waiting could only release it: it is
+  proven if its start can still be recorded (a few kilobytes). A proof start whose save fails once
+  the proof is running is saved again every 30 s until it is on disk. If a zkVM
   works on your card only at Medium, `ZKMINER_WINDOWS_LOW_IL_WORKERS=0` runs every worker at
   Medium, where a guest that breaks out can read the key: it is paged at every start (`PAGE:
   MEDIUM-WORKERS`) and `zkminer doctor` warns. The workers hold one rarely granted group of your

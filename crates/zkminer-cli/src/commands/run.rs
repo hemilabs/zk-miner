@@ -19494,6 +19494,10 @@ async fn process_job_lifecycle(
                     if matches!(event, zkminer_prover_protocol::ProveEvent::Started) {
                         started_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         counted_start.count();
+                    } else {
+                        counted_start.save_again();
+                    }
+                    if matches!(event, zkminer_prover_protocol::ProveEvent::Started) {
                         if let Some(p) = risc0_placements().get_mut(&job_id) {
                             p.proving_on = Some(slot_key.to_string());
                         }
@@ -25326,22 +25330,49 @@ fn start_record_hold(
 /// cannot be done, so a proof never starts unrecorded. Handed back to recovery, which tries again,
 /// while its lock can still survive a restart; a plain error (the job released) once it is within
 /// the keep horizon, rather than left to a slash.
+///
+/// Under the disk floor ([`disk_low`]) a lock far from its cutoff is handed back to wait for room,
+/// as a claim waits. One within the keep horizon, which handing back would only release at its
+/// penalty, is recorded and proven if its record can be saved: the record is a few kilobytes, the
+/// floor is kept for what a proof writes, and a proof short of room for its files waits for it
+/// within its budget (`disk_room_short`).
 fn record_proving(journal: &SharedJournal, job_id: B256, lock_deadline: u64) -> Result<()> {
-    let refused = match disk_low() {
-        Some(why) => Some(why),
-        None => journal_update_checked(journal, |j| j.mark_proving(job_id))
+    record_proving_with(journal, job_id, lock_deadline, disk_low())
+}
+
+/// [`record_proving`], with the disk floor's verdict read (`low`).
+fn record_proving_with(
+    journal: &SharedJournal,
+    job_id: B256,
+    lock_deadline: u64,
+    low: Option<String>,
+) -> Result<()> {
+    let near_cutoff = lock_deadline <= keep_horizon();
+    let refused = match low {
+        Some(why) if !near_cutoff => Some(why),
+        low => journal_update_checked(journal, |j| j.mark_proving(job_id))
             .err()
             .map(|e| {
                 let why = format!("the job journal cannot be saved: {e:#}");
                 page_storage("JOURNAL-UNWRITABLE", &why);
                 why
+            })
+            .or_else(|| {
+                if let Some(why) = low {
+                    tracing::warn!(
+                        "{}: {why}; proving it all the same, as its start is recorded and its \
+                         cutoff is too near to wait for room",
+                        short_id(job_id)
+                    );
+                }
+                None
             }),
     };
     let Some(why) = refused else {
         return Ok(());
     };
     let why = format!("the proof's start could not be recorded: {why}");
-    if lock_deadline <= keep_horizon() {
+    if near_cutoff {
         return Err(anyhow::anyhow!("{why}"));
     }
     Err(HandBack(why).into())
@@ -25403,7 +25434,13 @@ struct ProveStart {
     token: u64,
     job_id: B256,
     journal: SharedJournal,
+    /// When the save of its counted start last failed (`None`: saved, or not counted): it is
+    /// saved again as the proof goes on ([`Self::save_again`]).
+    unsaved: Mutex<Option<std::time::Instant>>,
 }
+
+/// How often a proof start that could not be saved is tried again while its proof runs.
+const PROVE_START_SAVE_RETRY: Duration = Duration::from_secs(30);
 
 impl ProveStart {
     fn new(journal: &SharedJournal, job_id: B256) -> Arc<Self> {
@@ -25412,6 +25449,7 @@ impl ProveStart {
             token: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             job_id,
             journal: journal.clone(),
+            unsaved: Mutex::new(None),
         })
     }
 
@@ -25434,11 +25472,51 @@ impl ProveStart {
         counted.push((self.token, self.job_id, self.journal.clone()));
         let job_id = self.job_id;
         if let Err(e) = journal_update_checked(&self.journal, |j| j.note_prove_start(job_id)) {
+            *self.unsaved.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(std::time::Instant::now());
             tracing::error!(
-                "PAGE: JOURNAL-UNWRITABLE — {e:#}; the start of {}'s proof is not recorded, so a \
-                 crash during it would not count towards its crash-loop limit",
-                short_id(job_id)
+                "PAGE: JOURNAL-UNWRITABLE — {e:#}; the start of {}'s proof is not recorded yet, so \
+                 a crash before it is would not count towards its crash-loop limit. It is saved \
+                 again every {}s while the proof runs",
+                short_id(job_id),
+                PROVE_START_SAVE_RETRY.as_secs()
             );
+        }
+    }
+
+    /// The proof goes on (one of its events): a counted start whose save failed is saved again, at
+    /// most every [`PROVE_START_SAVE_RETRY`], until it is on disk (the count is in the journal in
+    /// memory already; the save writes it).
+    fn save_again(&self) {
+        let due = self
+            .unsaved
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|at| at.elapsed() >= PROVE_START_SAVE_RETRY || cfg!(test));
+        if !due {
+            return;
+        }
+        // In `count_now`'s order (the counted list, then the journal; this one's own state after
+        // both), and not once the start was taken back (a stop, `end_counted_prove_starts`).
+        let counted = COUNTED_PROVE_STARTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let saved = counted
+            .iter()
+            .any(|(token, ..)| *token == self.token)
+            .then(|| save_journal_checked(&self.journal.lock().unwrap_or_else(|p| p.into_inner())));
+        drop(counted);
+        let mut unsaved = self.unsaved.lock().unwrap_or_else(|p| p.into_inner());
+        match saved {
+            None => *unsaved = None,
+            Some(Ok(())) => {
+                *unsaved = None;
+                tracing::info!(
+                    "the start of {}'s proof is recorded now",
+                    short_id(self.job_id)
+                );
+            }
+            Some(Err(_)) => *unsaved = Some(std::time::Instant::now()),
         }
     }
 
@@ -26895,6 +26973,57 @@ mod tests {
             None
         );
         record_proving(&journal, job, far).unwrap();
+        TEST_JOURNAL_SAVES.set(None);
+    }
+
+    /// Under the disk floor a held lock far from its cutoff is handed back to wait for room; one
+    /// within the keep horizon, which handing back would only release, is recorded and proven when
+    /// its record saves, and released only when it does not.
+    #[test]
+    fn a_lock_near_its_cutoff_is_proven_under_the_disk_floor_when_its_start_is_recorded() {
+        let _serial = JOURNAL_SAVE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let job = B256::repeat_byte(0x4f);
+        let journal = journal_with(job);
+        let low = || Some("C:\\Users\\z\\.zkminer has 1990 MiB free".to_string());
+        TEST_JOURNAL_SAVES.set(Some(true));
+        let far = keep_horizon() + 3600;
+        let e = record_proving_with(&journal, job, far, low()).expect_err("far: waits for room");
+        assert!(e.downcast_ref::<HandBack>().is_some(), "{e:#}");
+        assert_ne!(
+            journal.lock().unwrap().entries.get(&job).map(|e| e.state),
+            Some(crate::journal::JournalState::Proving)
+        );
+        record_proving_with(&journal, job, keep_horizon(), low()).expect("near: recorded, proven");
+        assert_eq!(
+            journal.lock().unwrap().entries.get(&job).map(|e| e.state),
+            Some(crate::journal::JournalState::Proving)
+        );
+        TEST_JOURNAL_SAVES.set(Some(false));
+        let e = record_proving_with(&journal, job, keep_horizon(), low()).expect_err("unrecorded");
+        assert!(e.downcast_ref::<HandBack>().is_none(), "{e:#}");
+        TEST_JOURNAL_SAVES.set(None);
+    }
+
+    /// A proof start whose save failed is saved again as the proof goes on, once the journal can
+    /// be written: a crash after that counts towards the crash-loop limit.
+    #[test]
+    fn a_proof_start_that_could_not_be_saved_is_saved_again() {
+        let _serial = JOURNAL_SAVE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let job = B256::repeat_byte(0x50);
+        let journal = journal_with(job);
+        TEST_JOURNAL_SAVES.set(Some(false));
+        let start = ProveStart::new(&journal, job);
+        start.count_now();
+        assert!(start.unsaved.lock().unwrap().is_some());
+        start.save_again();
+        assert!(start.unsaved.lock().unwrap().is_some(), "still unwritable");
+        TEST_JOURNAL_SAVES.set(Some(true));
+        start.save_again();
+        assert!(start.unsaved.lock().unwrap().is_none(), "saved");
+        assert!(!JOURNAL_SAVE_FAILED.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(starts(&journal, job), 1);
+        drop(start);
+        assert_eq!(starts(&journal, job), 0);
         TEST_JOURNAL_SAVES.set(None);
     }
 
