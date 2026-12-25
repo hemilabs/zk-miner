@@ -7027,6 +7027,28 @@ pub async fn run(
                     // holding whatever lands. Wait (bounded) for it to land first, while that task
                     // still drives it. Another entry of unknown deadline (no claim in flight) is
                     // released at once, as before.
+                    // An inline claim this process sent and has not confirmed (its task alive, its
+                    // entry still the claim's intent): the same wait, for the same reason. Without
+                    // it a stop a supervisor asked for released nothing here and exited seconds
+                    // later, and the claim then mined into a lock nothing drives until the next
+                    // start. Once the lock is recorded it is released below like every other.
+                    if deadline == 0 && supervise::claim_in_flight(&jr, jid) {
+                        let jr2 = jr.clone();
+                        let landed =
+                            await_claim_settled(&c, &jr, jid, claim_settle_wait, move || {
+                                supervise::claim_in_flight(&jr2, jid)
+                            })
+                            .await;
+                        tracing::info!(
+                            "job {}: a claim was in flight; waited for it before releasing ({})",
+                            short_id(jid),
+                            match landed {
+                                Some(true) => "it locked the job",
+                                Some(false) => "it has not locked the job",
+                                None => "its state could not be read",
+                            }
+                        );
+                    }
                     // Read only where it decides something: with a witness runtime (no read
                     // otherwise), and a read that fails keeps the verdict.
                     let ours = match &w {

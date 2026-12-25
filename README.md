@@ -1120,7 +1120,11 @@ Worth knowing:
   Closing the dashboard's terminal (SIGHUP) starts a drain if no stop was chosen, and
   otherwise changes nothing. SIGTERM, the default stop signal of systemd, `docker stop` and
   Kubernetes, releases every held lock at once, because a supervisor kills the process
-  before any drain could finish. [`contrib/zkminer.service`](contrib/zkminer.service) sets
+  before any drain could finish. A claim still on its way when a stop releases the locks is
+  waited for (30 s under a supervisor, the claim's whole ladder otherwise) and then released
+  with them; one that has not been mined by then stays in the job journal and the miner exits
+  with 75: start it again, or that lock is slashed at its deadline.
+  [`contrib/zkminer.service`](contrib/zkminer.service) sets
   `KillSignal=SIGINT`, `KillMode=mixed` and a long `TimeoutStopSec`, so `systemctl stop`
   drains, and `Restart=on-failure`, so `zkminer stop --keep-locks` restarts it in place. It
   also sets `Delegate=cpu memory pids`, which gives every worker a memory ceiling, and

@@ -380,6 +380,20 @@ pub(super) fn lifecycle_alive(job_id: B256) -> bool {
         .is_some_and(|live| live.contains_key(&job_id))
 }
 
+/// Whether a lifecycle task of this process has a claim of `job_id` out that it has not confirmed
+/// yet: its task is alive, and the journal's entry is still the claim's intent (written before the
+/// claim is sent, and replaced once the lock has been read back). The claim may mine at any
+/// moment, and until its task has recorded the lock nothing else in the process can tell.
+pub(super) fn claim_in_flight(journal: &super::SharedJournal, job_id: B256) -> bool {
+    lifecycle_alive(job_id)
+        && journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .get(&job_id)
+            .is_some_and(|e| e.state == crate::journal::JournalState::Claiming)
+}
+
 /// A future whose panic is returned (`Err`, with the panic's payload) instead of ending the task
 /// that polls it ([`catch_panic`]).
 pub(super) struct CatchPanic<F>(Pin<Box<F>>);
@@ -762,6 +776,29 @@ mod tests {
         let again = panic_line("main", "src/x.rs:7", &message, false);
         assert!(!again.starts_with("PAGE"), "{again}");
         assert!(again.contains("within the last 10 minutes"), "{again}");
+    }
+
+    /// A claim is in flight from when its intent is journalled until its task has recorded the
+    /// lock, and only while that task lives: a stop waits for exactly these before it releases.
+    #[test]
+    fn a_claim_is_in_flight_until_its_task_records_the_lock() {
+        let job = B256::repeat_byte(0xaa);
+        let journal: super::super::SharedJournal = Default::default();
+        journal.lock().unwrap().record_claim_intent(job, 0, None);
+        assert!(
+            !claim_in_flight(&journal, job),
+            "an intent no task drives (an earlier run's) is not waited for"
+        );
+        let task = LiveLifecycle::enter(job);
+        assert!(claim_in_flight(&journal, job));
+        journal.lock().unwrap().mark_claimed(job, None, 1_000);
+        assert!(!claim_in_flight(&journal, job), "the lock is recorded");
+        // A claim its task gave up (lost, refused): the entry is gone, or the task is.
+        journal.lock().unwrap().remove(job);
+        assert!(!claim_in_flight(&journal, job));
+        journal.lock().unwrap().record_claim_intent(job, 0, None);
+        drop(task);
+        assert!(!claim_in_flight(&journal, job));
     }
 
     /// A job is driven for as long as a lifecycle task of it lives.
