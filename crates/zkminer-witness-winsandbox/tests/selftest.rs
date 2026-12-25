@@ -143,6 +143,7 @@ fn a_process_that_commits_sections_past_its_cap_is_ended() {
     println!("ended after {took:?} holding {held}");
     assert!(held.total() > CAP && held.shared > held.private, "{held}");
     assert!(child.peak_memory() < CAP, "{}", child.peak_memory());
+    assert!(child.peak_shared_memory() >= held.shared);
     assert!(!said.contains("allowed"), "{said:?}");
     assert!(
         took < std::time::Duration::from_secs(10),

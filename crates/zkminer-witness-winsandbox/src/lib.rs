@@ -61,7 +61,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -977,8 +977,16 @@ impl SandboxedChild {
         committed_of(self.process.as_raw_handle() as HANDLE)
     }
 
+    /// The most the process held in shared sections at any look of its watch, in bytes (0 without
+    /// a cap): sampled, so a section that came and went between two looks is not in it.
+    pub fn peak_shared_memory(&self) -> u64 {
+        self.watch
+            .as_ref()
+            .map_or(0, |w| w.state.peak_shared.load(Ordering::Relaxed))
+    }
+
     /// The job's peak committed memory, in bytes: private commit, as the job object counts it
-    /// (sections are not in it).
+    /// (sections are not in it: [`Self::peak_shared_memory`]).
     pub fn peak_memory(&self) -> u64 {
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: plain FFI with a correctly sized buffer.
@@ -1106,6 +1114,8 @@ struct WatchState {
     stop: AtomicBool,
     /// What the process had committed when the watch ended its job for it.
     over: OnceLock<Committed>,
+    /// The most it held in shared sections at any look.
+    peak_shared: AtomicU64,
 }
 
 impl MemoryWatch {
@@ -1168,7 +1178,11 @@ fn watch_memory(process: &OwnedHandle, job: &OwnedHandle, cap: u64, state: &Watc
         if state.stop.load(Ordering::Relaxed) {
             return;
         }
-        match committed_of(process) {
+        let measured = committed_of(process);
+        if let Ok(c) = &measured {
+            state.peak_shared.fetch_max(c.shared, Ordering::Relaxed);
+        }
+        match measured {
             Ok(c) if c.total() <= cap => failures = 0,
             Ok(c) => {
                 // Recorded before the job ends: whoever sees it gone sees why.

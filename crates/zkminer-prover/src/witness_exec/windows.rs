@@ -299,9 +299,11 @@ fn run_in(
     };
     let peak_memory = child.peak_memory();
     tracing::debug!(
-        "witness execute {}: {code:?} after {:.2}s, job peak commit {peak_memory} bytes",
+        "witness execute {}: {code:?} after {:.2}s, job peak commit {peak_memory} bytes, and up to {} \
+         bytes in sections",
         spec.name,
         started.elapsed().as_secs_f64(),
+        child.peak_shared_memory(),
     );
     // Ended by the sandbox's own measure of it (sections, which the job's cap does not count):
     // judged below as the cap's hit is.
