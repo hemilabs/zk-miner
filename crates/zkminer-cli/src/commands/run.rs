@@ -853,6 +853,17 @@ pub(crate) fn tui_up() -> bool {
     TUI_UP.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// A line the run says to the operator (on the console or the dashboard's panel), in the log file
+/// as well, under the target the console's log layer leaves out ([`crate::logging::FILE_ONLY`]), so
+/// the console does not show it twice: the log files keep what the miner said, the stop's lines
+/// (the console ladder's included) and its reports, even where nobody saw the console.
+pub(crate) fn log_said(line: &str) {
+    let line = line.trim();
+    if !line.is_empty() {
+        tracing::info!(target: crate::logging::FILE_ONLY, "{line}");
+    }
+}
+
 /// Print a line, through the run's console queue (`console`): a terminal that has gone away
 /// (`println!` panics on EIO) or one that takes no output (a paused console window) must not take
 /// the shutdown down with it, nor hold it.
@@ -980,6 +991,7 @@ mod dashboard_end_tests {
 /// else on stdout. (Each caller also logs it.)
 pub(crate) async fn shutdown_say(state: &zkminer_tui::state::SharedState, msg: impl Into<String>) {
     let msg = msg.into();
+    log_said(&msg);
     check_dashboard(state).await;
     if tui_up() {
         // The first message of a stop opens the panel (the ladder sets its real stage as it starts).
@@ -1066,6 +1078,7 @@ pub(crate) fn force_exit() -> ! {
     // A stake being sent or not yet confirmed: say what to check, and answer its request.
     if let Some(left) = zkminer_tui::stake::stake_in_flight() {
         if let Some(note) = zkminer_tui::stake::outstanding_note(&left) {
+            log_said(&note);
             writeln_err(&note);
         }
         super::stake_request::answer_unfinished(&left);
@@ -1091,10 +1104,10 @@ pub(crate) fn force_exit() -> ! {
         .recv_timeout(std::time::Duration::from_secs(10))
         .is_err()
     {
-        writeln_err(
-            "worker reap did not finish in 10s — exiting anyway; check for an orphaned \
-             sp1-gpu-server holding VRAM.",
-        );
+        let note = "worker reap did not finish in 10s — exiting anyway; check for an orphaned \
+                    sp1-gpu-server holding VRAM.";
+        log_said(note);
+        writeln_err(note);
     }
     // What it printed, written out (bounded), and the console's mode back.
     crate::console::before_exit();
@@ -1352,6 +1365,25 @@ fn spawn_stop_watcher(
 mod stop_ladder_tests {
     use super::*;
     use zkminer_tui::state::StopMode;
+
+    /// What a stop says reaches the log file too, on the dashboard and on the console, and so do
+    /// the console ladder's own lines (review W8 F2's rest): `shutdown_say` and the ladder's
+    /// `say_placed` log through `log_said`, whose target the console's log layer leaves out.
+    #[test]
+    fn what_a_stop_says_is_in_the_log_file_too() {
+        let src = include_str!("run.rs");
+        let say = &src[src.find("pub(crate) async fn shutdown_say(").unwrap()..];
+        let say = &say[..say.find("\n}\n").unwrap()];
+        assert!(say.contains("log_said(&msg);"), "{say}");
+        let said = &src[src.find("pub(crate) fn log_said(").unwrap()..];
+        assert!(said[..said.find("\n}\n").unwrap()].contains("crate::logging::FILE_ONLY"));
+        let ladder = include_str!("signals_windows.rs");
+        let placed = &ladder[ladder.find("async fn say_placed(").unwrap()..];
+        let placed = &placed[..placed.find("\n}\n").unwrap()];
+        assert!(placed.contains("super::run::log_said(&msg);"), "{placed}");
+        let logging = include_str!("../logging.rs");
+        assert!(logging.contains("&& m.target() != FILE_ONLY"));
+    }
 
     /// A keep-locks stop a Ctrl+C at a console began, with nothing being submitted, waits out the
     /// console ladder's hold before it commits, so that the press it announced can still release
@@ -6477,7 +6509,10 @@ pub async fn run(
                         let code = stopped.code;
                         // The banner erased first, so the report prints on a clean line.
                         drop(splash);
+                        log_said(&stopped.report);
                         say_out(&stopped.report);
+                        // Written out first (console and log file, bounded).
+                        crate::console::before_exit();
                         std::process::exit(code);
                     }
                     let page = start_config::refused_page(

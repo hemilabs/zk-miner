@@ -282,7 +282,10 @@ pub(super) async fn hold_and_release(
         Ok(client) => client,
         Err(e) => {
             if let Some(stopped) = e.downcast_ref::<super::start_reach::StoppedWaiting>() {
+                super::log_said(&stopped.report);
                 say_out(&stopped.report);
+                // Written out first (console and log file, bounded).
+                crate::console::before_exit();
                 std::process::exit(stopped.code);
             }
             return Err(e);

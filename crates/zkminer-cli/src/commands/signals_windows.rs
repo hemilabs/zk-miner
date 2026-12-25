@@ -119,6 +119,7 @@ async fn say_placed(state: &SharedState, msg: String) -> Option<u64> {
         super::run::shutdown_say(state, msg).await;
         Some(0)
     } else {
+        super::run::log_said(&msg);
         crate::console::out_line_placed(&msg)
     }
 }
