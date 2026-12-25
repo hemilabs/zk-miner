@@ -579,9 +579,7 @@ mod tests {
         let run = include_str!("../run.rs");
         let start = &run[run.find("\npub async fn run(").unwrap()..];
         let lock = start.find("hold_instance_lock(\"miner\")?;").unwrap();
-        let loaded = start
-            .find("loaded_journal = if watch.is_none() {")
-            .unwrap();
+        let loaded = start.find("loaded_journal = if watch.is_none() {").unwrap();
         let connect = start
             .find("start_reach::connect(")
             .expect("run's start waits through start_reach");

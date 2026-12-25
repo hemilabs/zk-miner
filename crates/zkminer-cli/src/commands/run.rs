@@ -1663,11 +1663,55 @@ pub(crate) fn watch_only() -> bool {
     WATCH_ONLY.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// The lock journal could not be loaded (unreadable, or written by a newer build): this run drives
-/// the locks it holds — found on chain, and witness locks in the retention store — and takes no new
-/// claim, with its journal written beside the file (`JobJournal::write_aside`). Set once, before
-/// the brain starts.
-static HELD_LOCKS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Why this run drives only the locks it holds and takes no new claim (held-locks-only), as
+/// [`HELD_JOURNAL`], [`HELD_CONFIG`], [`HELD_DIRECTORY`] and [`HELD_ACCOUNT`] bits; 0 when it claims.
+/// Set before the brain starts; only [`HELD_CONFIG`] is ever cleared (`start_config::reread`).
+static HELD_LOCKS_ONLY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The lock journal could not be loaded (unreadable, or written by a newer build): the locks are
+/// found on chain and in the retention store, and the run's journal is written beside the file
+/// (`JobJournal::write_aside`).
+pub(crate) const HELD_JOURNAL: u8 = 1;
+/// The config was refused with locks on record: the run uses it clamped or the last one that
+/// started (`start_config`).
+pub(crate) const HELD_CONFIG: u8 = 2;
+/// Windows: a folder the workers write was refused (`worker_folders`): with the SP1 queue among
+/// them, no SP1 worker is started.
+pub(crate) const HELD_DIRECTORY: u8 = 4;
+/// Windows: the account was refused, and the run only releases what it holds (`refused`).
+pub(crate) const HELD_ACCOUNT: u8 = 8;
+
+/// Hold this run to the locks it holds for `cause` (one of the `HELD_*` bits).
+pub(crate) fn hold_locks_only(cause: u8) {
+    HELD_LOCKS_ONLY.fetch_or(cause, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The claim hold's code and text for the `HELD_*` bits in `causes` (non-zero), the journal's first.
+fn held_locks_only_reason(causes: u8) -> (&'static str, &'static str) {
+    if causes & HELD_JOURNAL != 0 {
+        (
+            "JOURNAL",
+            "the lock journal could not be loaded: only the locks held are driven",
+        )
+    } else if causes & HELD_CONFIG != 0 {
+        (
+            "CONFIG",
+            "the config was refused (CONFIG-REFUSED): only the locks held are driven; fix the \
+             file, then start the miner again",
+        )
+    } else if causes & HELD_DIRECTORY != 0 {
+        (
+            "DIRECTORY",
+            "a folder the workers write was refused (see the page): only the locks held are \
+             driven; fix it, then start the miner again",
+        )
+    } else {
+        (
+            "ACCOUNT",
+            "this account is refused: the locks held are released near their cutoffs",
+        )
+    }
+}
 
 /// The drain's locks that nothing works on: of the `kept` locks, those with no claimed row
 /// (`has_row`) and no witness task driving them (`witness_owns`). A drain cannot finish these, so
@@ -1683,7 +1727,7 @@ fn idle_locks(
 }
 
 fn held_locks_only() -> bool {
-    HELD_LOCKS_ONLY.load(std::sync::atomic::Ordering::SeqCst)
+    HELD_LOCKS_ONLY.load(std::sync::atomic::Ordering::SeqCst) != 0
 }
 
 /// `zkminer run --forget-foreign-locks`: start although the job journal's locks belong to another
@@ -6391,6 +6435,49 @@ fn page_previous_crashes() {
     }
 }
 
+/// A run held to its locks by a config it could not read (a drive or share not there yet at boot):
+/// the config read again every `start_config::REREAD_EVERY`. Once it reads as the last config that
+/// started, which the run uses, claims resume (`CONFIG-READ`); read as anything else, the run goes on
+/// claiming nothing and pages once that a start is needed to use it.
+fn spawn_config_reread(config_path: Option<PathBuf>) {
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval_at(
+            tokio::time::Instant::now() + start_config::REREAD_EVERY,
+            start_config::REREAD_EVERY,
+        );
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            let path = config_path.clone();
+            let Ok(again) =
+                tokio::task::spawn_blocking(move || start_config::reread(path.as_deref())).await
+            else {
+                continue;
+            };
+            match again {
+                start_config::Reread::Unreadable => continue,
+                start_config::Reread::Resume => {
+                    HELD_LOCKS_ONLY.fetch_and(!HELD_CONFIG, std::sync::atomic::Ordering::SeqCst);
+                    let page = "PAGE: CONFIG-READ — the config reads again, as the last config \
+                                that started, which this run uses: claiming again"
+                        .to_string();
+                    tracing::warn!("{page}");
+                    note_page(page);
+                }
+                start_config::Reread::Changed(why) => {
+                    let page = crate::logging::clean_line(&format!(
+                        "PAGE: CONFIG-REFUSED — the config that could not be read at the start: \
+                         {why}. Until then this run drives its locks and claims nothing"
+                    ));
+                    tracing::error!("{page}");
+                    note_page(page);
+                }
+            }
+            break;
+        }
+    });
+}
+
 pub async fn run(
     config_path: Option<&Path>,
     headless: bool,
@@ -6420,14 +6507,21 @@ pub async fn run(
     } else {
         Default::default()
     };
-    let (config, config_accepted) = match start_config::next_start(config_path, &locks) {
-        start_config::NextStart::Good(config) => (config, true),
-        start_config::NextStart::HeldOnly { config, page } => {
-            HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (config, config_text) = match start_config::next_start(config_path, &locks) {
+        start_config::NextStart::Good(config, text) => (config, text),
+        start_config::NextStart::HeldOnly {
+            config,
+            page,
+            unreadable,
+        } => {
+            hold_locks_only(HELD_CONFIG);
             let page = crate::logging::clean_line(&page);
             tracing::error!("{page}");
             note_page(page);
-            (config, false)
+            if unreadable {
+                spawn_config_reread(config_path.map(Path::to_path_buf));
+            }
+            (config, None)
         }
         start_config::NextStart::Refused(e) => {
             // In the log file, `pages.log` and the event log too, not on stderr alone.
@@ -6464,9 +6558,8 @@ pub async fn run(
     // With locks on record the start goes on held-locks-only, as for a refused config
     // (`start_config`), on what of it may be trusted (`replaceable_config_held`).
     #[cfg(windows)]
-    let (config, config_accepted) = match config_replace_refusal(config.source.as_deref(), &config)
-    {
-        None => (config, config_accepted),
+    let (config, config_text) = match config_replace_refusal(config.source.as_deref(), &config) {
+        None => (config, config_text),
         Some(why) => {
             let prover = JobJournal::peek_checked().ok().and_then(|j| j.prover);
             let config_file_refused = config
@@ -6490,12 +6583,12 @@ pub async fn run(
                     anyhow::bail!("{text}");
                 }
                 Ok((config, page)) => {
-                    HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                    hold_locks_only(HELD_CONFIG);
                     let page = crate::logging::clean_line(&page);
                     tracing::error!("{page}");
                     note_page(page);
                     // Not kept as the last config that started (`start_config::save_last_good`).
-                    (config, false)
+                    (config, None)
                 }
             }
         }
@@ -6658,12 +6751,14 @@ pub async fn run(
     // written beside the file: refusing to start would leave every held lock undriven until slashed.
     // A watch-only run holds nothing, and the journal on disk belongs to the miner that may be
     // running beside it: it starts empty and never saves (see `save_journal_or_warn`).
+    let mut journal_unusable = false;
     let mut loaded_journal = if watch.is_none() {
         match JobJournal::load_checked() {
             Ok(j) => j,
             Err(e) => {
                 let aside = JobJournal::write_aside(&JobJournal::default_path());
-                HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                journal_unusable = true;
+                hold_locks_only(HELD_JOURNAL);
                 let msg = format!(
                     "PAGE: JOURNAL-UNUSABLE {e} — driving held locks only (found on chain and in the retention \
                      store): no new claim is taken, and this run's journal is written to {} (the file is left as \
@@ -6736,7 +6831,7 @@ pub async fn run(
                 &config,
                 signer,
                 &loaded_journal,
-                held_locks_only(),
+                journal_unusable,
                 Some(&splash),
             )
             .await
@@ -6792,8 +6887,8 @@ pub async fn run(
         crate::journal::set_owner(client.address);
         // Kept as the last config that started, for a later start whose config is refused while
         // it holds locks (`start_config`). Not one this run clamped or fell back to.
-        if config_accepted {
-            start_config::save_last_good(&config);
+        if config_text.is_some() {
+            start_config::save_last_good(&config, config_text.as_deref());
         }
         // Each new entry records this deployment, and the journal's entries of another one are
         // kept for a miner of it: neither driven nor dropped here.
@@ -7011,7 +7106,7 @@ pub async fn run(
         let no_sp1 = worker_folders::start_verdict(&refused, locks)
             .map_err(|why| anyhow::anyhow!("{why}"))?;
         if !refused.is_empty() {
-            HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+            hold_locks_only(HELD_DIRECTORY);
             let msg = worker_folders::held_locks_page(&refused, no_sp1);
             tracing::error!("{msg}");
             note_page(msg);
@@ -12940,9 +13035,8 @@ async fn miner_brain(
                 let (code, why) = if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
                     ("STOPPING", "shutting down")
                 } else if held_locks_only() {
-                    (
-                        "JOURNAL",
-                        "the lock journal could not be loaded: only the locks held are driven",
+                    held_locks_only_reason(
+                        HELD_LOCKS_ONLY.load(std::sync::atomic::Ordering::SeqCst),
                     )
                 } else {
                     ("PAUSED", "paused (p in the dashboard resumes)")

@@ -2222,8 +2222,11 @@ Check these before restarting a miner (or a script) on this version:
   accepted start keeps it as `~/.zkminer/last-good-config.toml`), and pages `CONFIG-REFUSED` with
   what it uses; the refused Windows directory is paged, and that run proves nothing, releasing each
   lock near its cutoff unless you fix it and restart first. Fix the file and start again to claim.
-  `zkminer stop --keep-locks` checks the config first and refuses to stop a miner whose next start
-  would not drive the locks it keeps.
+  A config that cannot be read at that moment (a `--config` drive or share not there yet at boot)
+  is read again every two minutes, and the run claims again once it reads as the copy it runs on.
+  `zkminer stop --keep-locks` checks the config first, with who can replace the config and key
+  files and, on Windows, the folders the workers write, and refuses to stop a miner whose next
+  start would not prove the locks it keeps.
 - **Windows: a key used with Low-integrity workers on a build before this one may have been
   readable to them.** Those builds labelled the key file, `.env`, the job journal and the config
   no-read-up without no-execute-up, and a Low process reads such a file through an execute

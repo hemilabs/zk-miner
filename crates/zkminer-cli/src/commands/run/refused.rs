@@ -262,11 +262,29 @@ pub(super) async fn hold_and_release(
     refusal: &str,
     release_held: bool,
 ) -> Result<()> {
-    let config = ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain)?;
-    config.validate_for_chain()?;
+    // As `run` reads it (`start_config`): this release's claim-only refusals set for the run, or
+    // the last config that started, with the locks on record; claiming nothing is this loop's mode
+    // anyway. A refusal that ends it is paged.
+    let locks = super::start_config::LocksOnRecord::read();
+    let config = match super::start_config::next_start(config_path, &locks) {
+        super::start_config::NextStart::Good(config, _) => config,
+        super::start_config::NextStart::HeldOnly { config, page, .. } => {
+            tracing::error!("{}", crate::logging::clean_line(&page));
+            config
+        }
+        super::start_config::NextStart::Refused(e) => {
+            tracing::error!(
+                "{}",
+                crate::logging::clean_line(&format!(
+                    "PAGE: CONFIG-REFUSED — the miner did not start: {e:#}"
+                ))
+            );
+            return Err(e);
+        }
+    };
     hold_instance_lock("miner")?;
     // Nothing here claims, but every check of it says the same.
-    HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+    hold_locks_only(HELD_ACCOUNT);
     let mut journal = JobJournal::load_checked().map_err(|e| {
         anyhow::anyhow!(
             "{}",
@@ -602,6 +620,10 @@ mod tests {
         );
         // And the latch is kept here as in the main run (review 7 LD-1 path 3).
         assert!(hold.contains("slash_latch::init(client.chain_id, client.address, true);"));
+        // Its config is read as `run` reads it, and a refusal is paged.
+        assert!(hold.contains("start_config::next_start(config_path, &locks)"));
+        assert!(!hold.contains("ZkMinerConfig::load_for("));
+        assert!(hold.contains("PAGE: CONFIG-REFUSED"));
     }
 
     /// A gap of chain time between ticks longer than the loop can take is a sleep; the locks whose

@@ -893,6 +893,68 @@ impl Default for ProverConfig {
     }
 }
 
+/// A config file that could not be read just now (not there when named with `--config`, or an
+/// error reading it other than its bytes not being text): unlike a file that reads and is refused,
+/// it may read well a moment later. Found with `downcast_ref` on the error
+/// [`ZkMinerConfig::read_text`] and [`ZkMinerConfig::load_for`] return.
+#[derive(Debug)]
+pub struct ConfigUnreadable(pub String);
+
+impl std::fmt::Display for ConfigUnreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigUnreadable {}
+
+/// The text of the config file at `path`: a read error is [`ConfigUnreadable`], bytes that are not
+/// UTF-8 (a file saved as UTF-16) a plain error.
+fn read_config_text(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|e| {
+        let msg = format!("Failed to read config from {}: {e}", path.display());
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            anyhow::anyhow!(msg)
+        } else {
+            anyhow::Error::new(ConfigUnreadable(msg))
+        }
+    })
+}
+
+/// The tables serde refuses unknown keys in (`deny_unknown_fields`), by their path from the top
+/// level, with the keys each reads.
+fn closed_tables() -> Vec<(Vec<&'static str>, Vec<&'static str>)> {
+    vec![
+        (vec!["artifacts"], struct_fields::<ArtifactsConfig>()),
+        (vec!["dev"], struct_fields::<DevConfig>()),
+        (vec!["egress"], struct_fields::<EgressConfig>()),
+        (
+            vec!["witness"],
+            struct_fields::<crate::witness::WitnessConfig>(),
+        ),
+        (
+            vec!["witness", "builder_clamps"],
+            struct_fields::<crate::witness::BuilderClamps>(),
+        ),
+        (
+            vec!["witness", "probation_clamps"],
+            struct_fields::<crate::witness::ProbationClamps>(),
+        ),
+        (
+            vec!["witness", "unit_prices"],
+            struct_fields::<crate::witness::UnitPrices>(),
+        ),
+        (
+            vec!["retention"],
+            struct_fields::<crate::witness::RetentionConfig>(),
+        ),
+        (
+            vec!["broker"],
+            struct_fields::<crate::witness::BrokerSection>(),
+        ),
+    ]
+}
+
 /// How strictly a command reads the config: see [`ZkMinerConfig::load_for`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigUse {
@@ -1294,12 +1356,12 @@ impl ZkMinerConfig {
 
         if !path.exists() {
             if explicit {
-                anyhow::bail!(
+                return Err(anyhow::Error::new(ConfigUnreadable(format!(
                     "no config at {} (given with --config); check the path, or create one there \
                      with `zkminer -c {} init`",
                     path.display(),
                     path.display()
-                );
+                ))));
             }
             if usage == ConfigUse::Chain {
                 anyhow::bail!("no config at {}; run `zkminer init`", path.display());
@@ -1313,11 +1375,39 @@ impl ZkMinerConfig {
             return Ok(Self::default());
         }
 
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read config from {}", path.display()))?;
+        let content = read_config_text(&path)?;
+        Self::from_text(&content, path, usage)
+    }
 
+    /// The config file `path` (`None`: the default) as text, read once, for a caller that keeps
+    /// the bytes it checked ([`Self::from_text`]). `Ok(None)`: no default file, where `usage`
+    /// takes the defaults. A file that is not there when named with `--config`, or that cannot be
+    /// read just now, is a [`ConfigUnreadable`] error: it may be there and readable a moment later
+    /// (a drive or share not mounted yet at boot, a file held without read sharing).
+    pub fn read_text(path: Option<&Path>, usage: ConfigUse) -> Result<Option<(PathBuf, String)>> {
+        let explicit = path.is_some();
+        let path = path.map(PathBuf::from).unwrap_or_else(Self::default_path);
+        if !path.exists() {
+            if explicit {
+                return Err(anyhow::Error::new(ConfigUnreadable(format!(
+                    "no config at {} (given with --config); check the path, or create one there \
+                     with `zkminer -c {} init`",
+                    path.display(),
+                    path.display()
+                ))));
+            }
+            if usage == ConfigUse::Chain {
+                anyhow::bail!("no config at {}; run `zkminer init`", path.display());
+            }
+            return Ok(None);
+        }
+        Ok(Some((path.clone(), read_config_text(&path)?)))
+    }
+
+    /// The config in `content`, read from `path`, as [`Self::load_for`] takes it.
+    pub fn from_text(content: &str, path: PathBuf, usage: ConfigUse) -> Result<Self> {
         let mut config: Self =
-            toml::from_str(&content).map_err(|e| parse_error(&path, &content, &e))?;
+            toml::from_str(content).map_err(|e| parse_error(&path, content, &e))?;
         config.source = Some(path);
         config.fill_builtin_contracts();
         if usage != ConfigUse::Quiet {
@@ -1327,6 +1417,54 @@ impl ZkMinerConfig {
             ))?;
         }
         Ok(config)
+    }
+
+    /// The config in `content` as [`ConfigUse::Chain`] reads it, but with the keys this build
+    /// does not read left out instead of refused, and their dotted names (`prover.some_key`,
+    /// `egress.other`). For a start that holds locks: a key a later release added (a rollback)
+    /// must not leave them undriven. A value this build cannot read in a key it knows is still
+    /// an error. Retired keys WARN as always and are not listed.
+    pub fn from_text_ignoring_unknown(content: &str, path: PathBuf) -> Result<(Self, Vec<String>)> {
+        let mut table: toml::Table = toml::from_str(content)
+            .with_context(|| format!("Failed to parse config from {}", path.display()))?;
+        let mut ignored = Vec::new();
+        for (at, fields) in closed_tables() {
+            let mut node = Some(&mut table);
+            for part in &at {
+                node = node
+                    .and_then(|t| t.get_mut(*part))
+                    .and_then(|v| v.as_table_mut());
+            }
+            let Some(t) = node else { continue };
+            let unknown: Vec<String> = t
+                .keys()
+                .filter(|k| !fields.contains(&k.as_str()))
+                .cloned()
+                .collect();
+            for k in unknown {
+                t.remove(&k);
+                ignored.push(format!("{}.{k}", at.join(".")));
+            }
+        }
+        let mut config: Self = toml::Value::Table(table)
+            .try_into()
+            .with_context(|| format!("Failed to parse config from {}", path.display()))?;
+        config.source = Some(path);
+        config.fill_builtin_contracts();
+        let src = config.source_display();
+        for i in config.key_issues() {
+            if i.retired.is_some() {
+                tracing::warn!("{src}: {i}");
+            } else {
+                ignored.push(i.path.clone());
+            }
+        }
+        config.unknown.clear();
+        config.chain.unknown.clear();
+        config.contracts.unknown.clear();
+        config.wallet.unknown.clear();
+        config.prover.unknown.clear();
+        Ok((config, ignored))
     }
 
     /// Fill an empty `[contracts]` from the chain's built-in deployment ([`builtin_contracts`]), so
@@ -2349,6 +2487,79 @@ mod validation_tests {
         assert!(!e.contains("strategy"), "{e}");
         let path = dir.write("[chain]\nchain_id = 743111\n[prover]\nstrategy = \"auto\"\n");
         ZkMinerConfig::load_for(Some(&path), ConfigUse::Chain).unwrap();
+    }
+
+    /// Keys this build does not read, in the tables that catch them and in the tables serde closes
+    /// (nested ones too), are left out and named; a retired key is not named; a value this build
+    /// cannot read in a key it knows is still refused.
+    #[test]
+    fn unknown_keys_can_be_ignored_for_a_start_that_holds_locks() {
+        let text = "[chain]\nchain_id = 743111\nmin_staking_age_secs = 60\n\
+                    [prover]\nsome_future_key = 1\n\
+                    [egress]\nanother = 1\n\
+                    [witness]\nnewer_switch = true\n\
+                    [witness.builder_clamps]\nfuel = 5\nnewest = 2\n";
+        assert!(ZkMinerConfig::from_text(text, "c.toml".into(), ConfigUse::Chain).is_err());
+        let (c, ignored) =
+            ZkMinerConfig::from_text_ignoring_unknown(text, "c.toml".into()).unwrap();
+        assert_eq!(c.chain.chain_id, 743111);
+        assert_eq!(c.witness.builder_clamps.fuel, 5);
+        let mut ignored = ignored;
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            vec![
+                "egress.another",
+                "prover.some_future_key",
+                "witness.builder_clamps.newest",
+                "witness.newer_switch",
+            ]
+        );
+        assert!(c.key_issues().is_empty());
+        // A known key with a value this build does not know.
+        let bad = "[chain]\nchain_id = 743111\n[witness]\nsandbox_mode = \"future\"\n";
+        assert!(ZkMinerConfig::from_text_ignoring_unknown(bad, "c.toml".into()).is_err());
+        // Nothing unknown: nothing named.
+        let (_, none) = ZkMinerConfig::from_text_ignoring_unknown(
+            "[chain]\nchain_id = 743111\n",
+            "c.toml".into(),
+        )
+        .unwrap();
+        assert!(none.is_empty());
+    }
+
+    /// A `--config` path that is not there, or a file that cannot be read, is "unreadable" (it may
+    /// be there a moment later); a missing default file and bytes that are not text are not.
+    #[test]
+    fn a_config_that_cannot_be_read_now_is_told_from_one_refused() {
+        let dir = TempDir::new("unreadable");
+        let gone = dir.0.join("nope.toml");
+        let e = ZkMinerConfig::read_text(Some(&gone), ConfigUse::Chain).unwrap_err();
+        assert!(e.downcast_ref::<ConfigUnreadable>().is_some(), "{e:#}");
+        let e = ZkMinerConfig::load_for(Some(&gone), ConfigUse::Chain).unwrap_err();
+        assert!(e.downcast_ref::<ConfigUnreadable>().is_some(), "{e:#}");
+        // A directory where the file should be: a read error.
+        std::fs::create_dir_all(dir.0.join("dir.toml")).unwrap();
+        let e =
+            ZkMinerConfig::read_text(Some(&dir.0.join("dir.toml")), ConfigUse::Chain).unwrap_err();
+        assert!(e.downcast_ref::<ConfigUnreadable>().is_some(), "{e:#}");
+        let utf16 = dir.0.join("utf16.toml");
+        std::fs::write(&utf16, [0xff, 0xfe, b'[', 0]).unwrap();
+        let e = ZkMinerConfig::read_text(Some(&utf16), ConfigUse::Chain).unwrap_err();
+        assert!(e.downcast_ref::<ConfigUnreadable>().is_none(), "{e:#}");
+        let path = dir.write("[chain]\nchain_id = 743111\n");
+        let (at, text) = ZkMinerConfig::read_text(Some(&path), ConfigUse::Chain)
+            .unwrap()
+            .unwrap();
+        assert_eq!(at, path);
+        assert_eq!(text, "[chain]\nchain_id = 743111\n");
+        if !ZkMinerConfig::default_path().exists() {
+            let e = ZkMinerConfig::read_text(None, ConfigUse::Chain).unwrap_err();
+            assert!(e.downcast_ref::<ConfigUnreadable>().is_none(), "{e:#}");
+            assert!(ZkMinerConfig::read_text(None, ConfigUse::Local)
+                .unwrap()
+                .is_none());
+        }
     }
 
     /// A `--config` path that does not exist is an error for every command; a missing default

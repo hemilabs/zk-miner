@@ -23,11 +23,17 @@ use super::*;
 
 /// What the next start makes of its config.
 pub(crate) enum NextStart {
-    /// Accepted.
-    Good(ZkMinerConfig),
+    /// Accepted, with the file's text as it was read and checked (`None`: not read from a file),
+    /// which is what [`save_last_good`] keeps.
+    Good(ZkMinerConfig, Option<String>),
     /// Refused, with locks on record: the run drives them on `config` and claims nothing; `page` is
-    /// the `CONFIG-REFUSED` line.
-    HeldOnly { config: ZkMinerConfig, page: String },
+    /// the `CONFIG-REFUSED` line. `unreadable`: the file could not be read just now (not refused),
+    /// so the run reads it again ([`reread`]).
+    HeldOnly {
+        config: ZkMinerConfig,
+        page: String,
+        unreadable: bool,
+    },
     /// Refused, and no run: the error, with what it means for the locks on record (paged by `run`).
     Refused(anyhow::Error),
 }
@@ -96,12 +102,23 @@ fn load_checked(path: Option<&Path>) -> Result<ZkMinerConfig> {
 /// the module docs). Reads nothing but the config, the last good one and (through `locks`) the
 /// journal; changes nothing.
 pub(crate) fn next_start(config_path: Option<&Path>, locks: &LocksOnRecord) -> NextStart {
-    decide(
-        ZkMinerConfig::load_for(config_path, zkminer_config::ConfigUse::Chain),
+    let use_ = zkminer_config::ConfigUse::Chain;
+    let (loaded, text) = match ZkMinerConfig::read_text(config_path, use_) {
+        Ok(Some((path, text))) => (ZkMinerConfig::from_text(&text, path, use_), Some(text)),
+        // `Chain` takes no defaults: a missing default file is an error.
+        Ok(None) => (ZkMinerConfig::load_for(config_path, use_), None),
+        Err(e) => (Err(e), None),
+    };
+    let decided = decide(
+        loaded,
         locks,
         || load_checked(Some(&last_good_path())),
         &last_good_path(),
-    )
+    );
+    match decided {
+        NextStart::Good(config, _) => NextStart::Good(config, text),
+        other => other,
+    }
 }
 
 /// [`next_start`]'s decision: `loaded` the config as read (not yet checked), `last_good` reads the
@@ -114,7 +131,7 @@ fn decide(
 ) -> NextStart {
     let refusal = match loaded {
         Ok(config) => match config.validate_for_chain() {
-            Ok(()) => return NextStart::Good(config),
+            Ok(()) => return NextStart::Good(config, None),
             Err(e) => {
                 // This release's claim-only refusals, set to what is accepted for a held-locks run.
                 let mut clamped = config.clone();
@@ -131,6 +148,7 @@ fn decide(
                     return NextStart::HeldOnly {
                         config: clamped,
                         page,
+                        unreadable: false,
                     };
                 }
                 e
@@ -141,7 +159,26 @@ fn decide(
     if !locks.any() {
         return NextStart::Refused(refusal);
     }
+    let unreadable = refusal
+        .downcast_ref::<zkminer_config::ConfigUnreadable>()
+        .is_some();
     match last_good() {
+        Ok(config) if unreadable => {
+            let page = format!(
+                "PAGE: CONFIG-REFUSED — the config could not be read ({refusal:#}). With {} this \
+                 run drives them on the last config that started ({}) and claims nothing; it \
+                 reads the config again every {} min, and claims again once it reads as that \
+                 copy",
+                locks.what(),
+                at.display(),
+                REREAD_EVERY.as_secs() / 60
+            );
+            NextStart::HeldOnly {
+                config,
+                page,
+                unreadable,
+            }
+        }
         Ok(config) => {
             let page = format!(
                 "PAGE: CONFIG-REFUSED — the config was refused ({refusal:#}). With {} this run \
@@ -150,7 +187,11 @@ fn decide(
                 locks.what(),
                 at.display()
             );
-            NextStart::HeldOnly { config, page }
+            NextStart::HeldOnly {
+                config,
+                page,
+                unreadable,
+            }
         }
         Err(_) => {
             let why = format!(
@@ -162,6 +203,50 @@ fn decide(
             );
             NextStart::Refused(refusal.context(why))
         }
+    }
+}
+
+/// How often a run held to its locks by a config it could not read reads it again.
+pub(crate) const REREAD_EVERY: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What a held-locks-only run whose config could not be read makes of it read again.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Reread {
+    /// Still cannot be read: try again later.
+    Unreadable,
+    /// It reads, as the last config that started, which the run uses: claim again.
+    Resume,
+    /// It reads but is not that copy, or is refused: the run goes on claiming nothing (why).
+    Changed(String),
+}
+
+/// The config at `config_path` read again, against the last config that started.
+pub(crate) fn reread(config_path: Option<&Path>) -> Reread {
+    reread_with(
+        ZkMinerConfig::read_text(config_path, zkminer_config::ConfigUse::Chain),
+        std::fs::read_to_string(last_good_path()).ok(),
+    )
+}
+
+fn reread_with(read: Result<Option<(PathBuf, String)>>, kept: Option<String>) -> Reread {
+    match read {
+        Err(e)
+            if e.downcast_ref::<zkminer_config::ConfigUnreadable>()
+                .is_some() =>
+        {
+            Reread::Unreadable
+        }
+        // The copy this run started on: accepted when it was kept, and checked again when it was
+        // fallen back on.
+        Ok(Some((_, text))) if Some(&text) == kept.as_ref() => Reread::Resume,
+        Ok(_) => Reread::Changed(
+            "it reads again, but not as the last config that started, which this run uses: start \
+             the miner again to use it"
+                .to_string(),
+        ),
+        Err(e) => Reread::Changed(format!(
+            "it reads again, but is refused ({e:#}): fix it, then start the miner again"
+        )),
     }
 }
 
@@ -182,27 +267,30 @@ pub(crate) fn refused_page(locks: &LocksOnRecord, what: &str, e: &anyhow::Error)
     ))
 }
 
-/// After a start that accepted `config`: its file kept as the last one that started (as private as
-/// the config; on Windows labelled against Low-integrity workers as the config is). Best effort.
-pub(crate) fn save_last_good(config: &ZkMinerConfig) {
-    let Some(source) = config.source.as_deref() else {
+/// After a start that accepted `config`, read from the file as `text`: that text kept as the last
+/// config that started (as private as the config; on Windows labelled against Low-integrity
+/// workers as the config is). The bytes the start checked, never the file read again: an edit made
+/// while the start waited for the chain is not what started. Best effort.
+pub(crate) fn save_last_good(config: &ZkMinerConfig, text: Option<&str>) {
+    save_last_good_at(config, text, &last_good_path());
+}
+
+fn save_last_good_at(config: &ZkMinerConfig, text: Option<&str>, target: &Path) {
+    let (Some(source), Some(text)) = (config.source.as_deref(), text) else {
         return;
     };
-    let target = last_good_path();
     if source == target {
         return;
     }
-    let Ok(bytes) = std::fs::read(source) else {
-        return;
-    };
-    if std::fs::read(&target).is_ok_and(|kept| kept == bytes) {
+    let bytes = text.as_bytes();
+    if std::fs::read(target).is_ok_and(|kept| kept == bytes) {
         return;
     }
     let tmp = target.with_extension("toml.tmp");
-    let saved = zkminer_config::replace::replace_file(&target, &tmp, |tmp| {
+    let saved = zkminer_config::replace::replace_file(target, &tmp, |tmp| {
         #[cfg(windows)]
         {
-            zkminer_prover::windows_sandbox::write_secret_file(tmp, &bytes)
+            zkminer_prover::windows_sandbox::write_secret_file(tmp, bytes)
         }
         #[cfg(unix)]
         {
@@ -214,11 +302,11 @@ pub(crate) fn save_last_good(config: &ZkMinerConfig) {
                 .truncate(true)
                 .mode(0o600)
                 .open(tmp)?
-                .write_all(&bytes)
+                .write_all(bytes)
         }
         #[cfg(not(any(windows, unix)))]
         {
-            std::fs::write(tmp, &bytes)
+            std::fs::write(tmp, bytes)
         }
     });
     if let Err(e) = saved {
@@ -239,14 +327,45 @@ pub(crate) fn keep_locks_preflight(config_path: Option<&Path>) -> Result<Option<
     if !locks.any() {
         return Ok(None);
     }
-    match next_start(config_path, &locks) {
-        NextStart::Good(_) => Ok(None),
-        NextStart::HeldOnly { page, .. } => Ok(Some(
-            page.trim_start_matches("PAGE: CONFIG-REFUSED — ")
-                .to_string(),
-        )),
-        NextStart::Refused(e) => Err(format!("{e:#}")),
-    }
+    let (config, warning) = match next_start(config_path, &locks) {
+        NextStart::Good(config, _) => (config, None),
+        NextStart::HeldOnly { config, page, .. } => (
+            config,
+            Some(
+                page.trim_start_matches("PAGE: CONFIG-REFUSED — ")
+                    .to_string(),
+            ),
+        ),
+        NextStart::Refused(e) => return Err(format!("{e:#}")),
+    };
+    // A config or key file another account could replace: the next start holds the locks on what
+    // of it may be trusted, or ends (`replaceable_config_held`, as `run` decides it). The folders
+    // the workers write are asked by `worker_folders::keep_locks_preflight`.
+    #[cfg(windows)]
+    let warning = match super::config_replace_refusal(config.source.as_deref(), &config) {
+        None => warning,
+        Some(why) => {
+            let prover = JobJournal::peek_checked().ok().and_then(|j| j.prover);
+            let file_refused = config
+                .source
+                .as_deref()
+                .is_some_and(|path| super::config_file_replaceable(path).is_some());
+            match super::replaceable_config_held(
+                why,
+                config,
+                &locks,
+                file_refused,
+                super::load_trusted_last_good,
+                |c| super::held_key_usable(c, prover),
+            ) {
+                Err(text) => return Err(text),
+                Ok((_, page)) => Some(page.trim_start_matches("PAGE: ").to_string()),
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let _ = &config;
+    Ok(warning)
 }
 
 #[cfg(test)]
@@ -288,14 +407,14 @@ mod tests {
         if accepted {
             assert!(matches!(
                 decide(Ok(good.clone()), &some_locks(), no_last, at),
-                NextStart::Good(_)
+                NextStart::Good(..)
             ));
         }
         // This release's claim-only refusal, with locks: clamped for the run, if that is all.
         let mut fee = refusing("fee");
         fee.contracts = good.contracts.clone();
         match decide(Ok(fee), &some_locks(), no_last, at) {
-            NextStart::HeldOnly { config, page } if accepted => {
+            NextStart::HeldOnly { config, page, .. } if accepted => {
                 assert_eq!(config.chain.fee_ceiling_gwei, Some(0.02));
                 assert!(page.starts_with("PAGE: CONFIG-REFUSED — "), "{page}");
                 assert!(
@@ -363,6 +482,119 @@ mod tests {
         assert!(!start.contains("config.validate_for_chain()?;"));
         let journal = start.find("JobJournal::load_checked()").unwrap();
         assert!(decided < journal);
-        assert!(start.contains("start_config::save_last_good(&config);"));
+        assert!(start.contains("start_config::save_last_good(&config, config_text.as_deref());"));
+    }
+
+    /// A config that could not be read is fallen back on and read again; once it reads as the
+    /// copy the run uses, claims resume; read otherwise, they do not. A refused one is not read
+    /// again.
+    #[test]
+    fn a_config_unreadable_for_a_moment_is_read_again() {
+        let at = Path::new("last-good-config.toml");
+        let last = || Ok::<_, anyhow::Error>(ZkMinerConfig::default());
+        let gone = || {
+            Err::<ZkMinerConfig, _>(anyhow::Error::new(zkminer_config::ConfigUnreadable(
+                "no config at D:\\zk\\config.toml (given with --config)".into(),
+            )))
+        };
+        match decide(gone(), &some_locks(), last, at) {
+            NextStart::HeldOnly {
+                unreadable, page, ..
+            } => {
+                assert!(unreadable);
+                assert!(page.contains("could not be read") && page.contains("again every"));
+            }
+            _ => panic!("unreadable with locks"),
+        }
+        let refused = || Err::<ZkMinerConfig, _>(anyhow::anyhow!("unknown key fee_cieling"));
+        assert!(matches!(
+            decide(refused(), &some_locks(), last, at),
+            NextStart::HeldOnly {
+                unreadable: false,
+                ..
+            }
+        ));
+        let kept = Some("[chain]\nchain_id = 743111\n".to_string());
+        let read = |t: &str| Ok(Some((PathBuf::from("c.toml"), t.to_string())));
+        assert_eq!(
+            reread_with(
+                Err(anyhow::Error::new(zkminer_config::ConfigUnreadable(
+                    "x".into()
+                ))),
+                kept.clone()
+            ),
+            Reread::Unreadable
+        );
+        assert_eq!(
+            reread_with(read("[chain]\nchain_id = 743111\n"), kept.clone()),
+            Reread::Resume
+        );
+        assert!(matches!(
+            reread_with(read("[chain]\nchain_id = 1\n"), kept.clone()),
+            Reread::Changed(_)
+        ));
+        assert!(matches!(
+            reread_with(Err(anyhow::anyhow!("no config")), kept),
+            Reread::Changed(_)
+        ));
+    }
+
+    /// The keep-locks pre-flight decides a replaceable config or key file as the start does.
+    #[test]
+    fn the_keep_locks_preflight_asks_who_can_replace_the_config() {
+        let pre = include_str!("start_config.rs");
+        let pre = &pre[pre.find("pub(crate) fn keep_locks_preflight(").unwrap()..];
+        let pre = &pre[..pre.find("\n}\n").unwrap()];
+        assert!(pre.contains("config_replace_refusal(config.source.as_deref(), &config)"));
+        assert!(pre.contains("super::replaceable_config_held("));
+    }
+
+    /// Each cause of a held-locks-only run has its own claim-hold text, and the start's wait for
+    /// the chain is told whether the journal could not be read, not whether the run claims: a
+    /// refused config's journal was read, so a start whose every recorded cutoff has passed ends
+    /// instead of waiting for the chain for ever.
+    #[test]
+    fn each_held_locks_only_cause_says_its_own_reason() {
+        let codes: Vec<&str> = [HELD_JOURNAL, HELD_CONFIG, HELD_DIRECTORY, HELD_ACCOUNT]
+            .into_iter()
+            .map(|c| held_locks_only_reason(c).0)
+            .collect();
+        assert_eq!(codes, ["JOURNAL", "CONFIG", "DIRECTORY", "ACCOUNT"]);
+        assert_eq!(
+            held_locks_only_reason(HELD_CONFIG | HELD_JOURNAL).0,
+            "JOURNAL"
+        );
+        assert!(!held_locks_only_reason(HELD_CONFIG).1.contains("journal"));
+        let run = include_str!("../run.rs");
+        let start = &run[run.find("\npub async fn run(").unwrap()..];
+        let start = &start[..start.find("\n}\n").unwrap()];
+        let connect = &start[start.find("match start_reach::connect(").unwrap()..];
+        let connect = &connect[..connect.find(".await").unwrap()];
+        assert!(connect.contains("journal_unusable,"), "{connect}");
+        assert!(!connect.contains("held_locks_only()"), "{connect}");
+        assert!(!run.contains("HELD_LOCKS_ONLY.store("));
+    }
+
+    /// The last good copy is the text the start checked, not the file as it is when the start has
+    /// connected: an edit made meanwhile is not kept.
+    #[test]
+    fn the_last_good_copy_is_the_text_that_was_checked() {
+        let dir = std::env::temp_dir().join(format!("zkminer-lastgood-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("config.toml");
+        let target = dir.join("last-good-config.toml");
+        let checked = "[chain]\nchain_id = 743111\n";
+        std::fs::write(&source, checked).unwrap();
+        let mut config = ZkMinerConfig::default();
+        config.source = Some(source.clone());
+        // Edited (with a typo) while the start waited.
+        std::fs::write(&source, "[chain]\nchain_idd = 1\n").unwrap();
+        save_last_good_at(&config, Some(checked), &target);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), checked);
+        // Nothing read from a file: nothing kept.
+        std::fs::remove_file(&target).unwrap();
+        save_last_good_at(&config, None, &target);
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
