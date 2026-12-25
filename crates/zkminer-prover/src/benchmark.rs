@@ -3764,8 +3764,13 @@ fn gpu_fingerprint() -> String {
         }
     }
 
-    // AMD: enumerate discrete GPUs with model names and driver version
+    // AMD: enumerate discrete GPUs with model names and driver version. From sysfs, so not on
+    // Windows (where a Windows AMD card has never been in the fingerprint): there a path rooted at
+    // `/` is relative to the current drive, whose root any local account may create folders in, and
+    // a tree there would change the fingerprint and discard the saved benchmark at every start.
+    #[cfg(not(windows))]
     let drm = std::path::Path::new("/sys/class/drm");
+    #[cfg(not(windows))]
     if drm.is_dir() {
         let mut amd_names: Vec<String> = Vec::new();
         let mut sorted_entries: Vec<_> = std::fs::read_dir(drm)
