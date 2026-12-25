@@ -3183,14 +3183,12 @@ fn search_in_path(bin_name: &str) -> Option<PathBuf> {
     None
 }
 
-/// The directories of `PATH` (`path_var`) searched for a worker. On Windows only the absolute ones:
-/// an empty or relative entry names a directory below the miner's current one, wherever it was
-/// started from (a downloads folder), and what is found there runs at the miner's integrity, key
-/// access included.
+/// The directories of `PATH` (`path_var`) searched for a worker: only the absolute ones. An empty
+/// or relative entry names a directory below the miner's current one, wherever it was started from
+/// (a downloads folder, `/tmp`), and what is found there runs as the miner's account, key access
+/// included.
 fn path_search_dirs(path_var: &std::ffi::OsStr) -> Vec<PathBuf> {
-    std::env::split_paths(path_var)
-        .filter(|dir| !cfg!(windows) || dir.is_absolute())
-        .collect()
+    zkminer_prover_protocol::trust::path_dirs(path_var)
 }
 
 /// Windows: the worker binaries on `PATH` (`zkminer-prove*.exe` in [`path_search_dirs`]), for
@@ -3217,42 +3215,39 @@ pub fn workers_on_path() -> Vec<PathBuf> {
     found
 }
 
-/// Whether the worker binary `candidate`, found on `PATH`, may be run. Not on Windows when another
-/// user could have put it there or could swap it: a `PATH` directory can be writable by more than
-/// its owner (a `C:\tools` made at the root of the drive inherits Modify for Authenticated Users),
-/// can be another user's own, or can stand below a directory another user may rename, and what
-/// discovery runs from there runs at the miner's integrity, with access to its key. So one that a
-/// principal other than this account, SYSTEM, Administrators or TrustedInstaller owns or can
-/// write, or in a directory one owns or can write, or below a directory one owns or can rename
-/// (`zkminer_prover_protocol::trust::replace_refusal`), or whose access cannot be read, is
-/// skipped, with a warning (once per path) naming who. Elsewhere always.
+/// Whether the worker binary `candidate`, found on `PATH`, may be run. Not when another user could
+/// have put it there or could swap it: a `PATH` directory can be writable by more than its owner
+/// (a `C:\tools` made at the root of the drive inherits Modify for Authenticated Users; a
+/// group-writable `/usr/local/bin`), can be another user's own, or can stand below a directory
+/// another user may rename, and what discovery runs from there runs as the miner's account, with
+/// access to its key. So one that someone else owns or can write, or in a directory or below one
+/// that someone else owns or can change (`zkminer_prover_protocol::trust::replace_refusal`: on
+/// Windows anyone but this account, SYSTEM, Administrators and TrustedInstaller; elsewhere anyone
+/// but root and this user), or whose access cannot be read, is skipped, with a warning (once per
+/// path) naming what is wrong.
 fn trusted_path_hit(candidate: &Path) -> bool {
-    #[cfg(windows)]
+    let Some(why) = zkminer_prover_protocol::trust::replace_refusal(candidate) else {
+        return true;
+    };
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if WARNED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(candidate.to_path_buf())
     {
-        if let Some(why) = zkminer_prover_protocol::trust::replace_refusal(candidate) {
-            static WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
-                std::sync::Mutex::new(std::collections::BTreeSet::new());
-            if WARNED
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(candidate.to_path_buf())
-            {
-                tracing::warn!(
-                    "not running {} from PATH: {why}. Install the workers beside the miner or in \
-                     a directory only administrators can write, or name them in [prover] \
-                     worker_binaries",
-                    candidate.display()
-                );
+        tracing::warn!(
+            "not running {} from PATH: {why}. Install the workers beside the miner or in a \
+             directory only {} can write, or name them in [prover] worker_binaries",
+            candidate.display(),
+            if cfg!(windows) {
+                "administrators"
+            } else {
+                "root and this user"
             }
-            return false;
-        }
-        true
+        );
     }
-    #[cfg(not(windows))]
-    {
-        let _ = candidate;
-        true
-    }
+    false
 }
 
 #[cfg(unix)]
@@ -4617,10 +4612,10 @@ mod tests {
         assert!(!is_discrete_intel_device_id(0xa7a0));
     }
 
-    /// Windows: `PATH`'s empty and relative entries (below the miner's current directory) are not
-    /// searched for a worker; its absolute ones are, in order. Elsewhere every entry is.
+    /// `PATH`'s empty and relative entries (below the miner's current directory) are not searched
+    /// for a worker, on any system; its absolute ones are, in order.
     #[test]
-    fn path_search_skips_relative_entries_on_windows() {
+    fn path_search_skips_relative_entries() {
         #[cfg(windows)]
         {
             let path = std::ffi::OsString::from(r"C:\a;;bin;.\here;\no-drive;D:rel;C:\b");
@@ -4632,10 +4627,7 @@ mod tests {
         #[cfg(not(windows))]
         {
             let path = std::ffi::OsString::from("/a::bin:./here:/b");
-            assert_eq!(
-                path_search_dirs(&path),
-                ["/a", "", "bin", "./here", "/b"].map(PathBuf::from)
-            );
+            assert_eq!(path_search_dirs(&path), ["/a", "/b"].map(PathBuf::from));
         }
     }
 

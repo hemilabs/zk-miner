@@ -3,12 +3,120 @@
 //! What the miner or one of its workers starts runs as the miner's account: beside the miner
 //! that is the signing key and the stake. A program taken from `PATH` is only as safe as every
 //! directory on the way to it: a `PATH` entry can be a directory another user made (and owns,
-//! whatever its access list says today), or one below a directory another user can rename. So a
-//! program found on `PATH` is run only when no one but this account and the system's own
-//! principals (on Windows SYSTEM, Administrators and TrustedInstaller) owns it, can write it, or
-//! can swap it or a directory on the way to it ([`replace_refusal`]).
+//! whatever its access list says today), or one below a directory another user can rename. So:
+//!
+//! - `PATH`'s empty and relative entries are never searched ([`path_dirs`]);
+//! - a program found on `PATH` is run only when no one but this account and the system's own
+//!   principals (root; on Windows SYSTEM, Administrators and TrustedInstaller) owns it, can write
+//!   it, or can swap it or a directory on the way to it ([`replace_refusal`]).
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+
+/// The directories of `PATH` (`path_var`) that are searched for a program: the absolute ones. An
+/// empty or relative entry names a directory below the current one, wherever this process was
+/// started from (a downloads folder, `/tmp`), and what is found there runs as this account.
+pub fn path_dirs(path_var: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path_var)
+        .filter(|dir| dir.is_absolute())
+        .collect()
+}
+
+/// Why another user could replace the file or directory of mode `mode` owned by `uid`, if one
+/// could: it belongs to someone other than root and `own`, or its group or others may write it. A
+/// symbolic link's own mode means nothing. A sticky directory (`/tmp`) lets no one replace what is
+/// not theirs in it, so it is fine above what is checked, but not as a directory searched for
+/// programs (`searched`), where anyone could add one.
+#[cfg(any(unix, test))]
+pub fn replace_risk(
+    mode: u32,
+    uid: u32,
+    own: u32,
+    dir: bool,
+    symlink: bool,
+    searched: bool,
+) -> Option<String> {
+    if uid != 0 && uid != own {
+        return Some(format!("is owned by uid {uid}"));
+    }
+    if symlink || mode & 0o022 == 0 {
+        return None;
+    }
+    if dir && mode & 0o1000 != 0 && !searched {
+        return None;
+    }
+    Some(format!(
+        "is writable by {} (mode {:04o})",
+        if mode & 0o002 != 0 {
+            "every user"
+        } else {
+            "its group"
+        },
+        mode & 0o7777
+    ))
+}
+
+/// For each of `targets` (path, searched for programs) and every directory above it, both as named
+/// and with links resolved, that another user could replace ([`replace_risk`]): the path and why.
+/// What is missing is skipped (said elsewhere).
+#[cfg(unix)]
+pub fn replace_problems(targets: &[(PathBuf, bool)]) -> Vec<(PathBuf, String)> {
+    use std::os::unix::fs::MetadataExt;
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid cannot fail.
+    let own = unsafe { geteuid() };
+    // Each path once, searched if it is searched for any target.
+    let mut paths: std::collections::BTreeMap<PathBuf, bool> = std::collections::BTreeMap::new();
+    for (target, searched) in targets {
+        let resolved = std::fs::canonicalize(target).ok();
+        for start in std::iter::once(target).chain(resolved.as_ref()) {
+            if !start.is_absolute() {
+                continue;
+            }
+            for (depth, p) in start.ancestors().enumerate() {
+                let entry = paths.entry(p.to_path_buf()).or_insert(false);
+                // The target itself (and what it resolves to), not the directories above it.
+                *entry |= depth == 0 && *searched;
+            }
+        }
+    }
+    paths
+        .into_iter()
+        .filter_map(|(path, searched)| {
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            let why = replace_risk(
+                meta.mode(),
+                meta.uid(),
+                own,
+                meta.is_dir(),
+                meta.file_type().is_symlink(),
+                searched,
+            )?;
+            Some((path, why))
+        })
+        .collect()
+}
+
+/// Why `program`, found in a directory of `PATH`, is not to be run: someone other than root and
+/// this user owns or can write it, the directory it is in (where anyone who can write could add a
+/// program of any name: a sticky one counts) or a directory above ([`replace_problems`]). `None`
+/// if no one else can.
+#[cfg(unix)]
+pub fn replace_refusal(program: &Path) -> Option<String> {
+    let mut targets = vec![(program.to_path_buf(), false)];
+    targets.extend(
+        program
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| (dir.to_path_buf(), true)),
+    );
+    replace_problems(&targets)
+        .into_iter()
+        .next()
+        .map(|(path, why)| format!("{} {why}", path.display()))
+}
 
 #[cfg(windows)]
 pub use windows::*;
@@ -396,6 +504,51 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// `PATH`'s empty and relative entries (below the current directory) are not searched; its
+    /// absolute ones are, in order.
+    #[test]
+    fn relative_path_entries_are_not_searched() {
+        #[cfg(windows)]
+        {
+            let path = std::ffi::OsString::from(r"C:\a;;bin;.\here;\no-drive;D:rel;C:\b");
+            assert_eq!(
+                path_dirs(&path),
+                [PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")]
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let path = std::ffi::OsString::from("/a::bin:./here:/b");
+            assert_eq!(path_dirs(&path), ["/a", "/b"].map(PathBuf::from));
+        }
+    }
+
+    /// Only root or this user may own what the miner runs, and no one else may write it; a sticky
+    /// directory is fine above it, not as a searched directory.
+    #[test]
+    fn who_can_replace_a_program_on_unix() {
+        let own = 1000;
+        assert_eq!(replace_risk(0o100755, 0, own, false, false, false), None);
+        assert_eq!(replace_risk(0o40755, own, own, true, false, true), None);
+        assert!(replace_risk(0o100755, 1001, own, false, false, false)
+            .unwrap()
+            .contains("uid 1001"));
+        assert!(replace_risk(0o100775, own, own, false, false, false)
+            .unwrap()
+            .contains("its group"));
+        assert!(replace_risk(0o40777, 0, own, true, false, false)
+            .unwrap()
+            .contains("every user"));
+        // /tmp: fine above, not as a directory searched for programs.
+        assert_eq!(replace_risk(0o41777, 0, own, true, false, false), None);
+        assert!(replace_risk(0o41777, 0, own, true, false, true).is_some());
+        // A link's own mode means nothing; its owner does.
+        assert_eq!(replace_risk(0o120777, 0, own, false, true, false), None);
+        assert!(replace_risk(0o120777, 1001, own, false, true, false).is_some());
+    }
+
     #[cfg(windows)]
     mod windows {
         use super::super::*;

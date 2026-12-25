@@ -15,7 +15,9 @@
 //!   binaries (`doctor::witness_binaries`), `~/.sp1/bin`, and the unit's `ExecStart` and
 //!   environment files. Each of these, and every directory above it, must be owned by root or this
 //!   user and writable by no one else; a sticky directory above them is fine. Whoever else can
-//!   write one can run code as the miner's account, key included.
+//!   write one can run code as the miner's account, key included. The rule is
+//!   `zkminer_prover_protocol::trust`'s, which a worker found on `PATH` is held to before it is
+//!   run.
 //! - **Secrets within a worker's reach.** A worker that runs guests confines itself
 //!   (`zkminer_witness_sandbox::confine`) and may then read the system's paths (`/usr`, `/opt`,
 //!   `/etc` but for the miner's own files there), the directories of `LD_LIBRARY_PATH`, the SDKs'
@@ -32,7 +34,6 @@
 //!   everything below its path. One that does is a `PAGE: WORKER-WRITABLE-DIR`, a doctor failure,
 //!   and likewise no worker that runs guests; the workers refuse such a directory themselves too.
 
-use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -40,6 +41,7 @@ use std::time::Duration;
 
 use zkminer_config::config::WalletConfig;
 use zkminer_config::ZkMinerConfig;
+pub(crate) use zkminer_prover_protocol::trust::replace_problems;
 use zkminer_witness_sandbox::{confine, reach};
 
 /// The environment file `contrib/zkminer.service` names.
@@ -730,39 +732,6 @@ pub(crate) fn worker_reach_findings(config: &ZkMinerConfig, service: Option<&str
     secrets.chain(writable).collect()
 }
 
-/// Why another user could replace the file or directory of mode `mode` owned by `uid`, if one
-/// could: it belongs to someone other than root and `own`, or its group or others may write it. A
-/// symbolic link's own mode means nothing. A sticky directory (`/tmp`) lets no one replace what is
-/// not theirs in it, so it is fine above what is checked, but not as a directory searched for
-/// workers (`searched`), where anyone could add one.
-pub(crate) fn replace_risk(
-    mode: u32,
-    uid: u32,
-    own: u32,
-    dir: bool,
-    symlink: bool,
-    searched: bool,
-) -> Option<String> {
-    if uid != 0 && uid != own {
-        return Some(format!("is owned by uid {uid}"));
-    }
-    if symlink || mode & 0o022 == 0 {
-        return None;
-    }
-    if dir && mode & 0o1000 != 0 && !searched {
-        return None;
-    }
-    Some(format!(
-        "is writable by {} (mode {:04o})",
-        if mode & 0o002 != 0 {
-            "every user"
-        } else {
-            "its group"
-        },
-        mode & 0o7777
-    ))
-}
-
 /// What [`replace_problems`] checks: this program, the configuration file `config_file`, the
 /// worker binaries configured and those in the directories searched for them, `~/.sp1/bin` and
 /// what is in it, and the installed unit's program and environment files (`service`:
@@ -824,43 +793,6 @@ pub(crate) fn replace_targets(
         targets.extend(environment_files(service).into_iter().map(|p| (p, false)));
     }
     targets
-}
-
-/// For each of `targets` (path, searched for workers) and every directory above it, both as named
-/// and with links resolved, that another user could replace ([`replace_risk`]): the path and why.
-/// What is missing is skipped (said elsewhere).
-pub(crate) fn replace_problems(targets: &[(PathBuf, bool)]) -> Vec<(PathBuf, String)> {
-    let own = euid();
-    // Each path once, searched if it is searched for any target.
-    let mut paths: BTreeMap<PathBuf, bool> = BTreeMap::new();
-    for (target, searched) in targets {
-        let resolved = std::fs::canonicalize(target).ok();
-        for start in std::iter::once(target).chain(resolved.as_ref()) {
-            if !start.is_absolute() {
-                continue;
-            }
-            for (depth, p) in start.ancestors().enumerate() {
-                let entry = paths.entry(p.to_path_buf()).or_insert(false);
-                // The target itself (and what it resolves to), not the directories above it.
-                *entry |= depth == 0 && *searched;
-            }
-        }
-    }
-    paths
-        .into_iter()
-        .filter_map(|(path, searched)| {
-            let meta = std::fs::symlink_metadata(&path).ok()?;
-            let why = replace_risk(
-                meta.mode(),
-                meta.uid(),
-                own,
-                meta.is_dir(),
-                meta.file_type().is_symlink(),
-                searched,
-            )?;
-            Some((path, why))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1177,30 +1109,8 @@ mod tests {
         assert!(found[0].grant.fix.contains("~/.zkminer/bin"));
     }
 
-    /// Review r6 LS3: only root or this user may own what the miner runs, and no one else may write
-    /// it; a sticky directory is fine above it, not as a searched directory.
-    #[test]
-    fn who_can_replace_the_miner() {
-        let own = 1000;
-        assert_eq!(replace_risk(0o100755, 0, own, false, false, false), None);
-        assert_eq!(replace_risk(0o40755, own, own, true, false, true), None);
-        assert!(replace_risk(0o100755, 1001, own, false, false, false)
-            .unwrap()
-            .contains("uid 1001"));
-        assert!(replace_risk(0o100775, own, own, false, false, false)
-            .unwrap()
-            .contains("its group"));
-        assert!(replace_risk(0o40777, 0, own, true, false, false)
-            .unwrap()
-            .contains("every user"));
-        // /tmp: fine above, not as a directory searched for workers.
-        assert_eq!(replace_risk(0o41777, 0, own, true, false, false), None);
-        assert!(replace_risk(0o41777, 0, own, true, false, true).is_some());
-        // A link's own mode means nothing; its owner does.
-        assert_eq!(replace_risk(0o120777, 0, own, false, true, false), None);
-        assert!(replace_risk(0o120777, 1001, own, false, true, false).is_some());
-    }
-
+    /// Review r6 LS3: a directory searched for workers that its group may write is found (the
+    /// rule itself is tested in `zkminer_prover_protocol::trust`).
     #[test]
     fn a_group_writable_workers_directory_is_found() {
         let dir = tempfile::tempdir().unwrap();

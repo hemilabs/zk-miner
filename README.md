@@ -235,12 +235,16 @@ directory `zkminer` itself is in, then `PATH`; the first found is used. **A back
 is skipped without an error**: `zkminer doctor` (and `zkminer run`'s startup table) says, card by
 card, which worker is missing and where it looked.
 
-A worker found on `PATH` is used only when no other user of the PC could have put it there or
-could swap it. On Windows that means the file, the directory it is in and every directory above
-it are owned by this account, SYSTEM, Administrators or TrustedInstaller, no one else may write
-the file or its directory, and no one else may rename or delete a directory above it. One that
-fails this is skipped with a warning that names the path and who: install the workers beside
-`zkminer` or in a directory only administrators can write, or name them in `worker_binaries`.
+A worker found on `PATH` is used only when no other user of the host could have put it there or
+could swap it. Empty and relative `PATH` entries (the directory the miner was started from) are
+not searched at all. On Linux and macOS the file, the directory it is in and every directory
+above it must be owned by root or by the miner's user and writable by no one else (not by their
+group either; a sticky directory such as `/tmp` is fine above, never as the `PATH` directory
+itself). On Windows they must be owned by this account, SYSTEM, Administrators or
+TrustedInstaller, no one else may write the file or its directory, and no one else may rename or
+delete a directory above it. One that fails this is skipped with a warning that names the path
+and what is wrong: install the workers beside `zkminer` or in a directory only root (on
+Windows, administrators) and the miner's user can write, or name them in `worker_binaries`.
 `zkminer doctor` reports the same for everything the miner runs, under "who can replace the
 miner".
 
