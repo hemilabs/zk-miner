@@ -62,9 +62,7 @@ pub(crate) fn exposure(
     Some(Exposure {
         refuse,
         text: format!(
-            "the {what} {}: {}. {}Make it this account's alone: `icacls \"{}\" /inheritance:r \
-             /grant:r *{own}:(OI)(CI)F *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F` (as an \
-             administrator if this account does not own it)",
+            "the {what} {}: {}. {}{}",
             dir.display(),
             harm.join("; "),
             if refuse {
@@ -73,9 +71,31 @@ pub(crate) fn exposure(
             } else {
                 ""
             },
-            dir.display(),
+            private_dir_remedy(dir, own),
         ),
     })
+}
+
+/// How to make `dir` this account's (`own`) alone. A folder: the `icacls` line, every argument
+/// quoted and accounts by SID (it works in cmd and PowerShell, in any language of Windows). A
+/// volume's root (`E:\`): not its ACL, which every folder on the volume inherits, and which a
+/// quoted `"E:\"` does not even reach in cmd (the backslash escapes the quote): a folder of this
+/// account's on it instead, made private from its creation.
+pub(crate) fn private_dir_remedy(dir: &Path, own: &str) -> String {
+    if dir.parent().is_none() {
+        return format!(
+            "Keep it in a folder of this account's on that volume rather than its root (`zkminer \
+             witness init-store --dir \"{}zkminer-store\"` makes one private from its creation; \
+             then name that folder in the config), as a root's ACL is every folder's on the volume",
+            dir.display()
+        );
+    }
+    format!(
+        "Make it this account's alone: `icacls \"{}\" /inheritance:r /grant:r \
+         \"*{own}:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\"` (as an \
+         administrator if this account does not own it; in cmd or PowerShell)",
+        dir.display()
+    )
 }
 
 /// Windows: [`exposure`] of each of `dirs` (what, path) that exists, read from its ACL
@@ -136,8 +156,15 @@ mod tests {
                 .contains("Authenticated Users (S-1-5-11) can change")
                 && both.text.contains("Users (S-1-5-32-545) can read")
                 && !both.text.contains("Authenticated Users (S-1-5-11), ")
-                && both.text.contains("No new witness job")
-                && both.text.contains(&format!("*{OWN}:(OI)(CI)F")),
+                && both.text.contains("No new witness job"),
+            "{}",
+            both.text
+        );
+        // A volume's root gets a folder on it, not an ACL for the whole volume (nor a `"E:\"`
+        // that cmd reads as an escaped quote).
+        #[cfg(windows)]
+        assert!(
+            both.text.contains(r#"--dir "E:\zkminer-store""#) && !both.text.contains("icacls"),
             "{}",
             both.text
         );
@@ -153,7 +180,10 @@ mod tests {
         assert!(
             read.text
                 .starts_with("the segment directory D:\\segments: Users")
-                && !read.text.contains("No new witness job"),
+                && !read.text.contains("No new witness job")
+                && read.text.contains(&format!(
+                    r#"`icacls "D:\segments" /inheritance:r /grant:r "*{OWN}:(OI)(CI)F""#
+                )),
             "{}",
             read.text
         );

@@ -886,8 +886,8 @@ fn account_finding(
             Level::Warn,
             "an administrator, not elevated: UAC is not a security boundary, so a requester's \
              guest that broke out of a prover worker could become an administrator of this PC. \
-             Run the miner as a dedicated standard user, or with \
-             ZKMINER_WINDOWS_LOW_IL_WORKERS=1"
+             Run the miner as a dedicated standard user (its workers run at Low integrity \
+             either way, unless ZKMINER_WINDOWS_LOW_IL_WORKERS=0 turned that off)"
                 .to_string(),
         ),
         None => (

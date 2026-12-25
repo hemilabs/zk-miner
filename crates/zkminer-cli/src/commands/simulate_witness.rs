@@ -1282,12 +1282,18 @@ fn cache_reach(
     writers: &[String],
     readers: &[String],
 ) -> std::result::Result<Option<String>, String> {
-    let fix = format!(
-        "pass --cache-dir a folder of this account's, or make this one its alone: `icacls \"{}\" \
-         /inheritance:r /grant:r \"*{own}:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\" \
-         \"*S-1-5-32-544:(OI)(CI)F\"` (as an administrator if this account does not own it)",
-        dir.display()
-    );
+    let fix = if dir.parent().is_none() {
+        "pass --cache-dir a folder of this account's, not a volume's root (its ACL is every \
+         folder's on the volume)"
+            .to_string()
+    } else {
+        format!(
+            "pass --cache-dir a folder of this account's, or make this one its alone: `icacls \
+             \"{}\" /inheritance:r /grant:r \"*{own}:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\" \
+             \"*S-1-5-32-544:(OI)(CI)F\"` (as an administrator if this account does not own it)",
+            dir.display()
+        )
+    };
     if !writers.is_empty() {
         return Err(format!(
             "simulate does not run in {}, which {} may change: it holds the broker configurations \
