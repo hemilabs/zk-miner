@@ -511,6 +511,10 @@ pub enum ConsoleHost {
     Unlabelled(u32),
     /// It does not carry the label (the pid, when it could be told), and why.
     Unprotected(Option<u32>, String),
+    /// It carries no such label, but this account may not even end it (another account's, as
+    /// after `runas` into the operator's console, or an elevated one), and so no Low worker of
+    /// this account may ([`out_of_reach`]): nothing to protect.
+    OutOfReach(u32),
 }
 
 /// The pid of the console host of `process` (a handle with `PROCESS_QUERY_LIMITED_INFORMATION`, or
@@ -677,6 +681,19 @@ fn label_open_process(process: Handle) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether this account may not even end the process `pid` (or it has ended): then no Low process
+/// of this account may end it either, whose token gets no right this one is refused (the same
+/// user, fewer privileges, a deny-only group, a lower level). Another account's process, an
+/// elevated one, a SYSTEM service wrapper: nothing a worker could end, nothing to warn of. The
+/// probe handle, when one is granted, is closed at once.
+fn out_of_reach(pid: u32) -> bool {
+    // `ERROR_ACCESS_DENIED` and `ERROR_INVALID_PARAMETER` (no such process).
+    matches!(
+        open_pid(pid, PROCESS_TERMINATE).map_err(|e| e.raw_os_error()),
+        Err(Some(5 | 87))
+    )
+}
+
 /// Label the process `pid` that started the process `child` is open on (its recorded parent, with
 /// `PROCESS_QUERY_LIMITED_INFORMATION`) as the console host is: `Ok(true)` once it carries the label,
 /// `Ok(false)` with nothing to protect (no parent, this process, one that has ended, a pid another
@@ -685,9 +702,8 @@ fn label_open_process(process: Handle) -> Result<(), String> {
 /// otherwise (one this account, and so a Low worker, may end but this account may not label). The
 /// label only: its DACL and owner are left as they are.
 fn label_owner(child: Handle, pid: u32) -> Result<bool, String> {
-    // `ERROR_INVALID_PARAMETER` (no such process) and `ERROR_ACCESS_DENIED`.
+    // `ERROR_INVALID_PARAMETER`: no such process.
     const GONE: i32 = 87;
-    const REFUSED: i32 = 5;
     // SAFETY: a plain kernel32 call.
     if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
         return Ok(false);
@@ -699,14 +715,9 @@ fn label_owner(child: Handle, pid: u32) -> Result<bool, String> {
         Ok(owner) => owner,
         // Gone: nothing to label.
         Err(e) if e.raw_os_error() == Some(GONE) => return Ok(false),
-        // Not this account's to label. Where it may not end it either, no Low process of this
-        // account may (its token gets no right this one is refused): nothing to protect.
-        Err(e) => {
-            return match open_pid(pid, PROCESS_TERMINATE) {
-                Err(again) if matches!(again.raw_os_error(), Some(GONE | REFUSED)) => Ok(false),
-                _ => Err(format!("this account may not change its label ({e})")),
-            };
-        }
+        // Not this account's to label. Where it may not end it either, nothing to protect.
+        Err(_) if out_of_reach(pid) => return Ok(false),
+        Err(e) => return Err(format!("this account may not change its label ({e})")),
     };
     // Ended already (its object kept by a handle someone still holds): nothing to protect.
     const STILL_ACTIVE: u32 = 259;
@@ -736,6 +747,7 @@ fn protect_console_host_of(process: Handle) -> ConsoleHost {
         Ok(None) => ConsoleHost::None,
         Ok(Some(pid)) => match label_console_host(process, pid) {
             Ok(()) => ConsoleHost::Labelled(pid),
+            Err(_) if out_of_reach(pid) => ConsoleHost::OutOfReach(pid),
             Err(why) => ConsoleHost::Unprotected(Some(pid), why),
         },
         Err(e) => ConsoleHost::Unprotected(None, format!("it could not be found ({e})")),
@@ -746,9 +758,10 @@ fn protect_console_host_of(process: Handle) -> ConsoleHost {
 /// process this one's console lives in, gets the miner's own label ([`NO_UP_LABEL`]), read back.
 /// It is a process of this user's like any other, and the miner's process label does not cover
 /// it: a Low worker could end it, no console event would tell the miner, and the terminal the
-/// miner runs in would be gone. Never fatal: a host that cannot be labelled (an elevated
-/// terminal's, another account's) is warned of once, with why, and `zkminer doctor` says the same
-/// of the terminal it is run in ([`console_host_status`]). A process without a console has no
+/// miner runs in would be gone. Never fatal: a host that cannot be labelled is warned of once, with
+/// why (under a service, paged), unless this account may not even end it (an elevated terminal's,
+/// another account's: [`ConsoleHost::OutOfReach`], out of a worker's reach as well); `zkminer
+/// doctor` says the same of the terminal it is run in ([`console_host_status`]). A process without a console has no
 /// host. With Medium workers ([`low_il_workers`] off) nothing is done: a label at Medium keeps no
 /// Medium process out, and such a worker can end the miner itself.
 pub fn protect_console_host() {
@@ -757,8 +770,17 @@ pub fn protect_console_host() {
     }
     // SAFETY: the pseudo-handle of this process.
     let host = protect_console_host_of(unsafe { GetCurrentProcess() });
-    if let ConsoleHost::Labelled(pid) | ConsoleHost::Unprotected(Some(pid), _) = host {
+    if let ConsoleHost::Labelled(pid)
+    | ConsoleHost::Unprotected(Some(pid), _)
+    | ConsoleHost::OutOfReach(pid) = host
+    {
         protect_terminal(pid);
+    }
+    if let ConsoleHost::OutOfReach(pid) = host {
+        tracing::info!(
+            "the console host of the miner's console (pid {pid}) is another account's or an \
+             elevated one: this account may not end it, and so no Low-integrity worker of it may"
+        );
     }
     if let ConsoleHost::Unprotected(pid, why) = host {
         let pid = pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default();
@@ -869,6 +891,7 @@ fn console_host_status_of(process: Handle) -> ConsoleHost {
     }
     match open_console_host(pid) {
         Ok(_) => ConsoleHost::Unlabelled(pid),
+        Err(_) if out_of_reach(pid) => ConsoleHost::OutOfReach(pid),
         Err(why) => ConsoleHost::Unprotected(Some(pid), why),
     }
 }
@@ -5256,6 +5279,11 @@ mod tests {
         assert_eq!(label_owner(younger.as_raw_handle(), sealed.id()), Ok(false));
         let why = label_owner(younger.as_raw_handle(), endable.id()).unwrap_err();
         assert!(why.contains("may not change its label"), "{why}");
+        // The console host's rule is the same (review W8 A1 rest: no false warning or page for
+        // another account's host).
+        assert!(out_of_reach(sealed.id()));
+        assert!(!out_of_reach(endable.id()));
+        assert!(!out_of_reach(younger.id()));
         for mut child in [sealed, endable, younger] {
             let _ = child.kill();
             let _ = child.wait();

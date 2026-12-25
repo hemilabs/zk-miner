@@ -720,6 +720,13 @@ fn console_host_finding(host: zkminer_prover::windows_sandbox::ConsoleHost) -> (
                  ({ONLY_HERE})"
             ),
         ),
+        ConsoleHost::OutOfReach(pid) => (
+            Level::Pass,
+            format!(
+                "this terminal's (pid {pid}) is another account's or an elevated one: this account \
+                 may not end it, and so no Low-integrity worker of it may ({ONLY_HERE})"
+            ),
+        ),
         ConsoleHost::Unprotected(pid, why) => (
             Level::Warn,
             format!(
@@ -2813,6 +2820,9 @@ mod tests {
         assert_eq!(level, Level::Warn);
         assert!(!text.contains("pid"), "{text}");
         assert_eq!(console_host_finding(ConsoleHost::None).0, Level::Info);
+        let (level, text) = console_host_finding(ConsoleHost::OutOfReach(1234));
+        assert_eq!(level, Level::Pass);
+        assert!(text.contains("may not end it"), "{text}");
     }
 
     /// Windows: SeImpersonate (a service logon's) warns, naming `sc privs`; a strip that fails
