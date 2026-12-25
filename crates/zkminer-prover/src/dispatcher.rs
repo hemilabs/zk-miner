@@ -14492,25 +14492,73 @@ impl WorkerPool {
             .collect()
     }
 
-    /// What a claim may count on getting back from the memory held now: what proofs have reserved
-    /// (they finish), less the caps measurements are charged (a measurement's charge is its cap, not
-    /// what it holds: counted, every new measurement made the gate more permissive, and two SP1 jobs
-    /// were claimed that no memory could run), plus what the measurements really hold (a claimed
-    /// proof preempts them), what the slot's own worker holds (`resident`), what idle prove
-    /// workers hold (`idle`, recycled), and what idle measure workers hold (recycled too,
+    /// What a claim may count on getting back from the memory held now: what the proofs running
+    /// now give back when they finish (`memory::returning_from_proofs`: what their workers hold,
+    /// or on Windows, where free memory is taken net of their growth to come, what they are
+    /// charged), which is never the caps measurements are charged (a measurement's charge is its
+    /// cap, not what it holds: counted, every new measurement made the gate more permissive, and
+    /// two SP1 jobs were claimed that no memory could run), plus what the measurements really hold
+    /// (a claimed proof preempts them), what the slot's own worker holds (`resident`), what idle
+    /// prove workers hold (`idle`, recycled), and what idle measure workers hold (recycled too,
     /// `make_host_room`).
     fn returning_host_memory(&self, reserved: u64, resident: u64, idle: u64) -> u64 {
+        self.returning_host_memory_given(
+            reserved,
+            resident,
+            idle,
+            self.busy_prove_host_bytes(),
+            cfg!(windows),
+        )
+    }
+
+    /// [`Self::returning_host_memory`], with what the workers of the proofs running now hold
+    /// (`proofs_hold`) and whether free memory is taken net of what those proofs have still to
+    /// allocate (`net_of_growth`) passed in.
+    fn returning_host_memory_given(
+        &self,
+        reserved: u64,
+        resident: u64,
+        idle: u64,
+        proofs_hold: u64,
+        net_of_growth: bool,
+    ) -> u64 {
         let (charged, holding) = self.measures_charged_and_holding();
         let idle_measures = self
             .idle_measure_holdings()
             .iter()
             .fold(0u64, |sum, (_, held)| sum.saturating_add(*held));
-        reserved
-            .saturating_sub(charged)
-            .saturating_add(holding)
-            .saturating_add(resident)
-            .saturating_add(idle)
-            .saturating_add(idle_measures)
+        crate::memory::returning_from_proofs(
+            reserved.saturating_sub(charged),
+            proofs_hold,
+            net_of_growth,
+        )
+        .saturating_add(holding)
+        .saturating_add(resident)
+        .saturating_add(idle)
+        .saturating_add(idle_measures)
+    }
+
+    /// What the workers of the proofs running now hold in host RAM, as admission reads a worker
+    /// (`current_host_bytes_for_slot`): the slots that are taken and have a worker. One a
+    /// measurement runs on is left out (it is counted with the measurements), and one that
+    /// cannot be read counts nothing, as memory that is not known to come back.
+    fn busy_prove_host_bytes(&self) -> u64 {
+        let measuring: HashSet<String> = self
+            .inflight_measures_snapshot()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        self.workers
+            .iter()
+            .filter(|(key, entry)| {
+                matches!(
+                    entry.slot.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ) && !measuring.contains(*key)
+            })
+            .fold(0u64, |sum, (key, _)| {
+                sum.saturating_add(self.current_host_bytes_for_slot(key).unwrap_or(0))
+            })
     }
 
     /// Host RAM a measure-pool worker holds now (its tree, as `current_host_bytes_for_slot` reads a
@@ -26375,7 +26423,16 @@ mod preemption_tests {
             .try_reserve(13 * GIB, 0, u64::MAX, u64::MAX, 0)
             .expect("an unbounded ledger takes it");
         let reserved = pool.reserved_host_memory();
-        assert_eq!(pool.returning_host_memory(reserved, 0, 0), 13 * GIB);
+        // Holding all it is charged, all of it comes back; holding 5 GiB of it, 5 GiB does, but
+        // where free memory is taken net of the 8 GiB still to come (Windows).
+        let given = |reserved, resident, idle, hold, net| {
+            pool.returning_host_memory_given(reserved, resident, idle, hold, net)
+        };
+        assert_eq!(given(reserved, 0, 0, 13 * GIB, false), 13 * GIB);
+        assert_eq!(given(reserved, 0, 0, 5 * GIB, false), 5 * GIB);
+        assert_eq!(given(reserved, 0, 0, 5 * GIB, true), 13 * GIB);
+        // No worker of this pool runs a proof: nothing is held, and nothing is counted.
+        assert_eq!(pool.busy_prove_host_bytes(), 0);
         // Two measurements charged 24 GiB each, holding nothing readable: nothing more comes back.
         let _measures = pool
             .memory_ledger
@@ -26390,12 +26447,10 @@ mod preemption_tests {
         }
         let reserved = pool.reserved_host_memory();
         assert_eq!(reserved, 61 * GIB);
-        assert_eq!(pool.returning_host_memory(reserved, 0, 0), 13 * GIB);
+        assert_eq!(given(reserved, 0, 0, 13 * GIB, false), 13 * GIB);
+        assert_eq!(given(reserved, 0, 0, 13 * GIB, true), 13 * GIB);
         // The slot's own worker and idle prove workers still count.
-        assert_eq!(
-            pool.returning_host_memory(reserved, 2 * GIB, 5 * GIB),
-            20 * GIB
-        );
+        assert_eq!(given(reserved, 2 * GIB, 5 * GIB, 13 * GIB, false), 20 * GIB);
     }
 
     /// A measure-pool key names a measure worker; a prove slot's does not.
@@ -27066,7 +27121,12 @@ mod spill_and_cap_tests {
         assert_eq!(pool.measures_charged_and_holding(), (32 << 30, 0));
         // Reserved 34 GiB: the two charges and a proof's 2 GiB. Only the proof's comes back: the
         // charges leave the reserved term, and nothing of theirs is added to the free one.
-        assert_eq!(pool.returning_host_memory(34 << 30, 0, 0), 2 << 30);
+        for net_of_growth in [false, true] {
+            assert_eq!(
+                pool.returning_host_memory_given(34 << 30, 0, 0, 2 << 30, net_of_growth),
+                2 << 30
+            );
+        }
     }
 
     /// The case the credit was wrong for: 64 GiB of RAM, 20 GiB free, a sandboxed simulation charged

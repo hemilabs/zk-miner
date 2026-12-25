@@ -2279,6 +2279,28 @@ pub fn queued_claim_fits(set: u64, reserve: u64, available: u64, returning: u64)
     set.saturating_add(reserve) <= available.saturating_add(returning)
 }
 
+/// What a queued claim may count on getting back from the proofs of ours running now, as a term
+/// of [`queued_claim_fits`]'s `returning`: `charged` is what they are charged on the ledger (each
+/// one's whole expected peak), `held` what their workers hold now.
+///
+/// A proof gives back what it holds. Its charge is that plus what it has still to allocate, and
+/// that part will first come out of the very free memory the gate adds this term to. So the
+/// charge is the right term only where free memory is already taken net of the growth to come
+/// (`available_net_of_growth`: Windows, `WorkerPool::admission_available`); elsewhere it is what
+/// the workers hold, and never more than the charge.
+///
+/// Counting the charge there passed claims that could never run. 40 GiB free when idle, an SP1
+/// job that needs 39.9 GiB and the 3 GiB reserve: refused, rightly, while idle. Beside a RISC
+/// Zero proof charged 32 GiB and holding 12, the gate read 28 GiB free and 32 coming back,
+/// claimed the job, and its proof then waited, did not fit, and was released at the penalty.
+pub fn returning_from_proofs(charged: u64, held: u64, available_net_of_growth: bool) -> u64 {
+    if available_net_of_growth {
+        charged
+    } else {
+        held.min(charged)
+    }
+}
+
 /// The host memory one card's real proofs have reached, by the po2 they proved at (`BASELINE_PO2`
 /// for a proof given none), in bytes. Windows only: see `learned_host_peak`.
 pub type LearnedPeaks = std::collections::BTreeMap<u8, u64>;
@@ -4938,5 +4960,36 @@ mod windows_commit_tests {
             small,
             reserve
         ));
+    }
+}
+
+#[cfg(test)]
+mod returning_tests {
+    use super::*;
+
+    #[test]
+    fn a_running_proof_gives_back_what_it_holds_not_what_it_is_charged() {
+        const GIB: u64 = 1 << 30;
+        // An SP1 job: 39.9 GiB, with the 3 GiB reserve.
+        let (set, reserve) = (399 * GIB / 10, 3 * GIB);
+        // Idle, 40 GiB free and nothing coming back: it never fits.
+        assert!(!queued_claim_fits(set, reserve, 40 * GIB, 0));
+        // A RISC Zero proof charged 32 GiB holds 12 of it: 28 GiB free.
+        let (charged, held, free) = (32 * GIB, 12 * GIB, 28 * GIB);
+        // Counted at its charge, the proof made room that was never there.
+        assert!(queued_claim_fits(set, reserve, free, charged));
+        // What comes back is what it holds: refused, as when idle.
+        let returning = returning_from_proofs(charged, held, false);
+        assert_eq!(returning, held);
+        assert!(!queued_claim_fits(set, reserve, free, returning));
+        // Windows takes free memory net of the 20 GiB the proof has still to allocate, and there
+        // the charge is the right term: the same answer.
+        let net = free - (charged - held);
+        assert_eq!(returning_from_proofs(charged, held, true), charged);
+        assert!(!queued_claim_fits(set, reserve, net, charged));
+        // A host where the job does fit once the proof is done (45 GiB free when idle) claims it.
+        assert!(queued_claim_fits(set, reserve, 33 * GIB, returning));
+        // Never more than the charge.
+        assert_eq!(returning_from_proofs(8 * GIB, 12 * GIB, false), 8 * GIB);
     }
 }
