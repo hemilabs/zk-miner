@@ -1260,8 +1260,13 @@ Worth knowing:
   never abandon (only `zkminer stop --abandon` or `a` does); the third still exits at once.
   Closing the dashboard's terminal (SIGHUP) starts a drain if no stop was chosen, and
   otherwise changes nothing. SIGTERM, the default stop signal of systemd, `docker stop` and
-  Kubernetes, releases every held lock at once, because a supervisor kills the process
-  before any drain could finish. A claim still on its way when a stop releases the locks is
+  Kubernetes, starts releasing every held lock at once, because a supervisor kills the process
+  before any drain could finish. The releases go out nearest deadline first, each lock's reads
+  and send before the next lock's, but each takes some 7 requests of the endpoint's budget
+  (about 2 s at the default 4 per second): within docker's default 10 s some 4 locks are
+  released, within Kubernetes' default 30 s some 14; the rest stay held for the next start. Give
+  the supervisor a longer stop timeout if more are held, or stop the miner yourself first. A
+  claim still on its way when a stop releases the locks is
   waited for (30 s under a supervisor, the claim's whole ladder otherwise) and then released
   with them; one that has not been mined by then stays in the job journal and the miner exits
   with 75: start it again, or that lock is slashed at its deadline.

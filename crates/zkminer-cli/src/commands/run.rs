@@ -7668,7 +7668,7 @@ pub async fn run(
         // Only the entries that have reached the margin AND have no live lifecycle behind them need
         // action now — a live lifecycle self-releases at exactly this point, and a global abandon here
         // would release healthy siblings (a 5% penalty each) with proofs seconds from finishing.
-        let near_margin: Vec<B256> = {
+        let near_margin: Vec<(B256, u64)> = {
             let live: std::collections::HashSet<B256> = {
                 let s = state.read().await;
                 s.active_jobs.iter().map(|j| j.info.job_id).collect()
@@ -7699,10 +7699,10 @@ pub async fn run(
                     // re-read (release_and_clean) can tell a dead lock from a credited one.
                     now_s.saturating_add(DEADLINE_RELEASE_MARGIN_SECS) >= e.lock_deadline
                 })
-                .map(|e| e.job_id)
+                .map(|e| (e.job_id, e.lock_deadline))
                 .collect()
         };
-        for jid in near_margin {
+        for (jid, deadline) in near_margin {
             tracing::warn!(
                 "drain: {} has no live lifecycle and reached the release margin — releasing it now",
                 short_id(jid)
@@ -7721,7 +7721,12 @@ pub async fn run(
                             .await;
                     }
                 }
-                release_and_clean(&c, &st, &jr, jid).await;
+                // Nearest cutoff first in the pacer, as the abandon's releases are.
+                zkminer_chain::rpc_meter::with_urgency(
+                    release_urgency(deadline),
+                    release_and_clean(&c, &st, &jr, jid),
+                )
+                .await;
             });
             drain_released.insert(jid, (std::time::Instant::now(), handle));
         }
@@ -8172,7 +8177,14 @@ pub async fn run(
                     if let (Some(w), true) = (&w, ours) {
                         w.note_release(jid, "released at shutdown").await;
                     }
-                    release_and_clean_with_nonce(&c, &st, &jr, jid, pre_nonce).await;
+                    // In the held-lock lane, and nearest cutoff first in the pacer too (each lock's
+                    // reads and send before the next lock's), every one before the past-recorded
+                    // re-checks below, which name no urgency.
+                    zkminer_chain::rpc_meter::with_urgency(
+                        release_urgency(deadline),
+                        release_held_lock(&c, &st, &jr, jid, pre_nonce),
+                    )
+                    .await;
                 }),
             ));
         }
@@ -22360,17 +22372,81 @@ async fn release_and_clean(
     journal: &SharedJournal,
     job_id: alloy::primitives::B256,
 ) {
-    // Whoever calls (a lifecycle that failed, recovery, the shutdown): the reads before a release
-    // are a held lock's, like the release itself, and go out in the held-lock lane.
+    release_held_lock(client, state, journal, job_id, None).await
+}
+
+/// [`release_and_clean_with_nonce`] in the held-lock lane. Whoever calls (a lifecycle that failed,
+/// recovery, the shutdown's abandon, a refused account's hold): the reads before a release are a
+/// held lock's, like the release itself, at the urgency the caller's scope names
+/// (`rpc_meter::with_urgency`). Called directly, a spawned release's reads went out in the lowest
+/// lane, behind everything else, under a supervisor's kill window.
+async fn release_held_lock(
+    client: &ChainClient,
+    state: &zkminer_tui::state::SharedState,
+    journal: &SharedJournal,
+    job_id: alloy::primitives::B256,
+    pre_nonce: Option<u64>,
+) {
     zkminer_chain::rpc_meter::with_lane(
         zkminer_chain::rpc_meter::Lane::HeldLock,
-        release_and_clean_with_nonce(client, state, journal, job_id, None),
+        release_and_clean_with_nonce(client, state, journal, job_id, pre_nonce),
     )
     .await
 }
 
+/// The pacer's urgency for releasing a lock whose recorded cutoff is `deadline`
+/// (`rpc_meter::with_urgency`): the nearest cutoff first; one not known yet (0: a claim never
+/// confirmed) after every known one, and still before held-lock requests that name none.
+fn release_urgency(deadline: u64) -> u64 {
+    if deadline == 0 {
+        zkminer_chain::rpc_meter::NO_URGENCY - 1
+    } else {
+        deadline
+    }
+}
+
+/// During a stop, what `governance_hold` read for a proof system a moment ago (one read, shared:
+/// the others wait for it). Every release of a stop's burst needs the same answer, and four reads
+/// for each lock queued every later lock's send behind them under a supervisor's kill window.
+static STOP_GOVERNANCE: tokio::sync::Mutex<
+    std::collections::BTreeMap<
+        B256,
+        (
+            std::time::Instant,
+            Option<zkminer_chain::jobs::GovernanceHold>,
+        ),
+    >,
+> = tokio::sync::Mutex::const_new(std::collections::BTreeMap::new());
+
+/// How long a stop's governance read ([`STOP_GOVERNANCE`]) stands for the releases after it.
+const STOP_GOVERNANCE_FRESH: Duration = Duration::from_secs(10);
+
+/// `governance_hold(proof_system)` for a release: read for each release while the miner runs;
+/// during a stop, once per proof system for [`STOP_GOVERNANCE_FRESH`] (an error is not kept: the
+/// next release reads again).
+async fn release_governance_hold(
+    client: &ChainClient,
+    proof_system: B256,
+) -> Result<Option<zkminer_chain::jobs::GovernanceHold>> {
+    if !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+        return client.governance_hold(proof_system).await;
+    }
+    let mut seen = STOP_GOVERNANCE.lock().await;
+    if let Some((at, hold)) = seen.get(&proof_system) {
+        if at.elapsed() < STOP_GOVERNANCE_FRESH {
+            return Ok(*hold);
+        }
+    }
+    let read = client.governance_hold(proof_system).await;
+    if let Ok(hold) = &read {
+        seen.insert(proof_system, (std::time::Instant::now(), *hold));
+    }
+    read
+}
+
 /// As [`release_and_clean`], but with a nonce the caller already reserved (see
-/// `ChainClient::release_job_with_nonce`). Every path that skips the release recycles it.
+/// `ChainClient::release_job_with_nonce`). Every path that skips the release recycles it. Call it
+/// through [`release_held_lock`], which puts its reads in the held-lock lane.
 async fn release_and_clean_with_nonce(
     client: &ChainClient,
     state: &zkminer_tui::state::SharedState,
@@ -22462,10 +22538,10 @@ async fn release_and_clean_with_nonce(
         .as_ref()
         .map(|v| v.proofSystemId)
         .unwrap_or_default();
-    let mut hold = client.governance_hold(proof_system).await;
+    let mut hold = release_governance_hold(client, proof_system).await;
     if hold.is_err() {
         tokio::time::sleep(DEADLINE_READ_RETRY_DELAY).await;
-        hold = client.governance_hold(proof_system).await;
+        hold = release_governance_hold(client, proof_system).await;
     }
     // A state we could not read is UNKNOWN, not "no hold": `releaseJob` has no pause gate, so sending
     // it during a pause we failed to see burns the penalty for nothing, and a Disabled adapter has a
@@ -22476,7 +22552,7 @@ async fn release_and_clean_with_nonce(
     if view_read.is_err() && hold.is_ok() {
         if let Ok(ps) = client.job_proof_system(job_id).await {
             if ps != B256::ZERO {
-                hold = client.governance_hold(ps).await;
+                hold = release_governance_hold(client, ps).await;
             }
         }
     }
@@ -22904,12 +22980,19 @@ async fn release_and_clean_with_nonce(
     let seen = lock_seen(journal, job_id);
     // Its penalty, read while the lock is still on record. Noted with the slash latch BEFORE the send
     // when it reads within 2 s (review 7 LD-1: a refresh can see the fall before the receipt); else
-    // read on beside the release, never delaying it more than that.
+    // read on beside the release, never delaying it more than that. During a stop not even that:
+    // under a supervisor's kill window every second before the send is a lock nearer its cutoff
+    // not released, and the chain's events explain the fall the release causes.
+    let stopping = SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst);
     let mut penalty_read = tokio::spawn(slash_latch::release_penalty(client.clone(), job_id));
-    let penalty_early = tokio::time::timeout(Duration::from_secs(2), &mut penalty_read)
-        .await
-        .ok()
-        .map(|r| r.ok().flatten());
+    let penalty_early = if stopping {
+        None
+    } else {
+        tokio::time::timeout(Duration::from_secs(2), &mut penalty_read)
+            .await
+            .ok()
+            .map(|r| r.ok().flatten())
+    };
     if let Some(Some(p)) = penalty_early {
         slash_latch::note_release_sending(job_id, p);
     }
@@ -22967,6 +23050,11 @@ async fn release_and_clean_with_nonce(
         });
     let penalty = match penalty_early {
         Some(p) => p,
+        // During a stop the release is out; its penalty is waited for a few seconds more at most.
+        None if stopping => tokio::time::timeout(Duration::from_secs(5), penalty_read)
+            .await
+            .ok()
+            .and_then(|r| r.ok().flatten()),
         None => penalty_read.await.ok().flatten(),
     };
     if release_ok && !fulfilled {
@@ -26424,6 +26512,35 @@ async fn release_and_clean_with_nonce(",
         assert!(f[page..release].contains("cannot release; this miner slashes it itself once"));
         assert!(f.contains("let slash_opens = view.slashOpensAt.to::<u64>();"));
         assert!(f.contains("let now = zkminer_chain::client::chain_now_floor();"));
+    }
+
+    /// A release's reads go out in the held-lock lane: nothing calls the release's body but
+    /// `release_held_lock`, which puts them there (a spawned release called it directly, and its
+    /// reads went out in the lowest lane, behind everything else, during a stop). The stop's live
+    /// releases name their cutoff as their urgency, so the nearest lock's reads and send go first.
+    #[test]
+    fn every_release_goes_out_in_the_held_lock_lane() {
+        let src = include_str!("run.rs");
+        let refused = include_str!("run/refused.rs");
+        let calls = |text: &str| text.matches("release_and_clean_with_nonce(").count();
+        // The definition, the call in `release_held_lock`, the two tests' needles above and this
+        // test's own.
+        assert_eq!(
+            calls(src),
+            5,
+            "a new direct call: route it through release_held_lock"
+        );
+        assert_eq!(calls(refused), 0);
+        assert!(refused.contains("release_held_lock(&c, &st, &jr, jid, pre_nonce).await;"));
+        let wrapper = body(src, "\nasync fn release_held_lock(");
+        assert!(wrapper.contains("Lane::HeldLock"));
+        let run = body(src, "\npub async fn run(");
+        assert!(run.contains(
+            "with_urgency(\n                        release_urgency(deadline),\n                        \
+             release_held_lock(&c, &st, &jr, jid, pre_nonce),"
+        ));
+        assert_eq!(release_urgency(0), zkminer_chain::rpc_meter::NO_URGENCY - 1);
+        assert_eq!(release_urgency(1_800_000_000), 1_800_000_000);
     }
 
     /// Every path of a release that drops the job's row also drops its notes. The "releasing the

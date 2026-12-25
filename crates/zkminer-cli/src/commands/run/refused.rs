@@ -409,10 +409,19 @@ pub(super) async fn hold_and_release(
                     journal.clone(),
                     ended_tx.clone(),
                 );
-                tokio::spawn(async move {
-                    release_and_clean_with_nonce(&c, &st, &jr, jid, pre_nonce).await;
-                    let _ = tx.send(jid);
-                });
+                // In the held-lock lane (`release_held_lock`), nearest cutoff first.
+                let urgency = super::release_urgency(
+                    held.iter()
+                        .find(|h| h.job_id == jid)
+                        .map_or(0, |h| h.cutoff()),
+                );
+                tokio::spawn(zkminer_chain::rpc_meter::with_urgency(
+                    urgency,
+                    async move {
+                        release_held_lock(&c, &st, &jr, jid, pre_nonce).await;
+                        let _ = tx.send(jid);
+                    },
+                ));
             }
         }
         if !held.is_empty() && last_page.is_none_or(|t| t.elapsed() >= PAGE_EVERY) {
