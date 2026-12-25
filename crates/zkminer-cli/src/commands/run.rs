@@ -317,6 +317,23 @@ fn shortest_usable_estimate(
         .min()
 }
 
+/// Whether a proof refused or stopped for host memory (`HostMemoryShortage`) waits for it free, no
+/// attempt spent: only when nothing ran (`attempted` false: an admission refusal), and while the
+/// job has not waited out [`HOST_MEMORY_WAIT_LIMIT`] or waits its turn behind proofs of ours
+/// (`behind_ours`, which the deadline budget bounds), or while memory something else on the host
+/// holds is still worth waiting for (`held_wait`: `host_memory_held_wait` says wait). A proof that
+/// ran into the shortage counts its attempt whoever took the memory: on Windows a worker can take
+/// commit where the miner does not see it, so the miner cannot tell soundly that it was not the
+/// job's own doing.
+fn host_memory_wait_is_free(
+    attempted: bool,
+    waited: Duration,
+    behind_ours: bool,
+    held_wait: bool,
+) -> bool {
+    !attempted && (waited < HOST_MEMORY_WAIT_LIMIT || behind_ours || held_wait)
+}
+
 /// How many times one job's proof may be retried free after the outage recycle stopped its worker
 /// (`WorkerRecycled`). A recycle is not the job's failure, but a guest that holds the network on
 /// purpose is stopped this way each time it runs: past this, each such stop costs an attempt, so
@@ -21221,13 +21238,11 @@ async fn process_job_lifecycle(
                         // attempt means `MAX_PROVE_ATTEMPTS` no longer bounds anything by itself:
                         // an alternating health-fail / shortage sequence refunds each increment the
                         // health-fail spends, so without this cap the only bound was the deadline.
-                        // A proof that died in a host shortage while staying within what was
-                        // reserved for it (`ShortageFromOutside`) was not too big for the box: it
-                        // waits like a refusal, inside the same clock bound, and is not held
-                        // against the job.
-                        let outside = e
-                            .downcast_ref::<zkminer_prover_protocol::types::ShortageFromOutside>()
-                            .is_some();
+                        // A proof that died in a host shortage counts its attempt whoever took the
+                        // memory (`host_memory_wait_is_free`): on Windows a worker can take commit
+                        // where the miner does not see it, so the miner's own reading of whose
+                        // doing it was cannot excuse one (it pages the operator when it puts the
+                        // shortage outside the miner, and spares the card's figure).
                         // Kept for a job that has waited longer (the dispatcher's memory line):
                         // the memory is ours to come, so this is a turn, not a shortage.
                         let kept_for_another = e
@@ -21289,11 +21304,12 @@ async fn process_job_lifecycle(
                                 shortage.kind.name()
                             ));
                         }
-                        if (!shortage.attempted || outside)
-                            && (waited < HOST_MEMORY_WAIT_LIMIT
-                                || behind_ours
-                                || hopeless_next == Some(GpuMemoryWait::Wait))
-                        {
+                        if host_memory_wait_is_free(
+                            shortage.attempted,
+                            waited,
+                            behind_ours,
+                            hopeless_next == Some(GpuMemoryWait::Wait),
+                        ) {
                             memory_waits += 1;
                             attempt = attempt.saturating_sub(1);
                             tracing::warn!(
@@ -21367,9 +21383,9 @@ async fn process_job_lifecycle(
                             continue;
                         }
                         // A proof OOM-killed mid-run is a failure after a clean measurement like any
-                        // other (a guest can balloon host memory on purpose). Only an admission refusal
-                        // — nothing ran — is exempt.
-                        if rode_measurement && shortage.attempted && !outside {
+                        // other (a guest can balloon host memory on purpose, or take it where the
+                        // miner does not look). Only an admission refusal — nothing ran — is exempt.
+                        if rode_measurement && shortage.attempted {
                             note_post_claim_divergence(
                                 program_id,
                                 backend,
@@ -30308,29 +30324,38 @@ mod tests {
         );
     }
 
-    /// A shortage the proof did not cause (`ShortageFromOutside`) is read through its marker: the
-    /// retry loop still sees the shortage, waits instead of spending the attempt, and does not hold
-    /// it against the submitter. Without the marker, a proof that died mid-run still costs one.
+    /// A proof that ran into a host-memory shortage counts its attempt, and the last one marks the
+    /// program and submitter as any failure after a clean measurement does: on Windows a worker
+    /// can take commit where the miner does not see it, so no reading of whose doing the shortage
+    /// was excuses one. Only a refusal before anything ran waits free, as before.
     #[test]
-    fn a_shortage_from_outside_waits_and_blames_no_one() {
-        use zkminer_prover_protocol::types::{HostMemoryShortage, ShortageFromOutside};
-        let shortage = || HostMemoryShortage {
-            kind: zkminer_prover_protocol::types::HostMemoryKind::Ram,
-            attempted: true,
-            slot_key: "risc0:cuda:0".to_string(),
-            needed: 8 << 30,
-            reserved: 13 << 30,
-            available: 54 << 30,
-        };
-        let outside = anyhow::Error::new(shortage()).context(ShortageFromOutside);
-        assert!(outside
-            .downcast_ref::<HostMemoryShortage>()
-            .is_some_and(|s| s.attempted));
-        assert!(outside.downcast_ref::<ShortageFromOutside>().is_some());
-        let own = anyhow::Error::new(shortage());
-        assert!(own.downcast_ref::<ShortageFromOutside>().is_none());
-        // The loop: an outside shortage waits as a refusal does, and is not a divergence.
-        // The code only, not this test's own strings.
+    fn a_shortage_a_proof_ran_into_counts_its_attempt() {
+        let soon = Duration::from_secs(10);
+        assert!(host_memory_wait_is_free(false, soon, false, false));
+        assert!(host_memory_wait_is_free(
+            false,
+            HOST_MEMORY_WAIT_LIMIT * 2,
+            true,
+            false
+        ));
+        assert!(host_memory_wait_is_free(
+            false,
+            HOST_MEMORY_WAIT_LIMIT * 2,
+            false,
+            true
+        ));
+        assert!(!host_memory_wait_is_free(
+            false,
+            HOST_MEMORY_WAIT_LIMIT,
+            false,
+            false
+        ));
+        for (waited, behind) in [(soon, false), (soon, true), (HOST_MEMORY_WAIT_LIMIT, true)] {
+            assert!(!host_memory_wait_is_free(true, waited, behind, false));
+            assert!(!host_memory_wait_is_free(true, waited, behind, true));
+        }
+        // The loop asks it, and marks the last attempted shortage. The code only, not this test's
+        // own strings.
         let src = include_str!("run.rs");
         let code = &src[..src
             .find(
@@ -30338,12 +30363,14 @@ mod tests {
 mod tests {",
             )
             .unwrap()];
-        assert!(code.contains("if (!shortage.attempted || outside)"));
         assert!(code.contains(concat!(
-            "&& (waited < HOST_MEMORY_WAIT_LIMIT\n",
-            "                                || behind_ours\n"
+            "if host_memory_wait_is_free(\n",
+            "                            shortage.attempted,\n",
+            "                            waited,\n",
+            "                            behind_ours,\n",
+            "                            hopeless_next == Some(GpuMemoryWait::Wait),\n",
         )));
-        assert!(code.contains("if rode_measurement && shortage.attempted && !outside {"));
+        assert!(code.contains("if rode_measurement && shortage.attempted {"));
     }
 
     /// The same property for the host-memory class, where a forgery buys the opposite prize:

@@ -862,6 +862,86 @@ pub fn tree_memory(root: u32, root_started: Option<u64>) -> Option<TreeMemory> {
     root_read.then_some(sum)
 }
 
+/// What processes hold of the host's commit and RAM, in bytes, as the miner reads them by job
+/// (`job_commit_of`, `ours_now`), not by the parent walk: a worker's job holds everything it ever
+/// started (no process breaks away), whatever its parent or the access it grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CommitHeld {
+    /// Committed privately (the job's own accounting where it is asked; under WDDM the VRAM the
+    /// processes allocated is in it), and charged to their pool quotas.
+    pub private: u64,
+    /// Taken by the pagefile-backed sections the processes hold or map (`SharedCommitUsage`),
+    /// counted once for every process that holds one: SP1's portable executor maps its trace chunks
+    /// so (memmap2's anonymous map), and so can any process, for commit no private figure shows.
+    pub shared: u64,
+    /// In RAM: their private working sets.
+    pub ram: u64,
+    /// Whether every one of the processes could be read (a process may refuse the miner; a Windows
+    /// that does not report shared commit reads none). If not, the figures are floors.
+    pub complete: bool,
+}
+
+impl CommitHeld {
+    /// All of it: private and section commit.
+    pub fn commit(&self) -> u64 {
+        self.private.saturating_add(self.shared)
+    }
+
+    fn add(&mut self, other: CommitHeld) {
+        self.private = self.private.saturating_add(other.private);
+        self.shared = self.shared.saturating_add(other.shared);
+        self.ram = self.ram.saturating_add(other.ram);
+        self.complete &= other.complete;
+    }
+}
+
+/// How far the host's commit grew for something other than the miner's own processes between two
+/// readings: `committed` is the commit limit less free commit (the page file growing or shrinking
+/// moves neither), `ours` what every worker's job and the miner itself held (`ours_now`), at the
+/// start and now. `None` when either reading of ours is not complete: what could not be read may
+/// be what grew.
+///
+/// The private part counts as its growth. Section commit counts in full as it is now, not as its
+/// growth: a section is counted once for every process of ours that holds it, so a growth figure
+/// could be lowered by spreading a section over more of them before and closing it after, and a
+/// worker could then make commit it took itself read as another's. Taken whole, the sections ours
+/// hold now only ever lower the result. Commit a worker leaves in no process the miner reads (a
+/// handle given to another program's process, kernel memory charged to no process) is not
+/// attributed to it, so the answer is the miner's best reading, not a proof of whose doing it was.
+pub fn foreign_commit_growth(
+    committed_start: u64,
+    ours_start: CommitHeld,
+    committed_now: u64,
+    ours_now: CommitHeld,
+) -> Option<u64> {
+    if !(ours_start.complete && ours_now.complete) {
+        return None;
+    }
+    let grew = i128::from(committed_now) - i128::from(committed_start);
+    let ours_grew = i128::from(ours_now.private) - i128::from(ours_start.private);
+    let foreign = grew - ours_grew - i128::from(ours_now.shared);
+    Some(u64::try_from(foreign.max(0)).unwrap_or(u64::MAX))
+}
+
+/// Windows: what worker `pid`'s job (`netwatch::register_job`) holds now (`CommitHeld`): every process
+/// in it and its nested jobs. `None` when the worker has no job the miner holds.
+#[cfg(windows)]
+pub fn job_commit_of(pid: u32) -> Option<CommitHeld> {
+    let job = crate::netwatch::job_of(pid)?;
+    Some(win32::job_held(&job))
+}
+
+/// Windows: what the miner's own processes hold now (`CommitHeld`): every live worker's job,
+/// proving or measuring, and the miner itself.
+#[cfg(windows)]
+pub fn ours_now() -> CommitHeld {
+    let mut held = win32::own_held();
+    for (_, job) in crate::netwatch::worker_jobs() {
+        held.add(win32::job_held(&job));
+    }
+    held
+}
+
 /// Pull one `kB` field out of `/proc/meminfo` and return it in bytes.
 ///
 /// Split out so the parse is testable without a particular host: the field order and the presence
@@ -2000,6 +2080,8 @@ mod win32 {
             kernel: *mut FileTime,
             user: *mut FileTime,
         ) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn IsProcessInJob(process: *mut c_void, job: *mut c_void, result: *mut i32) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -2063,6 +2145,94 @@ mod win32 {
         fn drop(&mut self) {
             unsafe { CloseHandle(self.0) };
         }
+    }
+
+    /// What the process `handle` is open on holds (`super::CommitHeld`), and its `PagefileUsage`
+    /// apart. Not complete when it cannot be read, or this Windows does not report shared commit
+    /// (`PROCESS_MEMORY_COUNTERS_EX2` written back shorter, the field left as it was).
+    fn held_by(handle: *mut c_void) -> (super::CommitHeld, u64) {
+        const UNTOUCHED: u64 = u64::MAX;
+        let size = std::mem::size_of::<ProcessMemoryCountersEx2>() as u32;
+        let mut counters = ProcessMemoryCountersEx2 {
+            cb: size,
+            shared_commit_usage: UNTOUCHED,
+            ..Default::default()
+        };
+        // SAFETY: a valid process handle; `counters` is sized by `cb`.
+        if unsafe { K32GetProcessMemoryInfo(handle, &mut counters, size) } == 0 {
+            return (super::CommitHeld::default(), 0);
+        }
+        let shared = (counters.cb >= size && counters.shared_commit_usage != UNTOUCHED)
+            .then_some(counters.shared_commit_usage);
+        let ram = match counters.private_working_set_size {
+            0 => counters.working_set_size,
+            private => private,
+        };
+        let pools = counters
+            .quota_paged_pool_usage
+            .saturating_add(counters.quota_non_paged_pool_usage);
+        (
+            super::CommitHeld {
+                private: (counters.pagefile_usage as u64).saturating_add(pools as u64),
+                shared: shared.unwrap_or(0),
+                ram: ram as u64,
+                complete: shared.is_some(),
+            },
+            counters.pagefile_usage as u64,
+        )
+    }
+
+    /// What this process (the miner) holds now.
+    pub fn own_held() -> super::CommitHeld {
+        // SAFETY: the pseudo-handle of this process needs no closing.
+        held_by(unsafe { GetCurrentProcess() }).0
+    }
+
+    /// What every process in `job` and its nested jobs holds now (`super::CommitHeld`). Private
+    /// commit by the job's own accounting where it answers (`windows_job::job_private_commit`, which
+    /// counts a process that refuses to be opened too), else by its processes; the rest by its
+    /// processes, each checked to be in the job still (a number from the job's list may be another
+    /// process's by the time it is opened). A process that exited meanwhile holds nothing; one that
+    /// refuses to be opened, or a list that cannot be read, makes the figure incomplete.
+    pub fn job_held(job: &std::os::windows::io::OwnedHandle) -> super::CommitHeld {
+        use std::os::windows::io::AsRawHandle;
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        let Ok(pids) = crate::netwatch::job_pids(job) else {
+            return super::CommitHeld::default();
+        };
+        let mut held = super::CommitHeld {
+            complete: true,
+            ..Default::default()
+        };
+        let mut pagefile = 0u64;
+        for pid in pids {
+            let Some(process) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)
+            else {
+                // Gone: it holds nothing. Refused: what it holds is not known.
+                if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER) {
+                    held.complete = false;
+                }
+                continue;
+            };
+            let mut member = 0i32;
+            // SAFETY: valid process and job handles; `member` is this call's own.
+            if unsafe { IsProcessInJob(process.0, job.as_raw_handle(), &mut member) } == 0 {
+                held.complete = false;
+                continue;
+            }
+            if member == 0 {
+                continue;
+            }
+            let (one, one_pagefile) = held_by(process.0);
+            held.add(one);
+            pagefile = pagefile.saturating_add(one_pagefile);
+        }
+        // Its pool quotas stay as read; its private commit is the job's, when the job answers.
+        if let Some((now, _)) = crate::windows_job::job_private_commit(job) {
+            let pools = held.private.saturating_sub(pagefile);
+            held.private = now.max(pagefile).saturating_add(pools);
+        }
+        held
     }
 }
 
@@ -2962,27 +3132,86 @@ pub fn classify_pressure(stall_pct: Option<f64>, available: u64, total: u64) -> 
 /// Given a worker (`tree`: its pid and start time), it also samples what the worker and every
 /// process it started hold AT ONCE, committed and in RAM (`tree_peak`, `tree_ram_peak`): the
 /// proof's real peaks. A process's own lifetime peaks are no substitute: SP1's Groth16 helper exits
-/// with its own, and the processes' peaks need not coincide.
+/// with its own, and the processes' peaks need not coincide. Read by the worker's job
+/// (`job_commit_of`), which holds whatever the worker started, the pagefile-backed sections they hold
+/// counted as commit (SP1's executor maps its trace chunks so); by the parent walk only for a worker
+/// the miner holds no job of, which is then not a complete reading (`tree_complete`).
+///
+/// And at each sample with free commit at the low-water mark, how far the host's commit had grown
+/// since the start for something other than the miner's own processes (`foreign_shortage`).
 pub struct LowWater {
     start: Option<u64>,
-    lowest: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    tree_peak: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    tree_ram_peak: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    tree: Option<(u32, u64)>,
+    samples: std::sync::Arc<Samples>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// What the worker `tree` (pid, start time) and what it started hold now; Windows only.
-fn tree_memory_now(tree: Option<(u32, u64)>) -> Option<TreeMemory> {
-    #[cfg(windows)]
-    {
-        let (pid, started) = tree?;
-        tree_memory(pid, Some(started))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = tree;
-        None
+/// What a `LowWater` has seen, shared with its sampling thread.
+struct Samples {
+    tree: Option<(u32, u64)>,
+    /// The commit limit less free commit, and what the miner's own processes held (`ours_now`), at
+    /// the start: what `foreign_commit_growth` measures from. Windows only.
+    committed_start: Option<u64>,
+    ours_start: Option<CommitHeld>,
+    lowest: std::sync::atomic::AtomicU64,
+    tree_peak: std::sync::atomic::AtomicU64,
+    tree_ram_peak: std::sync::atomic::AtomicU64,
+    /// A reading of the worker's processes missed one of them, or had no job to go by.
+    tree_incomplete: std::sync::atomic::AtomicBool,
+    /// The most the host's commit had grown for something other than the miner's own processes, at
+    /// a sample where free commit was at the low-water mark (`foreign_commit_growth`)...
+    foreign: std::sync::atomic::AtomicU64,
+    /// ... and whether such a sample could not tell.
+    foreign_unknown: std::sync::atomic::AtomicBool,
+}
+
+impl Samples {
+    /// Read the host's commit and the worker's processes once, and keep what matters. Windows only:
+    /// elsewhere there is no commit limit to read.
+    fn take(&self) {
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::Ordering;
+            if let Some(status) = win32::memory_status() {
+                self.lowest.fetch_min(status.commit_free, Ordering::AcqRel);
+                if status.commit_free <= HOST_SHORT_LOW_WATER_BYTES {
+                    let foreign = self
+                        .committed_start
+                        .zip(self.ours_start)
+                        .and_then(|(c, o)| {
+                            foreign_commit_growth(
+                                c,
+                                o,
+                                status.commit_limit.saturating_sub(status.commit_free),
+                                ours_now(),
+                            )
+                        });
+                    match foreign {
+                        Some(f) => {
+                            self.foreign.fetch_max(f, Ordering::AcqRel);
+                        }
+                        None => self.foreign_unknown.store(true, Ordering::Release),
+                    }
+                }
+            }
+            if let Some((pid, started)) = self.tree {
+                let held = job_commit_of(pid).unwrap_or_else(|| {
+                    let tree = tree_memory(pid, Some(started)).unwrap_or_default();
+                    CommitHeld {
+                        private: tree.commit,
+                        shared: 0,
+                        ram: tree.ram,
+                        complete: false,
+                    }
+                });
+                self.tree_peak.fetch_max(held.commit(), Ordering::AcqRel);
+                self.tree_ram_peak.fetch_max(held.ram, Ordering::AcqRel);
+                if !held.complete {
+                    self.tree_incomplete.store(true, Ordering::Release);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (self.tree, self.committed_start, self.ours_start);
     }
 }
 
@@ -2994,34 +3223,41 @@ impl LowWater {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::Arc;
         let tree = tree.filter(|(pid, started)| *pid != 0 && *started != 0);
+        #[cfg(windows)]
+        let (start, committed_start, ours_start) = match win32::memory_status() {
+            Some(s) => (
+                Some(s.commit_free),
+                Some(s.commit_limit.saturating_sub(s.commit_free)),
+                Some(ours_now()),
+            ),
+            None => (None, None, None),
+        };
+        #[cfg(not(windows))]
+        let (start, committed_start, ours_start) = (None, None, None);
         let watch = Self {
-            start: commit_bytes().map(|(_, free)| free),
-            lowest: Arc::new(AtomicU64::new(u64::MAX)),
-            tree_peak: Arc::new(AtomicU64::new(0)),
-            tree_ram_peak: Arc::new(AtomicU64::new(0)),
-            tree,
+            start,
+            samples: Arc::new(Samples {
+                tree,
+                committed_start,
+                ours_start,
+                lowest: AtomicU64::new(u64::MAX),
+                tree_peak: AtomicU64::new(0),
+                tree_ram_peak: AtomicU64::new(0),
+                tree_incomplete: AtomicBool::new(false),
+                foreign: AtomicU64::new(0),
+                foreign_unknown: AtomicBool::new(false),
+            }),
             stop: Arc::new(AtomicBool::new(false)),
         };
         if cfg!(windows) {
             watch.sample();
-            let (lowest, peak, ram_peak, stop) = (
-                watch.lowest.clone(),
-                watch.tree_peak.clone(),
-                watch.tree_ram_peak.clone(),
-                watch.stop.clone(),
-            );
+            let (samples, stop) = (watch.samples.clone(), watch.stop.clone());
             let spawned = std::thread::Builder::new()
                 .name("host-low-water".into())
                 .spawn(move || {
                     while !stop.load(Ordering::Acquire) {
                         std::thread::sleep(LOW_WATER_SAMPLE);
-                        if let Some((_, free)) = commit_bytes() {
-                            lowest.fetch_min(free, Ordering::AcqRel);
-                        }
-                        if let Some(now) = tree_memory_now(tree) {
-                            peak.fetch_max(now.commit, Ordering::AcqRel);
-                            ram_peak.fetch_max(now.ram, Ordering::AcqRel);
-                        }
+                        samples.take();
                     }
                 });
             if let Err(e) = spawned {
@@ -3033,30 +3269,51 @@ impl LowWater {
 
     /// Sample now, as well as on the thread's schedule.
     pub fn sample(&self) {
-        if let Some((_, free)) = commit_bytes() {
-            self.lowest
-                .fetch_min(free, std::sync::atomic::Ordering::AcqRel);
-        }
-        if let Some(now) = tree_memory_now(self.tree) {
-            self.tree_peak
-                .fetch_max(now.commit, std::sync::atomic::Ordering::AcqRel);
-            self.tree_ram_peak
-                .fetch_max(now.ram, std::sync::atomic::Ordering::AcqRel);
-        }
+        self.samples.take();
     }
 
-    /// The most the worker's tree COMMITTED at once, of the samples, or `None` if none was read.
+    /// The most the worker's processes COMMITTED at once, of the samples (section commit
+    /// included), or `None` if none was read.
     pub fn tree_peak(&self) -> Option<u64> {
-        Some(self.tree_peak.load(std::sync::atomic::Ordering::Acquire)).filter(|v| *v != 0)
-    }
-
-    /// The most the worker's tree held in RAM at once, of the samples, or `None` if none was read.
-    pub fn tree_ram_peak(&self) -> Option<u64> {
         Some(
-            self.tree_ram_peak
+            self.samples
+                .tree_peak
                 .load(std::sync::atomic::Ordering::Acquire),
         )
         .filter(|v| *v != 0)
+    }
+
+    /// The most the worker's processes held in RAM at once, of the samples, or `None` if none was
+    /// read.
+    pub fn tree_ram_peak(&self) -> Option<u64> {
+        Some(
+            self.samples
+                .tree_ram_peak
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+        .filter(|v| *v != 0)
+    }
+
+    /// Whether every sample read all of the worker's processes, by its job: the peaks are then the
+    /// processes' whole, not a floor.
+    pub fn tree_complete(&self) -> bool {
+        self.tree_peak().is_some()
+            && !self
+                .samples
+                .tree_incomplete
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether, by the miner's own reading, the host's commit ran short while the proof ran for
+    /// something other than its own processes: at a sample with free commit at the low-water mark
+    /// (`HOST_SHORT_LOW_WATER_BYTES`), it had grown since the start by `HOST_SHORT_FALL_BYTES` or more
+    /// that every worker's job and the miner do not hold (`foreign_commit_growth`), with every one of
+    /// those processes read at both ends. A best reading: commit a worker leaves outside every
+    /// process the miner reads is not seen (`foreign_commit_growth`).
+    pub fn foreign_shortage(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        !self.samples.foreign_unknown.load(Ordering::Acquire)
+            && self.samples.foreign.load(Ordering::Acquire) >= HOST_SHORT_FALL_BYTES
     }
 
     /// Free commit when it started, or `None` if it was not read.
@@ -3066,7 +3323,12 @@ impl LowWater {
 
     /// The least seen, or `None` if nothing was read.
     pub fn lowest(&self) -> Option<u64> {
-        Some(self.lowest.load(std::sync::atomic::Ordering::Acquire)).filter(|v| *v != u64::MAX)
+        Some(
+            self.samples
+                .lowest
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+        .filter(|v| *v != u64::MAX)
     }
 }
 
@@ -4914,6 +5176,73 @@ mod windows_commit_tests {
             learned_host_peak(&tiny, Some(20), total),
             Some(MIN_TRUSTED_PEAK_BYTES)
         );
+    }
+
+    /// Whose doing a rise of the host's commit was, by the miner's reading: what grew that no
+    /// process of its own holds. What the miner's processes commit privately (a card's memory
+    /// included, under WDDM) or put in sections is theirs however they spread it; the page file
+    /// growing or shrinking moves nothing; another program's commit is foreign; an unread process
+    /// leaves it unknown.
+    #[test]
+    fn a_commit_rise_is_foreign_only_past_what_the_miners_processes_hold() {
+        let ours = |private: u64, shared: u64| CommitHeld {
+            private,
+            shared,
+            ram: 0,
+            complete: true,
+        };
+        let start = ours(40 * GIB, 0);
+        // A proof's own growth, VRAM included (a card out of memory on a busy host): ours.
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 80 * GIB, ours(60 * GIB, 0)),
+            Some(0)
+        );
+        // Another program took 6 GiB beside it.
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 86 * GIB, ours(60 * GIB, 0)),
+            Some(6 * GIB)
+        );
+        // Sections a worker makes are its own, however many of its processes hold them.
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 70 * GIB, ours(40 * GIB, 10 * GIB)),
+            Some(0)
+        );
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 70 * GIB, ours(40 * GIB, 30 * GIB)),
+            Some(0)
+        );
+        // A section spread over four processes before and closed after, then a new one made: what
+        // ours hold now is all that counts, and it only ever lowers the answer.
+        let spread = ours(40 * GIB, 12 * GIB);
+        assert_eq!(
+            foreign_commit_growth(63 * GIB, spread, 65 * GIB, ours(40 * GIB, 5 * GIB)),
+            Some(0)
+        );
+        // Ours giving memory back while another program takes it: the other program's.
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 60 * GIB, ours(30 * GIB, 0)),
+            Some(10 * GIB)
+        );
+        // The commit limit moving (a page file growing or shrinking) is not a rise: committed is
+        // the limit less free commit, both read at once, so only what is committed counts.
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 58 * GIB, ours(40 * GIB, 0)),
+            Some(0)
+        );
+        // A process of ours that could not be read, at either end: unknown.
+        let unread = CommitHeld {
+            complete: false,
+            ..ours(40 * GIB, 0)
+        };
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, unread, 80 * GIB, start),
+            None
+        );
+        assert_eq!(
+            foreign_commit_growth(60 * GIB, start, 80 * GIB, unread),
+            None
+        );
+        assert_eq!(ours(3, 4).commit(), 7);
     }
 
     /// A failure is the host's when free commit was at the low-water bound during the proof and

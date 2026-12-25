@@ -469,6 +469,42 @@ fn whole_journal(journal: Option<Vec<u8>>, journal_len: u64) -> Option<Vec<u8>> 
 /// is logged anyway.
 const MEASURE_LIMIT_PAGE_EVERY: Duration = Duration::from_secs(60 * 60);
 
+/// How often at most a proof that failed while the host was short of commit for something other
+/// than the miner's own processes pages the operator ([`note_host_commit_short`]).
+const HOST_COMMIT_SHORT_PAGE_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Windows: a proof on `key` failed while free commit was at the low-water mark (`lowest` at the
+/// lowest), and by the miner's own reading what had been taken was not held by its processes
+/// (`memory::LowWater::foreign_shortage`): the host itself is short of commit. The attempt counts
+/// against the job all the same (a worker can hold commit where the miner does not see it, so its
+/// reading cannot excuse one). Logged each time, paged at most every
+/// [`HOST_COMMIT_SHORT_PAGE_EVERY`].
+fn note_host_commit_short(key: &str, lowest: Option<u64>) {
+    static LAST_PAGE: Mutex<Option<Instant>> = Mutex::new(None);
+    let free = lowest.map_or_else(
+        || "unknown".to_string(),
+        |b| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64),
+    );
+    let now = Instant::now();
+    let mut last = LAST_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if page_due(*last, now, HOST_COMMIT_SHORT_PAGE_EVERY) {
+        *last = Some(now);
+        tracing::error!(
+            "PAGE: HOST-COMMIT-SHORT — a proof on {key} failed while the host was out of commit \
+             ({free} free at the lowest), and the miner's own processes did not hold what was \
+             taken: another program, or a page file that could not grow. Each such failure counts \
+             as one of its job's attempts. Commit is RAM plus the page file: close what holds it \
+             (Task Manager, Details, the \"Commit size\" column), or let the page file grow (system \
+             managed, on a disk with free space). (Paged at most once an hour; each one is logged.)"
+        );
+    } else {
+        tracing::warn!(
+            "a proof on {key} failed while the host was out of commit ({free} free at the lowest) \
+             that the miner's own processes do not hold"
+        );
+    }
+}
+
 /// Whether a page is due at `now` when the last one went out at `last` (`None`: never).
 fn page_due(last: Option<Instant>, now: Instant, every: Duration) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= every)
@@ -14052,8 +14088,10 @@ impl WorkerPool {
     }
 
     /// Whether a proof on `key` at `po2` stayed, at its peak (`low_water`), within what was reserved
-    /// for it: `ram_charge` of RAM, and the slot's commit figure. A host shortage it died in then
-    /// came from outside the job (`ShortageFromOutside`). Unknown peaks are not within.
+    /// for it: `ram_charge` of RAM, and the slot's commit figure, by its worker's job read whole
+    /// (`LowWater::tree_complete`; section commit included). Then a host shortage it died in does not
+    /// raise its card's figure, when the miner's own reading put the shortage elsewhere
+    /// (`LowWater::foreign_shortage`). Unknown or partly read peaks are not within.
     fn stayed_within_charge(
         &self,
         key: &str,
@@ -14066,7 +14104,7 @@ impl WorkerPool {
             || low_water
                 .tree_peak()
                 .is_some_and(|p| p <= self.slot_commit_peak(key, po2));
-        ram && commit
+        ram && commit && low_water.tree_complete()
     }
 
     /// What a proof at `po2` on the slot `key` is charged in COMMIT (Windows): what that card's real
@@ -18967,9 +19005,7 @@ impl WorkerPool {
 
             // Don't count intentional kills (timeout/cancel) as failures —
             // otherwise 3 timeouts permanently retire the slot. A host OOM is likewise not the
-            // slot's fault.
-            // The proof stayed within its reservation while the host ran short (`stayed_within_charge`).
-            let mut outside = false;
+            // slot's fault, though the attempt is the job's (below).
             if entry.intentional_kill.load(Ordering::Acquire) {
                 // The watchdog ended a proof that ran past what its size can take and well before
                 // the job's deadline: the worker stopped answering (a driver hang, most often). Not
@@ -18993,14 +19029,13 @@ impl WorkerPool {
                     Self::note_hang(&mut slot, key);
                 }
             } else if host_oom {
-                outside = self.stayed_within_charge(key, po2, want, &low_water);
                 if cfg!(windows) {
                     tracing::error!(
                         "Worker {key} died while the host was OUT OF COMMIT ({} free at the \
-                         lowest). This is an environmental limit, not a prover fault, and it is not \
-                         counted against this GPU. Commit is RAM plus the page file (Task Manager, \
-                         Performance, Memory, \"Committed\"): a system-managed page file grows by \
-                         itself, a fixed-size one limits it.",
+                         lowest). Not counted against this GPU; the attempt counts against the \
+                         job. Commit is RAM plus the page file (Task Manager, Performance, Memory, \
+                         \"Committed\"): a system-managed page file grows by itself, a fixed-size \
+                         one limits it.",
                         low_water
                             .lowest()
                             .map(|b| format!("{:.1} GiB", b as f64 / 1024.0 / 1024.0 / 1024.0))
@@ -19023,16 +19058,17 @@ impl WorkerPool {
                          investigating the prover."
                     );
                 }
-                if outside {
-                    tracing::warn!(
-                        "{key}: its proof stayed within the memory reserved for it; the host ran \
-                         short for another reason (another program, or the page file not growing in \
-                         time). Not held against the job, and its card's figure is not raised."
-                    );
+                // Whose doing, by the miner's own reading: something other than its own processes
+                // took the commit (`LowWater::foreign_shortage`) while the proof stayed within its
+                // charge. Then the card's figure is not raised (it covered this job), and the
+                // operator is told the host itself is short. Otherwise the figure did not cover the
+                // job: raise it. Never a reason to excuse the attempt: a worker can hold commit
+                // where the miner does not see it.
+                let foreign = low_water.foreign_shortage();
+                if foreign {
+                    note_host_commit_short(key, low_water.lowest());
                 }
-                // As below: the card's learned figure did not cover this job, unless the proof
-                // stayed within it (the shortage came from elsewhere): raise it then, not otherwise.
-                if !outside {
+                if !(foreign && self.stayed_within_charge(key, po2, want, &low_water)) {
                     self.raise_learned_after_shortage(key, po2);
                 }
                 Self::mark_slot_dead(&mut slot, entry);
@@ -19041,22 +19077,20 @@ impl WorkerPool {
                 Self::note_death_mid_proof(&mut slot, key);
             }
 
-            // Report it to the CALLER as a memory shortage, not as a prover failure, so the retry
-            // loop waits for the host instead of excluding a healthy slot and releasing the job.
+            // Report it to the CALLER as a memory shortage the proof ran into (`attempted`), not as
+            // a prover failure, so the retry loop does not exclude a healthy slot. It counts the
+            // attempt: whether the worker's own processes took the commit cannot be told for sure.
             if host_oom {
-                let err = anyhow::Error::new(zkminer_prover_protocol::types::HostMemoryShortage {
-                    kind: zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
-                    attempted: true,
-                    slot_key: key.to_string(),
-                    needed: want,
-                    reserved: self.reserved_host_memory(),
-                    available: crate::memory::mem_available_bytes().unwrap_or(0),
-                });
-                return Err(if outside {
-                    err.context(zkminer_prover_protocol::types::ShortageFromOutside)
-                } else {
-                    err
-                });
+                return Err(anyhow::Error::new(
+                    zkminer_prover_protocol::types::HostMemoryShortage {
+                        kind: zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
+                        attempted: true,
+                        slot_key: key.to_string(),
+                        needed: want,
+                        reserved: self.reserved_host_memory(),
+                        available: crate::memory::mem_available_bytes().unwrap_or(0),
+                    },
+                ));
             }
 
             // Stopped because Windows was paging the proof off its card for another program's memory:
@@ -19266,29 +19300,29 @@ impl WorkerPool {
                     slot_key: key.to_string(),
                     message: message.clone(),
                 };
-                // Windows: out of memory while the HOST was out of it is not the card's doing, and
-                // must not exclude the card or lower what it proves at
-                // (`memory::windows_failure_is_host_shortage`). The worker is restarted all the
-                // same, its allocations having failed part-way.
+                // Windows: out of memory while the HOST was out of it, for something other than
+                // the miner's own processes (`LowWater::foreign_shortage`), is not the card's
+                // doing, and must not exclude the card or lower what it proves at. A fall of free
+                // commit that the miner's own processes explain is not that: under WDDM a card's
+                // memory is commit, so a card out of memory on a busy host lowers free commit by
+                // what its proof allocated before it ran out, and that is the card's. The worker is
+                // restarted all the same, its allocations having failed part-way.
                 low_water.sample();
                 if cfg!(windows)
                     && matches!(kind, ErrorKind::ResourceExhausted)
-                    && crate::memory::windows_failure_is_host_shortage(
-                        None,
-                        low_water.started_at(),
-                        low_water.lowest(),
-                    )
+                    && low_water.foreign_shortage()
                 {
                     tracing::error!(
                         "Worker {key} ran out of memory while the host was out of commit ({:.1} \
-                         GiB free at the lowest): not counted against this GPU. Commit is RAM plus \
-                         the page file; a fixed-size page file limits it. Restarting the worker.",
+                         GiB free at the lowest) that the miner's own processes do not hold: not \
+                         counted against this GPU; the attempt counts against the job. Commit is RAM \
+                         plus the page file; a fixed-size page file limits it. Restarting the \
+                         worker.",
                         low_water.lowest().unwrap_or(0) as f64 / 1024.0 / 1024.0 / 1024.0,
                     );
-                    // The card's figure did not cover this job, unless the proof stayed within it
-                    // (the shortage came from elsewhere): raise it then, not otherwise.
-                    let outside = self.stayed_within_charge(key, po2, want, &low_water);
-                    if !outside {
+                    note_host_commit_short(key, low_water.lowest());
+                    // The card's figure covered this job if the proof stayed within it.
+                    if !self.stayed_within_charge(key, po2, want, &low_water) {
                         self.raise_learned_after_shortage(key, po2);
                     }
                     entry.clear_pid();
@@ -19296,20 +19330,16 @@ impl WorkerPool {
                         h.kill();
                     }
                     Self::mark_slot_dead(&mut slot, entry);
-                    let err =
-                        anyhow::Error::new(zkminer_prover_protocol::types::HostMemoryShortage {
+                    return Err(anyhow::Error::new(
+                        zkminer_prover_protocol::types::HostMemoryShortage {
                             kind: zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
                             attempted: true,
                             slot_key: key.to_string(),
                             needed: want,
                             reserved: self.reserved_host_memory(),
                             available: crate::memory::mem_available_bytes().unwrap_or(0),
-                        });
-                    return Err(if outside {
-                        err.context(zkminer_prover_protocol::types::ShortageFromOutside)
-                    } else {
-                        err
-                    });
+                        },
+                    ));
                 }
                 if matches!(kind, ErrorKind::ResourceExhausted) {
                     tracing::warn!("Worker {key} OOM — killing for respawn with clean GPU state");
@@ -29628,7 +29658,7 @@ mod learned_host_peak_tests {
         assert!(prove[died..].contains("} else if host_oom {"));
         assert!(prove[died..].contains("Self::mark_slot_failed(&mut slot, entry);"));
         let reported = prove
-            .find("crate::memory::windows_failure_is_host_shortage(\n                        None,")
+            .find("&& low_water.foreign_shortage()")
             .expect("a reported out-of-memory is asked");
         let lowered = prove
             .find("self.lower_sp1_shard_cap(")

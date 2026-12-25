@@ -552,6 +552,33 @@ pub(crate) fn capped_job(rate: u32) -> std::io::Result<(OwnedHandle, std::io::Re
     }
 }
 
+/// What the processes of `job` (its nested jobs' included) have committed privately, in bytes, by
+/// the job's own accounting (`JobObjectMemoryUsageInformation`): `(now, the most so far)`. Counts
+/// every process in the job, one that refuses to be opened included, and under WDDM the VRAM they
+/// allocated; not what pagefile-backed sections take. `None` if the job cannot be asked.
+pub(crate) fn job_private_commit(job: &OwnedHandle) -> Option<(u64, u64)> {
+    const JOB_OBJECT_MEMORY_USAGE_INFORMATION: i32 = 28;
+    /// `JOBOBJECT_MEMORY_USAGE_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryUsage {
+        job_memory: u64,
+        peak_job_memory_used: u64,
+    }
+    let mut usage = MemoryUsage::default();
+    // SAFETY: a valid job handle; `usage` is this call's own and sized by `length`.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JOB_OBJECT_MEMORY_USAGE_INFORMATION,
+            (&mut usage as *mut MemoryUsage).cast(),
+            std::mem::size_of::<MemoryUsage>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some((usage.job_memory, usage.peak_job_memory_used))
+}
+
 /// Put `process` in `job` (a [`new_worker_job`]). For tests: a worker is created in its job
 /// (`windows_sandbox::spawn`), never put in one afterwards.
 #[cfg(test)]

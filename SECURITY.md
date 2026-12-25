@@ -1176,14 +1176,27 @@ escape its executor:
   be given the limit is not started. Pagefile-backed sections are outside a job's limit. Proving
   workers have none: under WDDM a process's VRAM is charged to its commit, and no Windows run has
   measured the peaks such a limit would have to stay above on every card.
-- **Whose failure it is.** A failed proof is the host's memory shortage (retried without counting
-  an attempt, nothing held against the job) only when the miner itself measured free commit at
-  its low-water mark while the proof ran, never on the worker's exit code alone. A proof stopped
-  because Windows was moving its memory off the card is the card being short for another
-  program's memory only when other programs' memory on that card grew while the proof ran, or
-  they held 1 GiB or more of it when it started; otherwise the proof's own memory did not fit, and
-  the attempt counts as failed. A worker chooses its exit code and how much memory it asks for,
-  so neither is taken as its word that the fault lies elsewhere.
+- **Whose failure it is.** A proof that dies (or reports itself out of memory) while the host is
+  out of commit counts as one of its job's attempts, and if its last attempt ends so the program
+  and submitter are marked, as for any failure after a clean measurement. The miner cannot tell
+  soundly whether the worker's own processes took the commit: a worker can hold commit outside
+  every figure the miner reads (a handle passed to another program's process, kernel memory
+  charged to no process), so no such failure is excused. What the miner does read, by each
+  worker's job (every process it started, private commit by the job's own accounting, and the
+  pagefile-backed sections its processes hold), decides only two things: whether the slot is
+  counted as failing (not when the host was short, measured by the miner at its low-water mark,
+  never on the worker's exit code alone) and whether the card's figure is raised (not when the
+  commit was taken by something other than the miner's processes and the proof stayed within
+  its charge). When it puts the shortage outside the miner it pages (`PAGE: HOST-COMMIT-SHORT`, at
+  most hourly): another program, or a page file that cannot grow. A card that reports itself out
+  of memory is the card's, and SP1 tries it one shard size smaller, unless that reading puts the
+  shortage outside the miner: under WDDM a card's memory is commit, so its own proof's growth
+  lowers free commit on a busy host. A proof stopped because Windows was moving its memory off the
+  card is the card being short for another program's memory only when other programs' memory on
+  that card grew while the proof ran, or they held 1 GiB or more of it when it started; otherwise
+  the proof's own memory did not fit, and the attempt counts as failed. A worker chooses its exit
+  code and how much memory it asks for, so neither is taken as its word that the fault lies
+  elsewhere.
 - **What an escaped guest in a Low worker can still do.** Use the network: a Low process has it,
   and no firewall rule is installed. Read what the user's files grant Everyone or Users and the
   user's files without a label or the DACL above (the operator's documents, any other file in the
@@ -1219,7 +1232,9 @@ escape its executor:
   list refuses the account (they then stay, costing disk, until an administrator removes them), hold
   a file it made open so that it cannot be deleted, or hold an oplock on it so that each delete
   waits about ten seconds (the miner deletes such files only on a background thread). It cannot
-  change those directories themselves (above), nor put anything in their place. Reach the GPU
+  change those directories themselves (above), nor put anything in their place. Take the host's
+  commit (a proving worker's job has no commit limit; sections are outside any job's): other
+  proofs on the PC then fail, each as an attempt of its own job. Reach the GPU
   driver's kernel interface. Use what another program's hook brings into it: a hook aimed at
   one of a worker's threads is still loaded there (the job's user-interface limits keep a worker
   from hooking other processes, not others from hooking it: measured), so a hook-based tool of

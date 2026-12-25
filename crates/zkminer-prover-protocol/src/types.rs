@@ -2480,14 +2480,6 @@ impl std::fmt::Display for HostMemoryShortage {
 
 impl std::error::Error for HostMemoryShortage {}
 
-/// Attached (as context) to a [`HostMemoryShortage`] that ran a proof (`attempted`) when the proof's
-/// own worker stayed within the memory reserved for it: the host ran short because of something
-/// else (another program, the page file not growing in time), not because of the job. Such a
-/// failure is not held against the job's program or submitter, and does not raise what its card is
-/// charged.
-#[derive(Debug, Clone, Copy)]
-pub struct ShortageFromOutside;
-
 /// Context on a `HostMemoryShortage` refused only to keep memory for a job that has waited longer
 /// for it (the dispatcher's memory line): the memory is there, but taking it would hold that job up.
 #[derive(Debug, Clone, Copy)]
@@ -2498,15 +2490,6 @@ impl std::fmt::Display for MemoryKeptForWaiter {
         write!(
             f,
             "the memory is kept for a job that has waited longer for it, and is due first"
-        )
-    }
-}
-
-impl std::fmt::Display for ShortageFromOutside {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the host ran short of memory while the proof stayed within what was reserved for it"
         )
     }
 }

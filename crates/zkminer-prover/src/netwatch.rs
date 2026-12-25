@@ -250,7 +250,8 @@ fn count_bound(
 
 #[cfg(windows)]
 pub(crate) use sys::{
-    filetime_now, job_pids_of, register_job, sockets_of_worker, terminate_job_of,
+    filetime_now, job_of, job_pids_of, register_job, sockets_of_worker, terminate_job_of,
+    worker_jobs,
 };
 #[cfg(windows)]
 pub use sys::{job_pids, socket_table, worker_job_pids};
@@ -489,7 +490,8 @@ mod sys {
         jobs.push((pid, Arc::downgrade(job)));
     }
 
-    fn job_of(pid: u32) -> Option<Arc<OwnedHandle>> {
+    /// Worker `pid`'s job, while the worker's handle holds it.
+    pub(crate) fn job_of(pid: u32) -> Option<Arc<OwnedHandle>> {
         let jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner());
         jobs.iter()
             .find(|(p, _)| *p == pid)
@@ -513,6 +515,15 @@ mod sys {
             out.extend(job_pids(&job).unwrap_or_default());
         }
         out
+    }
+
+    /// Every live worker's job (proving and measuring), by its worker's pid: what the miner's own
+    /// processes are, whatever they started (`memory::ours_now`).
+    pub(crate) fn worker_jobs() -> Vec<(u32, Arc<OwnedHandle>)> {
+        let jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner());
+        jobs.iter()
+            .filter_map(|(p, j)| Some((*p, j.upgrade()?)))
+            .collect()
     }
 
     /// The pids of every process in worker `pid`'s job now (empty if it has none, or it cannot be

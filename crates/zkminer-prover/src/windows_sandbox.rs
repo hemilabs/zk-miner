@@ -6624,6 +6624,95 @@ mod tests {
         println!("ALLOCATED {}", buffer.len());
     }
 
+    /// A worker that holds `ZKMINER_TEST_HOLD_MIB` MiB of its own and a pagefile-backed section of
+    /// `ZKMINER_TEST_SECTION_MIB` MiB (what memmap2's anonymous map makes, here never mapped), says
+    /// so, and waits for its stdin to close.
+    #[test]
+    #[ignore = "run by a_workers_job_is_read_whole_sections_included"]
+    fn holding_helper() {
+        if std::env::var(HELPER).as_deref() != Ok("hold") {
+            return;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateFileMappingW(
+                file: Handle,
+                attributes: *const c_void,
+                protect: u32,
+                size_high: u32,
+                size_low: u32,
+                name: *const u16,
+            ) -> Handle;
+        }
+        const PAGE_READWRITE: u32 = 0x04;
+        let mib = |var: &str| std::env::var(var).unwrap().parse::<u64>().unwrap() << 20;
+        let held = std::hint::black_box(vec![1u8; mib("ZKMINER_TEST_HOLD_MIB") as usize]);
+        let size = mib("ZKMINER_TEST_SECTION_MIB");
+        // SAFETY: a pagefile-backed section of `size` bytes, held (never closed) until exit.
+        let section = unsafe {
+            CreateFileMappingW(
+                -1isize as Handle,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                (size >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        println!("HELD {}", held.len());
+        let _ = std::io::stdin().read(&mut [0u8; 1]);
+    }
+
+    /// What a worker holds is read by its job, whole: its private commit by the job's own
+    /// accounting, and the pagefile-backed sections it holds, which no private figure shows (SP1's
+    /// executor maps its trace chunks so). And the miner's processes together hold at least as
+    /// much.
+    #[test]
+    fn a_workers_job_is_read_whole_sections_included() {
+        const MIB: u64 = 1 << 20;
+        let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        env.push((HELPER.into(), "hold".into()));
+        env.push(("ZKMINER_TEST_HOLD_MIB".into(), "64".into()));
+        env.push(("ZKMINER_TEST_SECTION_MIB".into(), "256".into()));
+        let args = [
+            "--ignored",
+            "--exact",
+            "windows_sandbox::tests::holding_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ]
+        .map(OsStr::new);
+        let mut child = spawn(&std::env::current_exe().unwrap(), &args, &env, false).unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        // After the test harness's own words on the same line.
+        while !line.contains("HELD ") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "it ended first");
+        }
+        let held = crate::memory::job_commit_of(child.id()).expect("its job");
+        let ours = crate::memory::ours_now();
+        let accounted = crate::windows_job::job_private_commit(
+            &crate::netwatch::job_of(child.id()).expect("its job, while the handle holds it"),
+        );
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(held.complete, "{held:?}");
+        assert!(held.private >= 64 * MIB, "{held:?}");
+        assert!(held.shared >= 256 * MIB, "{held:?}");
+        assert!(held.ram >= 64 * MIB, "{held:?}");
+        assert!(
+            ours.private >= held.private && ours.shared >= held.shared,
+            "{ours:?}"
+        );
+        let (job_now, job_peak) = accounted.expect("the job's own accounting");
+        assert!(
+            job_now >= 64 * MIB && job_now <= job_peak,
+            "{job_now} {job_peak}"
+        );
+    }
+
     /// A worker started with a commit limit on its job (a measure worker, `spawn_worker_limited`)
     /// that asks for more than the limit is refused it and dies of it, and the miner learns that the
     /// limit was hit from the job itself, not from anything the worker says. One that stays under
