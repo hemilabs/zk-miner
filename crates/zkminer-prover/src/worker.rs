@@ -177,6 +177,7 @@ const REMOTE_PROVER_AND_DEV_ENV: &[&str] = &[
 /// proxy settings that carry credentials ([`is_proxy_with_credentials`]) and
 /// [`GUEST_VISIBLE_ENV`], then the dispatcher's `overrides`, all without
 /// [`REMOTE_PROVER_AND_DEV_ENV`] and the workers' test hooks ([`TEST_HOOK_ENV`]); then on Windows `HOME` and `USERPROFILE` set to the miner's home,
+/// and for an SP1 worker where its stripped circuit is ([`sp1_stripped_circuit_root`]);
 /// `RISC0_PROVER=local`, and for a worker that proves jobs the witness
 /// directories (see [`set_risc0_witness_dirs`], [`NO_WITNESS_DIRS`]). Later entries win.
 fn worker_env(
@@ -212,6 +213,17 @@ fn worker_env(
         env.push(("HOME".into(), home.clone().into()));
         env.push(("USERPROFILE".into(), home.into()));
     }
+    // Windows: an SP1 server builds and reads its stripped Groth16 circuit only beside the circuit
+    // installed at Medium (`SP1_GROTH16_R1CS_CACHE` names the one place it looks). Without it the
+    // server's next place is `<temp>\sp1-groth16`, and a Low worker's temporary directory is the one
+    // every Low worker writes: a copy there, or a marker of the Medium copy held open so it does not
+    // read, would have every card prove with what a guest planted. An operator's own setting is kept.
+    #[cfg(windows)]
+    if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        if let Some(root) = sp1_stripped_circuit_root(&env) {
+            env.push((SP1_R1CS_CACHE_ENV.into(), root.into()));
+        }
+    }
     // risc0's own default anyway (the workers call the local prover and executor directly); set so
     // anything that asks `default_prover` gets it too.
     env.push(("RISC0_PROVER".into(), "local".into()));
@@ -221,6 +233,28 @@ fn worker_env(
         RISC0_WITNESS_DIRS.get(),
     ));
     env
+}
+
+/// The variable that names where the SP1 server keeps its stripped Groth16 circuit, and the only
+/// place it then looks (hemilabs/sp1 `groth16_bn254.rs` `stripped_r1cs_dirs`).
+#[cfg(any(windows, test))]
+const SP1_R1CS_CACHE_ENV: &str = "SP1_GROTH16_R1CS_CACHE";
+
+/// Where an SP1 worker's server keeps its stripped circuit (see `worker_env`): the directory that
+/// holds the Groth16 circuit (`~/.sp1/circuits/groth16`, or `SP1_GROTH16_CIRCUIT_PATH`), which the
+/// Medium install writes and Low processes only read. `None` when `env` names one already (an
+/// operator's, in any case, as Windows reads names) or there is no home to find it in.
+#[cfg(any(windows, test))]
+fn sp1_stripped_circuit_root(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Option<PathBuf> {
+    if env
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(SP1_R1CS_CACHE_ENV))
+    {
+        return None;
+    }
+    zkminer_prover_protocol::sp1_circuit::groth16_dir()?
+        .parent()
+        .map(Path::to_path_buf)
 }
 
 /// The witness directories a worker for `backend` is given, if it `proves` jobs: a risc0 worker the
@@ -3233,6 +3267,44 @@ mod exit_classification_tests {
 // Unix-only, as the `/proc` helpers it tests are.
 /// Review 7 LD-2: what a worker prints is counted, not shown, by default.
 /// A worker's environment without the host's secrets, on every platform.
+#[cfg(test)]
+mod stripped_circuit_env_tests {
+    use super::{sp1_stripped_circuit_root, SP1_R1CS_CACHE_ENV};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    /// An SP1 worker's server keeps its stripped circuit beside the Groth16 circuit the Medium
+    /// install wrote, never in the temporary directory every Low worker shares; an operator's own
+    /// setting (in any case) is kept; on Windows only SP1 workers are told.
+    #[test]
+    fn an_sp1_worker_keeps_its_stripped_circuit_beside_the_installed_one() {
+        // The name hemilabs/sp1's `stripped_r1cs_dirs` reads.
+        assert_eq!(SP1_R1CS_CACHE_ENV, "SP1_GROTH16_R1CS_CACHE");
+        let installed: PathBuf = zkminer_prover_protocol::sp1_circuit::groth16_dir()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(sp1_stripped_circuit_root(&[]), Some(installed.clone()));
+        let own: Vec<(OsString, OsString)> =
+            vec![("sp1_groth16_r1cs_cache".into(), r"D:\own".into())];
+        assert_eq!(sp1_stripped_circuit_root(&own), None);
+        #[cfg(windows)]
+        {
+            let told = |backend: &str, inherited: Vec<(OsString, OsString)>| -> Vec<OsString> {
+                super::worker_env(backend, inherited, &Default::default())
+                    .into_iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(SP1_R1CS_CACHE_ENV))
+                    .map(|(_, v)| v)
+                    .collect()
+            };
+            assert_eq!(told("sp1", Vec::new()), [OsString::from(&installed)]);
+            assert_eq!(told("sp1", own), [OsString::from(r"D:\own")]);
+            assert!(told("risc0", Vec::new()).is_empty());
+        }
+    }
+}
+
 #[cfg(test)]
 mod secret_env_tests {
     use super::is_secret_env_name;
