@@ -517,7 +517,7 @@ fn verdict(kind: Kind, label: Label, look: impl FnOnce() -> Content) -> Verdict 
             ),
             (Kind::Config, Content::Hit) => Verdict::ProviderKey(
                 "a copy of the miner's config a Low process can read (no label, or one without \
-                 no-execute-up), with an RPC URL that may carry a provider's key"
+                 no-execute-up), with an RPC URL that carries a credential (a provider's key)"
                     .to_string(),
             ),
             (Kind::BrokerFile, Content::Hit) => Verdict::ProviderKey(
@@ -575,10 +575,18 @@ fn broker_label(copy: &Path) -> Label {
     }
 }
 
-/// Whether `text` holds a URL with more than a scheme and a host: user information, a path other
-/// than `/`, a query or a fragment, where RPC providers put API keys (`.../v2/<key>`,
-/// `?apikey=`). A public endpoint with a path is counted too: this is a warning.
+/// Whether `text` holds a URL with a credential part, where RPC providers put API keys: user
+/// information, a query or a fragment (`?apikey=`), or a path segment that reads as a token (20 or
+/// more letters, digits, `-` or `_`: `/v2/<key>`, `/v3/<key>`). A plain path does not count: the
+/// built-in public endpoints (`https://testnet.rpc.hemi.network/rpc`) carry no key, and saying so
+/// at every start would teach the operator to ignore the page.
 fn has_keyed_url(text: &[u8]) -> bool {
+    let token = |segment: &[u8]| {
+        segment.len() >= 20
+            && segment
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
     let mut rest = text;
     while let Some(at) = rest.windows(3).position(|w| w == b"://") {
         let after = &rest[at + 3..];
@@ -592,7 +600,12 @@ fn has_keyed_url(text: &[u8]) -> bool {
             .position(|&b| matches!(b, b'/' | b'?' | b'#'))
             .unwrap_or(url.len());
         let (authority, tail) = url.split_at(host_end);
-        if authority.contains(&b'@') || !(tail.is_empty() || tail == b"/") {
+        let path_end = tail
+            .iter()
+            .position(|&b| matches!(b, b'?' | b'#'))
+            .unwrap_or(tail.len());
+        let (path, query) = tail.split_at(path_end);
+        if authority.contains(&b'@') || query.len() > 1 || path.split(|&b| b == b'/').any(token) {
             return true;
         }
         rest = &after[end..];
@@ -1457,13 +1470,23 @@ mod tests {
     #[test]
     fn copies_that_may_hold_a_provider_key_are_said_not_refused() {
         assert!(has_keyed_url(
-            b"rpc_url = \"https://eth-mainnet.g.alchemy.com/v2/abc\""
+            b"rpc_url = \"https://eth-mainnet.g.alchemy.com/v2/AbCdEfGhIjKlMnOpQrStUv12\""
         ));
         assert!(has_keyed_url(
             b"rpc_url = 'https://rpc.example.org/?apikey=abc'"
         ));
         assert!(has_keyed_url(b"url = \"wss://user:pass@node.example.org\""));
         assert!(has_keyed_url(b"a = \"https://rpc.example.org#k\""));
+        // The public defaults, and paths that are not tokens: no key.
+        assert!(!has_keyed_url(
+            b"rpc_url = \"https://testnet.rpc.hemi.network/rpc\""
+        ));
+        assert!(!has_keyed_url(
+            b"u = \"https://rpc.hemi.network/rpc/v1/eth-mainnet-rpc\""
+        ));
+        assert!(has_keyed_url(
+            b"u = \"https://x.infura.io/v3/9aa3d95b3bc440fa88ea12eaa4456161\""
+        ));
         assert!(!has_keyed_url(
             b"rpc_url = \"https://rpc.example.org/\"\nb = \"https://x.org\""
         ));

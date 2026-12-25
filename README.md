@@ -1684,8 +1684,9 @@ Worth knowing:
   and in UTF-16, which PowerShell's `>` writes), or a snapshot hive (or its `.LOG1`/`.LOG2`) that
   holds a value of that name, even one deleted since whose bytes stay in the file, keeps the
   workers from starting (`PAGE: SECRETS-IN-SNAPSHOT`); a copy it cannot check is only paged
-  (`PAGE: SNAPSHOT-UNCHECKED`) and warned of. An open copy of the config with an RPC URL past its
-  host, or of a witness broker file from before the miner gave it its DACL, may hold a provider's
+  (`PAGE: SNAPSHOT-UNCHECKED`) and warned of. An open copy of the config with an RPC URL that carries
+  a credential (user information, a query, or a token-like path segment such as `/v2/<key>`; the
+  built-in public endpoints carry none), or of a witness broker file from before the miner gave it its DACL, may hold a provider's
   key, never the signing key: it is paged (`PAGE: PROVIDER-KEYS-IN-SNAPSHOT`, and a doctor
   warning) and the workers start; replace the key at the provider, or delete the restore points. To remove them, as an administrator: `vssadmin list shadows` shows each snapshot's
   id and its "Shadow Copy Volume" (the `HarddiskVolumeShadowCopy<N>` device the page names), and
