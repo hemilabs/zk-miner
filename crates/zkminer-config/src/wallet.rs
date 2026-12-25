@@ -216,7 +216,7 @@ fn load_from_file(path: Option<&str>) -> Result<PrivateKeySigner> {
     if let Some((problems, fix)) = windows_key_acl_problems(std::path::Path::new(path)) {
         tracing::warn!(
             "Key file {path} is not private to this user ({}). Fix with, as its owner or an \
-             administrator, in cmd or PowerShell: {fix}",
+             administrator, in cmd or PowerShell: `{fix}`",
             problems.join("; "),
         );
     }
@@ -382,7 +382,7 @@ fn check_private(path: &std::path::Path) -> Result<()> {
         if !problems.is_empty() {
             bail!(
                 "{} is not private to this user ({}), so it is not used as the key. If this key \
-                 is yours, as its owner or an administrator, in cmd or PowerShell, run: {} \
+                 is yours, as its owner or an administrator, in cmd or PowerShell, run `{}` \
                  (Administrators as its owner is accepted when the ACL is otherwise clean); if \
                  you did not put it there, do not use it",
                 path.display(),
@@ -779,12 +779,15 @@ fn key_file_exposure(
     })
 }
 
-/// The `icacls` commands that leave the key file at `path` (owner and DACL `sddl`) to the user
+/// The `icacls` commands that leave the key file at `path` (owner and DACL `view`) to the user
 /// `user` and SYSTEM, as [`create_private`] makes one: the user as its owner if it is someone
 /// else's, then no inherited entry, full access for the two, and every other account's entry of the
 /// file's own removed (`/inheritance:r` takes away only the inherited ones; measured). Accounts by
-/// SID (`*S-1-...`) and every argument quoted, so each line works as typed in cmd and in
-/// PowerShell (which expands no `%USERNAME%`, and reads `(R,WO)` unquoted as an expression).
+/// SID (`*S-1-...`) and every argument quoted, so each command works as typed in cmd and in
+/// PowerShell (which expands no `%USERNAME%`, and reads `(R,WO)` unquoted as an expression). Two
+/// are joined by `` `, then ` ``: every text that gives the remedy quotes it whole in backticks,
+/// so each command stands in backticks of its own and is pasted alone (one line with both hands
+/// the second to the first as arguments).
 #[cfg(any(windows, test))]
 fn private_key_file_fix(view: &AclView, user: &str, path: &std::path::Path) -> String {
     const INHERITED_ACE: u8 = 0x10;
@@ -814,7 +817,7 @@ fn private_key_file_fix(view: &AclView, user: &str, path: &std::path::Path) -> S
         }
     }
     lines.push(set);
-    lines.join(", then ")
+    lines.join("`, then `")
 }
 
 /// Windows security descriptors as SDDL, for [`check_private`] and the tests.
@@ -2228,18 +2231,21 @@ mod tests {
         assert!(e.why.contains("owned by S-1-5-32-545"), "{e:?}");
         assert!(
             e.fix.starts_with(&format!(
-                r#"icacls "C:\zk dir\key" /setowner "*{user}", then icacls"#
+                r#"icacls "C:\zk dir\key" /setowner "*{user}"`, then `icacls"#
             )),
             "{}",
             e.fix
         );
-        // Every account is quoted, and none is a name a shell expands.
+        // Every account is quoted, and none is a name a shell expands; quoted in a message, each
+        // command stands in backticks of its own.
         for arg in e.fix.split(' ').filter(|a| a.contains("*S-")) {
             assert!(
-                arg.starts_with("\"*S-") && arg.trim_end_matches(',').ends_with('"'),
+                arg.starts_with("\"*S-") && arg.trim_end_matches([',', '`']).ends_with('"'),
                 "{arg}"
             );
         }
+        let quoted = format!("run `{}`", e.fix);
+        assert_eq!(quoted.matches('`').count(), 4, "{quoted}");
         let text = key_file_readable_text(r"C:\zk dir\key", &e);
         assert!(text.starts_with("PAGE: KEY-FILE-READABLE "), "{text}");
     }
@@ -2504,26 +2510,29 @@ mod tests {
             };
             let page = key_file_readable_page(&wallet).expect("a page");
             assert!(page.starts_with("PAGE: KEY-FILE-READABLE "), "{page}");
-            let status = if shell == "cmd" {
-                std::process::Command::new("cmd")
-                    .arg("/c")
-                    .raw_arg(&exposure.fix)
-                    .output()
-                    .unwrap()
-            } else {
-                let script = dir.join("remedy.ps1");
-                std::fs::write(&script, &exposure.fix).unwrap();
-                std::process::Command::new("powershell")
-                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                    .arg(&script)
-                    .output()
-                    .unwrap()
-            };
-            assert!(
-                status.status.success(),
-                "{shell}: {}",
-                String::from_utf8_lossy(&status.stdout)
-            );
+            // Each command as pasted on its own (the text quotes each in backticks of its own).
+            for command in exposure.fix.split("`, then `") {
+                let status = if shell == "cmd" {
+                    std::process::Command::new("cmd")
+                        .arg("/c")
+                        .raw_arg(command)
+                        .output()
+                        .unwrap()
+                } else {
+                    let script = dir.join("remedy.ps1");
+                    std::fs::write(&script, command).unwrap();
+                    std::process::Command::new("powershell")
+                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                        .arg(&script)
+                        .output()
+                        .unwrap()
+                };
+                assert!(
+                    status.status.success(),
+                    "{shell}: {command}: {}",
+                    String::from_utf8_lossy(&status.stdout)
+                );
+            }
             assert_eq!(windows_key_file_exposure(path), None, "{shell}");
             assert_eq!(key_file_readable_page(&wallet), None, "{shell}");
             check_private(path).unwrap();
