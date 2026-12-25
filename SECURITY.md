@@ -1458,9 +1458,11 @@ no second one):
   `::1` first, which a node bound to IPv4 leaves free for any account. On Windows a Low-integrity
   worker keeps the network and can end a node run as an ordinary program of the user's, so before
   each request to such an endpoint the miner reads who listens there (`GetExtendedTcpTable`) and
-  sends nothing to one of its own workers, to a process below Medium integrity, or to one of an
-  account other than its own, SYSTEM, LOCAL SERVICE, NETWORK SERVICE and those named in `[chain]
-  rpc_listener_accounts` (`PAGE: RPC-LISTENER-UNTRUSTED`; the endpoint then counts as
+  sends nothing while two processes listen at the address and port a connection goes to (one took
+  the port beside the other, whatever `rpc_listener_accounts` says), nor to one of its own workers,
+  to a process below Medium integrity, or to one of an account other than its own, SYSTEM, LOCAL
+  SERVICE, NETWORK SERVICE and those named in `[chain] rpc_listener_accounts` (`PAGE:
+  RPC-LISTENER-UNTRUSTED`; the endpoint then counts as
   unreachable). Windows does not let a standard account read another account's processes, a
   service's included, so a listener that is a running service's process is judged as the account
   the service manager starts that service as (which only an administrator can change): a node run

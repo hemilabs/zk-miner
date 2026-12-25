@@ -14,6 +14,9 @@
 //! at its port, else its family's wildcard there; a dual-stack IPv6 socket is listed in the IPv4
 //! table too) and judges the process that owns each one ([`judge`]). A wildcard socket beside one
 //! on the address never gets the connection, so it cannot cut the miner off a working node:
+//! - never two processes at once where the connection goes, whatever the list below says: one
+//!   took the port beside the other (a socket option the first set allows that, as WSL's localhost
+//!   relay does), and either may be given a connection;
 //! - never one of this miner's workers (a process in a worker's job);
 //! - never one below Medium integrity (the workers are Low, as are other programs' sandboxes);
 //! - one of this account, of SYSTEM, LOCAL SERVICE or NETWORK SERVICE (a node run as a service),
@@ -254,6 +257,10 @@ pub enum Untrusted {
     OtherAccount(Sid),
     /// Its account cannot be read from this one, and `rpc_listener_accounts` names none.
     Unidentified,
+    /// Another process (this pid) listens at the same address and port: one took it beside the
+    /// other (a socket option the first set allows that, as WSL's localhost relay does), so either
+    /// may be given a connection.
+    Shared(u32),
 }
 
 /// Whether `l` may answer the requests of a miner running as `me`, under `policy`.
@@ -527,6 +534,19 @@ impl ListenerGuard {
                 });
             return Look::Nobody { v6 };
         }
+        // Two processes where the connection goes: either may get it, so neither is trusted,
+        // whatever the list says (a squatter beside a node that let its port be shared).
+        if let Some(&(local, other)) = reach.iter().find(|(_, pid)| *pid != reach[0].1) {
+            let (_, pid) = reach[0];
+            let l = Listener {
+                pid,
+                local,
+                worker: workers.contains(&pid),
+                token: None,
+                service: None,
+            };
+            return Look::Untrusted(l, Untrusted::Shared(other));
+        }
         let mut trusted = Vec::with_capacity(reach.len());
         for (local, pid) in reach {
             let worker = workers.contains(&pid);
@@ -673,6 +693,10 @@ impl ListenerGuard {
                 ),
                 _ => format!("a process of another account ({})", account_label(sid)),
             },
+            Untrusted::Shared(other) => format!(
+                "one of two processes listening at the same address and port (the other is pid \
+                 {other}): one took the port beside the other, so either may be given a connection"
+            ),
             Untrusted::Unidentified => "a process whose account this one cannot read: another \
                                         account's, a service's, or one that keeps its token from \
                                         this account"
@@ -691,6 +715,12 @@ fn advice(why: &Untrusted, what: &str) -> String {
              machine\""
                 .to_string()
         }
+        Untrusted::Shared(_) => format!(
+            "Whatever [chain] rpc_listener_accounts says: stop the process that is not your node \
+             (or restart the node so that it holds the port alone), and the miner sends to {what} \
+             again. A node that lets its port be shared (WSL's localhost relay does) leaves it to \
+             whoever binds beside it. {HELD}"
+        ),
         Untrusted::OtherAccount(sid) => format!(
             "If that is your node, add `{}` to the config and restart the miner, or run the node \
              as this account (README: \"A node on this machine\"); otherwise another account of \
@@ -1722,6 +1752,45 @@ mod tests {
         assert!(matches!(
             g.look_with(unread, &[], me, no_service),
             Look::Unread(_)
+        ));
+    }
+
+    /// Two processes at the same address and port: refused whatever the list says, for either may
+    /// be given a connection (a squatter beside a node that let its port be shared).
+    #[test]
+    fn two_processes_at_the_endpoints_address_are_refused() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let any = ListenerPolicy::from_names(&["*".into()]).unwrap();
+        let g = guard("127.0.0.1:8545", false, any);
+        let me = |_| Some((sid(ME), 0x2000));
+        let unread = |_| None;
+        let no_service = |_| None;
+        let two = || Ok(vec![(a("127.0.0.1:8545"), 1), (a("127.0.0.1:8545"), 2)]);
+        for look in [
+            g.look_with(two(), &[], me, no_service),
+            g.look_with(two(), &[], unread, no_service),
+        ] {
+            match &look {
+                Look::Untrusted(l, Untrusted::Shared(other)) => {
+                    assert_ne!(l.pid, *other);
+                    let text = g.describe(&look);
+                    assert!(text.contains("same address and port"), "{text}");
+                    assert!(!text.contains("rpc_listener_accounts ="), "{text}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // One process with two sockets there is one listener.
+        let same = Ok(vec![(a("127.0.0.1:8545"), 1), (a("127.0.0.1:8545"), 1)]);
+        assert!(matches!(
+            g.look_with(same, &[], me, no_service),
+            Look::Trusted(_)
+        ));
+        // Two at the IPv4 wildcard, with none on the address: the same.
+        let wild = Ok(vec![(a("0.0.0.0:8545"), 1), (a("0.0.0.0:8545"), 2)]);
+        assert!(matches!(
+            g.look_with(wild, &[], me, no_service),
+            Look::Untrusted(_, Untrusted::Shared(_))
         ));
     }
 
