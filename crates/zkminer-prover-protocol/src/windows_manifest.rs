@@ -16,6 +16,10 @@
 //!
 //! It also states `asInvoker`, which is what the linker writes into a manifest of its own.
 //!
+//! Beside it goes a version resource (`VS_VERSIONINFO`): the product, its version and who publishes
+//! it, which Explorer's Details tab, Windows' application-control rules and the crash and reliability
+//! reports name a program by.
+//!
 //! Each crate that builds a shipped program includes this file from its build script (`#[path]`)
 //! and calls [`embed_in_this_crates_binaries`]. The manifest goes in as a compiled resource that the
 //! linker takes like an object file, so no manifest tool and no XML merge is involved: MSVC's
@@ -46,6 +50,16 @@ pub const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="y
 pub const RT_MANIFEST: u16 = 24;
 /// `CREATEPROCESS_MANIFEST_RESOURCE_ID`: the manifest Windows reads when it starts a program.
 pub const PROGRAM_MANIFEST_ID: u16 = 1;
+/// `RT_VERSION`, the resource type of a version resource.
+pub const RT_VERSION: u16 = 16;
+/// `VS_VERSION_INFO`, the ID of a program's version resource.
+pub const VERSION_ID: u16 = 1;
+/// The product every program's version resource names.
+pub const PRODUCT_NAME: &str = "zk-miner";
+/// Who publishes it: the GitHub organization of its repository.
+pub const COMPANY_NAME: &str = "hemilabs";
+/// `VS_FIXEDFILEINFO::dwSignature`.
+pub const FIXED_FILE_INFO_SIGNATURE: u32 = 0xFEEF_04BD;
 /// US English, the language `rc.exe` gives a resource by default.
 const LANG_EN_US: u16 = 0x0409;
 /// `MOVEABLE | PURE`, the memory flags `rc.exe` writes.
@@ -60,16 +74,18 @@ pub fn embed_in_this_crates_binaries() {
     }
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let res = out.join("zkminer-manifest.res");
-    if let Err(e) = std::fs::write(&res, manifest_resource()) {
+    let resources = program_resources(&var("CARGO_PKG_NAME"), &var("CARGO_PKG_VERSION"));
+    if let Err(e) = std::fs::write(&res, resources) {
         panic!("cannot write {}: {e}", res.display());
     }
     // An input file to the linker, like an object file: link.exe converts it (cvtres), LLD reads it.
     println!("cargo:rustc-link-arg={}", res.display());
 }
 
-/// [`MANIFEST`] as a 32-bit resource file (`.res`, the format `rc.exe` writes): the empty entry such a
-/// file starts with, then the manifest as resource `RT_MANIFEST`, ID 1.
-pub fn manifest_resource() -> Vec<u8> {
+/// A 32-bit resource file (`.res`, the format `rc.exe` writes) for the programs of the crate
+/// `package` at `version`: the empty entry such a file starts with, [`MANIFEST`] as resource
+/// `RT_MANIFEST`, ID 1, then [`version_info`] as `RT_VERSION`, ID 1.
+pub fn program_resources(package: &str, version: &str) -> Vec<u8> {
     let mut res = Vec::new();
     resource_entry(&mut res, 0, 0, 0, 0, &[]);
     resource_entry(
@@ -80,7 +96,101 @@ pub fn manifest_resource() -> Vec<u8> {
         LANG_EN_US,
         MANIFEST.as_bytes(),
     );
+    resource_entry(
+        &mut res,
+        RT_VERSION,
+        VERSION_ID,
+        MOVEABLE_PURE,
+        LANG_EN_US,
+        &version_info(package, version),
+    );
     res
+}
+
+/// `version` (`major.minor.patch`, anything after a `-` or `+` aside) as the four 16-bit parts of
+/// a `VS_FIXEDFILEINFO` version, the last 0; a part that is missing or too large is 0.
+pub fn version_parts(version: &str) -> [u16; 4] {
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let mut parts = [0u16; 4];
+    for (part, text) in parts.iter_mut().zip(core.split('.').take(3)) {
+        *part = text.parse().unwrap_or(0);
+    }
+    parts
+}
+
+/// The `VS_VERSIONINFO` of a program of the crate `package` at `version`: `VS_FIXEDFILEINFO` (an
+/// application for Windows NT), then the strings in US English, Unicode (`040904B0`), and the
+/// translation that names that table.
+pub fn version_info(package: &str, version: &str) -> Vec<u8> {
+    let [a, b, c, d] = version_parts(version).map(u32::from);
+    let mut fixed = Vec::with_capacity(52);
+    for word in [
+        FIXED_FILE_INFO_SIGNATURE,
+        0x0001_0000,       // dwStrucVersion
+        (a << 16) | b,     // dwFileVersionMS
+        (c << 16) | d,     // dwFileVersionLS
+        (a << 16) | b,     // dwProductVersionMS
+        (c << 16) | d,     // dwProductVersionLS
+        0x3F,              // dwFileFlagsMask
+        0,                 // dwFileFlags
+        0x0004_0004,       // dwFileOS: VOS_NT_WINDOWS32
+        1,                 // dwFileType: VFT_APP
+        0,                 // dwFileSubtype
+        0,                 // dwFileDateMS
+        0,                 // dwFileDateLS
+    ] {
+        fixed.extend_from_slice(&word.to_le_bytes());
+    }
+    let strings: Vec<Vec<u8>> = [
+        ("CompanyName", COMPANY_NAME),
+        ("FileDescription", package),
+        ("FileVersion", version),
+        ("InternalName", package),
+        ("LegalCopyright", "MIT License"),
+        ("ProductName", PRODUCT_NAME),
+        ("ProductVersion", version),
+    ]
+    .iter()
+    .map(|(key, value)| {
+        let text = utf16z(value);
+        let chars = u16::try_from(text.len() / 2).expect("a short string");
+        version_node(key, &text, chars, true, &[])
+    })
+    .collect();
+    let table = version_node("040904B0", &[], 0, true, &strings);
+    let string_info = version_node("StringFileInfo", &[], 0, true, &[table]);
+    let translation = [LANG_EN_US.to_le_bytes(), 1200u16.to_le_bytes()].concat();
+    let var = version_node("Translation", &translation, 4, false, &[]);
+    let var_info = version_node("VarFileInfo", &[], 0, true, &[var]);
+    version_node("VS_VERSION_INFO", &fixed, 52, false, &[string_info, var_info])
+}
+
+/// One node of a `VS_VERSIONINFO` tree: `wLength`, `wValueLength` (`value_length`: bytes, or
+/// characters for a string), `wType` (1 for text), the NUL-terminated key, padding to four bytes,
+/// the value, then each child after padding to four bytes. `wLength` does not count padding after
+/// the last part.
+fn version_node(key: &str, value: &[u8], value_length: u16, text: bool, children: &[Vec<u8>]) -> Vec<u8> {
+    let mut node = vec![0, 0];
+    node.extend_from_slice(&value_length.to_le_bytes());
+    node.extend_from_slice(&u16::from(text).to_le_bytes());
+    node.extend_from_slice(&utf16z(key));
+    node.resize(node.len().next_multiple_of(4), 0);
+    node.extend_from_slice(value);
+    for child in children {
+        node.resize(node.len().next_multiple_of(4), 0);
+        node.extend_from_slice(child);
+    }
+    let length = u16::try_from(node.len()).expect("a version resource under 64 KiB");
+    node[..2].copy_from_slice(&length.to_le_bytes());
+    node
+}
+
+/// `text` in UTF-16, little-endian, NUL-terminated.
+fn utf16z(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
 }
 
 /// One resource of a `.res` file, its type and name given by number: `RESOURCEHEADER` (sizes, type,

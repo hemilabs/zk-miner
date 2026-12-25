@@ -2,6 +2,8 @@
 //! what Windows made of this process's: its ANSI code page and whether long paths are on.
 
 use crate::windows_manifest::{PROGRAM_MANIFEST_ID, RT_MANIFEST};
+#[cfg(windows)]
+use crate::windows_manifest::{FIXED_FILE_INFO_SIGNATURE, PRODUCT_NAME};
 
 /// The code page number of UTF-8.
 pub const UTF8_CODE_PAGE: u32 = 65001;
@@ -84,6 +86,13 @@ impl<'a> Pe<'a> {
 /// Windows reads when it starts the program; `None` for a file that is not such an image or embeds
 /// none. Of several languages, the first.
 pub fn embedded_manifest(image: &[u8]) -> Option<&[u8]> {
+    embedded_resource(image, RT_MANIFEST, PROGRAM_MANIFEST_ID)
+}
+
+/// The resource of type `kind`, ID `id`, that `image` (a Windows program's bytes, PE format)
+/// embeds; `None` for a file that is not such an image or embeds none. Of several languages, the
+/// first.
+pub fn embedded_resource(image: &[u8], kind: u16, id: u16) -> Option<&[u8]> {
     let pe = Pe::of(image)?;
     let root = pe.file_offset(pe.directory(2)?)?;
     // The entry of the directory at `dir` (from the table's start) for `id`, or its first entry:
@@ -101,8 +110,8 @@ pub fn embedded_manifest(image: &[u8]) -> Option<&[u8]> {
     };
     let subdirectory =
         |target: u32| (target & 0x8000_0000 != 0).then_some((target & 0x7FFF_FFFF) as usize);
-    let names = subdirectory(entry(0, Some(RT_MANIFEST))?)?;
-    let languages = subdirectory(entry(names, Some(PROGRAM_MANIFEST_ID))?)?;
+    let names = subdirectory(entry(0, Some(kind))?)?;
+    let languages = subdirectory(entry(names, Some(id))?)?;
     let data = entry(languages, None)?;
     if data & 0x8000_0000 != 0 {
         return None;
@@ -263,18 +272,87 @@ pub fn this_program_runs_as_built() -> Result<(), String> {
             exe.display()
         ));
     }
-    match ansi_code_page() {
-        UTF8_CODE_PAGE => Ok(()),
-        other => Err(format!(
-            "this process runs with code page {other}, not UTF-8, though its manifest asks for it"
-        )),
+    if ansi_code_page() != UTF8_CODE_PAGE {
+        return Err(format!(
+            "this process runs with code page {}, not UTF-8, though its manifest asks for it",
+            ansi_code_page()
+        ));
     }
+    // And the version resource beside it, as Windows itself reads it.
+    let (version, product) = version_of(&exe)?;
+    let want = crate::windows_manifest::version_parts(env!("CARGO_PKG_VERSION"));
+    if version != want || product != PRODUCT_NAME {
+        return Err(format!(
+            "{}'s version resource says {product} {version:?}, not {PRODUCT_NAME} {want:?}",
+            exe.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The version (`VS_FIXEDFILEINFO`'s file version) and product name (US English, Unicode) of the
+/// program at `exe`, as Windows reads its version resource (`GetFileVersionInfoW`).
+#[cfg(windows)]
+pub fn version_of(exe: &std::path::Path) -> Result<([u16; 4], String), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "version")]
+    extern "system" {
+        fn GetFileVersionInfoSizeW(name: *const u16, handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(name: *const u16, handle: u32, len: u32, data: *mut c_void) -> i32;
+        fn VerQueryValueW(
+            block: *const c_void,
+            sub_block: *const u16,
+            buffer: *mut *mut c_void,
+            len: *mut u32,
+        ) -> i32;
+    }
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let name = wide(exe.as_os_str());
+    let mut ignored = 0u32;
+    // SAFETY: a NUL-terminated path and a valid out-pointer.
+    let size = unsafe { GetFileVersionInfoSizeW(name.as_ptr(), &mut ignored) };
+    if size == 0 {
+        return Err(format!("{} has no version resource", exe.display()));
+    }
+    let mut data = vec![0u8; size as usize];
+    // SAFETY: a buffer of the size Windows asked for.
+    if unsafe { GetFileVersionInfoW(name.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+        return Err(format!("cannot read {}'s version resource", exe.display()));
+    }
+    // A value of the block, as bytes within `data`.
+    let query = |path: &str| -> Option<&[u8]> {
+        let sub = wide(std::ffi::OsStr::new(path));
+        let mut at: *mut c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: the block read above, a NUL-terminated query and valid out-pointers; what it
+        // points at lies within `data`, which outlives the slice.
+        let found = unsafe { VerQueryValueW(data.as_ptr().cast(), sub.as_ptr(), &mut at, &mut len) };
+        (found != 0 && !at.is_null()).then(|| {
+            let start = at as usize - data.as_ptr() as usize;
+            let bytes = if path == "\\" { len as usize } else { len as usize * 2 };
+            &data[start..(start + bytes).min(data.len())]
+        })
+    };
+    let fixed = query("\\").filter(|f| f.len() >= 52).ok_or("no VS_FIXEDFILEINFO")?;
+    let word = |i: usize| u32::from_le_bytes(fixed[i * 4..i * 4 + 4].try_into().unwrap());
+    if word(0) != FIXED_FILE_INFO_SIGNATURE {
+        return Err("VS_FIXEDFILEINFO has the wrong signature".into());
+    }
+    let version = [word(2) >> 16, word(2) & 0xFFFF, word(3) >> 16, word(3) & 0xFFFF].map(|p| p as u16);
+    let product = query("\\StringFileInfo\\040904B0\\ProductName")
+        .map(|b| {
+            let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            String::from_utf16_lossy(&units).trim_end_matches('\0').to_string()
+        })
+        .unwrap_or_default();
+    Ok((version, product))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows_manifest::{manifest_resource, MANIFEST};
+    use crate::windows_manifest::{program_resources, version_info, version_parts, MANIFEST, RT_VERSION};
 
     /// The manifest turns on both settings, and the reader sees them, case and spacing aside; a
     /// manifest without them, or with other values, turns on neither.
@@ -306,7 +384,7 @@ mod tests {
     /// `RT_MANIFEST` ID 1 with its 32-byte header, padded to four bytes.
     #[test]
     fn the_resource_file_holds_the_manifest_as_resource_one() {
-        let res = manifest_resource();
+        let res = program_resources("zkminer-cli", "0.1.0");
         let u32_at = |at: usize| u32::from_le_bytes(res[at..at + 4].try_into().unwrap());
         let u16_at = |at: usize| u16::from_le_bytes(res[at..at + 2].try_into().unwrap());
         assert_eq!((u32_at(0), u32_at(4)), (0, 32));
@@ -320,7 +398,40 @@ mod tests {
         assert_eq!((u16_at(44), u16_at(46)), (0xFFFF, PROGRAM_MANIFEST_ID));
         assert_eq!(&res[64..64 + MANIFEST.len()], MANIFEST.as_bytes());
         assert_eq!(res.len() % 4, 0);
-        assert!(res.len() - (64 + MANIFEST.len()) < 4);
+        // Then the version resource, `RT_VERSION` ID 1, after the manifest's padding.
+        let version = (64 + MANIFEST.len()).next_multiple_of(4);
+        let info = version_info("zkminer-cli", "0.1.0");
+        assert_eq!(u32_at(version) as usize, info.len());
+        assert_eq!((u16_at(version + 8), u16_at(version + 10)), (0xFFFF, RT_VERSION));
+        assert_eq!((u16_at(version + 12), u16_at(version + 14)), (0xFFFF, 1));
+        assert_eq!(&res[version + 32..version + 32 + info.len()], &info[..]);
+        assert!(res.len() - (version + 32 + info.len()) < 4);
+    }
+
+    /// The version resource's tree: its length in its first word, the key, the fixed part with its
+    /// signature and the version, and the strings a reader looks up.
+    #[test]
+    fn the_version_resource_names_the_product_and_version() {
+        assert_eq!(version_parts("1.22.333"), [1, 22, 333, 0]);
+        assert_eq!(version_parts("0.1.0-rc.2+abc"), [0, 1, 0, 0]);
+        assert_eq!(version_parts("x"), [0, 0, 0, 0]);
+        let info = version_info("zkminer-prove-sp1", "1.2.3");
+        let u16_at = |at: usize| u16::from_le_bytes(info[at..at + 2].try_into().unwrap());
+        let u32_at = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap());
+        assert_eq!(usize::from(u16_at(0)), info.len());
+        assert_eq!((u16_at(2), u16_at(4)), (52, 0));
+        let key: Vec<u8> = "VS_VERSION_INFO\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(&info[6..6 + key.len()], &key[..]);
+        let fixed = (6 + key.len()).next_multiple_of(4);
+        assert_eq!(u32_at(fixed), 0xFEEF_04BD);
+        assert_eq!((u32_at(fixed + 8), u32_at(fixed + 12)), ((1 << 16) | 2, 3 << 16));
+        let text = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        for needle in ["ProductName", "zk-miner", "zkminer-prove-sp1", "1.2.3", "040904B0"] {
+            assert!(
+                info.windows(needle.len() * 2).any(|w| w == text(needle)),
+                "{needle}"
+            );
+        }
     }
 
     /// A PE32+ image laid out as a linker lays one out: headers, one `.rsrc` section whose resource
