@@ -113,6 +113,7 @@ pub fn event_id(code: &str) -> u32 {
         "JOURNAL-ENTRY-UNREADABLE" => 133,
         "KEY-CHANGED" => 134,
         "JOURNAL-UNWRITABLE" => 135,
+        "JOURNAL-OTHER-DEPLOYMENT" => 136,
         // The slash latch's stake check, and the refused-account hold.
         "STAKE-DROP" => 140,
         "SLEPT-WHILE-HOLDING" => 141,

@@ -124,6 +124,14 @@ pub struct JournalEntry {
     /// Absent (0) in an entry written before it was recorded; an older build ignores it.
     #[serde(skip_serializing_if = "is_zero")]
     pub prove_starts: u8,
+    /// The chain and router the lock was claimed through ([`set_deployment`]): a home pointed at
+    /// another deployment keeps the entry for a miner of that one instead of taking it for a lock
+    /// of its own ([`JobJournal::set_aside_other_deployments`]). `None` in an entry written before
+    /// they were recorded; an older build ignores them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router: Option<Address>,
 }
 
 fn is_zero(n: &u8) -> bool {
@@ -147,7 +155,53 @@ impl Default for JournalEntry {
             measured_execute_secs: None,
             witness: None,
             prove_starts: 0,
+            chain_id: None,
+            router: None,
         }
+    }
+}
+
+impl JournalEntry {
+    /// The deployment it records ([`JournalEntry::chain_id`], [`JournalEntry::router`]), when both
+    /// are.
+    pub fn deployment(&self) -> Option<(u64, Address)> {
+        self.chain_id.zip(self.router)
+    }
+
+    /// Whether its lock may still be driven at `now` (unix seconds): its recorded cutoff is ahead,
+    /// or, not read yet, its claim intent is younger than the longest job window (7 days).
+    pub fn live_at(&self, now: u64) -> bool {
+        match self.lock_deadline {
+            0 => (self.claimed_at.max(0) as u64).saturating_add(UNREAD_CUTOFF_SECS) > now,
+            d => d > now,
+        }
+    }
+}
+
+/// How long a claim whose cutoff was never read may still be a lock: the longest job window.
+const UNREAD_CUTOFF_SECS: u64 = 7 * 24 * 3600;
+
+/// The chain and router of the deployment this process's miner claims through, stamped into every
+/// entry it creates ([`JournalEntry::chain_id`]).
+static DEPLOYMENT: std::sync::OnceLock<(u64, Address)> = std::sync::OnceLock::new();
+
+/// Record `chain_id` and `router` as the deployment of every entry this process creates from now on
+/// (once per process: a later call is ignored).
+pub fn set_deployment(chain_id: u64, router: Address) {
+    let _ = DEPLOYMENT.set((chain_id, router));
+}
+
+/// Give `e`, written before deployments were recorded, this process's deployment: a lock of ours
+/// on it was just seen or confirmed through this deployment's router.
+fn stamp_deployment(e: &mut JournalEntry) {
+    stamp(e, DEPLOYMENT.get().copied());
+}
+
+/// [`stamp_deployment`] with `deployment`.
+fn stamp(e: &mut JournalEntry, deployment: Option<(u64, Address)>) {
+    if let (None, Some((chain_id, router))) = (e.deployment(), deployment) {
+        e.chain_id = Some(chain_id);
+        e.router = Some(router);
     }
 }
 
@@ -175,6 +229,11 @@ pub struct JobJournal {
     /// entries ([`JobJournal::key_changed_refusal`]). An older build ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prover: Option<Address>,
+    /// Entries recorded for another deployment than this run's, taken out of `entries` at its start
+    /// ([`Self::set_aside_other_deployments`]): nothing of this run drives, releases or drops them,
+    /// and every save writes them back in `entries` as they were, for a miner of that deployment.
+    #[serde(skip)]
+    pub other_deployment: HashMap<B256, JournalEntry>,
 }
 
 /// The signer of this process's miner, stamped into every journal it saves ([`JobJournal::prover`]).
@@ -252,6 +311,7 @@ impl Default for JobJournal {
             unparsed: BTreeMap::new(),
             crash_looped: BTreeMap::new(),
             prover: None,
+            other_deployment: HashMap::new(),
         }
     }
 }
@@ -700,7 +760,68 @@ impl JobJournal {
         if owner.is_some() {
             out.prover = owner;
         }
+        // Another deployment's entries, set aside for this run, go back as they were.
+        for (id, e) in &self.other_deployment {
+            out.entries.entry(*id).or_insert_with(|| e.clone());
+        }
         out
+    }
+
+    /// Take the entries recorded for another deployment than `chain_id` and `router` out of
+    /// `entries` (into [`Self::other_deployment`]): this run cannot drive them, and must neither
+    /// release nor drop them (its router does not know them), nor count them as locks it lost; a
+    /// miner of their deployment, started with this home, still can. Returns the page that says
+    /// so, naming each deployment and its first cutoff, when one of them is still live at `now`.
+    /// An entry that records no deployment (written before they were) stays.
+    pub fn set_aside_other_deployments(
+        &mut self,
+        chain_id: u64,
+        router: Address,
+        now: u64,
+    ) -> Option<String> {
+        let ids: Vec<B256> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.deployment().is_some_and(|d| d != (chain_id, router)))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(e) = self.entries.remove(&id) {
+                self.other_deployment.insert(id, e);
+            }
+        }
+        let mut live: BTreeMap<(u64, Address), (usize, u64)> = BTreeMap::new();
+        for e in self.other_deployment.values().filter(|e| e.live_at(now)) {
+            let Some(deployment) = e.deployment() else {
+                continue;
+            };
+            let (n, first) = live.entry(deployment).or_insert((0, u64::MAX));
+            *n += 1;
+            if e.lock_deadline != 0 {
+                *first = (*first).min(e.lock_deadline);
+            }
+        }
+        if live.is_empty() {
+            return None;
+        }
+        let what: Vec<String> = live
+            .iter()
+            .map(|((c, r), (n, first))| {
+                let by = match *first {
+                    u64::MAX => "its cutoff not read yet".to_string(),
+                    d => format!("the first cutoff {}", zkminer_chain::exit::fmt_unix(d)),
+                };
+                format!("{n} on chain {c} through router {r} ({by})")
+            })
+            .collect();
+        Some(format!(
+            "PAGE: JOURNAL-OTHER-DEPLOYMENT — this home's job journal holds locks claimed through \
+             another deployment than this config's (chain {chain_id}, router {router}): {}. This \
+             miner neither drives nor drops them, and they are slashed there at their deadlines \
+             unless a miner with that deployment's config drives them: start one (a home of its own \
+             for each deployment) before those cutoffs. They stay in the journal for it",
+            what.join("; ")
+        ))
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
@@ -759,6 +880,8 @@ impl JobJournal {
             measured_execute_secs: None,
             witness: None,
             prove_starts: 0,
+            chain_id: DEPLOYMENT.get().map(|d| d.0),
+            router: DEPLOYMENT.get().map(|d| d.1),
         });
         // A new claim: whatever was seen of an earlier lock on this job says nothing about it (a
         // read showing the new claim pending, at a higher reopen count, would look like proof that
@@ -785,6 +908,9 @@ impl JobJournal {
                 e.lock_block = e.lock_block.max(b);
             }
             e.lock_reopens = Some(e.lock_reopens.map_or(reopens, |r| r.max(reopens)));
+            // Read locked by us through this deployment's router: an entry from before deployments
+            // were recorded is this one's.
+            stamp_deployment(e);
         }
     }
 
@@ -804,12 +930,15 @@ impl JobJournal {
             measured_execute_secs: None,
             witness: None,
             prove_starts: 0,
+            chain_id: DEPLOYMENT.get().map(|d| d.0),
+            router: DEPLOYMENT.get().map(|d| d.1),
         });
         if claim_tx.is_some() {
             e.claim_tx = claim_tx;
         }
         e.lock_deadline = lock_deadline;
         e.state = JournalState::Claimed;
+        stamp_deployment(e);
         // A lock of this run's own from here on, whoever the entry belonged to before.
         if let Some(t) = TAKEN_OVER
             .lock()
@@ -1388,6 +1517,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(JobJournal::report_at(&path, None).live(0), vec![0]);
+    }
+
+    /// W5-OP-3: entries recorded for another deployment are taken out of the run's view (so not
+    /// driven, released, dropped or counted as lost), paged with their deployment and first
+    /// cutoff, and written back as they were at every save; this deployment's, and entries that
+    /// record none, stay. An entry from before deployments were recorded takes this one's once a
+    /// lock of ours on it is seen through it.
+    #[test]
+    fn another_deployments_entries_are_kept_for_it_and_paged() {
+        let now = 1_900_000_000;
+        let (r1, r2) = (Address::repeat_byte(0x01), Address::repeat_byte(0x02));
+        let [ours, theirs, past, unrecorded] = [1u8, 2, 3, 4].map(B256::repeat_byte);
+        let mut j = JobJournal::default();
+        for id in [ours, theirs, past, unrecorded] {
+            j.record_claim_intent(id, now + 3_600, None);
+        }
+        for (id, d) in [
+            (ours, (743111, r1)),
+            (theirs, (43111, r2)),
+            (past, (43111, r2)),
+        ] {
+            let e = j.entries.get_mut(&id).unwrap();
+            e.chain_id = Some(d.0);
+            e.router = Some(d.1);
+        }
+        j.entries.get_mut(&past).unwrap().lock_deadline = now - 10;
+        let page = j
+            .set_aside_other_deployments(743111, r1, now)
+            .expect("paged");
+        assert!(
+            page.starts_with("PAGE: JOURNAL-OTHER-DEPLOYMENT")
+                && page.contains("1 on chain 43111")
+                && page.contains(&r2.to_string()),
+            "{page}"
+        );
+        let mut kept: Vec<B256> = j.entries.keys().copied().collect();
+        kept.sort();
+        assert_eq!(kept, vec![ours, unrecorded]);
+        let path = tmp_path("other-deployment");
+        j.save_to(&path).unwrap();
+        let back = JobJournal::load_checked_from(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back.entries.len(), 4, "written back as they were");
+        assert_eq!(back.entries[&theirs].deployment(), Some((43111, r2)));
+        // Only locks past their cutoff there: nothing to page.
+        let mut only_past = back.clone();
+        only_past.entries.retain(|id, _| *id == past);
+        assert_eq!(only_past.set_aside_other_deployments(743111, r1, now), None);
+        // Stamped once seen through this deployment; one recorded elsewhere is never restamped.
+        let mut e = back.entries[&unrecorded].clone();
+        assert_eq!(e.deployment(), None);
+        stamp(&mut e, Some((743111, r1)));
+        assert_eq!(e.deployment(), Some((743111, r1)));
+        stamp(&mut e, Some((1, r2)));
+        assert_eq!(e.deployment(), Some((743111, r1)));
+        // An older build ignores the fields, and a missing one reads as none.
+        let old: JournalEntry = serde_json::from_str(r#"{"job_id":"0x0505050505050505050505050505050505050505050505050505050505050505","claimed_at":1,"lock_deadline":9,"state":"Claimed"}"#).unwrap();
+        assert_eq!(old.deployment(), None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("router"));
     }
 
     /// A journal this build cannot load is never written over: the run's journal goes beside it.

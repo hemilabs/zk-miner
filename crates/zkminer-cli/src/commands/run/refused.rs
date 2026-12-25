@@ -263,13 +263,12 @@ pub(super) async fn hold_and_release(
     hold_instance_lock("miner")?;
     // Nothing here claims, but every check of it says the same.
     HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
-    let journal = JobJournal::load_checked().map_err(|e| {
+    let mut journal = JobJournal::load_checked().map_err(|e| {
         anyhow::anyhow!(
             "{}",
             refused_account_mode(refusal.to_string(), Some(Err(e))).unwrap_err()
         )
     })?;
-    let ids: Vec<B256> = journal.iter().map(|e| e.job_id).collect();
     // An endpoint that does not answer yet is waited for while a lock is at stake (`start_reach`).
     let client = match super::start_reach::connect(
         &config,
@@ -289,6 +288,16 @@ pub(super) async fn hold_and_release(
             return Err(e);
         }
     };
+    // Another deployment's entries are not this router's to release: kept for a miner of it.
+    crate::journal::set_deployment(client.chain_id, client.hemi_prove);
+    if let Some(msg) = journal.set_aside_other_deployments(
+        client.chain_id,
+        client.hemi_prove,
+        zkminer_chain::client::chain_now_floor(),
+    ) {
+        tracing::error!("{msg}");
+    }
+    let ids: Vec<B256> = journal.iter().map(|e| e.job_id).collect();
     // Its releases are noted and the stake baseline kept, as in the main run (review 7 LD-1).
     slash_latch::init(client.chain_id, client.address, true);
     let state = new_shared_state();

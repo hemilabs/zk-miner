@@ -158,7 +158,97 @@ fn refuse_cloud_folder(key_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyRequest) -> Result<()> {
+/// The chain and router a config names (the router unknown when it names none yet, as a fresh
+/// mainnet config).
+fn deployment_of(config: &ZkMinerConfig) -> (u64, Option<Address>) {
+    (
+        config.chain.chain_id,
+        config.contracts.hemi_prove.trim().parse::<Address>().ok(),
+    )
+}
+
+/// Whether two deployments are one: the same chain, and the same router where both are known.
+fn same_deployment(a: (u64, Option<Address>), b: (u64, Option<Address>)) -> bool {
+    a.0 == b.0 && (a.1.is_none() || b.1.is_none() || a.1 == b.1)
+}
+
+/// Why `init` must not write `new` for this home: its job journal (`journal`) holds locks, still
+/// live at `now` (unix seconds), of another deployment, which only a miner configured for that one
+/// drives. `old`: the config being rewritten, when it could be read; an entry that records no
+/// deployment is taken as its (and as unknown without it). `None` when `init` keeps the home on its
+/// deployment, or nothing live is held by another.
+fn network_switch_refusal(
+    old: Option<&ZkMinerConfig>,
+    new: &ZkMinerConfig,
+    journal: &std::result::Result<crate::journal::JobJournal, String>,
+    now: u64,
+) -> Option<String> {
+    let new_dep = deployment_of(new);
+    let old_dep = old.map(deployment_of);
+    if old_dep.is_some_and(|d| same_deployment(d, new_dep)) {
+        return None;
+    }
+    let path = crate::journal::JobJournal::default_path();
+    let target = format!(
+        "chain {}{}",
+        new_dep.0,
+        new_dep
+            .1
+            .map(|r| format!(", router {r}"))
+            .unwrap_or_default()
+    );
+    let held = match journal {
+        Ok(j) => {
+            let elsewhere = |recorded: Option<(u64, Address)>| match recorded
+                .map(|(c, r)| (c, Some(r)))
+                .or(old_dep)
+            {
+                Some(d) => !same_deployment(d, new_dep),
+                None => true,
+            };
+            let live: Vec<u64> = j
+                .iter()
+                .filter(|e| e.live_at(now) && elsewhere(e.deployment()))
+                .map(|e| e.lock_deadline)
+                .collect();
+            let unread = if elsewhere(None) { j.unparsed.len() } else { 0 };
+            if live.is_empty() && unread == 0 {
+                return None;
+            }
+            let first = live
+                .iter()
+                .filter(|d| **d != 0)
+                .min()
+                .map(|d| format!(", the first cutoff {}", zkminer_chain::exit::fmt_unix(*d)))
+                .unwrap_or_default();
+            format!(
+                "holds {} lock(s) of another deployment than the one this config would name \
+                 ({target}){first}",
+                live.len() + unread
+            )
+        }
+        Err(why) => format!(
+            "cannot be read ({why}), so it may hold locks of a deployment other than the one this \
+             config would name ({target})"
+        ),
+    };
+    Some(format!(
+        "this home's job journal {} {held}. Only a miner with that deployment's config drives \
+         them: a config for another network now leaves each to be slashed there at its deadline. \
+         Let them settle first (`zkminer stop` and wait; `zkminer status --locks` lists them), or \
+         give the new network a home of its own (another account, or on Linux another HOME). To \
+         write it anyway, accepting that, add --leave-held-locks",
+        path.display()
+    ))
+}
+
+pub fn run(
+    config_path: Option<&Path>,
+    force: bool,
+    network: &str,
+    req: KeyRequest,
+    leave_held_locks: bool,
+) -> Result<()> {
     let path = config_path
         .map(|p| p.to_path_buf())
         .unwrap_or_else(ZkMinerConfig::default_path);
@@ -211,6 +301,24 @@ pub fn run(config_path: Option<&Path>, force: bool, network: &str, req: KeyReque
         apply_network(&mut config, network)?;
         config
     };
+    // Never off a deployment whose locks the journal still holds, unless told (before anything is
+    // written: a key file included).
+    if !import_only {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if let Some(why) = network_switch_refusal(
+            existing.as_ref(),
+            &config,
+            &crate::journal::JobJournal::peek_checked(),
+            now,
+        ) {
+            if !leave_held_locks {
+                anyhow::bail!("{why}");
+            }
+            println!("WARNING: {why}. --leave-held-locks was given: writing it anyway.");
+        }
+    }
     // `--force` rewrites the file for the network and keeps the tuning the old one had.
     let carried = match &existing {
         Some(old) if !import_only => config.carry_tuning_from(old),
@@ -624,6 +732,53 @@ mod tests {
                 KeyPlan::Env
             );
         }
+    }
+
+    /// W5-OP-3: `init` does not point a home at another deployment while its journal holds live
+    /// locks of the one it leaves (or of one it cannot tell, or when it cannot be read), unless
+    /// told; the same network, nothing live, or locks recorded for the new deployment go ahead.
+    #[test]
+    fn init_refuses_to_leave_a_deployment_whose_locks_the_journal_holds() {
+        use crate::journal::JobJournal;
+        use alloy::primitives::B256;
+        let config = |network| {
+            let mut c = ZkMinerConfig::default();
+            apply_network(&mut c, network).unwrap();
+            c
+        };
+        let (testnet, mainnet) = (config("testnet"), config("mainnet"));
+        let now = 1_900_000_000;
+        let mut j = JobJournal::default();
+        j.record_claim_intent(B256::repeat_byte(1), now + 3_600, None);
+        let held = Ok(j.clone());
+        let why = network_switch_refusal(Some(&testnet), &mainnet, &held, now).expect("refused");
+        assert!(
+            why.contains("1 lock(s)")
+                && why.contains("chain 43111")
+                && why.contains("--leave-held-locks"),
+            "{why}"
+        );
+        assert!(network_switch_refusal(Some(&testnet), &testnet, &held, now).is_none());
+        assert!(network_switch_refusal(Some(&mainnet), &mainnet, &held, now).is_none());
+        let empty = Ok(JobJournal::default());
+        assert!(network_switch_refusal(Some(&testnet), &mainnet, &empty, now).is_none());
+        let mut past = JobJournal::default();
+        past.record_claim_intent(B256::repeat_byte(2), now - 10, None);
+        assert!(network_switch_refusal(Some(&testnet), &mainnet, &Ok(past), now).is_none());
+        let unreadable = Err("access denied".to_string());
+        assert!(network_switch_refusal(Some(&testnet), &mainnet, &unreadable, now).is_some());
+        // No config to compare (a fresh init): an entry that records the new deployment is fine;
+        // one of another, or one that records none, is not.
+        assert!(network_switch_refusal(None, &mainnet, &held, now).is_some());
+        let e = j.entries.values_mut().next().unwrap();
+        e.chain_id = Some(43111);
+        e.router = Some(Address::repeat_byte(9));
+        assert!(network_switch_refusal(None, &mainnet, &Ok(j.clone()), now).is_none());
+        assert!(network_switch_refusal(None, &testnet, &Ok(j), now).is_some());
+        // An entry that cannot be read counts as one of the deployment left.
+        let mut unread = JobJournal::default();
+        unread.unparsed.insert("x".into(), serde_json::Value::Null);
+        assert!(network_switch_refusal(Some(&testnet), &mainnet, &Ok(unread), now).is_some());
     }
 
     #[test]

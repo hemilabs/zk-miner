@@ -5659,7 +5659,7 @@ pub async fn run(
     // written beside the file: refusing to start would leave every held lock undriven until slashed.
     // A watch-only run holds nothing, and the journal on disk belongs to the miner that may be
     // running beside it: it starts empty and never saves (see `save_journal_or_warn`).
-    let loaded_journal = if watch.is_none() {
+    let mut loaded_journal = if watch.is_none() {
         match JobJournal::load_checked() {
             Ok(j) => j,
             Err(e) => {
@@ -5790,6 +5790,17 @@ pub async fn run(
         // it holds locks (`start_config`). Not one this run clamped or fell back to.
         if config_accepted {
             start_config::save_last_good(&config);
+        }
+        // Each new entry records this deployment, and the journal's entries of another one are
+        // kept for a miner of it: neither driven nor dropped here.
+        crate::journal::set_deployment(client.chain_id, client.hemi_prove);
+        if let Some(msg) = loaded_journal.set_aside_other_deployments(
+            client.chain_id,
+            client.hemi_prove,
+            zkminer_chain::client::chain_now_floor(),
+        ) {
+            tracing::error!("{msg}");
+            note_page(msg);
         }
     }
     // Before the first state read, which it watches; a watch-only run never writes it.

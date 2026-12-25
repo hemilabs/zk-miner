@@ -751,7 +751,9 @@ rpc_url = "https://hemi-testnet.example-provider.com/v1/KEY"   # NOT [chain] rpc
 `zkminer init` writes a short config: the network, the key settings, and only the values that
 differ from the defaults (`zkminer config show` lists every value and where it comes from).
 `init --force` rewrites it for a network and keeps the key settings and the tuning values the old
-file had. On a chain with a deployment built into this release (743111) an empty or missing
+file had; it refuses to switch the home to another network while the job journal holds locks of
+the one it leaves (`--leave-held-locks` to switch anyway, leaving them to be slashed there unless a
+miner with the old config drives them). On a chain with a deployment built into this release (743111) an empty or missing
 `[contracts]` is filled from that deployment when the config is read, so the file follows the
 release; a `[contracts]` with addresses is used as written and checked against the deployment as
 before. On another chain **verify the contract addresses you write against the deployment you
@@ -1502,10 +1504,14 @@ Worth knowing:
   (`PAGE: KEY-CHANGED`): start it with the old key to drive them, or pass `zkminer run
   --forget-foreign-locks` to give them up (each is slashed at its deadline unless that key
   drives it; those are the old address's losses, and do not stop the new one's claims as a slash
-  of its own does). The journal does not record the chain or the router: point the same home at another
-  deployment and its entries are kept as unknown until their recorded deadlines pass, then
-  dropped with a log line, again without counting as locks lost. Use a home of its own for each
-  deployment. `zkminer init --force` keeps the config's key settings unless given a key option.
+  of its own does). Each entry also records the chain and router it was claimed through: a miner
+  started with a config for another deployment pages `JOURNAL-OTHER-DEPLOYMENT` and leaves those
+  entries as they are (it neither drives nor drops them; each is slashed there at its deadline
+  unless a miner with that deployment's config drives it), and `zkminer init` refuses to point the
+  home at another network while they are live. An entry written before entries recorded their
+  deployment is kept as unknown until its recorded deadline passes, then dropped with a log line,
+  again without counting as a lock lost. Use a home of its own for each deployment. `zkminer init
+  --force` keeps the config's key settings unless given a key option.
 - **One miner per key.** Two miners on one key drive the same locks and replace each
   other's transactions. `run` holds `~/.zkminer/miner.lock`, so a second one from the same
   home refuses to start (including while the first is still draining); it can't see one in

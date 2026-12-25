@@ -392,6 +392,11 @@ enum Commands {
         /// The variable the key is given as (default: the config's, else ZKMINER_PRIVATE_KEY)
         #[arg(long, value_name = "NAME")]
         key_env_var: Option<String>,
+        /// Write a config for another network although this home's job journal still holds locks
+        /// of the one it leaves: each is then slashed at its deadline unless a miner with that
+        /// deployment's config drives it. Without it `init` refuses
+        #[arg(long)]
+        leave_held_locks: bool,
     },
 }
 
@@ -1311,6 +1316,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             key_source,
             import_env_key,
             key_env_var,
+            leave_held_locks,
         } => commands::init::run(
             config_path,
             force,
@@ -1321,6 +1327,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
                 key_source: key_source.as_deref(),
                 key_env_var: key_env_var.as_deref(),
             },
+            leave_held_locks,
         ),
         Commands::Witness { command } => match command {
             WitnessCommand::InitStore {
