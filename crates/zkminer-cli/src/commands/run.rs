@@ -20148,9 +20148,23 @@ async fn process_job_lifecycle(
                     // here at all (the dispatcher no longer uses it). Not the job's fault, so it
                     // must not count toward marking the program or submitter below; another card
                     // may still prove it. Typed, as every arm here: a guest cannot produce it.
-                    if let Some(declined) =
+                    // Likewise a card set aside (its workers failed, died or hung in three proofs in a
+                    // row): nothing of this job ran there. Held for it like a declined one, never
+                    // spent attempts on: a single-card backend set aside used to fail all three in
+                    // milliseconds, released at the penalty with its honest submitter marked.
+                    // Both go through the one hold arm below, on the dispatcher's own word that
+                    // every card this job may be proved on is out (`every_candidate`).
+                    let set_aside = e
+                        .downcast_ref::<zkminer_prover_protocol::types::SlotSetAside>()
+                        .map(|a| (a.to_string(), a.every_candidate));
+                    let declined: Option<(String, bool)> = if let Some(d) =
                         e.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
                     {
+                        Some((d.to_string(), d.every_candidate))
+                    } else {
+                        set_aside
+                    };
+                    if let Some((declined, every_candidate)) = declined {
                         env_declined = true;
                         if let Some(k) = used_slot.clone() {
                             // For good now: not only for another program's memory.
@@ -20170,7 +20184,7 @@ async fn process_job_lifecycle(
                         // declined card is tried again after ten minutes), or released at its
                         // release point by the budget check above. Nothing of the job ran, so a
                         // guest cannot get itself waits this way.
-                        if declined.every_candidate || !pool.is_backend_healthy(backend) {
+                        if every_candidate || !pool.is_backend_healthy(backend) {
                             if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
                                 return Err(HandBack(format!(
                                     "no {backend} worker can run here now ({declined})"
@@ -20189,8 +20203,9 @@ async fn process_job_lifecycle(
                                 job_id,
                                 zkminer_tui::state::JobNoteKind::Wait,
                                 format!(
-                                    "waiting: no {backend} worker can run here now (declined); held \
-                                     until one starts again, released before its deadline otherwise"
+                                    "waiting: no {backend} worker can run here now (declined or set \
+                                     aside); held until one starts again, released before its \
+                                     deadline otherwise"
                                 ),
                             );
                             wait_note_up = true;
@@ -25726,7 +25741,7 @@ mod host_release_tests {
             .find("e.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()")
             .unwrap();
         let held = job[declined..]
-            .find("if declined.every_candidate || !pool.is_backend_healthy(backend) {")
+            .find("if every_candidate || !pool.is_backend_healthy(backend) {")
             .expect("a declined backend is waited for")
             + declined;
         let counted = job[declined..]
@@ -25743,6 +25758,15 @@ mod host_release_tests {
             .expect("no worker at all is waited for");
         assert!(absent < job.find("let worker_err =").unwrap());
         assert!(job.contains("&& !waiting_for_backend"));
+        // A card set aside is held for as a declined one is, through the same arm.
+        let aside = job
+            .find(".downcast_ref::<zkminer_prover_protocol::types::SlotSetAside>()")
+            .expect("a card set aside is matched by type");
+        assert!(aside < declined && declined < held);
+        assert!(job[declined..held].contains("set_aside"));
+        // Each carries the dispatcher's word that every card the job may go to is out.
+        assert!(job[aside..held].contains("(a.to_string(), a.every_candidate)"));
+        assert!(job[aside..held].contains("(d.to_string(), d.every_candidate)"));
     }
 
     /// An attempt that failed for want of this host's disk (either backend) is not counted and

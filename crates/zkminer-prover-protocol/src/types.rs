@@ -1218,6 +1218,35 @@ impl std::fmt::Display for WorkerDeclined {
 
 impl std::error::Error for WorkerDeclined {}
 
+/// A proof refused because the slot it would run on is set aside: its workers failed to start, or
+/// died or stopped answering, in three proofs in a row, and it is not used until its cooldown has
+/// passed and a fresh worker has started there. Nothing of the job ran: an environment fault, not
+/// the job's. Only the dispatcher constructs it.
+#[derive(Debug, Clone)]
+pub struct SlotSetAside {
+    /// The slot, e.g. `risc0:cuda:0`.
+    pub slot_key: String,
+    /// How many failures in a row set it aside.
+    pub failures: u32,
+    /// Every card the job could be proved on is set aside (or declined), as
+    /// [`WorkerDeclined::every_candidate`]: no card can take this job now, though another card of
+    /// the backend may be healthy.
+    pub every_candidate: bool,
+}
+
+impl std::fmt::Display for SlotSetAside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "worker {} permanently failed after {} consecutive failures: its card is set aside \
+             until its cooldown has passed and a fresh worker starts there (not the job's fault)",
+            self.slot_key, self.failures
+        )
+    }
+}
+
+impl std::error::Error for SlotSetAside {}
+
 /// Bytes of HOST memory a worker is allowed to use, as the dispatcher sees it.
 ///
 /// A worker cannot work this out for itself: the ceiling is the host's RAM minus the slice reserved

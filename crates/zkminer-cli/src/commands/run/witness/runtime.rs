@@ -6496,12 +6496,19 @@ impl WitnessRuntime {
                     // dispatcher's own record, or none registered) the attempt does not count
                     // either: the lock is held for one to come back, or released at its release
                     // point by the budget check above as the host's, as in the inline loop.
-                    let declined_by =
-                        e.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>();
-                    // Every card this job may be proved on declined, though another card of the
-                    // backend may be healthy.
-                    let every_candidate = declined_by.is_some_and(|d| d.every_candidate);
-                    let declined = declined_by.map(|d| d.to_string());
+                    // A card set aside (its workers failed, died or hung in three proofs in a row)
+                    // ran nothing of the job either: the same arm, as in the inline loop.
+                    let declined_by = e
+                        .downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
+                        .map(|d| (d.to_string(), d.every_candidate))
+                        .or_else(|| {
+                            e.downcast_ref::<zkminer_prover_protocol::types::SlotSetAside>()
+                                .map(|a| (a.to_string(), a.every_candidate))
+                        });
+                    // Every card this job may be proved on declined or is set aside, though
+                    // another card of the backend may be healthy.
+                    let every_candidate = declined_by.as_ref().is_some_and(|d| d.1);
+                    let declined = declined_by.map(|d| d.0);
                     if declined.is_some() {
                         guest_failure = earlier_failure.clone();
                     }

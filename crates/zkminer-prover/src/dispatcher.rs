@@ -13226,6 +13226,15 @@ impl WorkerPool {
             ) {
                 // Taken in the moment since: into the line below.
                 Err(e) if e.is::<CardTaken>() => *used_slot = None,
+                // The one card this job may be proved on is set aside: every candidate is.
+                Err(mut e) if e.is::<zkminer_prover_protocol::types::SlotSetAside>() => {
+                    if let Some(aside) =
+                        e.downcast_mut::<zkminer_prover_protocol::types::SlotSetAside>()
+                    {
+                        aside.every_candidate = true;
+                    }
+                    return Err(e);
+                }
                 result => return result,
             }
         }
@@ -13440,6 +13449,14 @@ impl WorkerPool {
                     },
                 ));
             }
+            // Every card it may go to is set aside (or declined) and none is merely busy: say so at
+            // once, typed, so the caller holds the lock for one to come back rather than this
+            // attempt waiting out its timeout and failing untyped.
+            if !any_busy {
+                if let Some(aside) = self.all_set_aside(&keys) {
+                    return Err(anyhow::Error::new(aside));
+                }
+            }
             // Bail while a release can still succeed, rather than after the deadline passes.
             if let Some(abort) = abort_at {
                 if abort.saturating_duration_since(Instant::now()) < MIN_ABORT_START_BUDGET {
@@ -13470,6 +13487,34 @@ impl WorkerPool {
             }
             std::thread::sleep(QUEUE_POLL);
         }
+    }
+
+    /// A [`SlotSetAside`](zkminer_prover_protocol::types::SlotSetAside) for the first of `keys` set
+    /// aside, when every one is set aside or declined, none busy, none with a live worker; else
+    /// `None`.
+    fn all_set_aside(
+        &self,
+        keys: &[String],
+    ) -> Option<zkminer_prover_protocol::types::SlotSetAside> {
+        let mut first = None;
+        for key in keys {
+            let slot = self.workers.get(key)?.slot.try_lock().ok()?;
+            if slot.handle.is_some() {
+                return None;
+            }
+            if slot.declined.is_some() {
+                continue;
+            }
+            if slot.consecutive_failures < MAX_RESPAWN_FAILURES || Self::slot_eligible(&slot) {
+                return None;
+            }
+            first.get_or_insert(zkminer_prover_protocol::types::SlotSetAside {
+                slot_key: key.clone(),
+                failures: slot.consecutive_failures,
+                every_candidate: true,
+            });
+        }
+        first
     }
 
     /// Reorder slot keys so those whose benchmark device id is in `order` come first, in `order`'s order,
@@ -19805,11 +19850,16 @@ impl WorkerPool {
             }
         }
         if slot.consecutive_failures >= MAX_RESPAWN_FAILURES {
-            bail!(
-                "Worker at {} permanently failed after {} consecutive failures",
-                slot.path.display(),
-                slot.consecutive_failures
-            );
+            // Typed: the caller holds a lock for the card to come back instead of spending its
+            // attempts on it (nothing of the job runs).
+            return Err(anyhow::Error::new(
+                zkminer_prover_protocol::types::SlotSetAside {
+                    slot_key: format!("{}:{}", slot.backend, slot.gpu_tag),
+                    failures: slot.consecutive_failures,
+                    // Only this slot is known here; the single-card shortcut says more.
+                    every_candidate: false,
+                },
+            ));
         }
 
         // Check backoff
@@ -26691,6 +26741,52 @@ mod declined_backend_tests {
         );
         assert!(started.elapsed() < Duration::from_secs(10), "not polled");
         assert!(!pool.is_backend_healthy("sp1"));
+    }
+
+    /// A proof whose every card is set aside (three failed starts, deaths or hangs in a row) is
+    /// refused at once, typed, with one card or two: the caller holds the lock for a card to come
+    /// back instead of spending its attempts (a single card set aside used to fail all three in
+    /// milliseconds, the lock released at the penalty and its submitter marked).
+    #[test]
+    fn a_proof_whose_every_card_is_set_aside_is_refused_typed() {
+        for keys in [
+            &["sp1:generic:0"][..],
+            &["sp1:generic:0", "sp1:generic:1"][..],
+        ] {
+            let pool = pool_with(
+                keys.iter()
+                    .map(|k| (*k, slot(None, MAX_RESPAWN_FAILURES)))
+                    .collect(),
+            );
+            let mut used = None;
+            let started = Instant::now();
+            let err = pool
+                .prove_min_vram(
+                    "sp1",
+                    &[],
+                    &[],
+                    None,
+                    Some(Duration::from_secs(60)),
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    &mut used,
+                    None,
+                    None,
+                    None,
+                    JobCards::default(),
+                    0,
+                )
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<zkminer_prover_protocol::types::SlotSetAside>()
+                    .is_some_and(|a| a.every_candidate),
+                "{keys:?}: {err:#}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(10), "not polled");
+            assert!(!pool.is_backend_healthy("sp1"));
+        }
     }
 
     /// W7-M10: an Apple GPU slot's figure follows the owner tier on the claim side, per Mac size,

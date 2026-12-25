@@ -2137,7 +2137,9 @@ Worth knowing:
   display driver, Win+Ctrl+Shift+B on Windows, or the PC, and keep Windows' GPU hang recovery,
   TDR, on). After the 5 minutes the miner starts a fresh worker on the card by itself, within
   about 30 seconds, and the card takes new jobs again only once that worker has started; a
-  benchmark run does not bring a card set aside back early. When that is true of every zkVM the miner serves it claims nothing and
+  benchmark run does not bring a card set aside back early. A lock already held whose only cards
+  are set aside waits for one to come back (no attempt spent, its submitter not marked), and is
+  released before its deadline if none does. When that is true of every zkVM the miner serves it claims nothing and
   pages `nothing on this host can prove a job this miner claims`, at start and again each time
   it happens while it runs; locks it already holds are still driven to a fulfil or a release.
 - **11 GB NVIDIA cards prove SP1 too** (measured on an RTX 2080 Ti): at the smaller shard size,
