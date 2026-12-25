@@ -4495,6 +4495,17 @@ fn is_intel_slot(key: &str) -> bool {
     key.split(':').nth(1) == Some("intel")
 }
 
+/// Whether `key`'s warm-up proves on its card: every risc0 GPU worker's but Metal's proves one
+/// verified Groth16 receipt (`zkminer-prove-risc0`'s `warm_up`), and an Intel card's compiles its
+/// kernels doing so. Such a warm-up takes the card's guard like any other work on it.
+fn warm_up_proves_on_card(key: &str) -> bool {
+    let mut parts = key.split(':');
+    let (backend, tag) = (parts.next(), parts.next());
+    is_intel_slot(key)
+        || (backend == Some(zkminer_prover_protocol::BACKEND_RISC0)
+            && matches!(tag, Some("cuda" | "rocm")))
+}
+
 /// How long a backend's warm-up may take: SP1's circuit artifacts are ~8 GB to download, risc0's
 /// Groth16 component (v0.3.0, risc0 3.2) 2.6 GB (6.5 GB installed).
 pub const WARMUP_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -9136,9 +9147,11 @@ impl WorkerPool {
         if_cold: bool,
     ) -> Result<String> {
         let backend = key.split(':').next().unwrap_or(key);
-        // An Intel card's warm-up is a proof (see `ensure_warmed`), so it takes the card's guard like
-        // any other work on it.
-        let gpu_lock = is_intel_slot(key).then(|| self.gpu_lock_for(key)).flatten();
+        // A risc0 GPU worker's warm-up is a proof (see `warm_up_proves_on_card`), so it takes the
+        // card's guard like any other work on it.
+        let gpu_lock = warm_up_proves_on_card(key)
+            .then(|| self.gpu_lock_for(key))
+            .flatten();
         let _gpu_guard =
             Self::acquire_gpu_guard(gpu_lock.as_ref(), key, abort_at, Some(timeout), true)?;
         if if_cold && self.slot_warmed(key) {
@@ -25798,6 +25811,29 @@ mod tests {
         // Degenerate/explicit keys must not panic.
         assert_eq!(WorkerPool::benchmark_device_id("mock"), "cpu");
         assert_eq!(WorkerPool::benchmark_device_id("risc0:cuda"), "gpu0");
+    }
+
+    /// The warm-ups that prove on their card, and so take its guard: every risc0 GPU worker's but
+    /// Metal's, and any Intel card's; not SP1's on another vendor's card, which only installs.
+    #[test]
+    fn warm_ups_that_prove_take_their_card() {
+        for key in [
+            "risc0:cuda:0",
+            "risc0:rocm:1",
+            "risc0:intel:0",
+            "sp1:intel:0",
+        ] {
+            assert!(super::warm_up_proves_on_card(key), "{key}");
+        }
+        for key in [
+            "risc0:metal",
+            "risc0:generic",
+            "sp1:cuda:0",
+            "sp1:rocm:0",
+            "mock",
+        ] {
+            assert!(!super::warm_up_proves_on_card(key), "{key}");
+        }
     }
 
     #[test]

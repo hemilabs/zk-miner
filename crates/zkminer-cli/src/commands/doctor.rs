@@ -1503,9 +1503,9 @@ fn windows_paths_findings(
             format!(
                 "{code_page}, not UTF-8 (this Windows predates version 1903, which honours the \
                  miner's request for UTF-8), and the profile {} has letters outside ASCII: the \
-                 RISC Zero Groth16 prover cannot open its files there, so no risc0 job can be \
-                 proven. Update Windows, or run the miner under an account whose profile path \
-                 is ASCII",
+                 RISC Zero Groth16 prover cannot open its files there, so risc0 declines its \
+                 warm-up and claims nothing. Update Windows, or run the miner under an account \
+                 whose profile path is ASCII",
                 profile.display()
             ),
         ),
@@ -2542,7 +2542,7 @@ mod tests {
         let named = windows_paths_findings(1252, Some(false), Some(0), accented);
         assert_eq!(named[0].0, Level::Warn, "{}", named[0].1);
         assert!(
-            named[0].1.contains("José") && named[0].1.contains("RISC Zero"),
+            named[0].1.contains("José") && named[0].1.contains("risc0 declines its warm-up"),
             "{}",
             named[0].1
         );

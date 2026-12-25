@@ -34,7 +34,8 @@ On Windows every zk-miner program asks, in the manifest it embeds, to run with U
 page and with long paths. Windows 10 version 1903 and later honour the first: the GPU runtimes and
 the zkVMs' native code then read a path with letters outside ASCII (a profile such as
 `C:\Users\José`) as it is written. On an older Windows such a profile stops every RISC Zero
-Groth16 wrap; `zkminer doctor`'s "code page" line says so. Long paths
+Groth16 wrap, so RISC Zero declines its warm-up, naming the path, and claims nothing;
+`zkminer doctor`'s "code page" line says so too. Long paths
 (260 characters or more, as a configured `[retention] segment_dir` or store root can be) work only
 where an administrator has turned on Windows' `LongPathsEnabled` policy (the DWORD
 `LongPathsEnabled = 1` under `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, then a restart).
@@ -91,7 +92,10 @@ it in its one-time setup, before the miner claims any risc0 job, when
 the 2.6 GB archive rzup itself uses from RISC Zero's artifact store and checks its SHA-256
 (`crates/zkminer-prove-risc0/src/groth16_component.rs`). `rzup install risc0-groth16` installs the
 same files. risc0 3.2 refuses the 3.1 and 3.0 components (`v0.2.0-risc0-groth16`,
-`v0.1.0-risc0-groth16`), which can be deleted.
+`v0.1.0-risc0-groth16`), which can be deleted. Then one GPU worker of each kind (CUDA, ROCm,
+Metal; every Intel card) proves one small Groth16 receipt and verifies it, holding its card
+meanwhile, so a host that cannot wrap is found before the miner claims a risc0 job, not by a claimed
+job's failure.
 
 ### risc0 3.2 and the on-chain verifier
 

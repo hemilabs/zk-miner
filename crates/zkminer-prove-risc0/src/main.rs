@@ -505,7 +505,7 @@ fn install_artifacts(mut out: impl io::Write) -> i32 {
 }
 
 /// Workers that run requester guests are confined: the first command that runs a guest or uses the
-/// GPU (`Execute`, `Prove`, `ProgramId`, `Benchmark`, `CalibrateSegmentLimit`, the Intel warm-up's
+/// GPU (`Execute`, `Prove`, `ProgramId`, `Benchmark`, `CalibrateSegmentLimit`, the GPU warm-ups'
 /// proof) first confines this process, its threads and everything it starts, for the rest of its
 /// life (`confinement`: no sockets, Landlock, no reaching other processes). That setup (`Warmup`:
 /// the Groth16 component's download) runs before, as the miner warms a backend before it claims its
@@ -3310,21 +3310,38 @@ fn bench_power_state() -> Option<zkminer_prover_protocol::BenchPowerState> {
 const CALIBRATION_ITERS: u32 = 6_000_000;
 
 /// The one-time setup before a first proof (`WorkerCommand::Warmup`), which the miner runs before it
-/// claims any risc0 job. Every backend: the `risc0-groth16` component every proof's Groth16 wrap
-/// needs, installed if it is missing (`groth16_component`). On Intel, also the kernels: SYCL compiles
-/// those shipped as SPIR-V (the zkp and Groth16 ones) for the device on first use, which took ~8
-/// minutes on an Arc B580, longer than a benchmark's whole budget; the driver caches the result on
-/// disk (`~/.cache/libsycl_cache`, `~/.cache/neo_compiler_cache`), so one small proof through the
-/// full Groth16 pipeline compiles everything once for every later process. It is verified, so a
-/// broken card fails here, not on a job.
-#[cfg(feature = "intel")]
+/// claims any risc0 job. Every GPU backend: the `risc0-groth16` component every proof's Groth16 wrap
+/// needs, installed if it is missing (`groth16_component`), then one small proof through the full
+/// Groth16 pipeline, verified, so that a card or a host that cannot wrap fails here and not on a
+/// claimed job. The wrap is the first step that opens the component's files, through the fork's
+/// own file calls: on Windows those read paths in the process's code page, and a profile path they
+/// cannot read failed every claimed job's wrap after its STARK while the warm-up passed.
+///
+/// On Intel the proof also compiles the kernels: SYCL compiles those shipped as SPIR-V (the zkp and
+/// Groth16 ones) for the device on first use, which took ~8 minutes on an Arc B580, longer than a
+/// benchmark's whole budget; the driver caches the result on disk (`~/.cache/libsycl_cache`,
+/// `~/.cache/neo_compiler_cache`), so the one proof compiles everything once for every later process.
+#[cfg(any(feature = "intel", feature = "cuda", feature = "rocm"))]
 fn warm_up(report: &mut groth16_component::Progress<'_>) -> Result<String> {
     let component = groth16_component::ensure_installed(report)?;
+    // Where Windows did not honour the manifest's UTF-8 (before Windows 10 version 1903), a path
+    // outside ASCII is known to fail every wrap: say which, rather than prove to find out.
+    #[cfg(windows)]
+    if let Some(refusal) = narrow_path_refusal(
+        zkminer_prover_protocol::windows_program::ansi_code_page(),
+        &paths_handed_to_narrow_calls(),
+    ) {
+        anyhow::bail!("{refusal}");
+    }
     // The warm-up proof runs on the GPU and fills the kernel caches a confined worker reads, so it
     // runs confined too (confinement.rs).
     confine().map_err(|e| anyhow::anyhow!("cannot confine this worker: {e}"))?;
     report(
-        "Preparing GPU kernels for this card (a first run can take several minutes)",
+        if cfg!(feature = "intel") {
+            "Preparing GPU kernels for this card (a first run can take several minutes)"
+        } else {
+            "Checking this card's Groth16 proof (one small proof)"
+        },
         None,
         None,
     );
@@ -3337,14 +3354,67 @@ fn warm_up(report: &mut groth16_component::Progress<'_>) -> Result<String> {
     let env = env.build()?;
     let proved = groth16_wrap::prove(&local_prover(), env, FIBONACCI_ELF);
     release_groth16_cache_if_tight();
-    proved?
+    proved
+        .context("the warm-up's Groth16 proof failed, so this worker claims no risc0 job")?
         .receipt
         .verify(FIBONACCI_ID)
         .context("the warm-up proof does not verify")?;
     Ok(format!(
-        "{component}; compiled and cached the Intel GPU kernels with a verified Groth16 proof in \
-         {:.0} s",
+        "{component}; {} with a verified Groth16 proof in {:.0} s",
+        if cfg!(feature = "intel") {
+            "compiled and cached the Intel GPU kernels"
+        } else {
+            "checked this card's Groth16 wrap"
+        },
         start.elapsed().as_secs_f64()
+    ))
+}
+
+/// Windows: the paths this worker hands to the fork's narrow ("A") file calls, which read them in
+/// the process's code page: the Groth16 component, whose files the CUDA, ROCm and Intel provers open
+/// with `CreateFileA` and `fopen`; the temporary directory, where they write the proof; on Intel,
+/// this worker's own directory, where its kernels find their sibling libraries
+/// (`GetModuleFileNameA`).
+#[cfg(all(windows, any(feature = "intel", feature = "cuda", feature = "rocm")))]
+fn paths_handed_to_narrow_calls() -> Vec<(&'static str, std::path::PathBuf)> {
+    let mut paths = Vec::new();
+    if let Some(dir) = groth16_component::dir() {
+        paths.push(("the risc0-groth16 component", dir));
+    }
+    paths.push(("the temporary directory", std::env::temp_dir()));
+    if cfg!(feature = "intel") {
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        {
+            paths.push(("this worker's directory", dir));
+        }
+    }
+    paths
+}
+
+/// Why the Groth16 wrap cannot work in a process whose ANSI code page is `code_page`: the first of
+/// `paths` (what it is, and where) with a letter outside ASCII, unless the code page is UTF-8. Rust
+/// hands the fork every path as UTF-8 bytes, which a narrow call under another code page reads as
+/// another path: no profile with an accented or non-Latin letter works then.
+#[cfg_attr(
+    not(all(windows, any(feature = "intel", feature = "cuda", feature = "rocm"))),
+    allow(dead_code)
+)]
+fn narrow_path_refusal(code_page: u32, paths: &[(&str, std::path::PathBuf)]) -> Option<String> {
+    if code_page == zkminer_prover_protocol::windows_program::UTF8_CODE_PAGE {
+        return None;
+    }
+    let (what, path) = paths
+        .iter()
+        .find(|(_, path)| !path.as_os_str().as_encoded_bytes().is_ascii())?;
+    Some(format!(
+        "{what} ({}) has letters outside ASCII, and Windows runs this worker with code page \
+         {code_page}, not UTF-8 (Windows 10 version 1903 and later honour the worker's request for \
+         UTF-8): the RISC Zero Groth16 prover opens its files through calls that read the path in \
+         that code page, so every wrap would fail. Update Windows, or run the miner under an \
+         account whose profile path is ASCII",
+        path.display()
     ))
 }
 
@@ -3400,7 +3470,16 @@ fn warm_up(report: &mut groth16_component::Progress<'_>) -> Result<String> {
     Ok(summary)
 }
 
-#[cfg(not(any(feature = "intel", feature = "metal")))]
+/// The CPU build's setup: the component only. It is never a slot the miner claims Groth16 jobs for
+/// (it sizes jobs, runs the Keccak STARK stage and witness executes), and its wrap goes through
+/// Docker (`groth16_wrap`), which a Low-integrity Windows worker cannot reach: a warm-up proof would
+/// only fail.
+#[cfg(not(any(
+    feature = "intel",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "metal"
+)))]
 fn warm_up(report: &mut groth16_component::Progress<'_>) -> Result<String> {
     groth16_component::ensure_installed(report)
 }
@@ -3462,6 +3541,41 @@ fn run_po2_calibration(request_id: u64, po2: u8) -> Result<WorkerResponse> {
 fn serial_guest_execution() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod narrow_path_tests {
+    use std::path::PathBuf;
+
+    /// Under a legacy code page the first path outside ASCII is named, with the code page; under
+    /// UTF-8, or with every path ASCII, nothing is refused.
+    #[test]
+    fn a_path_outside_ascii_is_refused_only_without_utf8() {
+        let paths = [
+            (
+                "the temporary directory",
+                PathBuf::from(r"C:\Users\miner\tmp"),
+            ),
+            (
+                "the risc0-groth16 component",
+                PathBuf::from(r"C:\Users\José\.risc0\extensions\v0.3.0-risc0-groth16"),
+            ),
+            (
+                "this worker's directory",
+                PathBuf::from(r"C:\Users\Женя\provers"),
+            ),
+        ];
+        let refusal = super::narrow_path_refusal(1252, &paths).expect("refused");
+        assert!(
+            refusal.contains("the risc0-groth16 component")
+                && refusal.contains("José")
+                && refusal.contains("1252")
+                && !refusal.contains("Женя"),
+            "{refusal}"
+        );
+        assert_eq!(super::narrow_path_refusal(65001, &paths), None);
+        assert_eq!(super::narrow_path_refusal(1252, &paths[..1]), None);
+    }
 }
 
 #[cfg(all(test, windows))]
