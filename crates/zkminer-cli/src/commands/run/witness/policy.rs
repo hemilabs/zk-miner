@@ -928,19 +928,38 @@ pub(crate) fn device_tally_after(prior: u8, caller_counted: bool) -> u8 {
     }
 }
 
+/// What a new witness claim is planned and booked on (§16): `cards` less those whose slot (`slot`
+/// of it) is `quarantined` for witness proofs. A claim sized on a quarantined card, the only one
+/// fast enough for it, was claimed and booked there, its proof then refused there, and the lock
+/// released at a penalty nobody was counted for.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn claim_cards<T>(
+    cards: Vec<T>,
+    slot: impl Fn(&T) -> &str,
+    quarantined: &std::collections::HashSet<String>,
+) -> Vec<T> {
+    cards
+        .into_iter()
+        .filter(|c| !quarantined.contains(slot(c)))
+        .collect()
+}
+
 /// The cards (slot, its job po2) a held witness lock is proven on, each at its size
-/// ([`witness_prove_sizes`]): the cards not `quarantined` when any of them proves it, else every
-/// card. The quarantine applies to new locks only (§16): a lock held when its device was quarantined
-/// keeps proving there rather than wait out its window for a card it will never get.
+/// ([`witness_prove_sizes`]): the cards not `quarantined` that can finish it in the time left
+/// (`in_time`, by slot) when any of them proves it, else every card. The quarantine applies to new
+/// locks only (§16): a lock held when its device was quarantined keeps proving there rather than
+/// wait out its window for a card it will never get, or that cannot finish it: a healthy card too
+/// slow for the time left left the dispatcher no card at all, and the lock was released.
 #[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn held_lock_prove_sizes(
     cards: &[(String, u8)],
     quarantined: &std::collections::HashSet<String>,
     executed: &[u32],
+    in_time: impl Fn(&str) -> bool,
 ) -> HashMap<String, u8> {
     let healthy: Vec<(String, u8)> = cards
         .iter()
-        .filter(|(s, _)| !quarantined.contains(s))
+        .filter(|(s, _)| !quarantined.contains(s) && in_time(s))
         .cloned()
         .collect();
     let sizes = witness_prove_sizes(&healthy, executed);
@@ -2202,18 +2221,19 @@ mod tests {
     /// prefers the cards not quarantined and keeps proving on a quarantined one otherwise.
     #[test]
     fn a_held_lock_keeps_proving_on_a_quarantined_card() {
+        let any = |_: &str| true;
         let one = vec![("gpu0".to_string(), 20u8)];
         let q: std::collections::HashSet<String> = ["gpu0".to_string()].into();
         assert_eq!(
-            held_lock_prove_sizes(&one, &q, &[20]).get("gpu0"),
+            held_lock_prove_sizes(&one, &q, &[20], any).get("gpu0"),
             Some(&20)
         );
         assert_eq!(
-            held_lock_prove_sizes(&one, &Default::default(), &[20]).get("gpu0"),
+            held_lock_prove_sizes(&one, &Default::default(), &[20], any).get("gpu0"),
             Some(&20)
         );
         let two = vec![("gpu0".to_string(), 20u8), ("gpu1".to_string(), 20u8)];
-        let sizes = held_lock_prove_sizes(&two, &q, &[20]);
+        let sizes = held_lock_prove_sizes(&two, &q, &[20], any);
         assert_eq!(
             sizes.keys().collect::<Vec<_>>(),
             vec!["gpu1"],
@@ -2222,15 +2242,66 @@ mod tests {
         // Only the quarantined card executes the bundle's po2 that fits: it proves there.
         let mixed = vec![("gpu0".to_string(), 20u8), ("gpu1".to_string(), 16u8)];
         assert_eq!(
-            held_lock_prove_sizes(&mixed, &q, &[20])
+            held_lock_prove_sizes(&mixed, &q, &[20], any)
                 .keys()
                 .collect::<Vec<_>>(),
             vec!["gpu0"]
         );
         assert!(
-            held_lock_prove_sizes(&mixed, &q, &[21]).is_empty(),
+            held_lock_prove_sizes(&mixed, &q, &[21], any).is_empty(),
             "never at an unexecuted size"
         );
+    }
+
+    /// A job only the quarantined (fast) card can finish is not claimed: a new claim is planned on
+    /// the cards not quarantined, and the slow one cannot finish it (800 M cycles in an 1800 s
+    /// window: about 984 s on the fast card, 4060 s on the slow one, margin 1.5).
+    #[test]
+    fn a_job_only_a_quarantined_card_finishes_is_not_claimed() {
+        let card = |device: &str, cps: f64| CardPlan {
+            device: device.into(),
+            cps,
+            fixed_secs: 60,
+        };
+        let cards = vec![("fast", card("gpu0", 1.3e6)), ("slow", card("gpu1", 0.3e6))];
+        let q: std::collections::HashSet<String> = ["fast".to_string()].into();
+        let fits = |cards: Vec<(&str, CardPlan)>| {
+            let plans: Vec<CardPlan> = cards.into_iter().map(|(_, c)| c).collect();
+            eligible_cards(&plans, 1.5, 800_000_000, 0, 3600, |need| need <= 1800)
+                .into_iter()
+                .map(|c| c.device)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fits(cards.clone()), ["gpu0"], "the fast card alone fits it");
+        let claimable = claim_cards(cards, |(slot, _)| slot, &q);
+        assert_eq!(claimable.len(), 1);
+        assert!(
+            fits(claimable).is_empty(),
+            "no card a claim may take fits it"
+        );
+        assert_eq!(
+            claim_cards(vec!["fast".to_string(), "slow".to_string()], |s| s, &q),
+            ["slow"]
+        );
+    }
+
+    /// A held lock that only the quarantined (fast) card can finish in the time left is proven
+    /// there: preferring the healthy card, too slow for it, left the dispatcher (told to use only
+    /// the cards that finish in time) no card, and the lock was released after three attempts in
+    /// seconds, a release penalty nobody was counted for.
+    #[test]
+    fn a_held_lock_goes_to_the_quarantined_card_when_only_it_finishes_in_time() {
+        let cards = vec![("fast".to_string(), 20u8), ("slow".to_string(), 20u8)];
+        let q: std::collections::HashSet<String> = ["fast".to_string()].into();
+        let only_fast = |slot: &str| slot == "fast";
+        let sizes = held_lock_prove_sizes(&cards, &q, &[20], only_fast);
+        assert!(
+            sizes.keys().any(|s| only_fast(s)),
+            "the sizes given to the dispatcher meet the cards that finish in time: {sizes:?}"
+        );
+        // Both finish in time: the healthy one, as before.
+        let sizes = held_lock_prove_sizes(&cards, &q, &[20], |_| true);
+        assert_eq!(sizes.keys().collect::<Vec<_>>(), vec!["slow"]);
     }
 
     #[test]

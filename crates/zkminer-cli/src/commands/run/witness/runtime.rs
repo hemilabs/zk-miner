@@ -36,10 +36,12 @@
 //!   reused after revalidation instead of simulating again.
 //! - **The claim gate** (the proving-time estimate against the per-attempt watchdog and the window,
 //!   the operator's session cap, funds, segment disk reserved for the job, host RAM, the
-//!   reservation), the **lock** (revalidate at the cards' current po2 set, re-check pause, risc0,
-//!   serving, a jammed signer, funds and a free card, pin with the lock's evidence, journal,
-//!   claimability, claim), the **prove** (only at an executed po2, never on a quarantined device,
-//!   by a pending verifier swap's `readyAt`; a journal divergence is re-versioned once and proven on
+//!   reservation; sized only on cards not quarantined for witness proofs), the **lock**
+//!   (revalidate at the cards' current po2 set, re-check pause, risc0, serving, a jammed signer,
+//!   funds and a free card that is not quarantined, pin with the lock's evidence, journal,
+//!   claimability, claim), the **prove** (only at an executed po2, on a quarantined device only
+//!   when no other finishes it in time, by a pending verifier swap's `readyAt`; a journal
+//!   divergence is re-versioned once and proven on
 //!   the slot that diverged), the **fulfil** (`fulfillJobHashed` under the DA nonce rule), and the
 //!   **terminal cleanup** (unpin, delete).
 //! - **Proof systems** (`pipeline::proof_system_served`): `risczero.groth16.v1` and the Keccak STARK
@@ -142,7 +144,7 @@ const PROBE_BINARY: &str = zkminer_witness_sandbox::probe::PROBE_BINARY;
 #[cfg(windows)]
 const PROBE_BINARY: &str = paths::PROBE_BINARY;
 use super::policy::{
-    caller_admitted, caller_tally_key, card_room, claims_held_reason, deadline_fits,
+    caller_admitted, caller_tally_key, card_room, claim_cards, claims_held_reason, deadline_fits,
     device_caller_tally_key, device_tally_key, divergence_reusable, elf_image_id_outcome,
     eligible_cards, estimate_prove_secs, fixed_allowance_secs, fulfils_besides, funds_cover,
     gate_refusal_reason, held_lock_prove_sizes, host_max_guest_cycles, host_max_guest_cycles_over,
@@ -2663,7 +2665,9 @@ impl WitnessRuntime {
     /// `deadline_safety_margin`. A job is sized on the cards it fits ([`WitnessPlan::for_job`]).
     /// `po2s` (the host's sizes) only seed the floor when no card is enabled. `held`: for a lock
     /// held already, on the cards it proves on (risc0 switched off included, the cards the operator
-    /// switched off left out, as its proof runs), not on those a new claim may take.
+    /// switched off left out, as its proof runs), not on those a new claim may take. A new claim is
+    /// planned on the cards not quarantined for witness proofs (§16): one sized on a quarantined
+    /// card, the only one fast enough, was claimed and then released, its proof refused there.
     async fn prove_plan(&self, po2s: &[u8], held: bool) -> WitnessPlan {
         let cards = if held {
             let disabled = run::operator_disabled_slots(&self.state).await;
@@ -2671,7 +2675,10 @@ impl WitnessRuntime {
             cards.retain(|c| !disabled.contains(&c.slot));
             cards
         } else {
-            run::current_risc0_cards(&self.state, true).await
+            let cards = run::current_risc0_cards(&self.state, true).await;
+            let slots: Vec<String> = cards.iter().map(|c| c.slot.clone()).collect();
+            let quarantined = self.quarantined(&slots).await;
+            claim_cards(cards, |c| c.slot.as_str(), &quarantined)
         };
         let vram: std::collections::HashMap<String, Option<u64>> =
             zkminer_prover::engine::worker_pool()
@@ -2936,7 +2943,8 @@ impl WitnessRuntime {
     /// (its measured Groth16 wrap with headroom, else the 120 s an SP1 proof is allowed, a CPU
     /// slot's minutes); the operator's `deadline_safety_margin`. The Groth16 wrap's host memory
     /// (some 28 GB beside the resident `sp1-gpu-server`) is the dispatcher's charge at the claim
-    /// gate (`sp1_proof_charge`) and at the proof. `held`: as [`Self::prove_plan`]'s.
+    /// gate (`sp1_proof_charge`) and at the proof. `held`: as [`Self::prove_plan`]'s (a new claim
+    /// is planned on the slots not quarantined).
     async fn sp1_prove_plan(&self, held: bool) -> WitnessPlan {
         let slots = if held {
             let disabled = run::operator_disabled_slots(&self.state).await;
@@ -2944,7 +2952,9 @@ impl WitnessRuntime {
             slots.retain(|s| !disabled.contains(s));
             slots
         } else {
-            self.sp1_slots(true).await
+            let slots = self.sp1_slots(true).await;
+            let quarantined = self.quarantined(&slots).await;
+            claim_cards(slots, |s| s.as_str(), &quarantined)
         };
         let pool = zkminer_prover::engine::worker_pool();
         let st = self.state.read().await;
@@ -3937,6 +3947,24 @@ impl WitnessRuntime {
             .await;
             return None;
         }
+        // Every card a new claim of its backend may take quarantined for witness proofs (the plan
+        // leaves them out, and the lock refuses the claim): not simulated for nothing.
+        let claim_slots = self.claim_slots(sp1).await;
+        if !claim_slots.is_empty()
+            && self.quarantined(&claim_slots).await.len() == claim_slots.len()
+        {
+            self.record_verdict(
+                jid,
+                caller,
+                SkipReason::NotAdmitted,
+                &format!(
+                    "every {} card is quarantined for witness proofs (post-lock failures)",
+                    backend_of(d.proofSystemId)
+                ),
+            )
+            .await;
+            return None;
+        }
         let plan = self.plan_for(sp1, &po2s).await;
         if sp1 && plan.cards.is_empty() {
             self.record_verdict(
@@ -4600,17 +4628,21 @@ impl WitnessRuntime {
                 backend_of(gate.proof_system_id)
             ));
         }
-        if self.quarantined(&slots).await.len() == slots.len() {
+        let quarantined = self.quarantined(&slots).await;
+        if quarantined.len() == slots.len() {
             return Some(format!(
                 "every {} card is quarantined for witness proofs (post-lock failures)",
                 backend_of(gate.proof_system_id)
             ));
         }
+        // Booked only on a card not quarantined: a quarantined card would refuse its proof (§16).
+        let slots = claim_cards(slots, |s| s.as_str(), &quarantined);
         let enabled = self.claim_devices(sp1, &slots).await;
         let fits = enabled_fits(&gate.fits, &enabled);
         if fits.is_empty() && !gate.fits.is_empty() {
             return Some(format!(
-                "none of the cards it was judged to fit ({}) is enabled for new claims now",
+                "none of the cards it was judged to fit ({}) is enabled for new claims, and not \
+                 quarantined for witness proofs, now",
                 gate.fits
                     .iter()
                     .map(|(d, _)| d.as_str())
@@ -5795,12 +5827,75 @@ impl WitnessRuntime {
             let slots: Vec<String> = all.iter().map(|(s, _)| s.clone()).collect();
             let quarantined = self.quarantined(&slots).await;
             let executed = halted_po2s(&l.record);
-            let sizes = held_lock_prove_sizes(&all, &quarantined, &executed);
+            // The configured cap (`prover.proving_timeout_secs`), not the inline path's tightened
+            // estimate: a watchdog kill costs a witness lock its proof. The claim gate admitted the
+            // lock only if its realistic estimate (the CPU wrap included) fits this cap; the deadline
+            // budget (`abort_at`) still bounds every attempt.
+            let timeout = self.proving_timeout();
+            // The cards it fits in the time left, fastest first: the dispatcher sends it to no other
+            // (none fits: any card, as before).
+            // Its estimate on each of its slots goes with it to the card line, where it goes first
+            // (`with_card_priority`) except ahead of an inline job that would miss its latest start
+            // behind it: that is judged by this estimate.
+            // And each slot's estimate without the plan's margin, which bounds the GPU-memory waits
+            // (`run::gpu_memory_wait`).
+            let (fits, estimates, wait_estimates): (
+                Vec<String>,
+                HashMap<String, Duration>,
+                HashMap<String, Duration>,
+            ) = {
+                let halted = l
+                    .record
+                    .po2_results
+                    .iter()
+                    .filter(|r| r.exit == GuestExit::Halted(0));
+                let cycles = halted.map(|r| r.cycles).max().unwrap_or(0);
+                let execute_secs = l.record.execute_ms_per_po2.unwrap_or(0).div_ceil(1000);
+                let budget =
+                    run::deadline_proof_budget(cutoff).map(|b| b.saturating_sub(reserve).as_secs());
+                let po2s: Vec<u8> = executed
+                    .iter()
+                    .filter_map(|p| u8::try_from(*p).ok())
+                    .collect();
+                let plan = self.plan_for_held(sp1, &po2s).await;
+                let (_, fits) = plan.for_job(cycles, execute_secs, timeout.as_secs(), |need| {
+                    budget.is_none_or(|b| need <= b)
+                });
+                let at = |margin: Option<f64>| -> HashMap<String, Duration> {
+                    all.iter()
+                        .filter_map(|(slot, _)| {
+                            let device =
+                                zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot);
+                            let card = plan.cards.iter().find(|c| c.device == device)?;
+                            let secs = estimate_prove_secs(
+                                cycles,
+                                &card.plan(margin.unwrap_or(plan.margin)),
+                                execute_secs,
+                            );
+                            Some((slot.clone(), Duration::from_secs(secs)))
+                        })
+                        .collect()
+                };
+                (
+                    fits.into_iter().map(|c| c.device).collect(),
+                    at(None),
+                    at(Some(1.0)),
+                )
+            };
+            // A card not quarantined first, among those that finish it in the time left (the
+            // dispatcher is given only those): else a quarantined one.
+            let in_time = |slot: &str| {
+                fits.is_empty()
+                    || fits.contains(
+                        &zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot),
+                    )
+            };
+            let sizes = held_lock_prove_sizes(&all, &quarantined, &executed, in_time);
             if sizes.keys().any(|s| quarantined.contains(s)) && !warned_quarantined {
                 warned_quarantined = true;
                 tracing::warn!(
                     "witness lock {} is proven on a quarantined device ({:?}): no other card proves it at an \
-                     executed po2, and the quarantine stops new locks only",
+                     executed po2 in the time left, and the quarantine stops new locks only",
                     short(jid),
                     sizes.keys().collect::<Vec<_>>()
                 );
@@ -5857,61 +5952,6 @@ impl WitnessRuntime {
                 jid,
                 segment_need(l.record.po2_results.iter().map(|r| r.segment_bytes)),
             );
-            // The configured cap (`prover.proving_timeout_secs`), not the inline path's tightened
-            // estimate: a watchdog kill costs a witness lock its proof. The claim gate admitted the
-            // lock only if its realistic estimate (the CPU wrap included) fits this cap; the deadline
-            // budget (`abort_at`) still bounds every attempt.
-            let timeout = self.proving_timeout();
-            // The cards it fits in the time left, fastest first: the dispatcher sends it to no other
-            // (none fits: any card, as before).
-            // Its estimate on each of its slots goes with it to the card line, where it goes first
-            // (`with_card_priority`) except ahead of an inline job that would miss its latest start
-            // behind it: that is judged by this estimate.
-            // And each slot's estimate without the plan's margin, which bounds the GPU-memory waits
-            // (`run::gpu_memory_wait`).
-            let (fits, estimates, wait_estimates): (
-                Vec<String>,
-                HashMap<String, Duration>,
-                HashMap<String, Duration>,
-            ) = {
-                let halted = l
-                    .record
-                    .po2_results
-                    .iter()
-                    .filter(|r| r.exit == GuestExit::Halted(0));
-                let cycles = halted.map(|r| r.cycles).max().unwrap_or(0);
-                let execute_secs = l.record.execute_ms_per_po2.unwrap_or(0).div_ceil(1000);
-                let budget =
-                    run::deadline_proof_budget(cutoff).map(|b| b.saturating_sub(reserve).as_secs());
-                let po2s: Vec<u8> = executed
-                    .iter()
-                    .filter_map(|p| u8::try_from(*p).ok())
-                    .collect();
-                let plan = self.plan_for_held(sp1, &po2s).await;
-                let (_, fits) = plan.for_job(cycles, execute_secs, timeout.as_secs(), |need| {
-                    budget.is_none_or(|b| need <= b)
-                });
-                let at = |margin: Option<f64>| -> HashMap<String, Duration> {
-                    all.iter()
-                        .filter_map(|(slot, _)| {
-                            let device =
-                                zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(slot);
-                            let card = plan.cards.iter().find(|c| c.device == device)?;
-                            let secs = estimate_prove_secs(
-                                cycles,
-                                &card.plan(margin.unwrap_or(plan.margin)),
-                                execute_secs,
-                            );
-                            Some((slot.clone(), Duration::from_secs(secs)))
-                        })
-                        .collect()
-                };
-                (
-                    fits.into_iter().map(|c| c.device).collect(),
-                    at(None),
-                    at(Some(1.0)),
-                )
-            };
             // The fastest usable card's estimate (a slot it may be proven on now), without the
             // plan's margin, for the GPU-memory waits below.
             let shortest_estimate = wait_estimates
@@ -5981,11 +6021,32 @@ impl WitnessRuntime {
             })
             .await
             .map_err(|e| anyhow!("prove task panicked: {e}"))?;
-            ran |= res
-                .as_ref()
-                .map_or_else(|e| !refused_before_start(e), |_| true);
+            ran |= res.as_ref().map_or_else(
+                |e| !refused_before_start(e) && !dispatched_nowhere(e, used.as_ref()),
+                |_| true,
+            );
             let on = |class| Some(LockFailure::on(used.clone(), class, &quarantined));
             match res {
+                // No card was chosen (its filters left none it may take now): nothing ran, so no
+                // attempt is spent; it waits for a card as when none proves at its sizes. Three
+                // such refusals in seconds released the lock, a penalty no card or caller earned.
+                Err(e) if dispatched_nowhere(&e, used.as_ref()) => {
+                    let msg = zkminer_chain::programs::sanitize_log(&format!("{e:#}"));
+                    if shutting_down() {
+                        return Err(run::HandBack(format!("no card takes it now ({msg})")).into());
+                    }
+                    if !warned_no_card {
+                        warned_no_card = true;
+                        tracing::warn!(
+                            "witness lock {} waits for a card it may be proven on ({msg}); released \
+                             before its deadline otherwise",
+                            short(jid)
+                        );
+                    }
+                    attempt = attempt.saturating_sub(1);
+                    tokio::time::sleep(run::no_card_wait(run::deadline_proof_budget(cutoff))).await;
+                    continue;
+                }
                 Ok(WitnessProveOutcome::Proved(p)) => {
                     let on_quarantined = used.as_ref().is_some_and(|s| quarantined.contains(s));
                     return Ok(Proved {
@@ -8135,6 +8196,19 @@ fn refused_before_start(e: &anyhow::Error) -> bool {
             .is_some_and(|d| d.before_start)
 }
 
+/// A dispatch that ended before it chose any card (`used`: none), with none of the typed refusals
+/// (memory, the deadline): its filters left no card the lock may take now (none enabled, none at
+/// an executed size, none of those it finishes in time on). No card ran its guest.
+fn dispatched_nowhere(e: &anyhow::Error, used: Option<&String>) -> bool {
+    use zkminer_prover_protocol::types::{
+        GpuMemoryShortage, HostMemoryShortage, ProofDeadlineReached,
+    };
+    used.is_none()
+        && e.downcast_ref::<ProofDeadlineReached>().is_none()
+        && e.downcast_ref::<GpuMemoryShortage>().is_none()
+        && e.downcast_ref::<HostMemoryShortage>().is_none()
+}
+
 /// Whether a verdict of `reason` that expires at `expires_at` declines its job for good, for the
 /// status line: final (`final_verdict`, or a reason that never retries), until this host changes,
 /// or until the job is terminal.
@@ -9447,6 +9521,35 @@ mod tests {
         rt.shutdown();
         assert!(!rt.drive_recovered(B256::repeat_byte(0x61)));
         assert!(rt.owned_jobs().is_empty());
+    }
+
+    /// A dispatch that chose no card (its filters left none) ran nothing: the lock waits for a card
+    /// instead of spending its three attempts in seconds and being released. One that chose a card,
+    /// or a typed refusal (the deadline, memory), is judged as before.
+    #[test]
+    fn a_dispatch_that_chose_no_card_is_no_attempt() {
+        let none = anyhow!(
+            "none of the cards this job was admitted on (gpu0) has a usable risc0 worker, and no \
+             other card can prove it in time"
+        );
+        assert!(dispatched_nowhere(&none, None));
+        assert!(!dispatched_nowhere(
+            &none,
+            Some(&"risc0:cuda:0".to_string())
+        ));
+        let deadline = anyhow::Error::new(zkminer_prover_protocol::types::ProofDeadlineReached {
+            detail: "no card finishes it in time".into(),
+            before_start: true,
+        });
+        assert!(!dispatched_nowhere(&deadline, None));
+        // The loop waits on it as on no card at an executed size, before any attempt is counted.
+        let src = include_str!("runtime.rs");
+        let arm = &src[src
+            .find("Err(e) if dispatched_nowhere(&e, used.as_ref()) => {")
+            .unwrap()..];
+        let arm = &arm[..arm.find("continue;").unwrap()];
+        assert!(arm.contains("attempt = attempt.saturating_sub(1);"));
+        assert!(arm.contains("run::no_card_wait("));
     }
 
     /// One caller whose guest reliably fails during proving quarantined a one-card host for 7 days
