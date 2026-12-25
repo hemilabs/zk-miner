@@ -167,6 +167,8 @@ impl PqUnit {
                 "ZKMINER_RISC0_EXECUTE_MAX_RSS_BYTES".to_string(),
                 UNIT_RSS_BYTES.to_string(),
             );
+            // It re-proves receipts and runs no job's witness proof: no directory of theirs.
+            env.insert(crate::worker::NO_WITNESS_DIRS.to_string(), "1".to_string());
             let mut handle = WorkerHandle::spawn(BACKEND_RISC0, &path, &env)
                 .with_context(|| format!("starting the CPU unit {}", path.display()))?;
             st.starts += 1;

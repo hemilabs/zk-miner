@@ -491,10 +491,13 @@ executor:
   and the worker its server's `/proc/<pid>/stat`, at pids no rule can name ahead. Read also the
   worker's own directory, `LD_LIBRARY_PATH`, and what the
   backend proves with (`~/.risc0` or `RISC0_HOME`, `~/.sp1`); for witness proofs, the retention
-  store (read) and the segment directories (write). Write only a private temporary directory
+  store (read), which only a worker that proves jobs is told of: a measure worker, which runs
+  every requester's guest before any claim, and the Keccak unit get neither it nor a segment
+  directory under `[retention]`. Write only a private temporary directory
   (`TMPDIR`, made per worker, mode 0700), a risc0 worker's own segment directory
   (`~/.zkminer/risc0-segments/<pid>-<start>`, or `<segment_dir>/inline/<pid>-<start>` with
-  `[retention]`; mode 0700, made before it confines itself), the GPU caches
+  `[retention]`; mode 0700, made before it confines itself; a witness proof's segments go inside
+  it too, so no worker can read or spoil another worker's proof), the GPU caches
   the build needs (risc0's CUDA Groth16 cache; the Intel SYCL and compute-runtime kernel caches)
   and, for an SP1 server, its host-wide Groth16 queue (below). Nothing in `/dev/shm`: SP1's
   executor shares the guest's memory and trace

@@ -7715,6 +7715,8 @@ impl WorkerPool {
                     "ZKMINER_RISC0_EXECUTE_MAX_RSS_BYTES".to_string(),
                     risc0_measure_rss.to_string(),
                 );
+                // It proves no job: no retention store to read, no segment directory to write.
+                menv.insert(crate::worker::NO_WITNESS_DIRS.to_string(), "1".to_string());
                 // A guest can see the keccak proof size (`sys_keccak` reports full by it), and the SDK
                 // reads it from the environment. A simulation measures the one run every reader can
                 // reproduce, whatever this host's environment says; a miner keeps its own setting.

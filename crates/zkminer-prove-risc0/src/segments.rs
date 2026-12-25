@@ -32,8 +32,8 @@
 //! Without a directory (no home directory, or a directory on the way that is not this user's
 //! alone), segments go where risc0 puts them by default; [`log_fallback`] says so once logging is up.
 //!
-//! A witness proof writes its segments to its own directory below the segment directory instead
-//! (`witness.rs`).
+//! A witness proof writes its segments to a directory of its own inside this worker's
+//! (`witness.rs`): the worker's confinement lets it write this directory and no other worker's.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

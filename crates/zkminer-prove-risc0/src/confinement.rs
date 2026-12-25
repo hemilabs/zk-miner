@@ -9,7 +9,8 @@
 //! - read access to the system's files, this binary's directory, `LD_LIBRARY_PATH`, the
 //!   `risc0-groth16` component (`RISC0_HOME`, `RISC0_GROTH16_DIR`) and, for CUDA, the driver's JIT
 //!   cache; write access to a private temporary directory (`TMPDIR`, made at startup by [`prepare`]),
-//!   to its proofs' segment directory (`crate::segments`) and to the GPU caches the build needs
+//!   to its own proofs' segment directory (`crate::segments`: its witness proofs' segments go inside
+//!   it too, and no other worker's directory is within its reach) and to the GPU caches the build needs
 //!   (CUDA: risc0's Groth16 cache; Intel: the SYCL and compute-runtime kernel caches); the GPU
 //!   device nodes. Nothing else of the home directory;
 //! - no signal to, or `/proc` access to, the miner or another worker.
@@ -148,17 +149,13 @@ mod imp {
         if let Some(dir) = std::env::var_os("RISC0_GROTH16_DIR") {
             c.allow(PathBuf::from(dir), Rights::READ);
         }
-        // Witness proofs: `W` from the retention store, segments to their directory (made now).
-        {
-            use zkminer_prover_protocol::types::{WITNESS_READ_DIR_ENV, WITNESS_SEGMENT_DIR_ENV};
-            if let Some(dir) = std::env::var_os(WITNESS_READ_DIR_ENV).filter(|d| !d.is_empty()) {
-                c.allow(PathBuf::from(dir), Rights::READ);
-            }
-            if let Some(dir) = std::env::var_os(WITNESS_SEGMENT_DIR_ENV).filter(|d| !d.is_empty()) {
-                let dir = PathBuf::from(dir);
-                let _ = std::fs::create_dir_all(&dir);
-                c.allow(dir, Rights::WRITE);
-            }
+        // Witness proofs: `W` from the retention store. Their segments go to a directory inside
+        // this worker's own segment directory, granted above (`crate::witness`), never to the
+        // miner's segment directory as a whole (`WITNESS_SEGMENT_DIR_ENV`): every worker's
+        // directory is below that one, and a grant is for everything below its path, so one
+        // worker could read, spoil or remove the segments of every other worker's proof.
+        if let Some(dir) = witness_read_dir() {
+            c.allow(dir, Rights::READ);
         }
         if cfg!(any(feature = "cuda", feature = "rocm", feature = "intel")) {
             c.allow_gpu_devices();
@@ -204,6 +201,13 @@ mod imp {
             }
         }
         c
+    }
+
+    /// The retention store a witness proof reads its input from, when the miner named one.
+    fn witness_read_dir() -> Option<PathBuf> {
+        std::env::var_os(zkminer_prover_protocol::types::WITNESS_READ_DIR_ENV)
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
     }
 
     /// The CUDA driver opens a Unix socket of its own at initialisation (a listener for sharing

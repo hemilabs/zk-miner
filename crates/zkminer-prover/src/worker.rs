@@ -82,10 +82,12 @@ fn sanitize_worker_line(line: &str) -> String {
 /// prove on a host that happens to export it, and on no other.
 const GUEST_VISIBLE_ENV: &[&str] = &["DUMP_ELF_OUTPUT"];
 
-/// The directories a risc0 worker's witness proofs use: the retention store (read) and the root of
-/// the segment directories (written). Passed to every risc0 worker spawned from now on
-/// (`WITNESS_READ_DIR_ENV`, `WITNESS_SEGMENT_DIR_ENV`), which confines itself to them before its
-/// first guest; the retention store alone to every SP1 worker (`witness_dirs_env`). Unset: a
+/// The directories a risc0 worker's witness proofs use: the retention store (read) and the
+/// directory its own segment directory is made below (`WITNESS_READ_DIR_ENV`,
+/// `WITNESS_SEGMENT_DIR_ENV`). Passed to every risc0 worker spawned from now on that proves jobs
+/// (never one that only measures, nor the Keccak unit: [`NO_WITNESS_DIRS`]), which confines itself
+/// before its first guest: to the store, to read, and to a directory of its own below the other,
+/// to write. The retention store alone to every proving SP1 worker (`witness_dirs_env`). Unset: a
 /// worker reads and writes neither (no witness jobs).
 static RISC0_WITNESS_DIRS: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
 
@@ -95,6 +97,20 @@ static RISC0_WITNESS_DIRS: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::
 pub fn set_risc0_witness_dirs(retention: PathBuf, segments: PathBuf) {
     let absolute = |dir: PathBuf| std::path::absolute(&dir).unwrap_or(dir);
     let _ = RISC0_WITNESS_DIRS.set((absolute(retention), absolute(segments)));
+}
+
+/// In a worker's overrides, from whoever spawns one that proves no requester's job (a measure
+/// worker, the Keccak unit): such a worker is told of no witness directory ([`worker_env`], which
+/// does not pass this on). A measure worker runs every requester's guest before any claim, for
+/// free, and would otherwise be let into the retention store and the segments of the proofs under
+/// way; it needs neither.
+pub(crate) const NO_WITNESS_DIRS: &str = "ZKMINER_NO_WITNESS_DIRS";
+
+/// Whether a worker spawned with `overrides` proves jobs, and so is told of the witness directories:
+/// not one marked [`NO_WITNESS_DIRS`], nor an SP1 worker that only measures.
+fn proves_jobs(overrides: &HashMap<String, String>) -> bool {
+    !overrides.contains_key(NO_WITNESS_DIRS)
+        && !overrides.contains_key(zkminer_prover_protocol::types::SP1_MEASURE_ONLY_ENV)
 }
 
 /// Settings of the pinned risc0 and SP1 SDKs that hand proving or execution to someone else (a
@@ -130,8 +146,8 @@ const REMOTE_PROVER_AND_DEV_ENV: &[&str] = &[
 /// The environment a worker for `backend` starts with: `inherited` minus secret-named variables and
 /// [`GUEST_VISIBLE_ENV`], then the dispatcher's `overrides`, all without
 /// [`REMOTE_PROVER_AND_DEV_ENV`]; then on Windows `HOME` and `USERPROFILE` set to the miner's home,
-/// `RISC0_PROVER=local`, and for a risc0 worker the witness
-/// directories (see [`set_risc0_witness_dirs`]). Later entries win.
+/// `RISC0_PROVER=local`, and for a worker that proves jobs the witness
+/// directories (see [`set_risc0_witness_dirs`], [`NO_WITNESS_DIRS`]). Later entries win.
 fn worker_env(
     backend: &str,
     inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -144,10 +160,11 @@ fn worker_env(
                 .is_some_and(|k| is_secret_env_name(k) || GUEST_VISIBLE_ENV.contains(&k))
         })
         .chain(overrides.iter().map(|(k, v)| (k.into(), v.into())))
-        // Exact names: they are the SDKs' own, which read them case-sensitively.
+        // Exact names: they are the SDKs' own, which read them case-sensitively. (And the
+        // dispatcher's own marker, which is for this function alone.)
         .filter(|(k, _)| {
             !k.to_str()
-                .is_some_and(|n| REMOTE_PROVER_AND_DEV_ENV.contains(&n))
+                .is_some_and(|n| REMOTE_PROVER_AND_DEV_ENV.contains(&n) || n == NO_WITNESS_DIRS)
         })
         .collect();
     // Windows: a worker's home is the miner's (`dirs::home_dir`, the profile), whatever `HOME` the
@@ -161,20 +178,26 @@ fn worker_env(
     // risc0's own default anyway (the workers call the local prover and executor directly); set so
     // anything that asks `default_prover` gets it too.
     env.push(("RISC0_PROVER".into(), "local".into()));
-    env.extend(witness_dirs_env(backend, RISC0_WITNESS_DIRS.get()));
+    env.extend(witness_dirs_env(
+        backend,
+        proves_jobs(overrides),
+        RISC0_WITNESS_DIRS.get(),
+    ));
     env
 }
 
-/// The witness directories a worker for `backend` is given: a risc0 worker the retention store (to
-/// read) and the segment root (to write); an SP1 worker the retention store alone, read-only (its
-/// witness proof reads `W` there, after it confined itself; it writes no segments). Nothing without
-/// `dirs` (no witness jobs).
+/// The witness directories a worker for `backend` is given, if it `proves` jobs: a risc0 worker the
+/// retention store (to read) and the segment directory (its own directory is made below it, and is
+/// all of it that it may write); an SP1 worker the retention store alone, read-only (its witness
+/// proof reads `W` there, after it confined itself; it writes no segments). Nothing without `dirs`
+/// (no witness jobs), and nothing to a worker that proves none ([`proves_jobs`]).
 fn witness_dirs_env(
     backend: &str,
+    proves: bool,
     dirs: Option<&(PathBuf, PathBuf)>,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     use zkminer_prover_protocol::types::{WITNESS_READ_DIR_ENV, WITNESS_SEGMENT_DIR_ENV};
-    let Some((retention, segments)) = dirs else {
+    let Some((retention, segments)) = dirs.filter(|_| proves) else {
         return Vec::new();
     };
     if backend.starts_with("risc0") {
@@ -2874,6 +2897,36 @@ mod exit_classification_tests {
 mod secret_env_tests {
     use super::is_secret_env_name;
 
+    /// A worker that proves no job (a measure worker, which runs every requester's guest before any
+    /// claim; the Keccak unit) is told of neither directory, and the dispatcher's marker for it
+    /// stays out of its environment.
+    #[test]
+    fn a_worker_that_proves_no_job_gets_no_witness_directory() {
+        let dirs = (
+            std::path::PathBuf::from("/ret"),
+            std::path::PathBuf::from("/seg"),
+        );
+        for backend in ["risc0", "sp1", "openvm"] {
+            assert!(
+                super::witness_dirs_env(backend, false, Some(&dirs)).is_empty(),
+                "{backend}"
+            );
+        }
+        let marked =
+            |name: &str| std::collections::HashMap::from([(name.to_string(), "1".to_string())]);
+        assert!(super::proves_jobs(&std::collections::HashMap::new()));
+        assert!(super::proves_jobs(&marked("CUDA_VISIBLE_DEVICES")));
+        assert!(!super::proves_jobs(&marked(super::NO_WITNESS_DIRS)));
+        assert!(!super::proves_jobs(&marked(
+            zkminer_prover_protocol::types::SP1_MEASURE_ONLY_ENV
+        )));
+        let env = super::worker_env("risc0", Vec::new(), &marked(super::NO_WITNESS_DIRS));
+        assert!(
+            env.iter().all(|(k, _)| k != super::NO_WITNESS_DIRS),
+            "{env:?}"
+        );
+    }
+
     #[test]
     fn secret_env_names_are_filtered_but_operational_ones_pass() {
         // Must be stripped from a worker's environment.
@@ -3183,7 +3236,7 @@ mod tests {
         use zkminer_prover_protocol::types::{WITNESS_READ_DIR_ENV, WITNESS_SEGMENT_DIR_ENV};
         let dirs = (PathBuf::from("/ret"), PathBuf::from("/seg"));
         let names = |backend| {
-            witness_dirs_env(backend, Some(&dirs))
+            witness_dirs_env(backend, true, Some(&dirs))
                 .into_iter()
                 .map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
                 .collect::<Vec<_>>()
@@ -3199,8 +3252,8 @@ mod tests {
             names("sp1"),
             vec![(WITNESS_READ_DIR_ENV.to_string(), "/ret".to_string())]
         );
-        assert!(witness_dirs_env("sp1", None).is_empty());
-        assert!(witness_dirs_env("risc0", None).is_empty());
+        assert!(witness_dirs_env("sp1", true, None).is_empty());
+        assert!(witness_dirs_env("risc0", true, None).is_empty());
     }
 
     /// A throwaway `/proc`-shaped tree. Removed on drop.

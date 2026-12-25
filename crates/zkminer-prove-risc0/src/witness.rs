@@ -229,16 +229,42 @@ fn read_witness_input(w: &WitnessProve) -> Result<Vec<u8>, WitnessRefusal> {
     read_prefixed(file, &w.prefix, w.w_len, &w.input_sha256)
 }
 
-/// The segment directory a witness proof names: absolute, and not `/`.
+/// Where a witness proof's segments go: a directory named as the miner names the proof's (the last
+/// component of `WitnessProve::segment_dir`, which must be absolute and not `/`), inside this
+/// worker's own segment directory (`crate::segments::dir`).
+///
+/// Not at the miner's path itself, which is in the directory every worker's own one is below: a
+/// worker's confinement lets it write its own directory and no other (a grant on the shared one
+/// would let a worker whose guest took it over read, spoil or remove the segments of every other
+/// worker's proof). A worker without a directory of its own writes no witness proof's segments.
 fn segment_dir(w: &WitnessProve) -> Result<PathBuf, WitnessRefusal> {
-    let dir = PathBuf::from(&w.segment_dir);
-    if !dir.is_absolute() || dir.parent().is_none() {
-        return Err(WitnessRefusal::Protocol(format!(
-            "segment_dir {:?} is not an absolute path below /",
-            w.segment_dir
-        )));
-    }
-    Ok(dir)
+    segment_dir_in(crate::segments::dir(), w)
+}
+
+/// [`segment_dir`], for a worker whose own segment directory is `own`.
+fn segment_dir_in(own: Option<&Path>, w: &WitnessProve) -> Result<PathBuf, WitnessRefusal> {
+    let named = Path::new(&w.segment_dir);
+    let name = match named.components().next_back() {
+        Some(std::path::Component::Normal(name)) if named.is_absolute() => name,
+        _ => {
+            return Err(WitnessRefusal::Protocol(format!(
+                "segment_dir {:?} is not an absolute path below /",
+                w.segment_dir
+            )))
+        }
+    };
+    // The unit tests run proofs in a process that made no directory of its own (`main` does):
+    // there, the directory named is used as it is.
+    #[cfg(test)]
+    let own = own.or(named.parent());
+    let own = own.ok_or_else(|| {
+        WitnessRefusal::SegmentDir(
+            "this worker has no segment directory of its own (its log says why, at its start), \
+             so nowhere to write a witness proof's segments"
+                .to_string(),
+        )
+    })?;
+    Ok(own.join(name))
 }
 
 /// Create `dir` if it is missing and delete everything in it. A symlink in its place is refused (the
@@ -1392,6 +1418,51 @@ mod tests {
         assert!(matches!(segment_dir(&w), Err(WitnessRefusal::Protocol(_))));
         w.segment_dir = "/".to_string();
         assert!(matches!(segment_dir(&w), Err(WitnessRefusal::Protocol(_))));
+    }
+
+    /// A witness proof's segments go inside the worker's own segment directory, under the name the
+    /// miner gave the proof's directory, wherever the miner's path points: the worker's confinement
+    /// lets it write its own directory only, so no worker's proof is within another's reach. A path
+    /// that names no directory is the host's protocol error.
+    #[test]
+    fn a_witness_proofs_segments_go_inside_the_workers_own_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("segments");
+        let own = shared.join("inline").join("4242-99");
+        let mut w = witness_for(root.path(), b"", &[], b"");
+        w.segment_dir = shared
+            .join("0123456789abcdef")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let dir = segment_dir_in(Some(&own), &w).unwrap();
+        assert_eq!(dir, own.join("0123456789abcdef"));
+        assert!(dir.starts_with(&own));
+        // Whatever the path's parents are, only its last component is used.
+        w.segment_dir = root
+            .path()
+            .join("elsewhere")
+            .join("job")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(segment_dir_in(Some(&own), &w).unwrap(), own.join("job"));
+        for bad in ["relative/segments", "job", ""] {
+            w.segment_dir = bad.to_string();
+            assert!(
+                matches!(
+                    segment_dir_in(Some(&own), &w),
+                    Err(WitnessRefusal::Protocol(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        // A path that ends in `..` names no directory of the proof's.
+        w.segment_dir = shared.join("..").to_str().unwrap().to_string();
+        assert!(matches!(
+            segment_dir_in(Some(&own), &w),
+            Err(WitnessRefusal::Protocol(_))
+        ));
     }
 
     #[test]

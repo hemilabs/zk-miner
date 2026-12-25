@@ -729,10 +729,12 @@ pub struct WitnessProve {
     /// `sha256` of the journal the bundle recorded at this po2: the proof runs only if the execution
     /// commits exactly it.
     pub expect_journal_sha256: [u8; 32],
-    /// The directory the execution's segments are written to: an absolute path on an
-    /// operator-configured, non-tmpfs filesystem, one per prove slot. Created if missing; everything
-    /// in it is deleted before the execution and after the proof. risc0 only: SP1 writes no
-    /// segments (its worker ignores it).
+    /// Names the directory the execution's segments are written to: an absolute path below the
+    /// miner's segment directory (an operator-configured, non-tmpfs filesystem). The worker writes
+    /// them to a directory of that name (the path's last component) inside its own segment directory
+    /// there, the only place its confinement lets it write segments; created if missing, and
+    /// everything in it is deleted before the execution and after the proof. risc0 only: SP1 writes
+    /// no segments (its worker ignores it).
     pub segment_dir: String,
     /// The proof nonce of an SP1 job under the proof-nonce marker (protocol 22):
     /// `getProofNonce(jobId, prover).limbs`, which the execution and the proof carry
@@ -1719,13 +1721,16 @@ pub const SP1_NO_AUTOTUNE_ENV: &str = "ZKMINER_SP1_NO_AUTOTUNE";
 /// watchdog SIGKILL (which group-kills the worker) can never tear down a proving worker's warm server.
 pub const SP1_MEASURE_ONLY_ENV: &str = "ZKMINER_SP1_MEASURE_ONLY";
 
-/// For a risc0 worker: the retention store's directory, which its witness proofs read their input
-/// from (`WitnessProve::input_path` is below it). A worker confines itself before its first guest
-/// (Landlock), and reads nothing of the home directory afterwards that it was not told of before.
+/// For a worker that proves jobs: the retention store's directory, which its witness proofs read
+/// their input from (`WitnessProve::input_path` is below it). A worker confines itself before its
+/// first guest (Landlock), and reads nothing of the home directory afterwards that it was not told
+/// of before.
 pub const WITNESS_READ_DIR_ENV: &str = "ZKMINER_WITNESS_READ_DIR";
 
-/// For a risc0 worker: the root of the witness proofs' segment directories
-/// (`WitnessProve::segment_dir` is below it), which its confinement lets it write.
+/// For a risc0 worker that proves jobs: the miner's segment directory (`WitnessProve::segment_dir`
+/// is below it). The worker makes a directory of its own below it at its start, for its inline and
+/// its witness proofs' segments alike, and its confinement lets it write that one alone: not the
+/// whole of this, which every such worker's directory is below.
 pub const WITNESS_SEGMENT_DIR_ENV: &str = "ZKMINER_WITNESS_SEGMENT_DIR";
 
 /// Where SP1's servers take turns for their final wraps (`SP1_GROTH16_QUEUE_DIR`, lock files, one
