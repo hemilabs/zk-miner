@@ -7,7 +7,7 @@
 //! of the stake; without the aggregate, one program or one submitter could do the same with many jobs
 //! each under the cap. The cap is `max(fraction × total stake, MIN_COLLATERAL_AMOUNT)`:
 //! - the fraction is [`FRACTION_ENV`] ([`DEFAULT_FRACTION`] unset; `0` turns the cap off), read once
-//!   and warned about when it is not a number from 0 up;
+//!   and warned about (the cap then 5%, `REFUSED_FRACTION`) when it is not a fraction from 0 to 1;
 //! - the floor is the deployment's per-job minimum, which every claim locks whatever its price, so a
 //!   stake that can lock one job at all (100–199 HEMI on 743111) can still claim one.
 //!
@@ -61,6 +61,11 @@ pub(crate) const FRACTION_ENV: &str = "ZKMINER_MAX_JOB_COLLATERAL_FRACTION";
 /// still stop one job from locking most of the stake, where a forced release then burns a share of
 /// all of it.
 pub(crate) const DEFAULT_FRACTION: f64 = 0.5;
+
+/// The share used when [`FRACTION_ENV`] is set to a value that is not a fraction from 0 to 1 (`5`
+/// meant as 5%, `half`): the strictest share an operator would mean, not the default ten times
+/// looser, so a slip never loosens the cap.
+pub(crate) const REFUSED_FRACTION: f64 = 0.05;
 
 /// The share of the total stake every lock held here may come to together when the config does not
 /// say (`[prover] max_locked_stake_fraction`, whose default is the same).
@@ -207,18 +212,29 @@ static FLOOR: Mutex<Option<u128>> = Mutex::new(None);
 /// Whether the floor-sets-the-cap notice was logged.
 static FLOOR_NOTED: AtomicBool = AtomicBool::new(false);
 
+/// What is said of a [`FRACTION_ENV`] value `raw` that [`parse_fraction`] refuses: at start and
+/// by `zkminer doctor`.
+pub(crate) fn refused_fraction_text(raw: &str) -> String {
+    format!(
+        "{FRACTION_ENV}={raw:?} is not a fraction of the stake from 0 to 1 (0.05 for 5%, 0 turns \
+         the cap off): one job, program or submitter may lock at most {:.0}% of the stake until \
+         it is fixed",
+        REFUSED_FRACTION * 100.0
+    )
+}
+
+/// Reads the share now (warning of a refused value), for the start's override warnings.
+pub(crate) fn note_fraction() {
+    let _ = fraction();
+}
+
 fn fraction() -> f64 {
     *FRACTION.get_or_init(|| {
         match parse_fraction(std::env::var(FRACTION_ENV).ok().as_deref()) {
             Ok(f) => f,
             Err(raw) => {
-                tracing::warn!(
-                    "{FRACTION_ENV}={raw:?} is not a fraction of the stake from 0 to 1 (0.05 for 5%; \
-                     0 turns the cap off): ignored, so one job may lock at most {:.0}% of the stake \
-                     (the default)",
-                    DEFAULT_FRACTION * 100.0
-                );
-                DEFAULT_FRACTION
+                tracing::warn!("{}", refused_fraction_text(&raw));
+                REFUSED_FRACTION
             }
         }
     })

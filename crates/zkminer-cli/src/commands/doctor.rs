@@ -2479,7 +2479,11 @@ const SYSMEM_BEHAVIOUR: &str = "not readable here (the NVIDIA driver hides its C
 fn dangerous_overrides_check(report: &mut Report, get: impl Fn(&str) -> Option<String>) {
     let active = zkminer_config::env::active_dangerous_overrides_with(&get);
     let lifted = zkminer_config::env::active_lifted_limits_with(&get);
-    if active.is_empty() && lifted.is_empty() {
+    if active.is_empty()
+        && lifted.is_empty()
+        && get(super::run::collateral::FRACTION_ENV)
+            .is_none_or(|raw| super::run::collateral::parse_fraction(Some(&raw)).is_ok())
+    {
         report.say(
             Level::Pass,
             "overrides",
@@ -2491,6 +2495,16 @@ fn dangerous_overrides_check(report: &mut Report, get: impl Fn(&str) -> Option<S
             Level::Warn,
             "override",
             format!("{} is set: {} is OFF", o.name, o.disables),
+        );
+    }
+    let fraction_env = super::run::collateral::FRACTION_ENV;
+    let fraction_refused = get(fraction_env)
+        .filter(|raw| super::run::collateral::parse_fraction(Some(raw)).is_err());
+    if let Some(raw) = &fraction_refused {
+        report.say(
+            Level::Fail,
+            "override",
+            super::run::collateral::refused_fraction_text(raw),
         );
     }
     for (l, value) in lifted {
@@ -2676,6 +2690,13 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.2.contains("ZKMINER_CRASH_DUMP") && l.2.contains("signing key")));
+        // A collateral share written as a percent fails doctor and names the share used.
+        let mut report = Report::default();
+        dangerous_overrides_check(&mut report, |n| {
+            (n == "ZKMINER_MAX_JOB_COLLATERAL_FRACTION").then(|| "5".to_string())
+        });
+        assert_eq!(report.failures, 1, "{:?}", report.lines);
+        assert!(report.lines.iter().any(|l| l.2.contains("at most 5%")));
     }
 
     /// The workers' copy of the flag rules and of their overrides' table (they do not depend on

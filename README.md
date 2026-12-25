@@ -2068,8 +2068,9 @@ Worth knowing:
 - **One job locks at most half the stake, and so do one program's and one submitter's jobs
   together.** A submitter chooses a job's collateral rate (up to 500%) and its maximum price, and a
   forced release burns a share of what is locked. The cap is `ZKMINER_MAX_JOB_COLLATERAL_FRACTION`
-  (a fraction: default `0.5`, `0.05` for 5%, `0` turns it off; a value above `1` is refused
-  and the default kept) of the total stake, but never less than the deployment's
+  (a fraction: default `0.5`, `0.05` for 5%, `0` turns it off; any other value, such as `5`
+  meant as 5%, is not taken: the miner warns, `zkminer doctor` fails, and the cap is 5% until it
+  is fixed) of the total stake, but never less than the deployment's
   per-job floor (`MIN_COLLATERAL_AMOUNT`, 100 HEMI on 743111), so a stake of 100–199 HEMI can still
   claim one job (the miner says so once at startup). A job whose collateral at its maximum price is
   over the cap is set aside, not claimed; one that would take the jobs of its program, or of its
@@ -2494,7 +2495,7 @@ These lift a limit at the value shown; the miner WARNs for each one at every sta
 | `ZKMINER_ELF_CACHE_MAX_BYTES=0` | the 4 GiB cap of the downloaded-program cache, which then grows until the disk is under 2 GiB free and claims stop |
 | `ZKMINER_ELF_FETCH_TIMEOUT_SECS` above `60` | the 60 s limit of one program download (at most 24 h): a slow requester endpoint holds a download, and the measurement waiting on it, that long |
 | `ZKMINER_RISC0_EXECUTE_MAX_CYCLES=0`, `ZKMINER_SP1_EXECUTE_MAX_CYCLES=0` | the cycle cap of a measurement (read by the workers): a guest that loops holds a measure worker until its time limit, at every job it is posted with |
-| `ZKMINER_MAX_JOB_COLLATERAL_FRACTION=0` | the cap on the share of the stake one job, program or submitter may lock. A value above `1` (`5` meant as 5%) is refused, warned about and the default `0.5` kept: write `0.05` for 5% |
+| `ZKMINER_MAX_JOB_COLLATERAL_FRACTION=0` | the cap on the share of the stake one job, program or submitter may lock. A value above `1` (`5` meant as 5%) is not taken: the miner warns at start, `zkminer doctor` fails, and the cap is the strict 5% until it is fixed; write `0.05` for 5% |
 | `ZKMINER_CRASH_DUMP=1` | dump-free crash handling (Windows): a crash of the miner writes its threads' stacks to `~/.zkminer\crashes`, and the signing key may be in them. The dumps stay after the run, readable by every program of the account: delete them once read, and never send one to anybody |
 
 These and the other yes/no `ZKMINER_*` flags read `1`, `true`, `yes`, `on` as on and `0`,

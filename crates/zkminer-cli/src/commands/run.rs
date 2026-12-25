@@ -7531,6 +7531,8 @@ pub async fn run(
     // Before any process is started: no copy of the key in what they inherit.
     take_key_env(&config);
     warn_dangerous_overrides();
+    // The per-job share is read now, so a refused value is said beside the other overrides.
+    collateral::note_fraction();
     REFUSE_NONACTIVE_CONFIG.store(
         config.prover.refuse_nonactive_programs,
         std::sync::atomic::Ordering::Relaxed,
