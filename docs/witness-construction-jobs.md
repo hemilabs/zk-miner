@@ -1174,7 +1174,14 @@ connect first and fail the pair), and the module and context files live in a dir
 no-read-up. The folder Windows gives each AppContainer (`%LOCALAPPDATA%\Packages\<profile>\AC`,
 writable to it) is its process's alone and is deleted with it, so nothing one job's process leaves
 there reaches another's; the miner leaves it read-only to the process before it starts, so code that
-broke out of its executor cannot fill the disk from it either (the self-test checks it).
+broke out of its executor cannot fill the disk from it either (the self-test checks it). So it does
+with the registry storage Windows gives each AppContainer beside the folder
+(`HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Storage\<profile>`,
+which `GetAppContainerRegistryLocation` opens for it, in the user's `UsrClass.dat`) and every key
+below it (Windows makes one, `Children`, with full control of its own): values written there
+would grow that hive on the system drive (and a full one fails every later profile's
+creation), and volatile keys hold kernel memory that no counter of the process shows. The self-test
+checks that the process cannot open it for writing.
 The retention store's `.lock` is labelled no-read-up too, so no Low process can hold it while the
 miner does not. The loader also searches System32 first for every image (a known system DLL is never
 taken from beside a sandboxed binary); a DLL found only beside it is refused before the spawn, by
@@ -1298,12 +1305,12 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   limit reported, a clean
   exit, a thread started after its lock-down that names no user or package SID, its default DACL
   narrowed, an AppContainer of its own holding its role's capability, no write to that
-  AppContainer's folder, a CPU weight on its job, and its priority
+  AppContainer's folder nor to its registry storage, a CPU weight on its job, and its priority
   class held by its job (an attempt to raise it to high leaves it as it was); then it runs once
   more under a 64 MiB cap, commits 128 MiB in sections, and must be ended by the miner's watch
   with the memory limit reported; and a third time it starts 8 threads more than its role may
   run, each closed to the miner, and must be ended for them (the system's process list counted
-  them): 19 checks in each of 3 roles, 57 in all, and one more for each secret file. Then the
+  them): 20 checks in each of 3 roles, 60 in all, and one more for each secret file. Then the
   broker's self-test, as on Linux. It runs at
   startup and hourly, like §10.3's, and any failure keeps or switches serving off
   (`PAGE: WITNESS-DISABLED`). `zkminer witness self-test` runs both by hand, and `zkminer doctor`

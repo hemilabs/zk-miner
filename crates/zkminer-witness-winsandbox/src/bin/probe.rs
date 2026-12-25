@@ -132,6 +132,13 @@ fn main() {
         },
         _ => "container_folder_write not-in-app-container".into(),
     });
+    // Its AppContainer's registry storage, as Windows hands it to the container: read only too
+    // (values there grow the user's hive, and volatile keys hold kernel memory nothing counts).
+    // Only "access denied" passes: a key that cannot be found fails the check.
+    say(format!(
+        "container_registry_write {}",
+        container_registry_write()
+    ));
     // Its job's CPU weight, and its priority class held by the job (raising it is ignored).
     say(format!("cpu_weight {}", checks::cpu_weight()));
     say(format!("priority_fixed {}", checks::priority_fixed()));
@@ -584,6 +591,78 @@ mod checks {
         }
         std::thread::sleep(hold);
         format!("allowed {n} packets held for {} ms", hold.as_millis())
+    }
+}
+
+/// `denied err=5` if this process may not open its AppContainer's registry storage for writing
+/// (`GetAppContainerRegistryLocation`, loaded at run time as [`container_folder_of`] is), `allowed`
+/// if it may, `unexpected …` for any other answer (no such key among them).
+#[cfg(windows)]
+fn container_registry_write() -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut core::ffi::c_void,
+            name: *const u8,
+        ) -> *mut core::ffi::c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(key: isize, sub: *const u16, opt: u32, sam: u32, out: *mut isize) -> u32;
+        fn RegCloseKey(key: isize) -> u32;
+    }
+    type GetLocation = unsafe extern "system" fn(u32, *mut isize) -> i32;
+    // KEY_SET_VALUE | KEY_CREATE_SUB_KEY, with READ_CONTROL (KEY_WRITE).
+    const KEY_WRITE: u32 = 0x0002_0006;
+    const KEY_READ: u32 = 0x0002_0019;
+    const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let dll: Vec<u16> = "userenv.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated name and a symbol of the documented signature.
+    let get: GetLocation = unsafe {
+        let module = LoadLibraryW(dll.as_ptr());
+        if module.is_null() {
+            return "unexpected no-userenv".into();
+        }
+        let f = GetProcAddress(module, c"GetAppContainerRegistryLocation".as_ptr().cast());
+        if f.is_null() {
+            return "unexpected no-GetAppContainerRegistryLocation".into();
+        }
+        std::mem::transmute::<*mut core::ffi::c_void, GetLocation>(f)
+    };
+    let mut key = 0isize;
+    // SAFETY: a valid out pointer; the key is closed below if one was opened.
+    match unsafe { get(KEY_WRITE, &mut key) } {
+        0 => {
+            // SAFETY: the key just opened.
+            unsafe { RegCloseKey(key) };
+            return "allowed".into();
+        }
+        E_ACCESSDENIED => {}
+        hr => return format!("unexpected hr={hr:#010x}"),
+    }
+    // The key Windows makes below it for the container's children, with an access list of its own.
+    // SAFETY: as above.
+    if unsafe { get(KEY_READ, &mut key) } != 0 {
+        return "unexpected unreadable".into();
+    }
+    let children: Vec<u16> = "Children".encode_utf16().chain([0]).collect();
+    let mut child = 0isize;
+    // SAFETY: a key opened above, closed below; a valid out pointer.
+    let rc = unsafe { RegOpenKeyExW(key, children.as_ptr(), 0, KEY_WRITE, &mut child) };
+    // SAFETY: the keys opened here.
+    unsafe {
+        if rc == 0 {
+            RegCloseKey(child);
+        }
+        RegCloseKey(key);
+    }
+    match rc {
+        ERROR_ACCESS_DENIED | ERROR_FILE_NOT_FOUND => "denied err=5".into(),
+        0 => "allowed Children".into(),
+        rc => format!("unexpected Children err={rc}"),
     }
 }
 

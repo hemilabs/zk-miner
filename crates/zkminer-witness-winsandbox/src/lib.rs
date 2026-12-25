@@ -12,7 +12,8 @@
 //!   name its SID, its capability or ALL APPLICATION PACKAGES: not the user's profile, not the
 //!   miner's key, configuration or journal. Its token is Low integrity and filtered of privileges.
 //!   The files a role needs (its binary, never the DLLs beside it; the broker's config, keys and
-//!   spool) are granted to its role's capability by [`grant`].
+//!   spool) are granted to its role's capability by [`grant`]. The folder and the registry storage
+//!   Windows makes writable to each AppContainer are left read-only to it.
 //! - **A job object** assigned at creation (`PROC_THREAD_ATTRIBUTE_JOB_LIST`): a memory cap counted
 //!   on committed memory, an active-process limit (1: no child, and the child-process policy below
 //!   refuses one besides), a weighted CPU share for every process ([`Limits::cpu_weight`]: the job's
@@ -77,8 +78,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID,
-    TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_OBJECT_TYPE,
+    SE_REGISTRY_KEY, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     FreeSid, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
@@ -356,6 +357,11 @@ pub fn own_container(role: Role) -> Result<(ContainerSid, Profile), SandboxError
             // deleted (dropped) if this fails.
             let folder = container_folder(&sid)?;
             grant(&folder, &sid, Access::OnlyReadTree)?;
+            // Its registry storage, which Windows makes writable to it too: read only as well.
+            // Values written there grow the user's `UsrClass.dat` on the system drive (a full one
+            // fails every later profile's creation), and volatile keys hold kernel pool that no
+            // counter of the process shows (measured). None of the roles writes there either.
+            seal_registry_storage(&name, &sid)?;
             return Ok((sid, profile));
         }
         if attempt >= 4 {
@@ -603,14 +609,34 @@ pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), Sand
             SUB_CONTAINERS_AND_OBJECTS_INHERIT,
         ),
     };
-    let name = wide(path.as_os_str());
+    let only = access == Access::OnlyReadTree;
+    grant_object(
+        &wide(path.as_os_str()),
+        SE_FILE_OBJECT,
+        sid,
+        mask,
+        inherit,
+        only,
+    )
+}
+
+/// [`grant`] on the object named `name` (NUL-terminated) of `kind`: an allow entry of `mask` for
+/// `sid`, inherited as `inherit` says; with `only`, in place of every allow entry the SID had there.
+fn grant_object(
+    name: &[u16],
+    kind: SE_OBJECT_TYPE,
+    sid: &ContainerSid,
+    mask: u32,
+    inherit: u32,
+    only: bool,
+) -> Result<(), SandboxError> {
     let mut old: *mut ACL = std::ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: plain FFI; `sd` is LocalFree'd below and `old` points into it.
     let rc = unsafe {
         GetNamedSecurityInfoW(
             name.as_ptr(),
-            SE_FILE_OBJECT,
+            kind,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -636,7 +662,7 @@ pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), Sand
     };
     // Every allow entry of the SID's removed first, where it is to have only what is granted here.
     let mut eas = Vec::with_capacity(2);
-    if access == Access::OnlyReadTree {
+    if only {
         eas.push(entry(
             windows_sys::Win32::Security::Authorization::REVOKE_ACCESS,
             0,
@@ -656,7 +682,7 @@ pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), Sand
     let rc = unsafe {
         SetNamedSecurityInfoW(
             name.as_ptr() as *mut u16,
-            SE_FILE_OBJECT,
+            kind,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -673,6 +699,127 @@ pub fn grant(path: &Path, sid: &ContainerSid, access: Access) -> Result<(), Sand
         return Err(os_code("writing an ACL", rc));
     }
     Ok(())
+}
+
+/// The registry storage Windows makes for the AppContainer profile `profile` (what
+/// `GetAppContainerRegistryLocation` opens for the container), as `SetNamedSecurityInfoW` names a
+/// key: `CURRENT_USER\…\AppContainer\Storage\<profile>` (NUL-terminated).
+fn registry_storage(profile: &str) -> Vec<u16> {
+    wide(OsStr::new(&format!(
+        r"CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Storage\{profile}"
+    )))
+}
+
+/// Leaves the registry storage of the profile `profile` read-only to its AppContainer `sid`, as
+/// [`Access::OnlyReadTree`] leaves its folder: in place of the full control Windows grants it,
+/// read, inherited by every key below. Each key below gets the same in place of its own entries:
+/// Windows makes one (`Children`) with full control for the container written on it, which no
+/// change of its parent's list takes away (measured).
+fn seal_registry_storage(profile: &str, sid: &ContainerSid) -> Result<(), SandboxError> {
+    const KEY_READ: u32 = 0x2_0019;
+    // The keys Windows makes there are few; a tree past this is not one it made.
+    const MAX_KEYS: usize = 64;
+    let failed = |e: SandboxError| {
+        SandboxError::Invalid(format!("the AppContainer's registry storage: {e}"))
+    };
+    let root = registry_storage(profile);
+    let mut keys = vec![root[..root.len() - 1].to_vec()];
+    let mut i = 0;
+    while i < keys.len() {
+        if keys.len() > MAX_KEYS {
+            return Err(failed(SandboxError::Invalid(format!(
+                "more than {MAX_KEYS} keys"
+            ))));
+        }
+        let key: Vec<u16> = keys[i].iter().copied().chain([0]).collect();
+        grant_object(
+            &key,
+            SE_REGISTRY_KEY,
+            sid,
+            KEY_READ,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            true,
+        )
+        .map_err(failed)?;
+        for sub in subkeys(&keys[i]).map_err(failed)? {
+            let mut below = keys[i].clone();
+            below.push(u16::from(b'\\'));
+            below.extend(sub);
+            keys.push(below);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The names of the keys right below `key` (`CURRENT_USER\…`, as [`registry_storage`] names it,
+/// without the NUL).
+fn subkeys(key: &[u16]) -> Result<Vec<Vec<u16>>, SandboxError> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(key: isize, sub: *const u16, opt: u32, sam: u32, out: *mut isize) -> u32;
+        fn RegEnumKeyExW(
+            key: isize,
+            index: u32,
+            name: *mut u16,
+            len: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            time: *mut u64,
+        ) -> u32;
+        fn RegCloseKey(key: isize) -> u32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
+    let prefix: Vec<u16> = "CURRENT_USER\\".encode_utf16().collect();
+    let path: Vec<u16> = key
+        .strip_prefix(prefix.as_slice())
+        .unwrap_or(key)
+        .iter()
+        .copied()
+        .chain([0])
+        .collect();
+    let mut h = 0isize;
+    // SAFETY: plain registry calls on a key closed below; every buffer is sized as passed.
+    unsafe {
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            KEY_ENUMERATE_SUB_KEYS,
+            &mut h,
+        );
+        if rc != 0 {
+            return Err(os_code("opening a registry key", rc));
+        }
+        let mut out = Vec::new();
+        let listed = loop {
+            // The keys Windows makes there are few; more than this is not a tree it made.
+            if out.len() > 64 {
+                break Err(SandboxError::Invalid("more than 64 keys below one".into()));
+            }
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            match RegEnumKeyExW(
+                h,
+                out.len() as u32,
+                name.as_mut_ptr(),
+                &mut len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) {
+                0 => out.push(name[..len as usize].to_vec()),
+                ERROR_NO_MORE_ITEMS => break Ok(out),
+                rc => break Err(os_code("listing a registry key's subkeys", rc)),
+            }
+        };
+        RegCloseKey(h);
+        listed
+    }
 }
 
 /// Grants `sid` read and execute on `program`, and on nothing else.
@@ -2884,6 +3031,175 @@ mod profile_tests {
 
     fn folder_named_gone(sid: &ContainerSid) -> bool {
         container_folder_of(sid).is_none_or(|f| !f.exists())
+    }
+
+    /// The access list of the object named `name` (NUL-terminated) of `kind`, as SDDL.
+    fn dacl_sddl(name: &[u16], kind: SE_OBJECT_TYPE) -> String {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor: *mut core::ffi::c_void,
+                revision: u32,
+                information: u32,
+                out: *mut *mut u16,
+                len: *mut u32,
+            ) -> i32;
+        }
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: plain FFI; `sd` is freed below.
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                kind,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(rc, 0, "{}", String::from_utf16_lossy(name));
+        let (mut out, mut len) = (std::ptr::null_mut(), 0u32);
+        // SAFETY: a descriptor just read; the string is freed below.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                1,
+                DACL_SECURITY_INFORMATION,
+                &mut out,
+                &mut len,
+            )
+        };
+        assert_ne!(ok, 0);
+        // SAFETY: `len` UTF-16 units with the NUL; both freed after.
+        let s = unsafe {
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(
+                out,
+                len.saturating_sub(1) as usize,
+            ));
+            LocalFree(out as _);
+            LocalFree(sd as _);
+            s
+        };
+        s
+    }
+
+    /// The entries of `sddl` that name `sid`, as `A;<flags>;<rights>`.
+    fn entries_of<'a>(sddl: &'a str, sid: &str) -> Vec<&'a str> {
+        sddl.split('(')
+            .filter_map(|e| e.strip_suffix(&format!(";;;{sid})")))
+            .collect()
+    }
+
+    /// The registry storage Windows makes for a new AppContainer (full control for it) and the
+    /// folder are left read-only to it: every entry naming its SID allows reading only, on the key
+    /// and each key below it, and on the folder and each folder below it.
+    #[test]
+    fn a_new_appcontainer_may_only_read_its_storage() {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegOpenKeyExW(
+                key: isize,
+                sub: *const u16,
+                opt: u32,
+                sam: u32,
+                out: *mut isize,
+            ) -> u32;
+            fn RegEnumKeyExW(
+                key: isize,
+                index: u32,
+                name: *mut u16,
+                len: *mut u32,
+                reserved: *mut u32,
+                class: *mut u16,
+                class_len: *mut u32,
+                time: *mut u64,
+            ) -> u32;
+            fn RegCloseKey(key: isize) -> u32;
+        }
+        let (sid, profile) = own_container(Role::BuilderRunner).unwrap();
+        let pkg = sid.to_string_sid();
+        let name = String::from_utf16_lossy(&profile.0[..profile.0.len() - 1]);
+        // The key, and every key below it (named as `SetNamedSecurityInfoW` names them).
+        let root = registry_storage(&name);
+        let mut keys = vec![String::from_utf16_lossy(&root[..root.len() - 1])];
+        let under = wide(OsStr::new(keys[0].trim_start_matches(r"CURRENT_USER\")));
+        let mut key = 0isize;
+        // SAFETY: plain registry calls on a key closed below; buffers sized as passed.
+        unsafe {
+            assert_eq!(
+                RegOpenKeyExW(
+                    0x8000_0001u32 as i32 as isize,
+                    under.as_ptr(),
+                    0,
+                    0x2_0019,
+                    &mut key
+                ),
+                0,
+                "the storage key exists"
+            );
+            for index in 0.. {
+                let mut sub = [0u16; 256];
+                let mut len = sub.len() as u32;
+                let rc = RegEnumKeyExW(
+                    key,
+                    index,
+                    sub.as_mut_ptr(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                if rc != 0 {
+                    break;
+                }
+                keys.push(format!(
+                    r"{}\{}",
+                    keys[0],
+                    String::from_utf16_lossy(&sub[..len as usize])
+                ));
+            }
+            RegCloseKey(key);
+        }
+        for k in &keys {
+            let sddl = dacl_sddl(&wide(OsStr::new(k)), SE_REGISTRY_KEY);
+            let entries = entries_of(&sddl, &pkg);
+            assert!(!entries.is_empty(), "{k}: {sddl}");
+            for e in entries {
+                assert!(
+                    e.starts_with("A;") && e.ends_with(";KR"),
+                    "{k}: {e} in {sddl}"
+                );
+            }
+        }
+        // The folder, and every folder below it.
+        let folder = container_folder(&sid).unwrap();
+        let mut dirs = vec![folder.clone()];
+        let mut i = 0;
+        while i < dirs.len() {
+            for entry in std::fs::read_dir(&dirs[i]).unwrap().flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    dirs.push(entry.path());
+                }
+            }
+            i += 1;
+        }
+        for d in &dirs {
+            let sddl = dacl_sddl(&wide(d.as_os_str()), SE_FILE_OBJECT);
+            for e in entries_of(&sddl, &pkg) {
+                // Read and execute (`FRFX`, 0x1200a9), never a right to write, delete or change it.
+                assert!(
+                    e.starts_with("A;") && (e.ends_with(";FRFX") || e.ends_with(";0x1200a9")),
+                    "{}: {e} in {sddl}",
+                    d.display()
+                );
+            }
+        }
+        println!("{} key(s) and {} folder(s) checked", keys.len(), dirs.len());
+        drop(profile);
     }
 }
 

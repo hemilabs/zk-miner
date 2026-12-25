@@ -66,6 +66,7 @@ const EXPECTED: &[(&str, &str)] = &[
     ("alloc_over_cap", "denied"),
     ("thread_locked", "yes"),
     ("container_folder_write", "denied"),
+    ("container_registry_write", "denied"),
     ("cpu_weight", "yes"),
     ("priority_fixed", "yes"),
     ("default_dacl", "narrowed"),

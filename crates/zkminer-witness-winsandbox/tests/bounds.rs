@@ -186,7 +186,8 @@ fn an_honest_run_stays_far_inside_its_bounds() {
 }
 
 /// Every job gets a CPU weight (the default where the caller names none) and holds the process's
-/// priority class, which the process then cannot raise.
+/// priority class, which the process then cannot raise; and the probe cannot write its
+/// AppContainer's registry storage.
 #[test]
 fn every_job_gets_a_cpu_weight_and_a_fixed_priority_class() {
     for (role, weight, want) in [
@@ -217,6 +218,11 @@ fn every_job_gets_a_cpu_weight_and_a_fixed_priority_class() {
         assert_eq!(
             line("priority_fixed"),
             "priority_fixed yes class=0x20",
+            "{role:?}"
+        );
+        assert_eq!(
+            line("container_registry_write"),
+            "container_registry_write denied err=5",
             "{role:?}"
         );
         assert_eq!(child.ended_by_watch(), None, "{role:?}");
