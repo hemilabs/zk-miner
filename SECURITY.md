@@ -1041,7 +1041,9 @@ escape its executor:
   cannot start (Windows ends a server whose DLL is missing with STATUS_DLL_NOT_FOUND, 0xC0000135,
   and the message names the status and, where it can, the DLL) or that reports another version: on
   every OS, nothing replaces such a server, and every proof it was offered for would fail after its
-  claim. A server that breaks after the handshake fails the proof before it starts; the miner then
+  claim. Where Windows' application control (App Control for Business, Smart App Control,
+  AppLocker, a software restriction policy) refused the server or a worker, the message names it
+  and says to allow the file in the policy or turn Smart App Control off, not to reinstall. A server that breaks after the handshake fails the proof before it starts; the miner then
   asks a fresh worker, and when that one declines, the failure is the host's, not held against the
   job's program or submitter.
 - **Files.** A Low worker writes only its temporary, cache and segment directories. They are made in

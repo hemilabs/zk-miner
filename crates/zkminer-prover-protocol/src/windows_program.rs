@@ -256,6 +256,41 @@ pub fn free_bytes(dir: &std::path::Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
+/// What to do about a program Windows' application control refused to run.
+pub const APPLICATION_CONTROL_REMEDY: &str =
+    "allow it in the policy, or turn Smart App Control off (Windows Security, App & browser control)";
+
+/// The application-control feature of Windows that ended a program with exit status `code` (an
+/// NTSTATUS: a DLL it loads, or the program itself, refused at load), if that is what the status
+/// says: App Control for Business or Smart App Control (`0xC0E90002`, `0xC0E90007`-`0xC0E9000D`),
+/// AppLocker or a software restriction policy (`0xC0000361`-`0xC0000364`).
+pub fn application_control_status(code: u32) -> Option<&'static str> {
+    match code {
+        0xC0E9_0002 | 0xC0E9_0007..=0xC0E9_000D => {
+            Some("Windows' App Control (an App Control for Business policy or Smart App Control)")
+        }
+        0xC000_0361..=0xC000_0364 => {
+            Some("Windows' AppLocker or a software restriction policy")
+        }
+        _ => None,
+    }
+}
+
+/// [`application_control_status`] for the error a start of a program failed with (a Win32 error,
+/// `io::Error::raw_os_error`): 4551 ("An Application Control policy has blocked this file"),
+/// 4556-4559 and 4580-4582 (the same, for a file of bad or unknown reputation), 1260 ("This
+/// program is blocked by group policy") and 577 (its signature cannot be verified).
+pub fn application_control_error(error: i32) -> Option<&'static str> {
+    match error {
+        4551 | 4556..=4559 | 4580..=4582 => {
+            Some("Windows' App Control (an App Control for Business policy or Smart App Control)")
+        }
+        1260 => Some("Windows' AppLocker or a software restriction policy"),
+        577 => Some("Windows' code integrity (its signature cannot be verified)"),
+        _ => None,
+    }
+}
+
 /// For a test of a crate that builds programs: whether this test program, which the crate's build
 /// script links as it links the crate's programs, embeds the manifest with both settings, and runs
 /// with UTF-8 as its code page. What is wrong, otherwise.
@@ -406,6 +441,23 @@ mod tests {
         assert_eq!((u16_at(version + 12), u16_at(version + 14)), (0xFFFF, 1));
         assert_eq!(&res[version + 32..version + 32 + info.len()], &info[..]);
         assert!(res.len() - (version + 32 + info.len()) < 4);
+    }
+
+    /// The statuses and errors of a refusal by application control are told from others.
+    #[test]
+    fn a_refusal_by_application_control_is_named() {
+        for code in [0xC0E9_0002, 0xC0E9_0007, 0xC0E9_000D, 0xC000_0361, 0xC000_0364] {
+            assert!(application_control_status(code).is_some(), "{code:#x}");
+        }
+        for code in [0, 1, 0xC000_0135, 0xC0E9_0006, 0xC0E9_000E, 0xC000_0365, 0xC000_0428] {
+            assert!(application_control_status(code).is_none(), "{code:#x}");
+        }
+        for error in [4551, 4556, 4559, 4580, 4582, 1260, 577] {
+            assert!(application_control_error(error).is_some(), "{error}");
+        }
+        for error in [2, 5, 193, 4552, 4560, 4583] {
+            assert!(application_control_error(error).is_none(), "{error}");
+        }
     }
 
     /// The version resource's tree: its length in its first word, the key, the fixed part with its

@@ -3140,16 +3140,32 @@ pub(crate) fn spawn_worker(
                 if let Some(dir) = progress {
                     lowdir::remove_later(dir);
                 }
-                low_il_worker_failed(
-                    backend,
-                    program,
-                    &format!("it could not be started at Low: {e}"),
-                );
+                // Refused at any integrity: not one for the Medium-integrity advice.
+                if let Some(feature) = application_control_in(e) {
+                    application_control_refused(backend, program, feature, e);
+                } else {
+                    low_il_worker_failed(
+                        backend,
+                        program,
+                        &format!("it could not be started at Low: {e}"),
+                    );
+                }
             });
     }
     #[cfg(test)]
     TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
-    spawn(program, &[], &env, low)
+    spawn(program, &[], &env, low).inspect_err(|e| {
+        if let Some(feature) = application_control_in(e) {
+            application_control_refused(backend, program, feature, e);
+        }
+    })
+}
+
+/// The application-control feature of Windows that refused a start with the error `e`, if that
+/// is what refused it ([`zkminer_prover_protocol::windows_program::application_control_error`]).
+fn application_control_in(e: &io::Error) -> Option<&'static str> {
+    e.raw_os_error()
+        .and_then(zkminer_prover_protocol::windows_program::application_control_error)
 }
 
 /// Where an SP1 worker's server writes its progress (the fork's `PROGRESS_FILE_ENV`): the worker
@@ -3168,6 +3184,19 @@ pub(crate) fn low_dir_failed(backend: &str, program: &Path, why: &str) {
          started: {why}. This {backend} slot proves nothing until it can be, which is tried again \
          with back-off. Do not run the workers at Medium integrity ({LOW_IL_WORKERS_ENV}=0) for \
          this: a guest that broke out of one could read the key"
+    );
+}
+
+/// A worker of `backend` (`program`) was refused its start by Windows' application control
+/// (`feature`, with the error `e`), which refuses it at any integrity: paged with what to do.
+fn application_control_refused(backend: &str, program: &Path, feature: &str, e: &io::Error) {
+    tracing::error!(
+        "PAGE: LOW-IL-WORKER-FAILED ({backend}, {}) — {feature} refused to start {} ({e}). Its \
+         integrity has nothing to do with it: this {backend} slot proves nothing until it is \
+         allowed: {}",
+        worker_name(program),
+        program.display(),
+        zkminer_prover_protocol::windows_program::APPLICATION_CONTROL_REMEDY,
     );
 }
 

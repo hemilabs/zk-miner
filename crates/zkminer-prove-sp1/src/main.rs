@@ -3086,9 +3086,24 @@ fn server_runs_here(server: &std::path::Path) -> Result<(), String> {
             );
             Ok(())
         }
-        Outcome::SpawnFailed { err, .. } => {
-            Err(format!("cannot execute {}: {err}", server.display()))
-        }
+        Outcome::SpawnFailed { err, .. } => Err(spawn_refusal(&server, &err)),
+    }
+}
+
+/// Why `server` cannot be this worker's server, from the error its start failed with: named as a
+/// refusal by Windows' application control where it is one, with what to do about it.
+fn spawn_refusal(server: &std::path::Path, err: &std::io::Error) -> String {
+    match err
+        .raw_os_error()
+        .and_then(zkminer_prover_protocol::windows_program::application_control_error)
+    {
+        Some(feature) if cfg!(windows) => format!(
+            "{}: {} cannot start: {feature} refused it ({err}). {}",
+            zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN,
+            server.display(),
+            zkminer_prover_protocol::windows_program::APPLICATION_CONTROL_REMEDY,
+        ),
+        _ => format!("cannot execute {}: {err}", server.display()),
     }
 }
 
@@ -3307,6 +3322,18 @@ fn version_refusal(
         return None;
     }
     let low = stderr.to_ascii_lowercase();
+    // Windows' application control refused it (or a DLL it loads): no other build of it helps.
+    if let Some(feature) = code.and_then(|code| {
+        zkminer_prover_protocol::windows_program::application_control_status(code as u32)
+    }) {
+        return Some(format!(
+            "{}: {} cannot start: {feature} refused it, or a DLL it loads (it exits {:#x}). {}",
+            zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN,
+            server.display(),
+            code.unwrap_or_default() as u32,
+            zkminer_prover_protocol::windows_program::APPLICATION_CONTROL_REMEDY,
+        ));
+    }
     let seen = if let Some(status) = code.and_then(loader_status) {
         format!("cannot start: Windows ends it with {status}")
     } else if low.contains("error while loading shared libraries")
@@ -9275,6 +9302,23 @@ mod server_refusal_tests {
         assert!(
             dll.contains(SP1_SERVER_CANNOT_RUN) && dll.contains("STATUS_DLL_NOT_FOUND"),
             "{dll}"
+        );
+        // Refused by application control: named, with its remedy, not a reinstall.
+        let refused = version_refusal(server, Some(0xC0E9_0002_u32 as i32), "", "").unwrap();
+        assert!(
+            refused.contains(SP1_SERVER_CANNOT_RUN)
+                && refused.contains("App Control")
+                && refused.contains("Smart App Control off")
+                && !refused.contains("Install the"),
+            "{refused}"
+        );
+        let applocker = version_refusal(server, Some(0xC000_0363_u32 as i32), "", "").unwrap();
+        assert!(applocker.contains("AppLocker"), "{applocker}");
+        let blocked = super::spawn_refusal(server, &std::io::Error::from_raw_os_error(4551));
+        assert_eq!(
+            blocked.contains("App Control") && blocked.contains(SP1_SERVER_CANNOT_RUN),
+            cfg!(windows),
+            "{blocked}"
         );
         let glibc = version_refusal(
             server,
