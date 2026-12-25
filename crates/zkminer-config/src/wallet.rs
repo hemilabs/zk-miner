@@ -326,9 +326,10 @@ fn kept_key_address(path: &std::path::Path) -> Result<alloy::primitives::Address
 /// failure part-way.
 fn write_new_key(path: &std::path::Path, signer: &PrivateKeySigner) -> Result<()> {
     use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("Failed to create {}", dir.display()))?;
+    // Private from birth on Windows ([`create_private_dirs`]): no other account may rename the key's
+    // folder away and put a key of its own there.
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        create_private_dirs(dir).with_context(|| format!("Failed to create {}", dir.display()))?;
     }
     let mut hex = Zeroizing::new(String::with_capacity(67));
     hex.push_str("0x");
@@ -1102,6 +1103,31 @@ fn create_with_sddl(path: &std::path::Path, sddl: &str) -> std::io::Result<std::
     Ok(unsafe { std::fs::File::from_raw_handle(handle) })
 }
 
+/// Make the directory `dir` and every missing one above it, each with [`create_private_dir`]'s DACL
+/// from its creation (this user's, SYSTEM's and Administrators' alone), as `create_dir_all` would
+/// make them; those already there are left as they are. For what `zkminer init` and `zkminer
+/// simulate` make for a config, a key or a broker's files: a folder made below a volume's root with
+/// `create_dir_all` inherits Authenticated Users: Modify, and another account could then rename it
+/// away and put its own config and key in its place.
+#[cfg(windows)]
+pub fn create_private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
+    let missing: Vec<&std::path::Path> = dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && !d.is_dir())
+        .collect();
+    for d in missing.into_iter().rev() {
+        create_private_dir(d)?;
+    }
+    Ok(())
+}
+
+/// Elsewhere [`create_private_dirs`] is `create_dir_all`: a directory below another user's is not
+/// theirs to rename.
+#[cfg(not(windows))]
+pub fn create_private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
 /// The DACL [`create_private_dir`] gives a directory, for the user `user` (a string SID): protected
 /// (nothing inherited from above), full access to the user, SYSTEM and Administrators, inherited
 /// by everything made inside it.
@@ -1476,6 +1502,39 @@ mod tests {
 
     /// The well-known first Anvil/Hardhat dev key (public, never funded on a real chain).
     const TEST_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+
+    /// Windows: every folder made for a config or a key file is this user's alone from its creation
+    /// (a protected DACL: nothing inherited from a volume root that lets every authenticated user
+    /// modify it); a folder already there is left as it was.
+    #[cfg(windows)]
+    #[test]
+    fn the_folders_made_for_a_config_or_a_key_are_private_from_birth() {
+        let dir = temp_dir("private-dirs");
+        let before = win_security::sddl(&dir, win_security::DACL).unwrap();
+        let config = dir.join("a").join("b").join("config.toml");
+        crate::ZkMinerConfig::default().save(Some(&config)).unwrap();
+        let key = dir.join("k1").join("k2").join("key");
+        generate_key_file(&key).unwrap();
+        let user = current_user_sid().unwrap();
+        for made in [
+            dir.join("a"),
+            dir.join("a").join("b"),
+            dir.join("k1"),
+            dir.join("k1").join("k2"),
+        ] {
+            let sddl = win_security::sddl(&made, win_security::DACL).unwrap();
+            assert!(
+                sddl.starts_with("D:P") && sddl.contains(&user) && !sddl.contains(";;;AU)"),
+                "{}: {sddl}",
+                made.display()
+            );
+        }
+        assert_eq!(
+            win_security::sddl(&dir, win_security::DACL).unwrap(),
+            before
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn an_imported_key_loads_back_and_never_replaces_another() {

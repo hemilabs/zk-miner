@@ -1561,8 +1561,10 @@ impl ZkMinerConfig {
     fn write_file(&self, path: Option<&Path>, content: &str) -> Result<()> {
         let path = path.map(PathBuf::from).unwrap_or_else(Self::default_path);
 
+        // Made private from birth on Windows, where a folder made below a volume's root would let
+        // every authenticated user rename it away and put a config of their own in its place.
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
+            crate::wallet::create_private_dirs(parent).with_context(|| {
                 format!("Failed to create config directory {}", parent.display())
             })?;
         }
