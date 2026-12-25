@@ -69,12 +69,15 @@ Every connection a requester can cause goes through one guard
     or confirmed nothing is asked again 15 seconds later, whatever the other family's round
     gave). Discovery also runs again at once when the host's
     uplink changes (its default routes, or the interface its internet traffic leaves by; and the
-    router behind them: on Linux each default gateway's link-layer address from the neighbour
-    table, on macOS the configuration daemon's network signature, so two networks whose routers
-    have the same address are two uplinks; on Linux a gateway with no neighbour entry makes every
-    facts read an uplink of its own until one appears), and until it has, nothing confirmed on
-    the old uplink counts. Only a confirmed address gives
-    its IPv6 site (below), so one forged answer cannot refuse someone else's whole site. Facts
+    router behind them: on Linux and Windows each default gateway's link-layer address from the
+    neighbour table (`GetIpNetTable2` on Windows), on macOS the configuration daemon's network
+    signature, so two networks whose routers have the same address are two uplinks; on Linux and
+    Windows a link that went down and up again (Linux's carrier changes; on Windows each
+    connect or disconnect of the uplink's interface the miner was notified of) is another
+    uplink too, and a gateway whose address was known and that has no neighbour entry refuses
+    its family until it resolves), and until it has, nothing confirmed on the old uplink counts.
+    Only a confirmed address gives its IPv6 site (below), so one forged answer cannot refuse
+    someone else's whole site. Facts
     read while the first discovery runs wait for it. `[egress] public_addresses` states the
     public addresses instead (or as well); `[egress] discover_public_addresses = false` turns the
     queries off, and then `public_addresses` must name an address of every family the host

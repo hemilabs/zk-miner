@@ -1076,7 +1076,7 @@ pub(crate) fn carrier_changes() -> Vec<(u32, u32)> {
 /// One entry of the kernel's neighbour table (ARP, NDP): the interface, the neighbour's address,
 /// and its link-layer address when the entry holds a usable one (`None`: the entry is incomplete,
 /// failed, or names none).
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(test, target_os = "linux", target_os = "android", windows))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Neighbour {
     pub ifindex: u32,
@@ -1084,12 +1084,118 @@ pub(crate) struct Neighbour {
     pub lladdr: Option<Vec<u8>>,
 }
 
-/// Linux: every IPv4 and IPv6 neighbour entry (`RTM_GETNEIGH` dumps, unprivileged; proxy entries
-/// left out). The uplink signature reads the default gateways' link-layer addresses from it
-/// ([`crate::HostFacts::gather_with`]; the Linux application of review round 2, bypass-2).
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Every IPv4 and IPv6 neighbour entry: Linux `RTM_GETNEIGH` dumps (proxy entries left out),
+/// Windows `GetIpNetTable2`; both unprivileged. The uplink signature reads the default gateways'
+/// link-layer addresses from it ([`crate::HostFacts::gather_with`]; the Linux application of
+/// review round 2, bypass-2, and on Windows since the routes alone made two networks behind
+/// routers of the same address one uplink).
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub(crate) fn read_neighbours() -> std::io::Result<Vec<Neighbour>> {
     sys::neighbours()
+}
+
+/// Windows: per interface, how many times it connected or disconnected (or appeared, or went
+/// away) since the guard began to listen, at the first call (`NotifyIpInterfaceChange`); only
+/// interfaces with a change are listed. Windows keeps no such count of its own (`MIB_IFROW`'s
+/// `dwLastChange` reads 0 on every interface: measured), so this is what stands in for Linux's
+/// carrier changes ([`carrier_changes`]): a move goes with a link that went down, which the uplink
+/// signature then sees even when the new network looks like the old. Empty where the
+/// notification cannot be registered (and in a process that asked for no listener,
+/// [`crate::nat64::without_listener`]).
+#[cfg(windows)]
+pub(crate) fn interface_changes() -> Vec<(u32, u32)> {
+    sys::interface_changes()
+}
+
+/// What one interface notification is ([`InterfaceChanges::note`]).
+#[cfg(any(test, windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterfaceEvent {
+    Added,
+    Removed,
+    /// A parameter changed: the interface's connection state is read again.
+    Changed,
+}
+
+/// Windows: the connect and disconnect transitions of each interface, as its notifications show
+/// them ([`interface_changes`]). Only a change of the connection state counts (and an interface
+/// that appears or goes away), not the other parameters a notification also reports (a metric
+/// that follows the link speed, timers): those would make every facts read a new uplink.
+#[cfg(any(test, windows))]
+#[derive(Debug, Default)]
+pub(crate) struct InterfaceChanges {
+    /// (address family, interface) → whether it was connected when last seen.
+    connected: Vec<((u16, u32), bool)>,
+    /// Interface → transitions counted.
+    counts: Vec<(u32, u32)>,
+}
+
+#[cfg(any(test, windows))]
+impl InterfaceChanges {
+    pub(crate) const fn new() -> Self {
+        InterfaceChanges {
+            connected: Vec::new(),
+            counts: Vec::new(),
+        }
+    }
+
+    fn count(&mut self, ifindex: u32) {
+        match self.counts.iter_mut().find(|(i, _)| *i == ifindex) {
+            Some((_, n)) => *n = n.wrapping_add(1),
+            None => self.counts.push((ifindex, 1)),
+        }
+    }
+
+    /// The state before any notification: `(family, interface, connected)` for each; one a
+    /// notification already set is kept.
+    pub(crate) fn seed(&mut self, rows: &[(u16, u32, bool)]) {
+        for &(family, ifindex, connected) in rows {
+            if !self.connected.iter().any(|(k, _)| *k == (family, ifindex)) {
+                self.connected.push(((family, ifindex), connected));
+            }
+        }
+    }
+
+    /// One notification for `(family, ifindex)`: `connected` is its connection state read when
+    /// the notification came (`None`: it could not be read, as for an interface going away). An
+    /// interface that appears or goes away counts; a change counts when the state differs from
+    /// the one last seen, or could not be read; one first seen is noted, not counted.
+    pub(crate) fn note(
+        &mut self,
+        family: u16,
+        ifindex: u32,
+        event: InterfaceEvent,
+        connected: Option<bool>,
+    ) {
+        let key = (family, ifindex);
+        let known = self
+            .connected
+            .iter()
+            .position(|(k, _)| *k == key)
+            .map(|i| (i, self.connected[i].1));
+        let counts = match (event, known, connected) {
+            (InterfaceEvent::Added | InterfaceEvent::Removed, _, _) => true,
+            (InterfaceEvent::Changed, _, None) => true,
+            (InterfaceEvent::Changed, Some((_, was)), Some(now)) => was != now,
+            (InterfaceEvent::Changed, None, Some(_)) => false,
+        };
+        if let Some((i, _)) = known {
+            self.connected.remove(i);
+        }
+        if let (Some(now), false) = (connected, event == InterfaceEvent::Removed) {
+            self.connected.push((key, now));
+        }
+        if counts {
+            self.count(ifindex);
+        }
+    }
+
+    /// Per interface with a change, how many: sorted.
+    pub(crate) fn counts(&self) -> Vec<(u32, u32)> {
+        let mut v = self.counts.clone();
+        v.sort();
+        v
+    }
 }
 
 /// The interfaces the kernel sends this host's internet traffic out of: its answer for a
@@ -3472,21 +3578,28 @@ pub(crate) mod sys;
 
 #[cfg(windows)]
 mod sys {
-    //! IP Helper: `GetIpForwardTable2`, `GetBestRoute2`, `GetIfTable2`. Unprivileged.
+    //! IP Helper: `GetIpForwardTable2`, `GetBestRoute2`, `GetIfTable2`, `GetIpNetTable2`,
+    //! `NotifyIpInterfaceChange`. Unprivileged.
 
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use windows_sys::Win32::Foundation::{
-        ERROR_HOST_UNREACHABLE, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, ERROR_SUCCESS,
+        ERROR_HOST_UNREACHABLE, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, ERROR_SUCCESS, HANDLE,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetBestRoute2, GetIfTable2, GetIpForwardTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
-        MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+        FreeMibTable, GetBestRoute2, GetIfTable2, GetIpForwardTable2, GetIpInterfaceEntry,
+        GetIpInterfaceTable, GetIpNetTable2, MibAddInstance, MibDeleteInstance,
+        MibParameterNotification, NotifyIpInterfaceChange, MIB_IF_ROW2, MIB_IF_TABLE2,
+        MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_IPINTERFACE_TABLE,
+        MIB_IPNET_ROW2, MIB_IPNET_TABLE2, MIB_NOTIFICATION_TYPE,
     };
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
+    use windows_sys::Win32::Networking::WinSock::{
+        NlnsDelay, NlnsPermanent, NlnsProbe, NlnsReachable, NlnsStale, AF_INET, AF_INET6,
+        AF_UNSPEC, NL_NEIGHBOR_STATE, SOCKADDR_INET,
+    };
 
-    use super::{Hop, KernelAnswer, Link, Nexthop, Route, Rule};
+    use super::{Hop, InterfaceChanges, InterfaceEvent, KernelAnswer, Link, Nexthop, Route, Rule};
     use crate::ip::Prefix;
 
     /// A table IP Helper allocated, freed exactly once.
@@ -3686,9 +3799,251 @@ mod sys {
         Ok(Vec::new())
     }
 
+    /// The link-layer address of a neighbour entry in `state`, as `length` bytes of `physical`:
+    /// kept only for a state that holds a usable one (probe, delay, stale, reachable, permanent:
+    /// Linux's `NUD_VALID`), and never an empty or all-zero one.
+    pub(super) fn usable_lladdr(
+        state: NL_NEIGHBOR_STATE,
+        physical: &[u8],
+        length: u32,
+    ) -> Option<Vec<u8>> {
+        let valid = [
+            NlnsProbe,
+            NlnsDelay,
+            NlnsStale,
+            NlnsReachable,
+            NlnsPermanent,
+        ];
+        let a = physical.get(..usize::try_from(length).ok()?)?;
+        (valid.contains(&state) && !a.is_empty() && a.iter().any(|b| *b != 0)).then(|| a.to_vec())
+    }
+
+    /// Every IPv4 and IPv6 neighbour entry (`GetIpNetTable2`); a row of no known family is left
+    /// out.
+    pub(super) fn neighbours() -> io::Result<Vec<super::Neighbour>> {
+        let mut table: *mut MIB_IPNET_TABLE2 = std::ptr::null_mut();
+        // SAFETY: `table` receives a table IP Helper allocates; `MibTable` frees it.
+        let rc = unsafe { GetIpNetTable2(AF_UNSPEC, &mut table) };
+        if rc != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let table = MibTable(table);
+        if table.0.is_null() {
+            return Err(malformed("GetIpNetTable2 returned no table"));
+        }
+        // SAFETY: as in `dump`.
+        let rows = unsafe {
+            rows(
+                std::ptr::addr_of!((*table.0).Table).cast::<MIB_IPNET_ROW2>(),
+                (*table.0).NumEntries,
+            )
+        };
+        Ok(rows
+            .iter()
+            .filter_map(|r| {
+                Some(super::Neighbour {
+                    ifindex: r.InterfaceIndex,
+                    addr: sockaddr_ip(&r.Address)?,
+                    lladdr: usable_lladdr(r.State, &r.PhysicalAddress, r.PhysicalAddressLength),
+                })
+            })
+            .collect())
+    }
+
+    /// The connect and disconnect transitions the notifications have shown.
+    static CHANGES: std::sync::Mutex<InterfaceChanges> =
+        std::sync::Mutex::new(InterfaceChanges::new());
+
+    fn changes() -> std::sync::MutexGuard<'static, InterfaceChanges> {
+        CHANGES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether interface `ifindex` of `family` is connected now (`GetIpInterfaceEntry`).
+    fn connected_now(
+        family: u16,
+        luid: windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH,
+        ifindex: u32,
+    ) -> Option<bool> {
+        // SAFETY: plain data; the keys are set below and the call fills in the rest.
+        let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+        row.Family = family;
+        row.InterfaceLuid = luid;
+        row.InterfaceIndex = ifindex;
+        // SAFETY: `row` is valid for the call.
+        let rc = unsafe { GetIpInterfaceEntry(&mut row) };
+        (rc == ERROR_SUCCESS).then_some(row.Connected != 0)
+    }
+
+    /// Called by the system for each interface notification, one at a time; only the row's
+    /// family, LUID and index are set, so the state is read again.
+    unsafe extern "system" fn on_interface_change(
+        _context: *const core::ffi::c_void,
+        row: *const MIB_IPINTERFACE_ROW,
+        kind: MIB_NOTIFICATION_TYPE,
+    ) {
+        if row.is_null() {
+            return;
+        }
+        // Compared, not matched: the bindings' constants are not named in upper case.
+        let event = if kind == MibAddInstance {
+            InterfaceEvent::Added
+        } else if kind == MibDeleteInstance {
+            InterfaceEvent::Removed
+        } else if kind == MibParameterNotification {
+            InterfaceEvent::Changed
+        } else {
+            return;
+        };
+        // SAFETY: the system passes a row valid for the call (checked non-null above).
+        let (family, luid, ifindex) =
+            unsafe { ((*row).Family, (*row).InterfaceLuid, (*row).InterfaceIndex) };
+        let connected = match event {
+            InterfaceEvent::Removed => None,
+            _ => connected_now(family, luid, ifindex),
+        };
+        changes().note(family, ifindex, event, connected);
+    }
+
+    /// Every IP interface's connection state now: `(family, interface, connected)`.
+    fn ip_interfaces() -> io::Result<Vec<(u16, u32, bool)>> {
+        let mut table: *mut MIB_IPINTERFACE_TABLE = std::ptr::null_mut();
+        // SAFETY: `table` receives a table IP Helper allocates; `MibTable` frees it.
+        let rc = unsafe { GetIpInterfaceTable(AF_UNSPEC, &mut table) };
+        if rc != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let table = MibTable(table);
+        if table.0.is_null() {
+            return Err(malformed("GetIpInterfaceTable returned no table"));
+        }
+        // SAFETY: as in `dump`.
+        let rows = unsafe {
+            rows(
+                std::ptr::addr_of!((*table.0).Table).cast::<MIB_IPINTERFACE_ROW>(),
+                (*table.0).NumEntries,
+            )
+        };
+        Ok(rows
+            .iter()
+            .map(|r| (r.Family, r.InterfaceIndex, r.Connected != 0))
+            .collect())
+    }
+
+    /// See [`super::interface_changes`]. The notification is registered once, for the life of the
+    /// process (never cancelled: the callback is a plain function and keeps nothing alive), then
+    /// seeded with every interface's state, so that a later notification of one is compared with
+    /// it rather than counted.
+    pub(super) fn interface_changes() -> Vec<(u32, u32)> {
+        static LISTENING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if crate::nat64::listener_refused() && LISTENING.get().is_none() {
+            return Vec::new();
+        }
+        let listening = *LISTENING.get_or_init(|| {
+            let mut handle: HANDLE = std::ptr::null_mut();
+            // SAFETY: `on_interface_change` stays valid for the life of the process; no context
+            // is passed; `handle` receives the registration.
+            let rc = unsafe {
+                NotifyIpInterfaceChange(
+                    AF_UNSPEC,
+                    Some(on_interface_change),
+                    std::ptr::null(),
+                    0,
+                    &mut handle,
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                tracing::debug!(
+                    "network guard: interface notifications could not be registered (error \
+                     {rc}); the uplink signature counts no interface change"
+                );
+                return false;
+            }
+            match ip_interfaces() {
+                Ok(rows) => changes().seed(&rows),
+                Err(e) => tracing::debug!("network guard: the IP interfaces: {e}"),
+            }
+            true
+        });
+        if listening {
+            changes().counts()
+        } else {
+            Vec::new()
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// A neighbour entry's link-layer address is kept for the states that hold a usable one,
+        /// at the length the row gives, and never when empty or all zero.
+        #[test]
+        fn neighbour_states_and_lengths() {
+            use windows_sys::Win32::Networking::WinSock::{NlnsIncomplete, NlnsUnreachable};
+            let mut mac = [0u8; 32];
+            mac[..6].copy_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+            for state in [
+                NlnsProbe,
+                NlnsDelay,
+                NlnsStale,
+                NlnsReachable,
+                NlnsPermanent,
+            ] {
+                assert_eq!(
+                    usable_lladdr(state, &mac, 6),
+                    Some(mac[..6].to_vec()),
+                    "{state}"
+                );
+            }
+            for state in [NlnsIncomplete, NlnsUnreachable] {
+                assert_eq!(usable_lladdr(state, &mac, 6), None, "{state}");
+            }
+            assert_eq!(usable_lladdr(NlnsReachable, &mac, 0), None, "none given");
+            assert_eq!(
+                usable_lladdr(NlnsReachable, &[0u8; 32], 6),
+                None,
+                "all zero"
+            );
+            assert_eq!(
+                usable_lladdr(NlnsReachable, &mac, 33),
+                None,
+                "longer than the row"
+            );
+        }
+
+        /// This host's neighbour table reads (how many default gateways have an entry with a
+        /// link-layer address is printed: a gateway not asked for lately may have none yet, which
+        /// the facts read then asks for), and the interface notification registers.
+        #[test]
+        fn this_hosts_neighbours_read_and_interface_changes_are_listened_to() {
+            let neighbours = neighbours().expect("GetIpNetTable2");
+            let (routes, _) = dump().expect("GetIpForwardTable2");
+            let gateways: Vec<(IpAddr, u32)> = routes
+                .iter()
+                .filter(|r| r.is_default_like())
+                .filter_map(|r| match r.hop {
+                    Hop::Via(gw) => Some((gw, r.ifindex)),
+                    _ => None,
+                })
+                .collect();
+            let resolved = gateways
+                .iter()
+                .filter(|(gw, i)| {
+                    neighbours
+                        .iter()
+                        .any(|n| n.addr == *gw && n.ifindex == *i && n.lladdr.is_some())
+                })
+                .count();
+            eprintln!(
+                "{} neighbour entries; {resolved} of {} default gateways with a link-layer address",
+                neighbours.len(),
+                gateways.len()
+            );
+            // Registered once; a second call reads the counts again.
+            let _ = interface_changes();
+            assert!(interface_changes().iter().all(|(_, n)| *n > 0));
+            assert!(!ip_interfaces().expect("GetIpInterfaceTable").is_empty());
+        }
 
         #[test]
         fn sockaddrs_round_trip() {
@@ -3778,6 +4133,40 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// Windows' interface-change count: a connection state that differs from the one last seen
+    /// counts (each way), the same state again does not (the other parameters a notification
+    /// reports: a metric, timers), an interface that appears or goes away counts, one whose state
+    /// cannot be read counts, and one first seen is only noted. Per interface, both families.
+    #[test]
+    fn windows_interface_changes_count_connection_transitions() {
+        const V4: u16 = 2;
+        const V6: u16 = 23;
+        let mut c = InterfaceChanges::new();
+        c.seed(&[(V4, 12, true), (V6, 12, true), (V4, 30, false)]);
+        c.note(V4, 12, InterfaceEvent::Changed, Some(true));
+        assert!(c.counts().is_empty(), "nothing changed");
+        c.note(V4, 12, InterfaceEvent::Changed, Some(false));
+        c.note(V6, 12, InterfaceEvent::Changed, Some(false));
+        c.note(V4, 12, InterfaceEvent::Changed, Some(false));
+        assert_eq!(c.counts(), vec![(12, 2)], "down, in both families");
+        c.note(V4, 12, InterfaceEvent::Changed, Some(true));
+        assert_eq!(c.counts(), vec![(12, 3)], "up again");
+        // A state that cannot be read, an interface that goes away and one that appears.
+        c.note(V6, 12, InterfaceEvent::Changed, None);
+        c.note(V4, 30, InterfaceEvent::Removed, None);
+        c.note(V4, 30, InterfaceEvent::Added, Some(true));
+        assert_eq!(c.counts(), vec![(12, 4), (30, 2)]);
+        // First seen with no state before: noted, then compared.
+        c.note(V4, 51, InterfaceEvent::Changed, Some(true));
+        assert_eq!(c.counts(), vec![(12, 4), (30, 2)]);
+        c.note(V4, 51, InterfaceEvent::Changed, Some(false));
+        assert_eq!(c.counts(), vec![(12, 4), (30, 2), (51, 1)]);
+        // A seed does not overwrite what a notification set before it.
+        c.seed(&[(V4, 51, true)]);
+        c.note(V4, 51, InterfaceEvent::Changed, Some(false));
+        assert_eq!(c.counts(), vec![(12, 4), (30, 2), (51, 1)]);
     }
 
     /// Only a hardware Ethernet, Wi-Fi or mobile-broadband adapter with no VPN word in its names
