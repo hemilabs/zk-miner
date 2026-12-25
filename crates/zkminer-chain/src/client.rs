@@ -294,6 +294,15 @@ impl ChainClock {
 
 static CHAIN_CLOCK: std::sync::Mutex<ChainClock> = std::sync::Mutex::new(ChainClock::new());
 
+/// How many headers the chain clock holds (it reads from two on).
+fn chain_clock_headers() -> usize {
+    CHAIN_CLOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .seen
+        .len()
+}
+
 /// The chain time the last headers imply, if any ([`ChainClock`]).
 fn observed_chain_now() -> Option<u64> {
     CHAIN_CLOCK
@@ -1866,13 +1875,21 @@ impl ChainClient {
 
     /// Read the latest block header and record its timestamp (see [`chain_now`]). Best-effort: a
     /// failed read keeps the previous skew.
+    ///
+    /// The chain clock takes no single header's word ([`ChainClock`]), so while it has fewer than
+    /// two, this reads the header twice: a host clock that is behind the chain's is then corrected
+    /// by the first refresh of a process, before its first deadline decision, as it was when one
+    /// header was enough. (Two requests: a one-off wrong answer is not repeated.)
     pub async fn refresh_chain_time(&self) {
-        if let Ok(Some(b)) = self
-            .provider
-            .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
-            .await
-        {
-            note_chain_time(b.header.timestamp);
+        let reads = if chain_clock_headers() < 2 { 2 } else { 1 };
+        for _ in 0..reads {
+            if let Ok(Some(b)) = self
+                .provider
+                .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
+                .await
+            {
+                note_chain_time(b.header.timestamp);
+            }
         }
     }
 
