@@ -64,7 +64,10 @@ Every connection a requester can cause goes through one guard
     queries alike too: then DNS confirms nothing for that family), and a DNS answer that is one
     of the host's own DNS servers (an intercepting resolver reporting itself) confirms nothing
     either. A confirmation lasts 10 minutes (two discovery rounds): a family no round has
-    confirmed for that long is unknown again. Discovery also runs again at once when the host's
+    confirmed for that long is unknown again (a round in which only one reflector answered, with
+    an address already confirmed, leaves the confirmation as it was; a family whose round failed
+    or confirmed nothing is asked again 15 seconds later, whatever the other family's round
+    gave). Discovery also runs again at once when the host's
     uplink changes (its default routes, or the interface its internet traffic leaves by; and the
     router behind them: on Linux each default gateway's link-layer address from the neighbour
     table, on macOS the configuration daemon's network signature, so two networks whose routers
