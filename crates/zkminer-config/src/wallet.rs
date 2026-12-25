@@ -519,6 +519,77 @@ pub fn secret_file_exposure(
     Ok(key_file_exposure(&view, &user, path))
 }
 
+/// Windows: the AppContainer SIDs the DACL of `path` grants ([`appcontainer_sids`]); empty for a
+/// missing file. `Err` when it cannot be read.
+#[cfg(windows)]
+pub fn appcontainer_grants(path: &std::path::Path) -> std::result::Result<Vec<String>, String> {
+    match path.try_exists() {
+        Ok(false) => return Ok(Vec::new()),
+        Ok(true) => {}
+        Err(e) => return Err(format!("{} could not be examined ({e})", path.display())),
+    }
+    let view = win_security::acl_view_of(path)
+        .map_err(|e| format!("the ACL of {} could not be read ({e})", path.display()))?;
+    Ok(appcontainer_sids(&view))
+}
+
+/// The AppContainer and capability SIDs (`S-1-15-...`) `view`'s DACL allows anything, each once:
+/// an entry that applies to the object (not inherit-only), not a deny.
+#[cfg(any(windows, test))]
+fn appcontainer_sids(view: &AclView) -> Vec<String> {
+    const INHERIT_ONLY_ACE: u8 = 0x8;
+    let mut sids: Vec<String> = Vec::new();
+    for ace in view.dacl.iter().flat_map(|d| &d.entries) {
+        if ace.flags & INHERIT_ONLY_ACE != 0 || denies(ace.kind) {
+            continue;
+        }
+        if let Some(sid) = ace.sid.as_deref().filter(|s| s.starts_with("S-1-15-")) {
+            if !sids.iter().any(|s| s == sid) {
+                sids.push(sid.to_string());
+            }
+        }
+    }
+    sids
+}
+
+/// Windows: take back what the DACL of the miner's own secret `path` (the key file, `.env`, the
+/// journal) grants an AppContainer: an older build granted the witness broker's capability a
+/// broker `key_file` that named one of them, and an AppContainer reads a file its DACL grants
+/// through the label the miner sets. One this account owns gets the DACL a private file is made
+/// with (this account and SYSTEM), read back: `Ok(the SIDs taken back)`, empty when there were
+/// none. `Err`, with the command, when another account owns it or it does not take.
+#[cfg(windows)]
+pub fn take_back_appcontainer_grants(
+    path: &std::path::Path,
+) -> std::result::Result<Vec<String>, String> {
+    let granted = appcontainer_grants(path)?;
+    if granted.is_empty() {
+        return Ok(granted);
+    }
+    let user = current_user_sid().map_err(|e| format!("this account could not be read ({e})"))?;
+    let refusal = |why: String| {
+        format!(
+            "{} grants AppContainers ({}), which read it whatever its label, the witness \
+             sandboxes among them: {why}. As its owner or an administrator, in cmd or PowerShell, \
+             run `icacls \"{}\" /inheritance:r /grant:r \"*{user}:F\" \"*{SYSTEM_SID}:F\"`",
+            path.display(),
+            granted.join(", "),
+            path.display()
+        )
+    };
+    let view = win_security::acl_view_of(path).map_err(|e| refusal(e.to_string()))?;
+    if view.owner.as_deref() != Some(user.as_str()) {
+        return Err(refusal("another account owns it".into()));
+    }
+    win_security::set_protected_dacl(path, &format!("D:P(A;;FA;;;{user})(A;;FA;;;SY)"))
+        .map_err(|e| refusal(format!("this account could not change it ({e})")))?;
+    match appcontainer_grants(path) {
+        Ok(left) if left.is_empty() => Ok(granted),
+        Ok(left) => Err(refusal(format!("{} still granted", left.join(", ")))),
+        Err(e) => Err(refusal(e)),
+    }
+}
+
 /// Windows, before a command starts a worker or a sandbox: the file at `path` that holds secrets
 /// the miner reads (`what`, as the message names it: its config, whose RPC URLs may carry a
 /// provider's key) private to this account by the key file's rule ([`key_file_exposure`]): no
@@ -2624,6 +2695,38 @@ mod tests {
         let bytes = win_security::binary_descriptor(&format!("O:{user}D:P(A;;FA;;;{user})"));
         assert!(acl_view(&bytes[..bytes.len() - 4]).is_err());
         assert!(acl_view(&[]).is_err());
+    }
+
+    /// A grant an older build gave the witness broker's capability on one of the miner's own
+    /// secrets is found and taken back (the file is this account's); inherit-only and deny entries
+    /// are no grant.
+    #[cfg(windows)]
+    #[test]
+    fn an_appcontainer_grant_on_a_secret_is_taken_back() {
+        let user = current_user_sid().unwrap();
+        let sids = appcontainer_sids(&view(&format!(
+            "O:{user}D:P(A;;FA;;;{user})(A;;FR;;;S-1-15-3-1024-9)(A;IO;FR;;;S-1-15-2-1)\
+             (D;;FR;;;S-1-15-2-2)(A;;FR;;;S-1-15-3-1024-9)"
+        )));
+        assert_eq!(sids, ["S-1-15-3-1024-9"]);
+        let dir = temp_dir("ac-grant");
+        let key = dir.join("key");
+        std::fs::write(&key, b"not a key").unwrap();
+        let out = std::process::Command::new("icacls")
+            .arg(&key)
+            .args(["/grant", "*S-1-15-2-1:(R)"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(appcontainer_grants(&key).unwrap(), ["S-1-15-2-1"]);
+        assert_eq!(take_back_appcontainer_grants(&key).unwrap(), ["S-1-15-2-1"]);
+        assert!(appcontainer_grants(&key).unwrap().is_empty());
+        assert!(take_back_appcontainer_grants(&key).unwrap().is_empty());
+        assert_eq!(std::fs::read(&key).unwrap(), b"not a key");
+        assert!(appcontainer_grants(&dir.join("missing"))
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What C:\Program Files gives a file made below it (inherited reading for Users and both

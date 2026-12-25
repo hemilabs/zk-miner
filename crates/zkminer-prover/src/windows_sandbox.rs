@@ -2485,10 +2485,29 @@ pub fn protect_secrets(
             Err(why) => tracing::error!("PAGE: CONFIG-READABLE — {why}. {CONFIG_READABLE_MEANS}"),
         }
     }
+    // The miner's own secrets: what an older build granted the broker's AppContainer (a broker
+    // `key_file` that named one) is taken back, as an AppContainer reads through the label.
+    let own = own_secret_files(wallet, journal);
+    for path in &own {
+        match zkminer_config::wallet::take_back_appcontainer_grants(path) {
+            Ok(taken) if taken.is_empty() => {}
+            Ok(taken) => tracing::warn!(
+                "{} granted AppContainers ({}), which read it whatever its label: taken back, it \
+                 is this account's alone (and SYSTEM's). If a witness broker ran beside it, \
+                 consider what it holds exposed",
+                path.display(),
+                taken.join(", ")
+            ),
+            Err(why) => tracing::error!(
+                "PAGE: SECRETS-UNLABELLED — {why}. No witness sandbox starts until it is fixed"
+            ),
+        }
+    }
     *SANDBOX_GUARD.lock().unwrap_or_else(|p| p.into_inner()) = Some(SandboxGuard {
         wallet: wallet.clone(),
         config: config.map(Path::to_path_buf),
         broker_files: broker_files.to_vec(),
+        own,
     });
     if !low_il_workers() {
         page_medium_workers();
@@ -2555,6 +2574,27 @@ struct SandboxGuard {
     wallet: zkminer_config::config::WalletConfig,
     config: Option<PathBuf>,
     broker_files: Vec<PathBuf>,
+    /// The miner's own secrets ([`own_secret_files`]): none may grant an AppContainer.
+    own: Vec<PathBuf>,
+}
+
+/// The miner's own secret files, whatever the workers' integrity: the key file the config names
+/// (if the key comes from one), `~/.zkminer\key`, `.env` and the journal.
+fn own_secret_files(wallet: &zkminer_config::config::WalletConfig, journal: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = wallet
+        .key_file_path
+        .as_deref()
+        .filter(|_| wallet.key_source == "file")
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    if let Some(state) = dirs::home_dir().map(|h| h.join(".zkminer")) {
+        files.push(state.join("key"));
+        files.push(state.join(".env"));
+    }
+    files.push(journal.to_path_buf());
+    files.dedup();
+    files
 }
 
 static SANDBOX_GUARD: Mutex<Option<SandboxGuard>> = Mutex::new(None);
@@ -2610,6 +2650,7 @@ pub fn secrets_closed_to_sandboxes() -> Result<(), String> {
         zkminer_config::wallet::secret_file_exposure,
         zkminer_config::wallet_win::persisted_key_env_copies,
         broker_files_exposed,
+        zkminer_config::wallet::appcontainer_grants,
     )?;
     if !low_il_workers() {
         return Ok(());
@@ -2626,8 +2667,21 @@ fn sandbox_reach(
     exposure: impl Fn(&Path) -> Result<Option<zkminer_config::wallet::KeyFileExposure>, String>,
     copies: impl Fn(&str) -> Vec<zkminer_config::wallet_win::KeyEnvCopy>,
     broker_exposed: impl Fn(&[PathBuf]) -> Vec<(PathBuf, Result<bool, String>)>,
+    grants: impl Fn(&Path) -> Result<Vec<String>, String>,
 ) -> Result<(), String> {
     let mut wrong = Vec::new();
+    for path in &guard.own {
+        match grants(path) {
+            Ok(sids) if sids.is_empty() => {}
+            Ok(sids) => wrong.push(format!(
+                "{} grants AppContainers ({}), which read it whatever its label: this account \
+                 could not take that back (`zkminer doctor` gives the command)",
+                path.display(),
+                sids.join(", ")
+            )),
+            Err(e) => wrong.push(e),
+        }
+    }
     if let Some(config) = &guard.config {
         match exposure(config) {
             Ok(None) => {}
@@ -5210,11 +5264,16 @@ mod tests {
             wallet: zkminer_config::config::WalletConfig::default(),
             config: Some(PathBuf::from(r"C:\Program Files\zkminer\config.toml")),
             broker_files: vec![PathBuf::from(r"C:\broker\rpc.key")],
+            own: vec![PathBuf::from(r"C:\zk\key")],
         };
+        let no_grants = |_: &Path| Ok(Vec::new());
         let none = |_: &Path| Ok(None);
         let no_copies = |_: &str| Vec::new();
         let private = |_: &[PathBuf]| Vec::new();
-        assert_eq!(sandbox_reach(&guard, none, no_copies, private), Ok(()));
+        assert_eq!(
+            sandbox_reach(&guard, none, no_copies, private, no_grants),
+            Ok(())
+        );
         let open = |_: &Path| {
             Ok(Some(zkminer_config::wallet::KeyFileExposure {
                 why: "an entry (allowed, rights 0x1200a9) for S-1-15-2-1 (ALL APPLICATION \
@@ -5223,7 +5282,7 @@ mod tests {
                 fix: r#"icacls "C:\Program Files\zkminer\config.toml" /inheritance:r"#.into(),
             }))
         };
-        let why = sandbox_reach(&guard, open, no_copies, private).unwrap_err();
+        let why = sandbox_reach(&guard, open, no_copies, private, no_grants).unwrap_err();
         assert!(
             why.contains("config.toml can be opened by others")
                 && why.contains("ALL APPLICATION PACKAGES")
@@ -5231,21 +5290,27 @@ mod tests {
             "{why}"
         );
         let unreadable = |_: &Path| Err("the owner and ACL could not be read".to_string());
-        assert!(sandbox_reach(&guard, unreadable, no_copies, private).is_err());
+        assert!(sandbox_reach(&guard, unreadable, no_copies, private, no_grants).is_err());
         let a_copy = |var: &str| {
             vec![zkminer_config::wallet_win::KeyEnvCopy {
                 location: format!(r"HKCU\Environment\{var}"),
                 machine_wide: false,
             }]
         };
-        let why = sandbox_reach(&guard, none, a_copy, private).unwrap_err();
+        let why = sandbox_reach(&guard, none, a_copy, private, no_grants).unwrap_err();
         assert!(
             why.contains(r"HKCU\Environment\ZKMINER_PRIVATE_KEY"),
             "{why}"
         );
         let exposed = |files: &[PathBuf]| vec![(files[0].clone(), Ok(true))];
-        let why = sandbox_reach(&guard, none, no_copies, exposed).unwrap_err();
+        let why = sandbox_reach(&guard, none, no_copies, exposed, no_grants).unwrap_err();
         assert!(why.contains(r"C:\broker\rpc.key"), "{why}");
+        let granted = |_: &Path| Ok(vec!["S-1-15-3-1024-1".to_string()]);
+        let why = sandbox_reach(&guard, none, no_copies, private, granted).unwrap_err();
+        assert!(
+            why.contains(r"C:\zk\key grants AppContainers (S-1-15-3-1024-1)"),
+            "{why}"
+        );
     }
 
     /// The broker's config and key files get a DACL a Low worker cannot read through, the miner
