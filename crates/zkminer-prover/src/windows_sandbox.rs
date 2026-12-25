@@ -1082,14 +1082,18 @@ pub(crate) fn low_il_setup_failed(key: &str, program: &Path, why: &str) {
 /// own state. `dir` must be a directory, not a link to one ([`set_dir_label`]).
 pub(crate) fn make_no_read_up_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    set_dir_label(dir, "S:(ML;OICI;NWNRNX;;;ME)")
+    set_dir_label(dir, NO_READ_UP_DIR).map(drop)
 }
+
+/// The label of a directory whose files Low processes can neither read nor hold open
+/// ([`make_no_read_up_dir`]).
+const NO_READ_UP_DIR: &str = "S:(ML;OICI;NWNRNX;;;ME)";
 
 /// Make `dir` (created if missing) and everything made in it writable by Low processes. `dir` must
 /// be a directory, not a link to one ([`set_dir_label`]).
 fn label_low_writable(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    set_dir_label(dir, LOW_WRITABLE_DIR)
+    set_dir_label(dir, LOW_WRITABLE_DIR).map(drop)
 }
 
 /// The label the miner gives back to a directory it made Low-writable: Medium, inherited by what is
@@ -1154,9 +1158,78 @@ fn make_plain_dir(path: &Path) -> io::Result<()> {
     std::fs::create_dir(path)
 }
 
+/// The SDDL of the label of the object `handle` (opened with `READ_CONTROL`).
+fn label_of_handle(handle: Handle) -> io::Result<String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetSecurityInfo(
+            handle: Handle,
+            object_type: i32,
+            information: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+    }
+    let (mut sacl, mut descriptor) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: an open handle and out-pointers; the descriptor is owned by `Descriptor` at once.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sacl,
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Descriptor(descriptor).to_sddl(LABEL_SECURITY_INFORMATION)
+}
+
+/// The two-letter tokens of an SDDL flags or rights field (`OICI`, `NWNRNX`).
+fn sddl_tokens(field: &str) -> BTreeSet<&str> {
+    (0..field.len() / 2)
+        .filter_map(|i| field.get(2 * i..2 * i + 2))
+        .collect()
+}
+
+/// The mandatory label in `sddl` that applies to the object itself (the first that is not
+/// inherit-only), as (its inheritance flags but `ID`, its policy, its level).
+fn effective_label(sddl: &str) -> Option<(BTreeSet<&str>, BTreeSet<&str>, &str)> {
+    sddl.split('(').skip(1).find_map(|ace| {
+        let fields: Vec<&str> = ace.trim_end_matches(')').split(';').collect();
+        let ["ML", flags, policy, _, _, level] = fields.as_slice() else {
+            return None;
+        };
+        let mut flags = sddl_tokens(flags);
+        if flags.contains("IO") {
+            return None;
+        }
+        // Inherited or set on the object, it is the same label.
+        flags.remove("ID");
+        Some((flags, sddl_tokens(policy), *level))
+    })
+}
+
+/// Whether the label in `have` is the one in `want`: the same level, policy and inheritance.
+fn same_label(have: &str, want: &str) -> bool {
+    effective_label(have).is_some_and(|have| Some(have) == effective_label(want))
+}
+
 /// Label the directory `path` with `sddl`'s label, through a handle to `path` itself: a link there
 /// is refused, not followed, so a label meant for the Low tree never lands on what it points at.
-fn set_dir_label(path: &Path, sddl: &str) -> io::Result<()> {
+/// Whether it was written: a directory that has that label already is left as it is, as setting
+/// an inheritable label rewrites the label of everything below the directory (about 0.1 ms a
+/// file), and the Low directories are prepared before every Low worker with whatever workers left
+/// in them. What is made in the directory later inherits the label all the same.
+fn set_dir_label(path: &Path, sddl: &str) -> io::Result<bool> {
     const READ_CONTROL: u32 = 0x0002_0000;
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_SHARE_ALL: u32 = 0x7;
@@ -1207,6 +1280,9 @@ fn set_dir_label(path: &Path, sddl: &str) -> io::Result<()> {
             path.display()
         )));
     }
+    if label_of_handle(dir.as_raw_handle()).is_ok_and(|have| same_label(&have, sddl)) {
+        return Ok(false);
+    }
     // SAFETY: an open handle with WRITE_OWNER and a SACL inside a live descriptor. Setting a label
     // at or below this process's own level needs no privilege, only WRITE_OWNER.
     let status = unsafe {
@@ -1223,7 +1299,7 @@ fn set_dir_label(path: &Path, sddl: &str) -> io::Result<()> {
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn set_label(path: &Path, sddl: &str) -> io::Result<()> {
@@ -4644,6 +4720,72 @@ mod tests {
         let repaired = [tmp.is_dir(), segments.is_dir()];
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(repaired, [true, true], "tmp, risc0-segments");
+    }
+
+    /// A directory that has the label asked for already is left as it is: setting an inheritable
+    /// label rewrites the label of everything below it, which before every Low worker cost time in
+    /// proportion to what workers left there. A new directory, or one whose label was changed (its
+    /// inheritance taken off, as a Low process may do to its own), is labelled; what is made in one
+    /// later inherits the label all the same, and a label inherited from the parent counts.
+    #[test]
+    fn a_directory_labelled_already_is_not_labelled_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let low = dir.path().join("low");
+        std::fs::create_dir(&low).unwrap();
+        assert!(set_dir_label(&low, LOW_WRITABLE_DIR).unwrap(), "a new one");
+        for i in 0..20 {
+            std::fs::write(low.join(format!("left-{i}")), b"x").unwrap();
+        }
+        assert!(!set_dir_label(&low, LOW_WRITABLE_DIR).unwrap(), "again");
+        let child = low.join("child");
+        std::fs::create_dir(&child).unwrap();
+        assert!(
+            !set_dir_label(&child, LOW_WRITABLE_DIR).unwrap(),
+            "inherited"
+        );
+        set_label(&low, "S:(ML;;NW;;;LW)").unwrap();
+        assert!(set_dir_label(&low, LOW_WRITABLE_DIR).unwrap(), "changed");
+        let closed = dir.path().join("closed");
+        make_no_read_up_dir(&closed).unwrap();
+        assert!(!set_dir_label(&closed, NO_READ_UP_DIR).unwrap());
+        std::fs::write(closed.join("later"), b"y").unwrap();
+        assert!(has_no_read_up_label(&closed.join("later")).unwrap());
+        // The Low directories of a home: the second preparation writes no label.
+        let root = dir.path().join("root");
+        let (local, home) = (root.join("local"), root.join("home"));
+        prepare_low_dirs(&local, &home).unwrap();
+        let worker = local.join("zkminer").join("worker");
+        let written: Vec<bool> = std::iter::once(worker.clone())
+            .chain(LOW_DIRS.iter().map(|(_, name)| worker.join(name)))
+            .chain(low_dirs_in_home(&home))
+            .map(|d| set_dir_label(&d, LOW_WRITABLE_DIR).unwrap())
+            .collect();
+        assert!(written.iter().all(|w| !w), "{written:?}");
+    }
+
+    #[test]
+    fn labels_are_compared_by_what_they_do() {
+        assert!(same_label("S:(ML;OICI;NW;;;LW)", LOW_WRITABLE_DIR));
+        // Inherited, or with the SACL's own flags: the same label.
+        assert!(same_label("S:AI(ML;OICIID;NW;;;LW)", LOW_WRITABLE_DIR));
+        assert!(same_label("S:(ML;CIOI;NW;;;LW)", LOW_WRITABLE_DIR));
+        // An inherit-only one does not apply to the directory: the next one does.
+        assert!(same_label(
+            "S:(ML;OICIIO;NW;;;LW)(ML;OICI;NWNRNX;;;ME)",
+            NO_READ_UP_DIR
+        ));
+        assert!(same_label("S:(ML;OICI;NXNRNW;;;ME)", NO_READ_UP_DIR));
+        for other in [
+            "",
+            "S:",
+            "S:(ML;;NW;;;LW)",
+            "S:(ML;OI;NW;;;LW)",
+            "S:(ML;OICI;NW;;;ME)",
+            "S:(ML;OICI;NWNR;;;LW)",
+            "S:(ML;OICIIO;NW;;;LW)",
+        ] {
+            assert!(!same_label(other, LOW_WRITABLE_DIR), "{other}");
+        }
     }
 
     /// A Low worker holds the marker group (`zkminer_prover_protocol::logon::MARKERS`) deny-only:
