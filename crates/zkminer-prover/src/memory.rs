@@ -261,6 +261,10 @@ const CAP_TIMEOUT: Duration = Duration::from_secs(5);
 /// On macOS there is no `/proc`; see [`macos_mem_available_bytes`] for the equivalent estimate.
 #[cfg(not(windows))]
 pub fn mem_available_bytes() -> Option<u64> {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(available) = mem_available_override() {
+        return Some(available);
+    }
     #[cfg(target_os = "macos")]
     let available = macos_mem_available_bytes();
     #[cfg(not(target_os = "macos"))]
@@ -279,7 +283,7 @@ pub fn mem_available_bytes() -> Option<u64> {
 /// `MemTotal` from `/proc/meminfo`, in bytes.
 #[cfg(not(windows))]
 pub fn mem_total_bytes() -> Option<u64> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     if let Some(total) = mem_total_override() {
         return Some(total);
     }
@@ -293,10 +297,13 @@ pub fn mem_total_bytes() -> Option<u64> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 thread_local! {
-    /// A test's installed RAM for this thread (`with_mem_total`).
+    /// A test's installed RAM for this thread (`with_mem_total`, `with_test_host_memory`).
     static MEM_TOTAL_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// A test's free memory for this thread (`with_test_host_memory`).
+    static MEM_AVAILABLE_OVERRIDE: std::cell::RefCell<Option<std::rc::Rc<dyn Fn() -> u64>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f` as if this host had `bytes` of RAM: on this thread, [`mem_total_bytes`] and
@@ -315,14 +322,49 @@ pub(crate) fn with_mem_total<R>(bytes: u64, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The RAM a test set for this thread (`with_mem_total`), if any.
-#[cfg(test)]
+/// Run `f` as if this host had `total` bytes of RAM of which `available()` are free whenever it
+/// is asked: on this thread, [`mem_total_bytes`] and [`physical_total_bytes`] read `total` and
+/// [`mem_available_bytes`] what `available` returns then, so a test can put a request short of
+/// memory on any host and give the memory back when a worker is ended. Only the calling thread
+/// reads them: a request is admitted on the thread that makes it. Restored when `f` returns or
+/// panics. Tests only.
+#[cfg(any(test, feature = "testing"))]
+pub fn with_test_host_memory<R>(
+    total: u64,
+    available: impl Fn() -> u64 + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<u64>, Option<std::rc::Rc<dyn Fn() -> u64>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MEM_TOTAL_OVERRIDE.with(|o| o.set(self.0));
+            MEM_AVAILABLE_OVERRIDE.with(|o| *o.borrow_mut() = self.1.take());
+        }
+    }
+    let available: std::rc::Rc<dyn Fn() -> u64> = std::rc::Rc::new(available);
+    let _restore = Restore(
+        MEM_TOTAL_OVERRIDE.with(|o| o.replace(Some(total))),
+        MEM_AVAILABLE_OVERRIDE.with(|o| o.borrow_mut().replace(available)),
+    );
+    f()
+}
+
+/// The RAM a test set for this thread (`with_mem_total`, `with_test_host_memory`), if any.
+#[cfg(any(test, feature = "testing"))]
 fn mem_total_override() -> Option<u64> {
     MEM_TOTAL_OVERRIDE.with(|o| o.get())
 }
 
+/// The free memory a test set for this thread (`with_test_host_memory`), if any, read now.
+#[cfg(any(test, feature = "testing"))]
+fn mem_available_override() -> Option<u64> {
+    // Not called under the borrow: it may read memory figures itself.
+    let available = MEM_AVAILABLE_OVERRIDE.with(|o| o.borrow().clone())?;
+    Some(available())
+}
+
 /// `available`, at most a test's RAM for this thread (`with_mem_total`).
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 fn within_mem_total_override(available: Option<u64>) -> Option<u64> {
     match mem_total_override() {
         Some(total) => available.map(|a| a.min(total)),
@@ -331,7 +373,7 @@ fn within_mem_total_override(available: Option<u64>) -> Option<u64> {
 }
 
 /// `available` as it is (only a test sets a RAM, `with_mem_total`).
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "testing")))]
 #[inline]
 fn within_mem_total_override(available: Option<u64>) -> Option<u64> {
     available
@@ -434,6 +476,10 @@ pub(crate) fn sysctl_string(name: &str) -> Option<String> {
 /// separately (`commit_figures`): most of a CUDA prover's commit is VRAM that is never in RAM.
 #[cfg(windows)]
 pub fn mem_available_bytes() -> Option<u64> {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(available) = mem_available_override() {
+        return Some(available);
+    }
     let available = win32::memory_status().map(|s| s.avail_phys);
     within_mem_total_override(available)
 }
@@ -441,7 +487,7 @@ pub fn mem_available_bytes() -> Option<u64> {
 /// Windows: physical memory.
 #[cfg(windows)]
 pub fn mem_total_bytes() -> Option<u64> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     if let Some(total) = mem_total_override() {
         return Some(total);
     }
@@ -578,7 +624,7 @@ pub const PAGE_FILE_DISK_MARGIN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Physical memory, in bytes (`mem_total_bytes`, read without the cgroup or commit question).
 pub fn physical_total_bytes() -> Option<u64> {
-    #[cfg(all(windows, test))]
+    #[cfg(all(windows, any(test, feature = "testing")))]
     if let Some(total) = mem_total_override() {
         return Some(total);
     }

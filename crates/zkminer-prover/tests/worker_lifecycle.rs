@@ -2437,6 +2437,153 @@ fn a_replaced_sp1_measure_worker_is_set_up_before_the_next_request() {
     );
 }
 
+// ---- An SP1 program's set-up makes room as a measurement does ----
+
+/// An SP1 measure worker beside `provers` idle SP1 prove workers (`sp1:cuda:0`, ...) that each
+/// hold `HOG_MIB` of host memory, as a warm `sp1-gpu-server` does between proofs. Returns the
+/// pool once their memory shows.
+#[cfg(not(target_os = "macos"))]
+fn sp1_measure_pool_beside_idle_provers(provers: usize) -> WorkerPool {
+    const HOG_MIB: u64 = 1200;
+    let sp1 = |extra: &[(&str, &str)]| {
+        let mut env = mock_env("", "");
+        env.insert("MOCK_BACKEND".to_string(), "sp1".to_string());
+        for (k, v) in extra {
+            env.insert(k.to_string(), v.to_string());
+        }
+        env
+    };
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.measure_setup_bound(Some(Duration::from_secs(30)));
+    pool.insert_test_measure_worker("sp1", 0, mock_worker_path(), sp1(&[]))
+        .expect("failed to spawn mock measure worker");
+    for i in 0..provers {
+        let key = format!("sp1:cuda:{i}");
+        pool.insert_test_worker(
+            &key,
+            "sp1",
+            mock_worker_path(),
+            sp1(&[("MOCK_HOLD_MIB", &HOG_MIB.to_string())]),
+        )
+        .expect("failed to spawn mock prove worker");
+        let started = Instant::now();
+        while pool
+            .current_host_bytes_for_slot(&key)
+            .is_none_or(|held| held < 1 << 30)
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the idle prove worker's memory never showed: {:?}",
+                pool.current_host_bytes_for_slot(&key)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    pool
+}
+
+/// The pids of the prove workers of `pool` that run (`sp1:cuda:0`, ...).
+#[cfg(not(target_os = "macos"))]
+fn running_provers(pool: &WorkerPool) -> Vec<u32> {
+    (0..4)
+        .filter_map(|i| pool.test_pid(&format!("sp1:cuda:{i}")))
+        .filter(|pid| *pid != 0)
+        .collect()
+}
+
+/// A host of `TOTAL` bytes on which an SP1 measurement's charge is half a GiB short of fitting
+/// while all of the workers `hogs` run, and fits once one of them is gone and its pages are back
+/// (a moment after the process is): runs `f` on it.
+#[cfg(not(target_os = "macos"))]
+fn on_a_host_short_of_an_sp1_measurement<R>(hogs: Vec<u32>, f: impl FnOnce() -> R) -> R {
+    use zkminer_prover::memory;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 64 * GIB;
+    let want = memory::with_test_host_memory(
+        TOTAL,
+        || TOTAL,
+        || memory::sp1_measure_charge_bytes(TOTAL, false),
+    );
+    let short = want + memory::DEFAULT_HOST_RESERVE_BYTES - GIB / 2;
+    let gone_at = std::cell::Cell::new(None::<Instant>);
+    let available = move || {
+        if gone_at.get().is_none() && !hogs.iter().all(|pid| process_exists(*pid)) {
+            gone_at.set(Some(Instant::now()));
+        }
+        match gone_at.get() {
+            Some(at) if at.elapsed() >= Duration::from_millis(150) => short + GIB,
+            _ => short,
+        }
+    };
+    memory::with_test_host_memory(TOTAL, available, f)
+}
+
+/// On a host where an SP1 measurement's charge only fits once the idle `sp1-gpu-server` is
+/// recycled, a measurement recycled it and ran, and the derivation of a new program's key, which
+/// is charged the same, was refused for as long as the server idled: nothing else recycles it, so
+/// no job of a program this host had not set up yet was ever measured or claimed. Both make the
+/// room now.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn an_sp1_set_up_makes_host_memory_room_as_a_measurement_does() {
+    for derive in [false, true] {
+        let what = if derive { "derivation" } else { "measurement" };
+        let pool = sp1_measure_pool_beside_idle_provers(1);
+        let bound = Some(Duration::from_secs(30));
+        let answered = on_a_host_short_of_an_sp1_measurement(running_provers(&pool), || {
+            if derive {
+                pool.derive_program_id("sp1", b"elf", bound).map(|_| ())
+            } else {
+                pool.execute_cycles("sp1", b"elf", b"input", bound, None, None)
+                    .map(|_| ())
+            }
+        });
+        if let Err(e) = answered {
+            panic!("the {what} found no room, with an idle prove worker holding it: {e:#}");
+        }
+        assert_eq!(
+            pool.test_has_handle("sp1:cuda:0"),
+            Some(false),
+            "the {what} ran without the idle prove worker's memory"
+        );
+        assert_eq!(
+            pool.test_consecutive_failures("sp1:cuda:0"),
+            Some(0),
+            "making room is not a failure of the prove slot"
+        );
+        assert_eq!(pool.reserved_host_memory(), 0, "the charge is given back");
+        pool.shutdown_all();
+    }
+}
+
+/// The room is made at most once per cooldown, for derivations and measurements together: a
+/// second request inside it is refused as a host-memory shortage, which costs the job nothing,
+/// and the other idle prove worker is left alone.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn an_sp1_set_up_recycles_an_idle_prover_under_the_measurements_cooldown() {
+    use zkminer_prover_protocol::types::HostMemoryShortage;
+    let pool = sp1_measure_pool_beside_idle_provers(2);
+    let bound = Some(Duration::from_secs(30));
+    on_a_host_short_of_an_sp1_measurement(running_provers(&pool), || {
+        pool.derive_program_id("sp1", b"elf", bound)
+            .expect("the first derivation makes room");
+    });
+    let left = running_provers(&pool);
+    assert_eq!(left.len(), 1, "one idle prove worker was enough: {left:?}");
+    let err = on_a_host_short_of_an_sp1_measurement(left.clone(), || {
+        pool.derive_program_id("sp1", b"elf2", bound)
+            .expect_err("inside the cooldown nothing is recycled")
+    });
+    assert!(
+        err.downcast_ref::<HostMemoryShortage>()
+            .is_some_and(|h| !h.attempted),
+        "typed, so the job waits and is not struck: {err:#}"
+    );
+    assert_eq!(running_provers(&pool), left, "left alone");
+    pool.shutdown_all();
+}
+
 // ---- A prove worker that answered without a proof is not asked again ----
 
 /// A proof's guest may take over the worker that proves it. Kept after an error, such a worker

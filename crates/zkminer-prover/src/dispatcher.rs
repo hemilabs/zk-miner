@@ -11162,7 +11162,9 @@ impl WorkerPool {
     ///
     /// Runs on the same slots as [`Self::execute_cycles`] and is bounded by `timeout` the same way (a
     /// watchdog SIGKILL comes back as the typed `MeasureWallClockTimeout`). On a dedicated measure
-    /// worker it is charged to the host-RAM ledger as a measurement of the backend is. When the
+    /// worker it is charged to the host-RAM ledger as a measurement of the backend is, and an SP1
+    /// derivation is admitted as one too: it gives way to a claimed proof waiting for memory, and
+    /// recycles idle prove workers when it does not fit otherwise (`make_measure_room`). When the
     /// backend has NO measure
     /// pool and the request falls back to a prove worker, nothing is charged at all, and a watchdog
     /// kill would group-kill that prove worker (an SP1 one with its `sp1-gpu-server`): a miner must not
@@ -11193,7 +11195,8 @@ impl WorkerPool {
         // much as its executor does, and risc0's image id is far below its execute ceiling.
         let _mem = if self.measure_workers.contains_key(backend) {
             let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
-            let want = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            let sp1 = backend == zkminer_prover_protocol::BACKEND_SP1;
+            let want = if sp1 {
                 let set_up = slot
                     .handle
                     .as_ref()
@@ -11203,16 +11206,24 @@ impl WorkerPool {
                 crate::memory::RISC0_EXECUTE_PEAK_BYTES
                     .min(crate::memory::max_admissible_budget(total))
             };
-            let reservation = self.reserve_host_memory(want, key);
-            // ZS13 (F1): an SP1 derivation on a Mac makes room as a measurement does (the idle
-            // RISC Zero worker first, the idle SP1 server last). Not for RISC Zero, which derives on
-            // the live run path, nor off macOS: both unchanged.
-            #[cfg(target_os = "macos")]
-            let reservation = reservation.or_else(|| {
-                (backend == zkminer_prover_protocol::BACKEND_SP1)
-                    .then(|| self.make_measure_room(key, want))
-                    .flatten()
-            });
+            // An SP1 derivation is admitted as a measurement is (`execute_cycles`), on every
+            // platform: it holds the same charge, for minutes, and no SP1 job is measured or
+            // claimed before its program's key is derived. It gives way to a claimed proof waiting
+            // for the memory, then takes what is free, then recycles idle prove workers under the
+            // measurement's cooldown (`make_measure_room`). Without the last step a host whose
+            // warm, idle SP1 server holds the memory refused every derivation for as long as the
+            // server idled, and nothing else recycled it: no new SP1 program was ever claimed.
+            // Not for RISC Zero: its derivation is milliseconds, asked for on a held lock, and
+            // never worth a warm prover.
+            let reservation = if sp1 {
+                if let Some(kept) = self.measure_held_for_waiter(key, want) {
+                    return Err(kept);
+                }
+                self.reserve_host_memory(want, key)
+                    .or_else(|| self.make_measure_room(key, want))
+            } else {
+                self.reserve_host_memory(want, key)
+            };
             match reservation {
                 Some(r) => Some(r),
                 None => {
@@ -24048,8 +24059,9 @@ mod tests {
     }
 
     /// ZS13 (F1): every SP1 measurement charge goes through `sp1_measure_charge_bytes` (the cap,
-    /// plus the CPU prover on a cold Mac worker), and the derivation makes room only for SP1 on a
-    /// Mac (RISC Zero derives on the live run path, which stays unchanged).
+    /// plus the CPU prover on a cold Mac worker), and the derivation makes room for SP1 only, on
+    /// every platform, after it has given way to a waiting claimed proof, as a measurement does
+    /// (RISC Zero derives on the live run path, which stays unchanged).
     #[test]
     fn every_sp1_measure_charge_uses_the_charge_function() {
         let src = include_str!("dispatcher.rs");
@@ -24084,14 +24096,36 @@ mod tests {
         let derive = body("pub fn derive_program_id(");
         let room = derive
             .find("self.make_measure_room(")
-            .expect("derive_program_id makes room on a Mac");
+            .expect("derive_program_id makes room");
+        assert_eq!(derive.matches("self.make_measure_room(").count(), 1);
         let gate = derive[..room]
-            .rfind("#[cfg(target_os = \"macos\")]")
-            .expect("the derivation's room-making is macOS-only");
+            .rfind("let reservation = if sp1 {")
+            .expect("the derivation's room-making is for SP1 only");
         assert!(
-            derive[gate..room].contains("zkminer_prover_protocol::BACKEND_SP1"),
-            "the derivation's room-making is for SP1 only"
+            derive[..gate].contains("let sp1 = backend == zkminer_prover_protocol::BACKEND_SP1;")
         );
+        let waiter = derive[gate..room]
+            .find("self.measure_held_for_waiter(key, want)")
+            .expect("a claimed proof waiting for memory is given way to first");
+        let reserve = derive[gate..room]
+            .find("self.reserve_host_memory(want, key)")
+            .expect("what is free is taken before anything is recycled");
+        assert!(waiter < reserve);
+        assert!(
+            !derive[..room].contains("#[cfg(target_os = \"macos\")]"),
+            "the derivation makes room on every platform"
+        );
+        // The same order as a measurement's.
+        let execute = body("pub fn execute_cycles(");
+        let room = execute.find("self.make_measure_room(").expect("makes room");
+        let waiter = execute
+            .find("self.measure_held_for_waiter(key, want)")
+            .expect("gives way");
+        let reserve = execute[waiter..]
+            .find(".reserve_host_memory(want, key)")
+            .expect("reserves")
+            + waiter;
+        assert!(waiter < reserve && reserve < room);
     }
 
     /// The lock-acquisition half of `evict_idle_siblings`: a sibling whose slot is held is left alone,
