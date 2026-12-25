@@ -187,6 +187,9 @@ pub mod exit {
     pub const NONZERO_RETURN: i32 = 15;
     pub const WITNESS_TOO_LARGE: i32 = 16;
     pub const WALL_CLOCK: i32 = 17;
+    /// A memory growth the module's cap allowed was refused by the operating system (the host's
+    /// commit), and the module then trapped. Not the module's cap: that is [`MEMORY`].
+    pub const HOST_MEMORY: i32 = 18;
     pub const INTERNAL: i32 = 20;
     /// Not the runner's own: Rust's exit status for a panic nothing caught (the runner sets no other
     /// handler).

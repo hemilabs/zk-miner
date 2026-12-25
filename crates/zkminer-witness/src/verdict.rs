@@ -304,10 +304,11 @@ pub struct BuilderOutcome {
     /// The miner itself saw this job's W pipe or broker channel fail (its own side, not the
     /// module's): an `INTERNAL` exit is then the operator's, even after the marker.
     pub miner_side_failure: bool,
-    /// The host's free commit was at its low-water mark at some point of the run, by the miner's
-    /// own reading, never the runner's (Windows: `zkminer_prover::memory::LowWater` against
-    /// `HOST_SHORT_LOW_WATER_BYTES`; never set elsewhere): a memory failure then may be the host's
-    /// rather than the builder's cap ([`host_memory_failure`]).
+    /// The miner's own reading of the host while it ran says the host ran out of commit, by the
+    /// prove path's rule (Windows: `zkminer_prover::memory::LowWater`; free commit at
+    /// `HOST_SHORT_LOW_WATER_BYTES` and, unless the runner said the system refused a growth, a
+    /// fall of `HOST_SHORT_FALL_BYTES` or a Windows out-of-memory status; never set elsewhere):
+    /// see [`host_memory_failure`].
     pub host_memory_short: bool,
 }
 
@@ -343,17 +344,17 @@ pub fn builder_verdict(o: &BuilderOutcome) -> Option<SkipReason> {
 }
 
 /// Whether a failed run's memory gave out for want of the HOST's commit rather than the builder's
-/// cap: the miner read the host at its low-water mark while it ran (`host_memory_short`), the job's
-/// own cap was not hit (`oom_killed` reads that), and it ended as a memory failure would: the
-/// runner's `MEMORY` (a growth wasmtime could not get from the system is one too), or a death (an
-/// allocation of the runner's own failing aborts it). The host's then: looked at again later, never
-/// the caller's. Never on the runner's word alone: its exit code is the module's to choose once the
-/// module started, the reading is the miner's.
+/// cap: the job's own cap was not hit (`oom_killed` reads that), it ended as a host shortage would
+/// (the runner's `HOST_MEMORY`: a growth the module's cap allowed and the system refused; or a death,
+/// as an allocation of the runner's own failing aborts it), and the miner's own reading of the host
+/// says so (`host_memory_short`, the prove path's rule). The host's then: looked at again later,
+/// never the caller's. A `MEMORY` exit never is: the module's own cap refused it, which a module
+/// reaches at will.
 pub fn host_memory_failure(o: &BuilderOutcome) -> bool {
     o.host_memory_short
         && !o.oom_killed
         && !o.wall_clock_hit
-        && (o.exit == Some(exit::MEMORY) || o.exit.is_none())
+        && (o.exit == Some(exit::HOST_MEMORY) || o.exit.is_none())
 }
 
 /// Whether a sleep of the machine during a builder run can account for how it ended: what a builder
@@ -399,6 +400,8 @@ fn own_verdict(o: &BuilderOutcome) -> SkipReason {
         _ if !o.module_started => RunnerInternal,
         Some(exit::FUEL) => BuilderFuelExhausted,
         Some(exit::MEMORY) => BuilderMemoryExhausted,
+        // The system refused a growth, though the miner saw no host shortage: not the module's.
+        Some(exit::HOST_MEMORY) => RunnerInternal,
         Some(exit::NONZERO_RETURN) => BuilderNonZeroReturn,
         Some(exit::WITNESS_TOO_LARGE) => BuilderWitnessTooLarge,
         // A trap; the runner's INTERNAL once the module started (the module's doing); a panic of
@@ -914,7 +917,7 @@ mod tests {
             module_started: true,
             ..Default::default()
         };
-        for code in [1, 2, 3, 18, 19, 21, 99, 255, -5] {
+        for code in [1, 2, 3, 19, 21, 99, 255, -5] {
             let v = builder_verdict(&after(code)).unwrap();
             assert_eq!(v, RunnerInternal, "{code}");
             assert!(!v.verdict().blames_caller, "{code}");
@@ -935,13 +938,14 @@ mod tests {
         }
     }
 
-    /// A memory failure while the miner read the host's commit at its low-water mark is the host's
-    /// (set aside, never the caller's): the runner's MEMORY, or a death. The job's own cap hit, or
-    /// any other end, is judged as before; and with host room to spare a MEMORY is the builder's.
+    /// A growth the system refused (HOST_MEMORY), or a death, while the miner's reading says the
+    /// host ran out of commit is the host's (set aside, never the caller's). MEMORY is the module's
+    /// own cap, reached at will: the builder's whatever the host. The job's cap hit, or a refusal
+    /// the miner saw no shortage for, is judged as below.
     #[test]
     fn a_memory_failure_while_the_host_is_out_of_commit_is_the_hosts() {
         let short = BuilderOutcome {
-            exit: Some(exit::MEMORY),
+            exit: Some(exit::HOST_MEMORY),
             module_started: true,
             host_memory_short: true,
             ..Default::default()
@@ -961,7 +965,15 @@ mod tests {
             }),
             Some(ProveResources)
         );
-        // Its own cap: the builder's, whatever the host.
+        // The module's own cap, however short the host: the builder's (review F1).
+        assert_eq!(
+            builder_verdict(&BuilderOutcome {
+                exit: Some(exit::MEMORY),
+                ..short
+            }),
+            Some(BuilderMemoryExhausted)
+        );
+        // The job's cap: the builder's.
         assert_eq!(
             builder_verdict(&BuilderOutcome {
                 oom_killed: true,
@@ -969,14 +981,14 @@ mod tests {
             }),
             Some(BuilderMemoryExhausted)
         );
-        // Host room to spare: the builder's.
-        assert_eq!(
-            builder_verdict(&BuilderOutcome {
-                host_memory_short: false,
-                ..short
-            }),
-            Some(BuilderMemoryExhausted)
-        );
+        // The system refused, the miner saw no shortage: not blamed, not set aside for good.
+        let v = builder_verdict(&BuilderOutcome {
+            host_memory_short: false,
+            ..short
+        })
+        .unwrap();
+        assert_eq!(v, RunnerInternal);
+        assert!(!v.verdict().blames_caller);
         // No memory failure: as before.
         for (code, want) in [
             (exit::TRAP, BuilderTrap),

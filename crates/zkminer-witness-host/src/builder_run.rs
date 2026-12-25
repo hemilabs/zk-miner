@@ -595,9 +595,20 @@ fn run_blocking<S: WitnessSink>(
     raw.oom_killed = child.memory_limit_hit() && raw.exit != Some(zkminer_witness::ipc::exit::OK);
     raw.memory_peak = Some(child.peak_memory()).filter(|&p| p > 0);
     low_water.sample();
-    raw.host_memory_short = low_water
-        .lowest()
-        .is_some_and(|l| l <= zkminer_prover::memory::HOST_SHORT_LOW_WATER_BYTES);
+    // The prove path's rule, by the miner's own reading: free commit at the low-water mark, and a
+    // fall of free commit while it ran or a Windows out-of-memory status (a host that merely sits
+    // low ran out because of nothing the run did). A growth the runner says the system refused
+    // (`HOST_MEMORY`) needs the low reading only: that refusal is what the fall would show.
+    let (start, lowest) = (low_water.started_at(), low_water.lowest());
+    raw.host_memory_short = if raw.exit == Some(zkminer_witness::ipc::exit::HOST_MEMORY) {
+        lowest.is_some_and(|l| l <= zkminer_prover::memory::HOST_SHORT_LOW_WATER_BYTES)
+    } else {
+        zkminer_prover::memory::windows_failure_is_host_shortage(
+            raw.signal.or(raw.exit),
+            start,
+            lowest,
+        )
+    };
     (raw, sink)
 }
 
@@ -889,7 +900,7 @@ mod tests {
         let set = "raw.span_slept = zkminer_prover::slept::spent_asleep(budget, stretch.awake(), stretch.slept());";
         assert_eq!(src.matches(set).count(), 2);
         assert!(src.contains("a_sleep_can_explain(&outcome, cfg!(windows))"));
-        assert!(src.contains("raw.host_memory_short = low_water"));
+        assert!(src.contains("zkminer_prover::memory::windows_failure_is_host_shortage("));
     }
 }
 

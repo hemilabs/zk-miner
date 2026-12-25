@@ -77,6 +77,10 @@ pub(crate) enum Fault {
 pub(crate) struct Limiter {
     pub memory_bytes: usize,
     pub memory_denied: bool,
+    /// A growth the module was allowed was then refused by the operating system
+    /// (`memory_grow_failed`: the host's commit, not the module's cap): its trap exits
+    /// `HOST_MEMORY`, never `MEMORY`.
+    pub memory_os_refused: bool,
 }
 
 impl ResourceLimiter for Limiter {
@@ -95,6 +99,7 @@ impl ResourceLimiter for Limiter {
 
     fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
         self.memory_denied = true;
+        self.memory_os_refused = true;
         Ok(())
     }
 
