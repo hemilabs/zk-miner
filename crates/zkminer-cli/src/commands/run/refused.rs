@@ -267,7 +267,12 @@ pub(super) async fn hold_and_release(
     // anyway. A refusal that ends it is paged.
     let locks = super::start_config::LocksOnRecord::read();
     let config = match super::start_config::next_start(config_path, &locks) {
-        super::start_config::NextStart::Good(config, _) => config,
+        super::start_config::NextStart::Good(config, _, ignored) => {
+            if let Some(page) = ignored {
+                tracing::error!("{}", crate::logging::clean_line(&page));
+            }
+            config
+        }
         super::start_config::NextStart::HeldOnly { config, page, .. } => {
             tracing::error!("{}", crate::logging::clean_line(&page));
             config

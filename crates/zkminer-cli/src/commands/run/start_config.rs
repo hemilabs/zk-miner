@@ -23,9 +23,10 @@ use super::*;
 
 /// What the next start makes of its config.
 pub(crate) enum NextStart {
-    /// Accepted, with the file's text as it was read and checked (`None`: not read from a file),
-    /// which is what [`save_last_good`] keeps.
-    Good(ZkMinerConfig, Option<String>),
+    /// Accepted, with the file's text as it was read and checked (`None`: not read from a file, or
+    /// read with keys left out), which is what [`save_last_good`] keeps. `page`: with locks on
+    /// record, the keys this build does not read that were left out (`CONFIG-KEYS-IGNORED`).
+    Good(ZkMinerConfig, Option<String>, Option<String>),
     /// Refused, with locks on record: the run drives them on `config` and claims nothing; `page` is
     /// the `CONFIG-REFUSED` line. `unreadable`: the file could not be read just now (not refused),
     /// so the run reads it again ([`reread`]).
@@ -103,44 +104,85 @@ fn load_checked(path: Option<&Path>) -> Result<ZkMinerConfig> {
 /// journal; changes nothing.
 pub(crate) fn next_start(config_path: Option<&Path>, locks: &LocksOnRecord) -> NextStart {
     let use_ = zkminer_config::ConfigUse::Chain;
-    let (loaded, text) = match ZkMinerConfig::read_text(config_path, use_) {
-        Ok(Some((path, text))) => (ZkMinerConfig::from_text(&text, path, use_), Some(text)),
+    let (loaded, read) = match ZkMinerConfig::read_text(config_path, use_) {
+        Ok(Some((path, text))) => (
+            ZkMinerConfig::from_text(&text, path.clone(), use_),
+            Some((path, text)),
+        ),
         // `Chain` takes no defaults: a missing default file is an error.
         Ok(None) => (ZkMinerConfig::load_for(config_path, use_), None),
         Err(e) => (Err(e), None),
     };
+    let lenient = read
+        .as_ref()
+        .map(|(path, text)| move || ZkMinerConfig::from_text_ignoring_unknown(text, path.clone()));
     let decided = decide(
         loaded,
         locks,
+        lenient,
         || load_checked(Some(&last_good_path())),
         &last_good_path(),
     );
     match decided {
-        NextStart::Good(config, _) => NextStart::Good(config, text),
+        // A config read with keys left out is not kept as one that started as it is.
+        NextStart::Good(config, _, None) => NextStart::Good(config, read.map(|(_, t)| t), None),
         other => other,
     }
 }
 
-/// [`next_start`]'s decision: `loaded` the config as read (not yet checked), `last_good` reads the
-/// last config that started (`at`, for the page).
-fn decide(
+/// [`next_start`]'s decision: `loaded` the config as read (not yet checked); `lenient` reads it
+/// again with the keys this build does not read left out (`None`: not read from a file);
+/// `last_good` reads the last config that started (`at`, for the page).
+///
+/// With locks on record, keys this build does not read (a later release's, after a rollback; a
+/// typo) are left out and paged instead of refusing the start, which would leave the locks
+/// undriven: the last good copy cannot help there, since the later release kept the same keys in
+/// it. Only a key this build reads with a value it refuses holds the run to its locks.
+fn decide<L>(
     loaded: Result<ZkMinerConfig>,
     locks: &LocksOnRecord,
+    lenient: Option<L>,
     last_good: impl FnOnce() -> Result<ZkMinerConfig>,
     at: &Path,
-) -> NextStart {
+) -> NextStart
+where
+    L: FnOnce() -> Result<(ZkMinerConfig, Vec<String>)>,
+{
+    let mut ignored = None;
+    let loaded = match loaded {
+        Err(e) if locks.any() => match lenient.map(|read| read()) {
+            Some(Ok((config, keys))) if !keys.is_empty() => {
+                ignored = Some(format!(
+                    "PAGE: CONFIG-KEYS-IGNORED — the config ({}) holds keys this build does not \
+                     read: {} (written for a newer zkminer, or misspelt?). With {} they are \
+                     left out (each keeps its default here) instead of refusing the start: \
+                     remove or fix them, or run the release that reads them",
+                    config.source_display(),
+                    keys.join(", "),
+                    locks.what()
+                ));
+                Ok(config)
+            }
+            _ => Err(e),
+        },
+        other => other,
+    };
     let refusal = match loaded {
         Ok(config) => match config.validate_for_chain() {
-            Ok(()) => return NextStart::Good(config, None),
+            Ok(()) => return NextStart::Good(config, None, ignored),
             Err(e) => {
                 // This release's claim-only refusals, set to what is accepted for a held-locks run.
                 let mut clamped = config.clone();
                 let changed = clamped.clamp_for_held_locks();
                 if locks.any() && !changed.is_empty() && clamped.validate_for_chain().is_ok() {
+                    let also = ignored
+                        .as_deref()
+                        .map(|i| format!(" {}", i.trim_start_matches("PAGE: ")))
+                        .unwrap_or_default();
                     let page = format!(
                         "PAGE: CONFIG-REFUSED — the config ({}) is refused: {e:#}. With {} this run \
                          drives them and claims nothing, with {} for the run. Fix the file, then \
-                         start the miner again to claim",
+                         start the miner again to claim.{also}",
                         config.source_display(),
                         locks.what(),
                         changed.join(", ")
@@ -328,7 +370,10 @@ pub(crate) fn keep_locks_preflight(config_path: Option<&Path>) -> Result<Option<
         return Ok(None);
     }
     let (config, warning) = match next_start(config_path, &locks) {
-        NextStart::Good(config, _) => (config, None),
+        NextStart::Good(config, _, ignored) => (
+            config,
+            ignored.map(|page| page.trim_start_matches("PAGE: ").to_string()),
+        ),
         NextStart::HeldOnly { config, page, .. } => (
             config,
             Some(
@@ -372,6 +417,9 @@ pub(crate) fn keep_locks_preflight(config_path: Option<&Path>) -> Result<Option<
 mod tests {
     use super::*;
 
+    /// No lenient read (a config not read from a file).
+    const NO: Option<fn() -> Result<(ZkMinerConfig, Vec<String>)>> = None;
+
     fn some_locks() -> LocksOnRecord {
         LocksOnRecord {
             count: 2,
@@ -406,14 +454,14 @@ mod tests {
         let no_last = || Err::<ZkMinerConfig, _>(anyhow::anyhow!("no such file"));
         if accepted {
             assert!(matches!(
-                decide(Ok(good.clone()), &some_locks(), no_last, at),
+                decide(Ok(good.clone()), &some_locks(), NO, no_last, at),
                 NextStart::Good(..)
             ));
         }
         // This release's claim-only refusal, with locks: clamped for the run, if that is all.
         let mut fee = refusing("fee");
         fee.contracts = good.contracts.clone();
-        match decide(Ok(fee), &some_locks(), no_last, at) {
+        match decide(Ok(fee), &some_locks(), NO, no_last, at) {
             NextStart::HeldOnly { config, page, .. } if accepted => {
                 assert_eq!(config.chain.fee_ceiling_gwei, Some(0.02));
                 assert!(page.starts_with("PAGE: CONFIG-REFUSED — "), "{page}");
@@ -426,7 +474,7 @@ mod tests {
             _ => panic!("a claim-only refusal with locks on record"),
         }
         // Refused for something else, with locks: the last config that started.
-        match decide(Ok(refusing("fraction")), &some_locks(), last, at) {
+        match decide(Ok(refusing("fraction")), &some_locks(), NO, last, at) {
             NextStart::HeldOnly { page, .. } => {
                 assert!(page.contains("last config that started"), "{page}");
                 assert!(page.contains("max_locked_stake_fraction"), "{page}");
@@ -436,11 +484,11 @@ mod tests {
         // A file that does not even load (a misspelt key, UTF-16): the same.
         let unloadable = || Err::<ZkMinerConfig, _>(anyhow::anyhow!("unknown key fee_cieling"));
         assert!(matches!(
-            decide(unloadable(), &some_locks(), last, at),
+            decide(unloadable(), &some_locks(), NO, last, at),
             NextStart::HeldOnly { .. }
         ));
         // No last config: refused, saying the locks wait and by when to start.
-        match decide(unloadable(), &some_locks(), no_last, at) {
+        match decide(unloadable(), &some_locks(), NO, no_last, at) {
             NextStart::Refused(e) => {
                 let text = format!("{e:#}");
                 assert!(text.contains("2 lock(s) on record"), "{text}");
@@ -451,11 +499,11 @@ mod tests {
         }
         // Nothing on record: refused as before, with no fallback.
         assert!(matches!(
-            decide(unloadable(), &none, last, at),
+            decide(unloadable(), &none, NO, last, at),
             NextStart::Refused(_)
         ));
         assert!(matches!(
-            decide(Ok(refusing("fraction")), &none, last, at),
+            decide(Ok(refusing("fraction")), &none, NO, last, at),
             NextStart::Refused(_)
         ));
         // A journal that cannot be read counts as locks on record.
@@ -464,7 +512,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            decide(unloadable(), &unknown, last, at),
+            decide(unloadable(), &unknown, NO, last, at),
             NextStart::HeldOnly { .. }
         ));
     }
@@ -497,7 +545,7 @@ mod tests {
                 "no config at D:\\zk\\config.toml (given with --config)".into(),
             )))
         };
-        match decide(gone(), &some_locks(), last, at) {
+        match decide(gone(), &some_locks(), NO, last, at) {
             NextStart::HeldOnly {
                 unreadable, page, ..
             } => {
@@ -508,7 +556,7 @@ mod tests {
         }
         let refused = || Err::<ZkMinerConfig, _>(anyhow::anyhow!("unknown key fee_cieling"));
         assert!(matches!(
-            decide(refused(), &some_locks(), last, at),
+            decide(refused(), &some_locks(), NO, last, at),
             NextStart::HeldOnly {
                 unreadable: false,
                 ..
@@ -547,6 +595,53 @@ mod tests {
         let pre = &pre[..pre.find("\n}\n").unwrap()];
         assert!(pre.contains("config_replace_refusal(config.source.as_deref(), &config)"));
         assert!(pre.contains("super::replaceable_config_held("));
+    }
+
+    /// A key this build does not read (a later release's, after a rollback) does not hold a start
+    /// with locks on record: it is left out and paged, and the run claims; with nothing on record
+    /// it is refused as before. A known key with a refused value still holds the run to its locks.
+    #[test]
+    fn unknown_keys_with_locks_on_record_are_left_out_and_paged() {
+        let at = Path::new("last-good-config.toml");
+        let none = LocksOnRecord::default();
+        let text = "[chain]\nchain_id = 743111\n[prover]\nsome_future_key = 1\n\
+                    [egress]\nanother = 1\n";
+        let refused =
+            || ZkMinerConfig::from_text(text, "c.toml".into(), zkminer_config::ConfigUse::Chain);
+        let lenient = || ZkMinerConfig::from_text_ignoring_unknown(text, "c.toml".into());
+        // The same file as the last good copy: no help there.
+        let last = || Err::<ZkMinerConfig, _>(anyhow::anyhow!("the same keys"));
+        let mut good = ZkMinerConfig::default();
+        good.contracts.hemi_prove = "0x1".into();
+        let accepted = lenient()
+            .map(|(c, _)| c.validate_for_chain().is_ok())
+            .unwrap_or(false);
+        match decide(refused(), &some_locks(), Some(lenient), last, at) {
+            NextStart::Good(_, text, Some(page)) => {
+                assert!(text.is_none(), "not kept as last good");
+                assert!(page.starts_with("PAGE: CONFIG-KEYS-IGNORED — "), "{page}");
+                assert!(
+                    page.contains("prover.some_future_key") && page.contains("egress.another"),
+                    "{page}"
+                );
+            }
+            NextStart::Refused(_) | NextStart::HeldOnly { .. } if !accepted => {}
+            _ => panic!("unknown keys with locks on record"),
+        }
+        assert!(matches!(
+            decide(refused(), &none, Some(lenient), last, at),
+            NextStart::Refused(_)
+        ));
+        // A known key with a value this build does not know: not left out.
+        let bad = "[chain]\nchain_id = 743111\n[witness]\nsandbox_mode = \"future\"\n";
+        let bad_lenient = || ZkMinerConfig::from_text_ignoring_unknown(bad, "c.toml".into());
+        let bad_read =
+            || ZkMinerConfig::from_text(bad, "c.toml".into(), zkminer_config::ConfigUse::Chain);
+        assert!(matches!(
+            decide(bad_read(), &some_locks(), Some(bad_lenient), last, at),
+            NextStart::Refused(_)
+        ));
+        let _ = good;
     }
 
     /// Each cause of a held-locks-only run has its own claim-hold text, and the start's wait for

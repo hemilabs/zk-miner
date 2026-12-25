@@ -6508,7 +6508,14 @@ pub async fn run(
         Default::default()
     };
     let (config, config_text) = match start_config::next_start(config_path, &locks) {
-        start_config::NextStart::Good(config, text) => (config, text),
+        start_config::NextStart::Good(config, text, ignored) => {
+            if let Some(page) = ignored {
+                let page = crate::logging::clean_line(&page);
+                tracing::error!("{page}");
+                note_page(page);
+            }
+            (config, text)
+        }
         start_config::NextStart::HeldOnly {
             config,
             page,
