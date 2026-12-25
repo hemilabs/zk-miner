@@ -311,33 +311,55 @@ pub(crate) fn describe_recycle(
     )
 }
 
-/// The page for a look that found no worker holding sockets (or could not read them: `error`),
-/// after `secs` without a chain read with `locks` held; `idle` idle workers were stopped.
+/// The page for a look that found no worker holding sockets, after `secs` without a chain read
+/// with `locks` held; `idle` idle workers were stopped. With `error`, for a look that could not
+/// read the workers' sockets at all: nothing is known, and nothing was stopped.
 pub(crate) fn describe_no_suspects(
     secs: u64,
     locks: usize,
     idle: usize,
     error: Option<&str>,
 ) -> String {
-    let found = match error {
-        None => "no worker holds network sockets, so the link or the RPC endpoint ([chain] \
-                 rpc_url) is down"
-            .to_string(),
-        Some(e) => format!("the workers' sockets could not be read ({e})"),
-    };
-    format!(
-        "PAGE: CHAIN-UNREACHABLE — no chain read for {secs}s with {locks} lock(s) held, and \
-         {found}. No proof was stopped; {idle} idle worker(s) were (each starts again when next \
-         needed)"
-    )
+    match error {
+        None => format!(
+            "PAGE: CHAIN-UNREACHABLE — no chain read for {secs}s with {locks} lock(s) held, and \
+             no worker holds network sockets, so the link or the RPC endpoint ([chain] rpc_url) \
+             is down. No proof was stopped; {idle} idle worker(s) were (each starts again when \
+             next needed)"
+        ),
+        Some(e) => format!(
+            "PAGE: CHAIN-UNREACHABLE — no chain read for {secs}s with {locks} lock(s) held, and \
+             the workers' sockets could not be read ({e}), so it is not known whether a worker \
+             holds this host's network. No worker was stopped; the look is repeated"
+        ),
+    }
 }
 
 /// What a recycle stopped: the workers found holding sockets, or (none found) the idle ones; or
 /// workers found holding sockets that the gap since the last recycle held back.
 enum Stopped {
     Suspects(Vec<SlotSockets>),
-    Idle(usize, Option<String>),
+    Idle(usize),
     HeldBack(Vec<SlotSockets>),
+    /// The workers' sockets could not be read (why): nothing was stopped, and no recycle is on
+    /// record.
+    Unread(String),
+}
+
+/// The workers a look found holding more sockets than a prover does, or why the look could not
+/// tell. A table that cannot be read says nothing about who holds the network: it is not a look
+/// that found nobody.
+fn suspects_of(
+    survey: std::io::Result<Vec<SlotSockets>>,
+    limits: &Limits,
+) -> Result<Vec<SlotSockets>, String> {
+    match survey {
+        Ok(all) => Ok(zkminer_prover::netwatch::suspects(&all, limits)
+            .into_iter()
+            .cloned()
+            .collect()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The outage recycle, off the runtime (it reads the system's socket tables and ends processes):
@@ -346,13 +368,12 @@ enum Stopped {
 fn recycle(now: Instant, watch: &std::sync::Mutex<Watch>) -> Option<Stopped> {
     let pool = zkminer_prover::engine::worker_pool()?;
     let limits = Limits::from_env();
-    let survey = pool.worker_sockets();
-    let suspects: Vec<SlotSockets> = match &survey {
-        Ok(all) => zkminer_prover::netwatch::suspects(all, &limits)
-            .into_iter()
-            .cloned()
-            .collect(),
-        Err(_) => Vec::new(),
+    let suspects = match suspects_of(pool.worker_sockets(), &limits) {
+        Ok(suspects) => suspects,
+        // Not recorded as a recycle, and nothing stopped. Taken for "nobody holds sockets", it
+        // stopped the idle workers for nothing and, worse, put a recycle on record: a worker that
+        // the next look did find holding the network was then left running for the gap after it.
+        Err(why) => return Some(Stopped::Unread(why)),
     };
     let found = !suspects.is_empty();
     if !watch
@@ -369,10 +390,7 @@ fn recycle(now: Instant, watch: &std::sync::Mutex<Watch>) -> Option<Stopped> {
         Some(Stopped::Suspects(suspects))
     } else {
         let idle = pool.stop_idle_slots();
-        Some(Stopped::Idle(
-            idle.len(),
-            survey.err().map(|e| e.to_string()),
-        ))
+        Some(Stopped::Idle(idle.len()))
     }
 }
 
@@ -387,6 +405,8 @@ pub(crate) fn spawn(
         let watch = Arc::new(std::sync::Mutex::new(Watch::new(Instant::now())));
         // When workers held back by the recycle gap were last logged.
         let mut held_back_noted: Option<Instant> = None;
+        // When a look that could not read the workers' sockets was last paged.
+        let mut unread_noted: Option<Instant> = None;
         let mut tick = tokio::time::interval(TICK);
         loop {
             tick.tick().await;
@@ -428,10 +448,20 @@ pub(crate) fn spawn(
                         "{}",
                         describe_recycle(secs, held.len(), &s, &Limits::from_env())
                     ),
-                    Some(Stopped::Idle(n, e)) => tracing::error!(
-                        "{}",
-                        describe_no_suspects(secs, held.len(), n, e.as_deref())
-                    ),
+                    Some(Stopped::Idle(n)) => {
+                        tracing::error!("{}", describe_no_suspects(secs, held.len(), n, None))
+                    }
+                    Some(Stopped::Unread(why))
+                        if unread_noted.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= UNREACHABLE_REPEAT
+                        }) =>
+                    {
+                        unread_noted = Some(now);
+                        tracing::error!(
+                            "{}",
+                            describe_no_suspects(secs, held.len(), 0, Some(&why))
+                        );
+                    }
                     Some(Stopped::HeldBack(s))
                         if held_back_noted.is_none_or(|t| {
                             now.saturating_duration_since(t) >= UNREACHABLE_REPEAT
@@ -449,7 +479,7 @@ pub(crate) fn spawn(
                             slots.join("; ")
                         );
                     }
-                    Some(Stopped::HeldBack(_)) | None => {}
+                    Some(Stopped::HeldBack(_)) | Some(Stopped::Unread(_)) | None => {}
                 }
             }
             let actions = watch
@@ -682,6 +712,43 @@ mod tests {
             describe_no_suspects(700, 2, 0, Some("denied")).contains("could not be read (denied)")
         );
         assert_eq!(RECYCLE_ON_OUTAGE, cfg!(windows));
+    }
+
+    /// A socket table that could not be read is not a look that found nobody: the look answers
+    /// "unknown" (nothing is stopped and no recycle goes on record, which would hold back the stop
+    /// of a worker found holding the network by the next look), and its page says so.
+    #[test]
+    fn an_unreadable_socket_table_is_unknown_not_no_suspects() {
+        use zkminer_prover::netwatch::Sockets;
+        let limits = Limits::DEFAULT;
+        assert_eq!(
+            suspects_of(Err(std::io::Error::other("denied")), &limits),
+            Err("denied".to_string())
+        );
+        assert_eq!(suspects_of(Ok(Vec::new()), &limits), Ok(Vec::new()));
+        let holding = SlotSockets {
+            slot: "risc0:cuda:0".to_string(),
+            pids: vec![7],
+            age: None,
+            sockets: Sockets {
+                tcp_established: limits.tcp + 1,
+                ..Sockets::default()
+            },
+            busy: true,
+        };
+        let quiet = SlotSockets {
+            slot: "sp1:cuda:0".to_string(),
+            sockets: Sockets::default(),
+            ..holding.clone()
+        };
+        assert_eq!(
+            suspects_of(Ok(vec![quiet, holding.clone()]), &limits),
+            Ok(vec![holding])
+        );
+        let page = describe_no_suspects(700, 2, 0, Some("denied"));
+        assert!(page.starts_with("PAGE: CHAIN-UNREACHABLE — "), "{page}");
+        assert!(page.contains("No worker was stopped"), "{page}");
+        assert!(!page.contains("is down"), "{page}");
     }
 
     #[test]

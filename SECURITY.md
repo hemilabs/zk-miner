@@ -787,7 +787,9 @@ escape its executor:
   the limits (more than 8 TCP or 4 UDP after its first 2 minutes; an honest one holds none while it
   proves) is stopped, busy or not (`PAGE: WORKERS-RECYCLED`, with its slot, pids and sockets), and
   its proof is retried without counting an attempt, twice per job at most. With no worker past
-  them, no proof is stopped. A stop of a suspect waits 30 minutes after the last; otherwise the gap
+  them, no proof is stopped. If the system's socket tables cannot
+  be read, nothing is known: no worker is stopped and no recycle is recorded (so the next look
+  that does find a worker holding sockets stops it at once); it is paged and looked at again. A stop of a suspect waits 30 minutes after the last; otherwise the gap
   doubles with each recycle in the last 24 hours, up to 4 hours. Rate limits do not hold it back.
   That ends a worker's hold on the network; it does not stop the same job's guest escaping again
   when it is proven again, and a guest that floods the link through a socket or two stays under
