@@ -1125,8 +1125,15 @@ pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
 
     let state = state.clone();
     tokio::spawn(async move {
-        run_streaming_gpu_benchmark(state.clone()).await;
+        // Run in a task of its own: a panic in it ends that task, not this one, and the hold it
+        // put on claims is lifted here either way. It used to stay for the process's life.
+        let ran = tokio::spawn(run_streaming_gpu_benchmark(state.clone())).await;
         let mut s = state.write().await;
+        if let Some(why) = startup_benchmark_failed(&mut s, ran) {
+            tracing::warn!("{why}");
+            s.add_log_logged(LogLevel::Warn, why);
+            return;
+        }
         s.startup_benchmark_pending = false;
         let rows: Vec<String> = s
             .benchmark_results
@@ -1143,6 +1150,22 @@ pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
             s.add_log_logged(LogLevel::Success, row);
         }
     });
+}
+
+/// After the start-up benchmark's own task ended with `ran`: when it did not finish (a panic),
+/// the claim hold it set is lifted (`startup_benchmark_pending`, `benchmark_running`) and what to
+/// log is returned; `None` when it finished.
+fn startup_benchmark_failed(
+    s: &mut MinerState,
+    ran: Result<(), tokio::task::JoinError>,
+) -> Option<String> {
+    let e = ran.err()?;
+    s.startup_benchmark_pending = false;
+    s.benchmark_running = false;
+    Some(format!(
+        "The start-up benchmark stopped ({e}): new claims are no longer held for it. Press [b] on \
+         the Benchmark tab to run it again"
+    ))
 }
 
 /// What the startup benchmark does ([`startup_benchmark_plan`]).
@@ -2525,6 +2548,30 @@ mod batch5_tests {
             startup_benchmark_plan(&s, &[pair("gpu0", "risc0")]),
             StartupBenchmark::Complete
         );
+    }
+
+    /// A start-up benchmark whose task panicked lifts the claim hold it set (claims were held for
+    /// the process's life); one that finished leaves the rest to its task.
+    #[tokio::test]
+    async fn a_startup_benchmark_that_panicked_lifts_its_claim_hold() {
+        let mut s = MinerState::default();
+        s.startup_benchmark_pending = true;
+        s.benchmark_running = true;
+        assert!(s.benchmark_hold().is_some());
+        let ran = tokio::spawn(async {
+            if std::hint::black_box(true) {
+                panic!("the benchmark panicked");
+            }
+        })
+        .await;
+        let why = startup_benchmark_failed(&mut s, ran).expect("a panic is said");
+        assert!(why.contains("no longer held"), "{why}");
+        assert!(!s.startup_benchmark_pending && !s.benchmark_running);
+        assert!(s.benchmark_hold().is_none());
+        let mut s = MinerState::default();
+        s.startup_benchmark_pending = true;
+        assert!(startup_benchmark_failed(&mut s, Ok(())).is_none());
+        assert!(s.startup_benchmark_pending);
     }
 }
 
