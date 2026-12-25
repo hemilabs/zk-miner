@@ -4980,12 +4980,15 @@ impl WitnessRuntime {
         // and witness alike), from its claim until its fact is read back or the lock ends: noted
         // above, with its terms.
         // 5. The claim, alone, exactly as the inline path claims (floors at a mined block, the
-        //    high-water mark, the receipt, the re-read of jobs().prover).
+        //    high-water mark, the receipt, the re-read of jobs().prover), the machine kept awake
+        //    from before it is sent, as there.
+        let awake = run::AwakeForClaim::ask();
         let outcome = with_lane(
             Lane::Lock,
             self.client.claim_job_idempotent(jid, gate.reservation),
         )
         .await;
+        drop(awake);
         let lock_block = match outcome {
             Ok(ClaimOutcome::Claimed(r)) => {
                 // The claim landed: its submitter's stretch of reservations ends without a cool-off.

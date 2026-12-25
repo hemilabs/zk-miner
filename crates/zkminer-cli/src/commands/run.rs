@@ -3652,8 +3652,10 @@ async fn record_lock_ends(
 /// lock on record). Asleep it proves nothing, and its locks run past their deadlines to a slash.
 ///
 /// - Windows: the request belongs to the thread that makes it (`SetThreadExecutionState`), so a
-///   thread of its own makes it and keeps it. The display may still turn off, and a sleep asked for
-///   (the power button, the Start menu) still happens.
+///   thread of its own makes it and keeps it ([`AwakeCtl`]). Woken by every change, it acts at once,
+///   and a claim waits for it before its transaction is sent ([`AwakeForClaim`]); a request Windows
+///   refuses is logged once at WARN and asked for again every 5 s while it is wanted. The display may
+///   still turn off, and a sleep asked for (the power button, the Start menu) still happens.
 /// - macOS: `/usr/bin/caffeinate -i -w <this pid>` runs while it holds (an idle-sleep assertion, as
 ///   `pmset -g assertions` lists it), and is ended when it holds nothing. `-w` ends it with this
 ///   process however this one ends (a crash, SIGKILL), so the assertion never outlives the miner.
@@ -3663,47 +3665,8 @@ async fn record_lock_ends(
 fn keep_awake(holding: bool) {
     #[cfg(windows)]
     {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static HOLDING: AtomicBool = AtomicBool::new(false);
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        HOLDING.store(holding, Ordering::Relaxed);
-        STARTED.call_once(|| {
-            let spawned = std::thread::Builder::new()
-                .name("keep-awake".into())
-                .spawn(|| {
-                    extern "system" {
-                        fn SetThreadExecutionState(flags: u32) -> u32;
-                    }
-                    const ES_CONTINUOUS: u32 = 0x8000_0000;
-                    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
-                    let mut asked = false;
-                    loop {
-                        let want = HOLDING.load(Ordering::Relaxed);
-                        if want != asked {
-                            let flags = if want {
-                                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-                            } else {
-                                ES_CONTINUOUS
-                            };
-                            // SAFETY: takes a flag word only; no pointers, no ownership.
-                            unsafe { SetThreadExecutionState(flags) };
-                            tracing::debug!(
-                                "{}",
-                                if want {
-                                    "holding collateral: keeping Windows from sleeping"
-                                } else {
-                                    "no collateral held: Windows may sleep again"
-                                }
-                            );
-                            asked = want;
-                        }
-                        std::thread::sleep(Duration::from_secs(5));
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!("could not keep Windows awake while holding collateral: {e}");
-            }
-        });
+        AWAKE.set_holding(holding);
+        start_awake_thread();
     }
     #[cfg(target_os = "macos")]
     {
@@ -3763,6 +3726,335 @@ fn keep_awake(holding: bool) {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = holding;
+}
+
+/// `SetThreadExecutionState`'s flags: a continuous request for the system (not the display), or
+/// none (`ES_CONTINUOUS` alone withdraws it).
+#[cfg(any(windows, test))]
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+#[cfg(any(windows, test))]
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+/// The flags that ask for `want`.
+#[cfg(any(windows, test))]
+fn awake_flags(want: bool) -> u32 {
+    if want {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    }
+}
+
+/// After a `SetThreadExecutionState` call that returned `ret` (0: refused): whether the request is
+/// in place, and whether to say so at WARN, once per run of refusals (`warned`, re-armed by a call
+/// that succeeds).
+#[cfg(any(windows, test))]
+fn awake_outcome(ret: u32, warned: &mut bool) -> (bool, bool) {
+    if ret != 0 {
+        *warned = false;
+        return (true, false);
+    }
+    let warn = !*warned;
+    *warned = true;
+    (false, warn)
+}
+
+/// How long a claim waits for the keep-awake thread to have acted before its transaction is sent:
+/// the thread is woken at once and its call takes microseconds; a thread that cannot keep up does
+/// not hold the claim longer than this.
+#[cfg(any(windows, test))]
+const CLAIM_AWAKE_WAIT: Duration = Duration::from_secs(1);
+
+/// What the keep-awake thread is asked for ([`keep_awake`]'s last word, and the claims on their way
+/// to the chain), and how far it has got. `asked` counts the changes, `seen` the last one the thread
+/// acted on.
+#[cfg(any(windows, test))]
+struct AwakeState {
+    holding: bool,
+    claims: usize,
+    asked: u64,
+    seen: u64,
+}
+
+/// Windows: the keep-awake thread's controls (see [`keep_awake`]). Generic over the system call so
+/// a test can run the thread's loop against a fake one.
+#[cfg(any(windows, test))]
+struct AwakeCtl {
+    state: Mutex<AwakeState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(any(windows, test))]
+impl AwakeCtl {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(AwakeState {
+                holding: false,
+                claims: 0,
+                asked: 0,
+                seen: 0,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, AwakeState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// [`keep_awake`]'s word: the thread is woken only when it changes.
+    fn set_holding(&self, holding: bool) {
+        let mut s = self.lock();
+        if s.holding != holding {
+            s.holding = holding;
+            s.asked += 1;
+            self.changed.notify_all();
+        }
+    }
+
+    /// A claim is about to be sent: awake from now on whatever the brain's last count said, and
+    /// once the thread has acted on it (up to `wait`). Whether it acted in time.
+    fn claim_started(&self, wait: Duration) -> bool {
+        let mut s = self.lock();
+        s.claims += 1;
+        s.asked += 1;
+        let asked = s.asked;
+        self.changed.notify_all();
+        let (s, _) = self
+            .changed
+            .wait_timeout_while(s, wait, |s| s.seen < asked)
+            .unwrap_or_else(|p| p.into_inner());
+        s.seen >= asked
+    }
+
+    /// The claim's send is over: its lock (if it took) is on record, which the brain's count keeps.
+    fn claim_ended(&self) {
+        let mut s = self.lock();
+        s.claims = s.claims.saturating_sub(1);
+        s.asked += 1;
+        self.changed.notify_all();
+    }
+
+    /// The thread's loop, with `call` for `SetThreadExecutionState`: acts on each change at once,
+    /// and while a refused request is wanted, asks again every `retry`; until `stop`.
+    fn run(&self, mut call: impl FnMut(u32) -> u32, retry: Duration, stop: impl Fn() -> bool) {
+        let mut in_place = false;
+        let mut warned = false;
+        let mut s = self.lock();
+        while !stop() {
+            let want = s.holding || s.claims > 0;
+            let asked = s.asked;
+            if want != in_place {
+                let (done, warn) = awake_outcome(call(awake_flags(want)), &mut warned);
+                if done {
+                    in_place = want;
+                    tracing::debug!(
+                        "{}",
+                        if want {
+                            "holding collateral: keeping Windows from sleeping"
+                        } else {
+                            "no collateral held: Windows may sleep again"
+                        }
+                    );
+                } else if warn {
+                    tracing::warn!(
+                        "Windows refused the request to stay awake while this miner holds \
+                         collateral (SetThreadExecutionState failed); asking again every {}s. \
+                         Until it takes, an idle sleep can let a held lock run past its deadline: \
+                         set Sleep to Never while the miner holds jobs",
+                        retry.as_secs()
+                    );
+                }
+            }
+            s.seen = asked;
+            self.changed.notify_all();
+            s = self
+                .changed
+                .wait_timeout_while(s, retry, |s| s.asked == asked)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+}
+
+/// The keep-awake thread's controls ([`keep_awake`]).
+#[cfg(windows)]
+static AWAKE: AwakeCtl = AwakeCtl::new();
+
+/// Whether the keep-awake thread runs (a claim does not wait for one that could not start).
+#[cfg(windows)]
+static AWAKE_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the keep-awake thread, once.
+#[cfg(windows)]
+fn start_awake_thread() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("keep-awake".into())
+            .spawn(|| {
+                extern "system" {
+                    fn SetThreadExecutionState(flags: u32) -> u32;
+                }
+                AWAKE.run(
+                    // SAFETY: takes a flag word only; no pointers, no ownership.
+                    |flags| unsafe { SetThreadExecutionState(flags) },
+                    Duration::from_secs(5),
+                    || false,
+                );
+            });
+        match spawned {
+            Ok(_) => AWAKE_THREAD.store(true, std::sync::atomic::Ordering::SeqCst),
+            Err(e) => {
+                tracing::warn!("could not keep Windows awake while holding collateral: {e}")
+            }
+        }
+    });
+}
+
+/// Asked for before a claim transaction is signed and sent, and held until the send is over: the
+/// machine is kept from sleeping from before the claim goes out, not from the next brain pass
+/// (which counts the lock once it is on record). On Windows the keep-awake thread has acted on it
+/// when [`AwakeForClaim::ask`] returns (or a second has passed); elsewhere it is `keep_awake(true)`.
+#[must_use = "the machine is kept awake for the claim while this is held"]
+pub(crate) struct AwakeForClaim(());
+
+impl AwakeForClaim {
+    pub(crate) fn ask() -> Self {
+        #[cfg(windows)]
+        {
+            start_awake_thread();
+            let wait = if AWAKE_THREAD.load(std::sync::atomic::Ordering::SeqCst) {
+                CLAIM_AWAKE_WAIT
+            } else {
+                Duration::ZERO
+            };
+            if !AWAKE.claim_started(wait) && !wait.is_zero() {
+                tracing::debug!("the keep-awake thread had not acted before this claim was sent");
+            }
+        }
+        #[cfg(not(windows))]
+        keep_awake(true);
+        Self(())
+    }
+}
+
+impl Drop for AwakeForClaim {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        AWAKE.claim_ended();
+    }
+}
+
+#[cfg(test)]
+mod keep_awake_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const ASK: u32 = ES_CONTINUOUS | ES_SYSTEM_REQUIRED;
+
+    /// Waits up to 5 s for `done` over the calls made so far.
+    fn until(calls: &Mutex<Vec<u32>>, done: impl Fn(&[u32]) -> bool) -> Vec<u32> {
+        let started = std::time::Instant::now();
+        loop {
+            let seen = calls.lock().unwrap().clone();
+            if done(&seen) || started.elapsed() > Duration::from_secs(5) {
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A refused request is said once at WARN, again only after one that took.
+    #[test]
+    fn a_refused_request_is_warned_about_once() {
+        let mut warned = false;
+        assert_eq!(awake_outcome(0, &mut warned), (false, true));
+        assert_eq!(awake_outcome(0, &mut warned), (false, false));
+        assert_eq!(awake_outcome(0x8000_0000, &mut warned), (true, false));
+        assert_eq!(awake_outcome(0, &mut warned), (false, true));
+        assert_eq!(awake_flags(true), ASK);
+        assert_eq!(awake_flags(false), ES_CONTINUOUS);
+    }
+
+    /// The keep-awake thread against a fake `SetThreadExecutionState` that refuses its first call: a
+    /// claim gets the request made before it may go on, the refusal is asked again, the claim's end
+    /// withdraws it when nothing else is held, and while the brain counts a lock it stays.
+    #[test]
+    fn a_claim_is_kept_awake_before_it_is_sent() {
+        static CTL: AwakeCtl = AwakeCtl::new();
+        let calls = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (calls, stop) = (calls.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut first = true;
+                CTL.run(
+                    move |flags| {
+                        calls.lock().unwrap().push(flags);
+                        if std::mem::take(&mut first) {
+                            0
+                        } else {
+                            ES_CONTINUOUS
+                        }
+                    },
+                    Duration::from_millis(20),
+                    move || stop.load(Ordering::SeqCst),
+                );
+            })
+        };
+        assert!(
+            CTL.claim_started(Duration::from_secs(5)),
+            "the thread acted"
+        );
+        assert_eq!(
+            calls.lock().unwrap().first(),
+            Some(&ASK),
+            "asked before the send"
+        );
+        // Refused: asked again a retry later.
+        let seen = until(&calls, |c| c.len() >= 2);
+        assert_eq!(seen[..2], [ASK, ASK], "{seen:?}");
+        // The send is over and nothing is held: withdrawn.
+        CTL.claim_ended();
+        let seen = until(&calls, |c| c.last() == Some(&ES_CONTINUOUS));
+        assert_eq!(seen.last(), Some(&ES_CONTINUOUS), "{seen:?}");
+        // The brain counts a lock: asked for; a claim that starts and ends meanwhile changes nothing.
+        CTL.set_holding(true);
+        let seen = until(&calls, |c| c.last() == Some(&ASK));
+        assert_eq!(seen.last(), Some(&ASK), "{seen:?}");
+        let made = seen.len();
+        assert!(CTL.claim_started(Duration::from_secs(5)));
+        CTL.claim_ended();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(calls.lock().unwrap().len(), made, "nothing to change");
+        stop.store(true, Ordering::SeqCst);
+        CTL.set_holding(false);
+        thread.join().unwrap();
+    }
+
+    /// Both claim paths ask before their claim transaction is sent: the inline lifecycle after its
+    /// breadcrumb, and the witness runtime.
+    #[test]
+    fn both_claim_paths_keep_the_machine_awake_before_the_claim() {
+        let src = include_str!("run.rs");
+        let job = &src[src.find("\nasync fn process_job_lifecycle(").unwrap()..];
+        let crumb = job.find("j.record_claim_intent(job_id").unwrap();
+        let ask = job
+            .find("let _awake = AwakeForClaim::ask();")
+            .expect("the lifecycle asks");
+        let claim = job.find(".claim_job_idempotent(job_id").unwrap();
+        assert!(crumb < ask && ask < claim);
+        let witness = include_str!("run/witness/runtime.rs");
+        let ask = witness
+            .find("let awake = run::AwakeForClaim::ask();")
+            .expect("the witness runtime asks");
+        let claim = witness
+            .find("self.client.claim_job_idempotent(jid, gate.reservation)")
+            .unwrap();
+        assert!(ask < claim);
+        assert!(witness[claim..].find("drop(awake);").is_some());
+    }
 }
 
 /// macOS: `caffeinate -i -w <this pid>`, its output discarded, as a child of this process.
@@ -16231,6 +16523,9 @@ async fn process_job_lifecycle(
             zkminer_tui::state::JobNoteKind::Claim,
             "claiming: sending the claim transaction",
         );
+        // Awake before the claim goes out, not from the next brain pass: an idle sleep in between
+        // would leave a fresh lock to run past its deadline.
+        let _awake = AwakeForClaim::ask();
         let claimed = client
             .claim_job_idempotent(job_id, snapshot.current_price)
             .await;
