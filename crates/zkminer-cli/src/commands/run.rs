@@ -25682,6 +25682,29 @@ fn journal_update(journal: &SharedJournal, f: impl FnOnce(&mut JobJournal)) {
     save_journal_or_warn(&j);
 }
 
+/// [`journal_update`] for a change to `job_id`'s entry, saved only when the entry changed: a
+/// recovery pass re-notes what every held lock already shows, and each save is a full rewrite
+/// (one that fails closes the claim gate until the next succeeds).
+fn journal_update_entry(journal: &SharedJournal, job_id: B256, f: impl FnOnce(&mut JobJournal)) {
+    update_entry_then(journal, job_id, f, save_journal_or_warn)
+}
+
+/// [`journal_update_entry`] with its `save`.
+fn update_entry_then(
+    journal: &SharedJournal,
+    job_id: B256,
+    f: impl FnOnce(&mut JobJournal),
+    save: impl FnOnce(&JobJournal),
+) {
+    let mut j = journal.lock().unwrap_or_else(|p| p.into_inner());
+    let entry = |j: &JobJournal| j.entries.get(&job_id).map(|e| serde_json::to_value(e).ok());
+    let before = entry(&j);
+    f(&mut j);
+    if entry(&j) != before {
+        save(&j);
+    }
+}
+
 /// [`journal_update`], with the save's error.
 fn journal_update_checked(journal: &SharedJournal, f: impl FnOnce(&mut JobJournal)) -> Result<()> {
     let mut j = journal.lock().unwrap_or_else(|p| p.into_inner());
@@ -26807,18 +26830,18 @@ async fn recover_claimed_jobs(
                 // too: every shutdown decision keys off it. Field-level write, not `mark_claimed`:
                 // that would regress a Proving/Fulfilling entry's state back to Claimed. A claim
                 // never confirmed is confirmed now: this view proves the lock ours.
-                journal_update(journal, |j| {
+                // Raised only (a lower read is an earlier lock's or a lagging replica's), and
+                // saved only when it changed: each held lock was rewritten several times a pass.
+                journal_update_entry(journal, *jid, |j| {
                     if let Some(e) = j.entries.get_mut(jid) {
-                        if d != 0 {
-                            e.lock_deadline = d;
-                        }
+                        e.lock_deadline = e.lock_deadline.max(d);
                         if e.state == crate::journal::JournalState::Claiming {
                             e.state = crate::journal::JournalState::Claimed;
                         }
                     }
+                    j.note_lock_seen(*jid, None, v.reopenCount);
                 });
             }
-            journal_update(journal, |j| j.note_lock_seen(*jid, None, v.reopenCount));
             true
         }
         // Reads OPEN (prover == ZERO), or held by ANOTHER prover, while our claim could still be in
@@ -27054,14 +27077,15 @@ async fn recover_claimed_jobs(
             journal_update(journal, |j| j.mark_claimed(jid, None, lock_deadline));
         }
         // Ours and Locked, read just now: a claim never confirmed is confirmed (see the batch arm).
-        journal_update(journal, |j| {
+        // Saved only when it changed.
+        journal_update_entry(journal, jid, |j| {
             if let Some(e) = j.entries.get_mut(&jid) {
                 if e.state == crate::journal::JournalState::Claiming {
                     e.state = crate::journal::JournalState::Claimed;
                 }
             }
+            j.note_lock_seen(jid, None, view.reopenCount);
         });
-        journal_update(journal, |j| j.note_lock_seen(jid, None, view.reopenCount));
         // A lock KEPT through this pause after its lifecycle failed: re-driving it now would repeat
         // the failure (the fulfil cannot land until the lift) and releasing would burn the penalty
         // for nothing (handoff §11). Its clock is credited; leave it until the lift.
@@ -29810,6 +29834,39 @@ async fn release_and_clean_with_nonce(",
             + retain;
         assert!(retain < keep && keep < drop);
         assert!(rec.contains("Some(cursor) => pinned_ours_at(client, jid, cursor).await,"));
+    }
+
+    /// A journal change that changes nothing is not saved; one that does is.
+    #[test]
+    fn an_entry_update_that_changes_nothing_is_not_saved() {
+        let jid = B256::repeat_byte(0x31);
+        let journal: SharedJournal = Arc::new(Mutex::new(JobJournal::default()));
+        journal
+            .lock()
+            .unwrap()
+            .mark_claimed(jid, None, 2_000_000_000);
+        let raise = |to: u64| {
+            move |j: &mut JobJournal| {
+                if let Some(e) = j.entries.get_mut(&jid) {
+                    e.lock_deadline = e.lock_deadline.max(to);
+                }
+                j.note_lock_seen(jid, None, 0);
+            }
+        };
+        let saves = std::cell::Cell::new(0);
+        // The first note of the reopen count changes the entry; the same note again does not.
+        update_entry_then(&journal, jid, raise(1_000), |_| saves.set(saves.get() + 1));
+        assert_eq!(saves.get(), 1);
+        update_entry_then(&journal, jid, raise(1_000), |_| saves.set(saves.get() + 1));
+        assert_eq!(saves.get(), 1, "nothing changed: no save");
+        update_entry_then(&journal, jid, raise(2_000_000_100), |_| {
+            saves.set(saves.get() + 1)
+        });
+        assert_eq!(saves.get(), 2);
+        assert_eq!(
+            journal.lock().unwrap().entries[&jid].lock_deadline,
+            2_000_000_100
+        );
     }
 
     /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
