@@ -1245,8 +1245,13 @@ escape its executor:
   with no lock held after 10 minutes, then hourly: the miner then claims nothing), and once no
   chain read has succeeded for 10 minutes with workers running, locks held or not (with none
   held, 10 minutes awake: an idle miner lets the PC sleep, and a sleep is no outage), it counts
-  the sockets each worker's processes hold (its job's: a child it starts as its own is counted,
-  one it starts naming another process as the parent is not). A worker past
+  the sockets each worker's processes hold (TCP sockets that are only bound included, which the
+  connection tables do not list: from the table `Get-NetTCPConnection` shows as `Bound`, read
+  through an undocumented iphlpapi export, not counted where Windows has none), after one bind
+  of its own: if no ephemeral port is free, the host's ports are gone, which no link outage does,
+  and every worker is stopped, busy or not (`PAGE: PORTS-EXHAUSTED`; another account's process
+  can hold them too, which nothing here stops). A worker's sockets are its job's: a child it
+  starts as its own is counted, one it starts naming another process as the parent is not. A worker past
   the limits (more than 8 TCP or 4 UDP after its first 2 minutes; an honest one holds none while it
   proves) is stopped, busy or not (`PAGE: WORKERS-RECYCLED`, with its slot, pids and sockets), and
   its proof is retried without counting an attempt, twice per job at most. With no worker past

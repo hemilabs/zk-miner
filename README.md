@@ -1927,7 +1927,12 @@ Worth knowing:
   of the last chain read (`STALE`, then `DISCONNECTED` after 2 minutes). On Windows, where a Low
   worker has the network, an outage of 10 minutes (awake, with no lock held), locks held or not,
   also checks the sockets each
-  worker holds (its job's processes included). Only a worker holding more than 8 TCP or 4 UDP
+  worker holds (its job's processes included; TCP sockets that are only bound count too, from the
+  table `Get-NetTCPConnection` shows as `Bound`). First the miner binds one TCP port of its own:
+  if none is free, this PC's ephemeral ports are gone, which no link outage does, so every worker
+  is stopped, busy or not, and `PAGE: PORTS-EXHAUSTED` says so with the command that names the
+  holder (another program, of any account, can hold them too; the miner cannot stop that one).
+  Otherwise only a worker holding more than 8 TCP or 4 UDP
   sockets after its first 2 minutes is stopped, busy or not: `PAGE: WORKERS-RECYCLED` names the
   slot, its pids and its sockets. It starts again on demand, and a proof stopped this way is
   retried without counting against its job or card (twice per job at most). When no worker holds

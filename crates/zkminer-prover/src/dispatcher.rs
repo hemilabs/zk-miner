@@ -19915,6 +19915,13 @@ impl WorkerPool {
         stopped
     }
 
+    /// Stop every worker, busy or not, for the outage recycle when the host's ephemeral ports are
+    /// gone: as [`Self::stop_slots`] for every slot.
+    pub fn stop_all_slots(&self) -> Vec<(String, u32)> {
+        let keys: Vec<String> = self.all_slots().map(|(key, _)| key).collect();
+        self.stop_slots(&keys)
+    }
+
     /// Stop every idle worker (prove and measure), for the outage recycle when no worker holds
     /// sockets: no proof or measurement is lost, and each starts again when next dispatched. The
     /// keys stopped.

@@ -16,7 +16,12 @@
 //! A worker's processes are every process in its job (`windows_job::new_worker_job`), so a child a
 //! guest started is counted with it even after its parent is gone. The socket tables are the
 //! system's (`GetExtendedTcpTable`, `GetExtendedUdpTable`, with each socket's owning pid), which
-//! need no administrator.
+//! need no administrator. They do not list a TCP socket that is only bound, neither listening nor
+//! connected, though it holds its port: a worker could hold every ephemeral port with none counted
+//! (W10-n-resources-1). Those are counted from the table `netstat -q` and `Get-NetTCPConnection`
+//! read as `Bound` (iphlpapi's `InternalGetBoundTcpEndpointTable` and its IPv6 twin: not
+//! documented, rows as `MIB_TCPTABLE2`'s: measured), less the ports a connection of the same pid
+//! has; where Windows has no such table, they are not counted.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -28,6 +33,8 @@ pub struct Sockets {
     pub tcp_established: u32,
     /// TCP sockets in any other state (connecting, listening, closing).
     pub tcp_other: u32,
+    /// TCP sockets only bound: a port held, no connection and no listener.
+    pub tcp_bound: u32,
     /// UDP sockets (IPv4 and IPv6).
     pub udp: u32,
 }
@@ -35,12 +42,15 @@ pub struct Sockets {
 impl Sockets {
     /// TCP sockets in every state.
     pub fn tcp(&self) -> u32 {
-        self.tcp_established.saturating_add(self.tcp_other)
+        self.tcp_established
+            .saturating_add(self.tcp_other)
+            .saturating_add(self.tcp_bound)
     }
 
     fn add(&mut self, other: Sockets) {
         self.tcp_established = self.tcp_established.saturating_add(other.tcp_established);
         self.tcp_other = self.tcp_other.saturating_add(other.tcp_other);
+        self.tcp_bound = self.tcp_bound.saturating_add(other.tcp_bound);
         self.udp = self.udp.saturating_add(other.udp);
     }
 
@@ -60,11 +70,14 @@ impl std::fmt::Display for Sockets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} TCP ({} established), {} UDP",
+            "{} TCP ({} established",
             self.tcp(),
-            self.tcp_established,
-            self.udp
-        )
+            self.tcp_established
+        )?;
+        if self.tcp_bound > 0 {
+            write!(f, ", {} only bound", self.tcp_bound)?;
+        }
+        write!(f, "), {} UDP", self.udp)
     }
 }
 
@@ -171,6 +184,49 @@ fn count_rows(
     }
 }
 
+/// The (pid, local port) of every row of a TCP table (as [`count_rows`] reads it; the port at
+/// `port_at`, in the table's own encoding).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn row_ports(
+    table: &[u32],
+    width: usize,
+    pid_at: usize,
+    port_at: usize,
+    out: &mut std::collections::HashSet<(u32, u32)>,
+) {
+    let Some((&n, rows)) = table.split_first() else {
+        return;
+    };
+    for row in rows.chunks_exact(width).take(n as usize) {
+        out.insert((row[pid_at], row[port_at] & 0xFFFF));
+    }
+}
+
+/// What a table of bound TCP endpoints adds to `out` as only-bound sockets: its rows whose
+/// (pid, port) no row of the connection tables has (`connected`: a connection's implicit bind is
+/// listed there too, measured). Layout as [`row_ports`].
+#[cfg_attr(not(windows), allow(dead_code))]
+fn count_bound(
+    table: &[u32],
+    width: usize,
+    pid_at: usize,
+    port_at: usize,
+    connected: &std::collections::HashSet<(u32, u32)>,
+    out: &mut HashMap<u32, Sockets>,
+) {
+    let Some((&n, rows)) = table.split_first() else {
+        return;
+    };
+    for row in rows.chunks_exact(width).take(n as usize) {
+        let (pid, port) = (row[pid_at], row[port_at] & 0xFFFF);
+        if pid == 0 || connected.contains(&(pid, port)) {
+            continue;
+        }
+        let s = out.entry(pid).or_default();
+        s.tcp_bound = s.tcp_bound.saturating_add(1);
+    }
+}
+
 #[cfg(windows)]
 pub(crate) use sys::{
     filetime_now, job_pids_of, register_job, sockets_of_worker, terminate_job_of,
@@ -180,7 +236,7 @@ pub use sys::{job_pids, socket_table, worker_job_pids};
 
 #[cfg(windows)]
 mod sys {
-    use super::{count_rows, Sockets};
+    use super::{count_bound, count_rows, row_ports, Sockets};
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::io;
@@ -227,6 +283,54 @@ mod sys {
         fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
         fn GetLastError() -> u32;
         fn GetSystemTimeAsFileTime(time: *mut u64);
+        // As `windows_telemetry` and `windows_crash` declare them.
+        fn GetModuleHandleW(name: *const u16) -> isize;
+        fn GetProcAddress(module: isize, name: *const u8) -> *mut c_void;
+        fn GetProcessHeap() -> *mut c_void;
+        fn HeapFree(heap: *mut c_void, flags: u32, memory: *mut c_void) -> i32;
+    }
+
+    /// `InternalGetBoundTcpEndpointTable` / `InternalGetBoundTcp6EndpointTable`: the table, on
+    /// `heap`, for the caller to free.
+    type BoundTable = unsafe extern "system" fn(*mut *mut c_void, *mut c_void, u32) -> u32;
+
+    /// The table of bound TCP endpoints of `family` (`MIB_TCPTABLE2` / `MIB_TCP6TABLE2`, `width`
+    /// words a row), in 32-bit words as [`table`] gives; `None` where Windows has none.
+    fn bound_table(v6: bool, width: usize) -> Option<io::Result<Vec<u32>>> {
+        let name: &[u8] = if v6 {
+            b"InternalGetBoundTcp6EndpointTable\0"
+        } else {
+            b"InternalGetBoundTcpEndpointTable\0"
+        };
+        let module: Vec<u16> = "iphlpapi.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: iphlpapi is linked (GetExtendedTcpTable), so loaded; the name is NUL-terminated,
+        // and the function found is called with the signature System Informer and this crate's
+        // measurement use (scratch\w-jobs\bound_table.py); the table it returns is read within
+        // its row count and freed on the heap it was asked to use.
+        unsafe {
+            let m = GetModuleHandleW(module.as_ptr());
+            if m == 0 {
+                return None;
+            }
+            let f = GetProcAddress(m, name.as_ptr());
+            if f.is_null() {
+                return None;
+            }
+            let f: BoundTable = std::mem::transmute(f);
+            let heap = GetProcessHeap();
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let rc = f(&mut ptr, heap, 0);
+            if rc != 0 {
+                return Some(Err(io::Error::from_raw_os_error(rc as i32)));
+            }
+            if ptr.is_null() {
+                return Some(Ok(Vec::new()));
+            }
+            let n = *(ptr as *const u32) as usize;
+            let words = std::slice::from_raw_parts(ptr as *const u32, 1 + n * width).to_vec();
+            HeapFree(heap, 0, ptr);
+            Some(Ok(words))
+        }
     }
 
     /// One of the system's tables, in 32-bit words, by `get(buffer, size)`.
@@ -253,15 +357,28 @@ mod sys {
         Err(io::Error::other("the socket table kept growing"))
     }
 
-    /// Every TCP (all states) and UDP socket on the host, IPv4 and IPv6, by owning pid.
+    /// Every TCP (all states, only-bound ones included) and UDP socket on the host, IPv4 and
+    /// IPv6, by owning pid.
     pub fn socket_table() -> io::Result<HashMap<u32, Sockets>> {
         let mut out = HashMap::new();
-        for (family, width, pid_at, state_at) in [(AF_INET, 6, 5, 0), (AF_INET6, 14, 13, 12)] {
+        let mut connected = std::collections::HashSet::new();
+        for (family, width, pid_at, state_at, port_at) in
+            [(AF_INET, 6, 5, 0, 2), (AF_INET6, 14, 13, 12, 5)]
+        {
             // SAFETY: the buffer and size are this call's own; `table` sizes the buffer as asked.
             let t = table(|p, s| unsafe {
                 GetExtendedTcpTable(p, s, 0, family, TCP_TABLE_OWNER_PID_ALL, 0)
             })?;
             count_rows(&t, width, pid_at, Some(state_at), &mut out);
+            row_ports(&t, width, pid_at, port_at, &mut connected);
+        }
+        // MIB_TCPROW2: state, address, port, remote address and port, pid, offload state;
+        // MIB_TCP6ROW2: address (4), scope, port, remote address (4), scope, port, state, pid,
+        // offload state.
+        for (v6, width, pid_at, port_at) in [(false, 7, 5, 2), (true, 15, 13, 5)] {
+            if let Some(t) = bound_table(v6, width) {
+                count_bound(&t?, width, pid_at, port_at, &connected, &mut out);
+            }
         }
         for (family, width, pid_at) in [(AF_INET, 3, 2), (AF_INET6, 7, 6)] {
             // SAFETY: as above.
@@ -398,6 +515,7 @@ mod tests {
             sockets: Sockets {
                 tcp_established: tcp / 2,
                 tcp_other: tcp - tcp / 2,
+                tcp_bound: 0,
                 udp,
             },
             busy: true,
@@ -472,6 +590,7 @@ mod tests {
             Some(&Sockets {
                 tcp_established: 1,
                 tcp_other: 1,
+                tcp_bound: 0,
                 udp: 1
             })
         );
@@ -482,6 +601,94 @@ mod tests {
             Sockets::of(&[7], &out).to_string(),
             "2 TCP (1 established), 1 UDP"
         );
+    }
+
+    /// Bound endpoints count as only-bound sockets, except the port a connection of the same pid
+    /// holds (whose implicit bind the bound table lists too), and they count toward the limit.
+    #[test]
+    fn only_bound_tcp_sockets_are_counted_apart_from_connections() {
+        let mut out = HashMap::new();
+        let mut connected = std::collections::HashSet::new();
+        // One established connection of pid 7 on local port 0x1234.
+        let tcp = [1, 5, 0, 0x1234, 0, 0, 7];
+        count_rows(&tcp, 6, 5, Some(0), &mut out);
+        row_ports(&tcp, 6, 5, 2, &mut connected);
+        // Bound rows (state 100, address, port, remote, remote port, pid, offload): the
+        // connection's own port, two only-bound ports of pid 7, one of pid 0 (skipped).
+        let bound = [
+            4, 100, 0, 0x1234, 0, 0, 7, 0, 100, 0, 0x2000, 0, 0, 7, 0, 100, 0, 0x2001, 0, 0, 7, 0,
+            100, 0, 0x2002, 0, 0, 0, 0,
+        ];
+        count_bound(&bound, 7, 5, 2, &connected, &mut out);
+        let s = out[&7];
+        assert_eq!((s.tcp_established, s.tcp_bound, s.tcp()), (1, 2, 3));
+        assert_eq!(s.to_string(), "3 TCP (1 established, 2 only bound), 0 UDP");
+        let holding = SlotSockets {
+            slot: "x:0".into(),
+            pids: vec![7],
+            age: Some(Duration::from_secs(600)),
+            sockets: Sockets {
+                tcp_bound: Limits::DEFAULT.tcp + 1,
+                ..Sockets::default()
+            },
+            busy: true,
+        };
+        assert!(is_suspect(&holding, &Limits::DEFAULT));
+    }
+
+    /// A child in a worker's job holding TCP sockets that are only bound (none listening or
+    /// connected: invisible to the connection tables) is counted and flagged.
+    #[cfg(windows)]
+    #[test]
+    fn a_job_child_holding_only_bound_tcp_sockets_is_flagged() {
+        use std::io::{BufRead, BufReader};
+        use std::os::windows::io::AsRawHandle;
+        use std::process::{Command, Stdio};
+        use std::sync::Arc;
+
+        // Bound to loopback, never listening: no firewall prompt, nothing leaves the host.
+        let script = "$s = @(); for ($i = 0; $i -lt 20; $i++) { \
+             $k = New-Object System.Net.Sockets.Socket ([System.Net.Sockets.AddressFamily]::InterNetwork, \
+             [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp); \
+             $k.Bind((New-Object System.Net.IPEndPoint ([System.Net.IPAddress]::Loopback, 0))); \
+             $s += $k }; \
+             [Console]::Out.WriteLine('READY'); [Console]::Out.Flush(); Start-Sleep -Seconds 60";
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = Arc::new(crate::windows_job::new_worker_job().unwrap());
+        crate::windows_job::assign(&job, child.as_raw_handle()).unwrap();
+        let worker_pid = child.id();
+        register_job(worker_pid, &job);
+        let mut line = String::new();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let ready = out.read_line(&mut line).is_ok() && line.trim() == "READY";
+        let result = (|| {
+            if !ready {
+                return Err(format!("the child did not get ready: {line:?}"));
+            }
+            let table = socket_table().map_err(|e| e.to_string())?;
+            let (pids, sockets) = sockets_of_worker(worker_pid, &table);
+            let s = SlotSockets {
+                slot: "test:0".into(),
+                pids,
+                age: Some(Duration::from_secs(600)),
+                sockets,
+                busy: true,
+            };
+            if sockets.tcp_bound < 20 || !is_suspect(&s, &Limits::DEFAULT) {
+                return Err(format!("not flagged: {sockets}"));
+            }
+            Ok(())
+        })();
+        assert!(terminate_job_of(worker_pid), "the job could not be ended");
+        let _ = child.wait();
+        drop(job);
+        result.unwrap();
     }
 
     /// A child in a worker's job that opens UDP sockets is found by its job, counted, and flagged.

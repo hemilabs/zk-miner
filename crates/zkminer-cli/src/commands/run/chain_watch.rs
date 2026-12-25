@@ -369,9 +369,63 @@ pub(crate) fn describe_no_suspects(
     }
 }
 
+/// The page when this host has no ephemeral TCP port left (`why`: the miner's own bind's error):
+/// every worker was stopped (`stopped`), busy or not.
+pub(crate) fn describe_ports_exhausted(
+    secs: u64,
+    locks: usize,
+    stopped: usize,
+    why: &str,
+) -> String {
+    format!(
+        "PAGE: PORTS-EXHAUSTED — no chain read for {secs}s with {locks} lock(s) held, and this host \
+         has no ephemeral TCP port free (a bind of the miner's own failed: {why}), so no new \
+         connection can be opened, to the RPC or anywhere: a process holds them, without a \
+         connection the socket tables show. Every prover worker was stopped, busy or not \
+         ({stopped}; a proof stopped so is retried without counting an attempt). If it goes on, \
+         another program of this PC holds them: `Get-NetTCPConnection -State Bound | Group-Object \
+         OwningProcess | Sort-Object Count` names it; end it, or restart the PC"
+    )
+}
+
+/// Whether `e`, from binding a TCP socket to port 0, says the host's ephemeral ports are gone
+/// (`WSAEADDRINUSE`, `WSAENOBUFS`), which no link outage does.
+fn is_port_exhaustion(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(10048 | 10055))
+}
+
+/// The miner's own probe of the host's ephemeral TCP ports: one socket bound to 127.0.0.1:0 (the
+/// same pool as every address's, measured; never listening, so no firewall prompt), closed at
+/// once. `Some(error)` when Windows has no port to give it.
+fn ports_exhausted() -> Option<std::io::Error> {
+    let probe = tokio::net::TcpSocket::new_v4()
+        .and_then(|s| s.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0))));
+    probe.err().filter(is_port_exhaustion)
+}
+
+/// What a look stops: every worker when the ports are gone (`exhausted`: whoever holds them, the
+/// tables may not show it), else the workers found holding sockets (`found`), else the idle ones.
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    All,
+    Suspects,
+    Idle,
+}
+
+fn what_to_stop(exhausted: bool, found: bool) -> Stop {
+    match (exhausted, found) {
+        (true, _) => Stop::All,
+        (false, true) => Stop::Suspects,
+        (false, false) => Stop::Idle,
+    }
+}
+
 /// What a recycle stopped: the workers found holding sockets, or (none found) the idle ones; or
 /// workers found holding sockets that the gap since the last recycle held back.
 enum Stopped {
+    /// The host's ephemeral ports were gone (why): every worker was stopped (how many), or none
+    /// yet (`None`: the gap since the last such stop held it back).
+    PortsExhausted(Option<usize>, String),
     Suspects(Vec<SlotSockets>),
     Idle(usize),
     HeldBack(Vec<SlotSockets>),
@@ -401,6 +455,17 @@ fn suspects_of(
 /// workers when none is. `None` when nothing was done (and nobody held sockets).
 fn recycle(now: Instant, watch: &std::sync::Mutex<Watch>) -> Option<Stopped> {
     let pool = zkminer_prover::engine::worker_pool()?;
+    // Evidence too, as sockets found are (the suspect gap): the tables do not list a socket that
+    // is only bound, so a worker holding every port may show none (W10-n-resources-1).
+    if let Some(why) = ports_exhausted() {
+        let due = watch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recycle_now(now, true);
+        debug_assert_eq!(what_to_stop(true, false), Stop::All);
+        let stopped = due.then(|| pool.stop_all_slots().len());
+        return Some(Stopped::PortsExhausted(stopped, why.to_string()));
+    }
     let limits = Limits::from_env();
     let suspects = match suspects_of(pool.worker_sockets(), &limits) {
         Ok(suspects) => suspects,
@@ -529,6 +594,21 @@ pub(crate) fn spawn(
                     .flatten();
                 let secs = age.map_or(0, |a| a.as_secs());
                 match done {
+                    Some(Stopped::PortsExhausted(Some(n), why)) => {
+                        tracing::error!("{}", describe_ports_exhausted(secs, held.len(), n, &why))
+                    }
+                    Some(Stopped::PortsExhausted(None, why))
+                        if held_back_noted.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= UNREACHABLE_REPEAT
+                        }) =>
+                    {
+                        held_back_noted = Some(now);
+                        tracing::warn!(
+                            "this host has no ephemeral TCP port free ({why}); the workers are not \
+                             stopped again yet (the last stop was less than {} min ago)",
+                            RECYCLE_GAP_FIRST.as_secs() / 60
+                        );
+                    }
                     Some(Stopped::Suspects(s)) => tracing::error!(
                         "{}",
                         describe_recycle(secs, held.len(), &s, &Limits::from_env())
@@ -564,7 +644,10 @@ pub(crate) fn spawn(
                             slots.join("; ")
                         );
                     }
-                    Some(Stopped::HeldBack(_)) | Some(Stopped::Unread(_)) | None => {}
+                    Some(Stopped::HeldBack(_))
+                    | Some(Stopped::Unread(_))
+                    | Some(Stopped::PortsExhausted(None, _))
+                    | None => {}
                 }
             }
             let actions = watch
@@ -883,6 +966,32 @@ mod tests {
         );
     }
 
+    /// The ephemeral ports gone stops every worker, busy or not, whatever the socket tables show;
+    /// else the ones found holding sockets, else the idle ones. The page names the cause and the
+    /// command that finds the holder; the miner's own probe binds here (the ports are not gone).
+    #[test]
+    fn exhausted_ports_stop_every_worker() {
+        assert_eq!(what_to_stop(true, false), Stop::All);
+        assert_eq!(what_to_stop(true, true), Stop::All);
+        assert_eq!(what_to_stop(false, true), Stop::Suspects);
+        assert_eq!(what_to_stop(false, false), Stop::Idle);
+        for code in [10048, 10055] {
+            assert!(is_port_exhaustion(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!is_port_exhaustion(&std::io::Error::from_raw_os_error(
+            10013
+        )));
+        let page = describe_ports_exhausted(700, 2, 3, "os error 10055");
+        assert!(page.starts_with("PAGE: PORTS-EXHAUSTED — "), "{page}");
+        assert!(page.contains("busy or not") && page.contains("Get-NetTCPConnection -State Bound"));
+        assert!(!page.contains("link or the RPC endpoint"), "{page}");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        assert!(rt.block_on(async { ports_exhausted() }).is_none());
+    }
+
     /// A recycle that found nobody (a link that was down) does not hold back the stop of a worker
     /// a later look finds holding sockets.
     #[test]
@@ -917,6 +1026,7 @@ mod tests {
             sockets: zkminer_prover::netwatch::Sockets {
                 tcp_established: 3,
                 tcp_other: 4_000,
+                tcp_bound: 0,
                 udp: 0,
             },
             busy: true,
