@@ -19792,6 +19792,7 @@ async fn measure_cycles(
             let size = (backend == zkminer_prover_protocol::BACKEND_RISC0).then_some(po2);
             let run = tokio::task::spawn_blocking(move || {
                 let _ = zkminer_prover::dispatcher::take_measure_cost();
+                let started = std::time::Instant::now();
                 let out = pool.execute_cycles(
                     &backend_owned,
                     &elf,
@@ -19801,9 +19802,11 @@ async fn measure_cycles(
                     size,
                 );
                 let cost = zkminer_prover::dispatcher::take_measure_cost();
+                // The worker's own time on it: a set-up it waited for is not the guest's.
+                let ran = started.elapsed().saturating_sub(cost.set_up_inside);
                 let elf_keccak = (capture_risc0_keccak && out.is_ok())
                     .then(|| alloy::primitives::keccak256(&elf[..]));
-                (out, elf_keccak, cost)
+                (out, elf_keccak, cost, ran)
             });
             (po2, run)
         })
@@ -19812,8 +19815,10 @@ async fn measure_cycles(
     // Whether an execute did not run at all, for a reason that is this host's.
     let mut not_run = false;
     for (po2, run) in runs {
-        let res = run.await.map(|(out, elf_keccak, cost)| {
+        let mut ran = Duration::ZERO;
+        let res = run.await.map(|(out, elf_keccak, cost, took)| {
             spent.add(cost);
+            ran = took;
             (out, elf_keccak)
         });
         // risc0 bytes reach the on-disk cache only once the worker has image-id-verified them: an
@@ -20121,11 +20126,17 @@ async fn measure_cycles(
                 // win the lenient retry TTL below. (A cap trip is matched by string, but that only
                 // ever grants the SAFE permanent verdict, so forging it is self-defeating.)
                 let wall_clock_timeout = is_measure_wall_clock_timeout(&e);
-                // Each one cost a measure worker its whole time limit and its process: counted
-                // against the job's submitter and, from several submitters, its program, which get
-                // no new measurement for a while once it keeps happening (`measure_share`). Not the
-                // watch-only inspector's, which a miner would not have run.
-                if wall_clock_timeout && paces_claims {
+                // Each one cost a measure worker its whole time limit (or most of it) and its
+                // process, for nothing claimable: counted against the job's submitter and, from
+                // several submitters, its program, which get no new measurement for a while once
+                // it keeps happening (`measure_share`). A run to the cycle cap is one: the cap is
+                // set to trip before the time limit, so a guest that loops for ever ends there
+                // and was never counted. So is a failure after half the time limit (a guest that
+                // panics just short of the cap). Not the watch-only inspector's, which a miner
+                // would not have run.
+                let ran_for_nothing =
+                    wall_clock_timeout || clean_cap_trip || ran >= MEASURE_TIMEOUT / 2;
+                if ran_for_nothing && paces_claims {
                     let (program_hold, submitter_hold) = measure_share::holds().note_timeout(
                         backend_tag(backend),
                         program_id,
@@ -20135,8 +20146,8 @@ async fn measure_cycles(
                     if let Some(hold) = submitter_hold {
                         tracing::warn!(
                             "measure {} ({backend}): measurements of submitter {submitter}'s jobs \
-                             keep running out of time — none of its unmeasured jobs is measured for \
-                             {} min (longer each time)",
+                             keep running out of time or to the cycle cap — none of its unmeasured \
+                             jobs is measured for {} min (longer each time)",
                             short_id(program_id),
                             hold.as_secs() / 60
                         );
@@ -20144,8 +20155,8 @@ async fn measure_cycles(
                     if let Some(hold) = program_hold {
                         tracing::warn!(
                             "measure {} ({backend}): measurements of this program's jobs, from \
-                             several submitters, keep running out of time — no unmeasured job of \
-                             it is measured for {} min (longer each time)",
+                             several submitters, keep running out of time or to the cycle cap — no \
+                             unmeasured job of it is measured for {} min (longer each time)",
                             short_id(program_id),
                             hold.as_secs() / 60
                         );
@@ -24434,10 +24445,14 @@ mod tests {
 
         let measure = body(src, "\nasync fn measure_cycles(");
         let counted = measure
-            .find("if wall_clock_timeout && paces_claims {")
+            .find("if ran_for_nothing && paces_claims {")
             .expect("a timeout is counted");
         assert!(measure[counted..].starts_with(
-            "if wall_clock_timeout && paces_claims {\n                    let (program_hold, submitter_hold) = measure_share::holds().note_timeout("
+            "if ran_for_nothing && paces_claims {\n                    let (program_hold, submitter_hold) = measure_share::holds().note_timeout("
+        ));
+        // A timeout, a run to the cycle cap, and a failure after half the time limit.
+        assert!(measure[..counted].contains(
+            "let ran_for_nothing =\n                    wall_clock_timeout || clean_cap_trip || ran >= MEASURE_TIMEOUT / 2;"
         ));
     }
 

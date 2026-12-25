@@ -21,7 +21,8 @@
 //!   and, for SP1, set up again, after the request has returned), less any set-up of a worker an
 //!   earlier request used up that it had to wait for. Counted by its own time alone, a submitter
 //!   whose guests end at once looked free while it kept every worker being rebuilt.
-//! - **A hold after measurements that ran out of time** ([`Holds`]): each one costs a worker its
+//! - **A hold after measurements that ran out of time** ([`Holds`]), or to the execute's cycle
+//!   cap, or failed after half the time limit: each one costs a worker most of its
 //!   whole time limit and its process. A submitter whose jobs did that [`TIMEOUTS_BEFORE_HOLD`]
 //!   times in an hour gets no new measurement for 30 minutes, doubling with each hold up to a
 //!   day; so does a program on which the jobs of at least [`PROGRAM_HOLD_SUBMITTERS`] submitters
@@ -61,10 +62,10 @@ const MAX_ENTRIES: usize = 4096;
 
 /// What is said of a job whose submitter is held.
 pub(crate) const SUBMITTER_HELD: &str =
-    "not measured for now: its submitter's jobs kept running out of measuring time";
+    "not measured for now: its submitter's jobs kept running out of measuring time or cycles";
 /// What is said of a job whose program is held.
 pub(crate) const PROGRAM_HELD: &str =
-    "not measured for now: its program's jobs kept running out of measuring time";
+    "not measured for now: its program's jobs kept running out of measuring time or cycles";
 
 /// What a measurement that is asked for does with the worker it gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
