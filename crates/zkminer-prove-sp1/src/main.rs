@@ -692,8 +692,13 @@ fn main() {
 
     // Where sp1-gpu-server writes a proof's task counts, for `ProgressPoller`. Set before any server
     // is started: it inherits this process's environment. A server without the feature ignores it.
+    // On Linux once the worker's private temporary directory is made (below).
+    #[cfg(not(target_os = "linux"))]
     if std::env::var_os(SP1_PROGRESS_FILE_ENV).is_none() {
-        std::env::set_var(SP1_PROGRESS_FILE_ENV, progress_file_path());
+        std::env::set_var(
+            SP1_PROGRESS_FILE_ENV,
+            progress_file_in(&std::env::temp_dir()),
+        );
     }
 
     // Which card this worker drives, set by the dispatcher. Read here as well as in the worker loop
@@ -803,6 +808,13 @@ fn main() {
     #[cfg(target_os = "linux")]
     {
         confinement::prepare();
+        // The progress file in that directory: the one place both this worker and its confined
+        // server may write, and no other user can. Not in the shared temporary directory, which
+        // neither reaches once confined and where another user could make the name first. An
+        // inherited value is replaced too: no other place is one both reach.
+        if let Some(dir) = confinement::private_tmp() {
+            std::env::set_var(SP1_PROGRESS_FILE_ENV, progress_file_in(dir));
+        }
         if !sp1_measure_only() {
             if let Err(e) = confinement::route_server_through_shim(our_cuda_device) {
                 tracing::error!(
@@ -3368,7 +3380,6 @@ fn apply_sp1_element_threshold(scale: f64, available_vram: Option<u64>, total_vr
 /// have it, and then nothing is written.
 const SP1_PROGRESS_FILE_ENV: &str = "SP1_PROGRESS_FILE";
 
-/// This worker's progress file: one per worker process, so two cards' servers never share one.
 /// `--install-artifacts` (`zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG`): the warm-up's
 /// installs (`warmup::warm_up`, which uses no GPU), its progress and outcome written to `out` as a
 /// `Warmup`'s are. The exit status: 0 once installed.
@@ -3406,8 +3417,30 @@ fn install_artifacts(mut out: impl io::Write) -> i32 {
     }
 }
 
-fn progress_file_path() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("zkminer-sp1-progress-{}.txt", std::process::id()))
+/// This worker's progress file in `dir`: one per worker process, so two cards' servers never share
+/// one (the miner's Windows sweep of dead workers' files knows the name).
+fn progress_file_in(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join(format!("zkminer-sp1-progress-{}.txt", std::process::id()))
+}
+
+/// The most of the progress file that is read: the server writes one line of a few hundred bytes.
+/// A longer file is not the server's (on Windows another Low-integrity worker can write in the
+/// directory it is in) and is skipped, never read whole.
+const MAX_PROGRESS_FILE: u64 = 4096;
+
+/// The server's counts in the progress file at `path`, if it holds a line that reads as such.
+fn read_progress_file(path: &std::path::Path) -> Option<KindCounts> {
+    use std::io::Read;
+    let mut line = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_PROGRESS_FILE + 1)
+        .read_to_string(&mut line)
+        .ok()?;
+    if line.len() as u64 > MAX_PROGRESS_FILE {
+        return None;
+    }
+    parse_progress_line(&line)
 }
 
 /// The IPC writer, shared between the worker loop and the progress poller.
@@ -3511,10 +3544,7 @@ impl ProgressPoller {
                 send(last);
                 while !flag.load(std::sync::atomic::Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(500));
-                    let Some(counts) = std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|line| parse_progress_line(&line))
-                    else {
+                    let Some(counts) = read_progress_file(&path) else {
                         continue;
                     };
                     let report = stage_report(&counts);
@@ -8577,6 +8607,37 @@ mod progress_tests {
             "half written"
         );
         assert!(parse_progress_line("").is_none());
+    }
+
+    /// The progress file is this worker's own name in the directory it is given (on Linux the
+    /// private temporary directory, which the confined worker and its server both reach and no
+    /// other user does), and one longer than the server ever writes is skipped, not read whole.
+    #[test]
+    fn the_progress_file_is_named_for_the_worker_and_read_within_a_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = progress_file_in(dir.path());
+        assert_eq!(path.parent(), Some(dir.path()));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(format!("zkminer-sp1-progress-{}.txt", std::process::id()).as_str())
+        );
+        assert!(read_progress_file(&path).is_none(), "not written yet");
+        std::fs::write(&path, "proof=a CORE_EXECUTE=1/1 PROVE_SHARD=3/9").unwrap();
+        assert_eq!(read_progress_file(&path).unwrap()["PROVE_SHARD"], (3, 9));
+        // A line as long as one may be (a long proof id), then one byte longer.
+        let line = |len: usize| {
+            let tail = " PROVE_SHARD=3/9";
+            format!(
+                "proof={}{tail}",
+                "a".repeat(len - "proof=".len() - tail.len())
+            )
+        };
+        let longest = line(MAX_PROGRESS_FILE as usize);
+        assert_eq!(longest.len() as u64, MAX_PROGRESS_FILE);
+        std::fs::write(&path, &longest).unwrap();
+        assert!(read_progress_file(&path).is_some());
+        std::fs::write(&path, line(MAX_PROGRESS_FILE as usize + 1)).unwrap();
+        assert!(read_progress_file(&path).is_none());
     }
 
     /// Shards while the STARK runs (the total final once execution is done), then the wrap from

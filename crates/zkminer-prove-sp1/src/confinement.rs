@@ -355,6 +355,11 @@ mod imp {
         }
     }
 
+    /// The private temporary directory [`prepare`] made, if it made one.
+    pub fn private_tmp() -> Option<&'static Path> {
+        TMPDIR.get().map(PathBuf::as_path)
+    }
+
     /// The directory the server's socket is kept in: the private temporary directory [`prepare`]
     /// made, checked again to be one no other user can reach. An error without one: the socket is
     /// never put in a directory this worker did not make for itself.
@@ -944,7 +949,7 @@ mod private_dir_tests {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use imp::{confine, is_confined, prepare};
+pub(crate) use imp::{confine, is_confined, prepare, private_tmp};
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn confine(_keep_server: bool) -> Result<(), String> {
