@@ -13351,14 +13351,23 @@ async fn miner_brain(
         // reap below, so a lock that already ended is counted and then reaped in the same pass. Each
         // is counted as work of its own backend: an SP1 lock also with the SP1 jobs waiting for a
         // card and the memory their proofs need (`sp1_in_flight`), never as risc0 work.
-        while let Ok((jid, collateral, cycles, backend)) = witness_held_rx.try_recv() {
-            in_flight.insert(jid, collateral);
-            inflight_work.insert(jid, (cycles, backend));
-            if backend == zkminer_prover_protocol::BACKEND_SP1 {
-                sp1_in_flight.insert(jid);
-            }
-            witness_held.insert(jid);
+        // The same before every reap of `done_rx` (the recovery branch's too): a witness lock's
+        // `held` and `done` travel on two channels, and a `done` reaped before its `held` was read
+        // left the lock in `in_flight` for good (counted against the caps, and skipped by every
+        // later recovery pass, so a lock still held went to a slash instead of a release).
+        macro_rules! take_witness_held {
+            () => {
+                while let Ok((jid, collateral, cycles, backend)) = witness_held_rx.try_recv() {
+                    in_flight.insert(jid, collateral);
+                    inflight_work.insert(jid, (cycles, backend));
+                    if backend == zkminer_prover_protocol::BACKEND_SP1 {
+                        sp1_in_flight.insert(jid);
+                    }
+                    witness_held.insert(jid);
+                }
+            };
         }
+        take_witness_held!();
         witness_held.retain(|j| in_flight.contains_key(j));
         // Locks the journal still holds (a task that handed its lock back to recovery, a kept lock):
         // still on chain, so still counted against the collateral caps.
@@ -13721,6 +13730,7 @@ async fn miner_brain(
                 } else {
                     // Reap first: a task that handed its lock back while this tick awaited RPCs must
                     // not count as live, or the pass skips the very job the request was for.
+                    take_witness_held!();
                     while let Ok(jid) = done_rx.try_recv() {
                         in_flight.remove(&jid);
                         proved.remove(&jid);
@@ -13752,6 +13762,7 @@ async fn miner_brain(
                     // Reap tasks that finished DURING the pass first, so a lock whose task just
                     // ended can be picked up again.
                     let mut rearm = false;
+                    take_witness_held!();
                     while let Ok(jid) = done_rx.try_recv() {
                         in_flight.remove(&jid);
                         proved.remove(&jid);
@@ -31956,6 +31967,30 @@ mod r2_sizing_tests {
         );
         assert_eq!(rec.matches("refuse_unrecorded_lock(").count(), 2);
         assert_eq!(rec.matches("j.mark_claimed(").count(), 2, "no other way in");
+    }
+
+    /// Every reap of finished tasks reads the witness locks' `held` messages first: a `done` reaped
+    /// before its `held` left the lock in `in_flight` for the process's life.
+    #[test]
+    fn every_reap_of_finished_tasks_reads_the_witness_held_messages_first() {
+        let src = include_str!("run.rs");
+        let brain = &src[src.find("\nasync fn miner_brain(").unwrap()..];
+        let brain = &brain[..brain.find("\n}\n").unwrap()];
+        let reaps: Vec<usize> = brain
+            .match_indices("while let Ok(jid) = done_rx.try_recv() {")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(reaps.len(), 3);
+        for at in reaps {
+            let before = &brain[..at];
+            let held = before
+                .rfind("take_witness_held!();")
+                .expect("a drain before the reap");
+            assert!(
+                !before[held..].contains("recover_claimed_jobs("),
+                "nothing awaited between the drain and the reap"
+            );
+        }
     }
 
     /// The breaker's marks, its failures and its hold come back after a restart (kept in the slash
