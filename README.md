@@ -2237,7 +2237,12 @@ Worth knowing:
   at po2 20 uses 2–6 GB of RAM and commits 28 GB. A proof starts when its card's RAM figure fits in
   free RAM and its commit figure fits in what can still be committed, beside what the proofs
   already running have still to take. Until a card has proved, those figures are 8 / 30 GiB for
-  RISC Zero and 40 / 64 GiB for SP1; after that, they are that card's own peaks plus an eighth.
+  RISC Zero and 40 / 64 GiB for SP1; after that, they are that card's own peaks plus an eighth,
+  learned from proofs that settled on chain (never below the defaults from the first one; one proof
+  raises them by an eighth at most, less what its own guest held, and ordinary proofs bring them
+  back), and kept in `~/.zkminer/host_peaks.json` (stop the miner and remove a card's entry to start
+  it from the defaults again). A measurement is charged commit too: up to 44 GiB for SP1 and
+  16 GiB for RISC Zero, what its worker's limit lets it take.
   Windows' default page file (system-managed) grows by itself when commit runs short, so it needs
   no setting: the miner counts how far it can still grow. It grows into the free space of its
   drive (C:), which by default also holds `~/.zkminer` and the risc0 segments: a claim counts
@@ -2254,7 +2259,8 @@ Worth knowing:
   (measured). An idle worker of the other zkVM is stopped
   when a proof needs what it holds (an idle SP1 server keeps 11 GB of RAM and 22 GB of VRAM on an
   RTX 5090). If a proof fails while the host is out of commit, the failure isn't held against the
-  card.
+  card, but it costs the job an attempt; when the miner's own reading puts what was taken outside
+  its processes, it pages `HOST-COMMIT-SHORT`.
 
 Each card proves risc0 jobs at its own segment size (po2), between 16 and 22:
 - the size set for it, keyed by its benchmark device id in lower case (`gpu0`, `gpu1`, … for
