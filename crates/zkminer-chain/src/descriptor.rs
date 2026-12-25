@@ -5,7 +5,7 @@
 //! descriptor, which we reconstruct by fetching the transaction that emitted the
 //! JobSubmitted event and decoding its calldata.
 
-use alloy::primitives::{keccak256, Address, Bytes, B256};
+use alloy::primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy::providers::Provider;
 use alloy::rpc::types::Filter;
 use alloy::sol_types::SolCall;
@@ -535,8 +535,7 @@ async fn decode_descriptor_from_tx(
         // A batch tx carries N descriptors; jobIds are index-derived and not recoverable
         // from calldata, so select the descriptor whose hash matches THIS job's on-chain
         // descriptorHash.
-        let decoded = IHemiProveCore::submitJobBatchCall::abi_decode(calldata)
-            .map_err(|e| undecodable(format!("submitJobBatch calldata does not decode: {e}")))?;
+        let descriptors = decode_submit_batch(calldata).map_err(undecodable)?;
         // When the caller already holds the on-chain descriptorHash, use it to
         // select the descriptor without the extra getJobStatusView read.
         let want = match known_hash {
@@ -553,8 +552,7 @@ async fn decode_descriptor_from_tx(
         };
         // `want` is the on-chain descriptorHash (caller-held or read from the chain), so no match in
         // this immutable calldata is permanent.
-        decoded
-            .descriptors
+        descriptors
             .into_iter()
             .find(|d| compute_descriptor_hash(d) == want)
             .ok_or_else(|| {
@@ -598,6 +596,55 @@ async fn decode_descriptor_from_tx(
         submit_tx: tx_hash,
         tx_from,
     })
+}
+
+/// `MAX_BATCH_SIZE` (Constants.sol): the most jobs the router creates from one `submitJobBatch`.
+const MAX_BATCH_SIZE: usize = 10;
+
+/// The descriptors of a `submitJobBatch` call, from its calldata.
+///
+/// The calldata need not have been sent to the router: a forwarding contract's transaction is
+/// decoded too, on purpose (inline jobs accept every transaction whose calldata decodes). So no
+/// contract has checked it, and ABI offsets may alias: N element offsets pointing at one descriptor
+/// whose three `bytes` fields point at one L-byte blob decode to N x 3 x L owned bytes (2,000
+/// entries over 64 KB: 384 MB from 130 KB of calldata, then hashed entry by entry), and a length
+/// word of 10^8 has the decoder reserve gigabytes before it reads an element. Refused here:
+/// - before decoding, an array longer than the router's own limit (the router creates no job from
+///   such a call, so no job's descriptor is in one);
+/// - after it, descriptors that hold more bytes than the calldata itself, which an encoding that
+///   does not alias cannot.
+fn decode_submit_batch(calldata: &[u8]) -> std::result::Result<Vec<JobDescriptor>, String> {
+    // Four dynamic arrays: four offset words (from the start of the arguments), each to an
+    // array's length word. An offset that points nowhere is the decoder's to refuse.
+    let args = calldata.get(4..).unwrap_or_default();
+    let word = |at: usize| Some(U256::from_be_slice(args.get(at..at.checked_add(32)?)?));
+    for argument in 0..4 {
+        let length = word(32 * argument)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(word);
+        if length.is_some_and(|n| n > U256::from(MAX_BATCH_SIZE)) {
+            return Err(format!(
+                "submitJobBatch calldata names an array of {} entries, more than the router's \
+                 {MAX_BATCH_SIZE}",
+                length.unwrap_or_default()
+            ));
+        }
+    }
+    let decoded = IHemiProveCore::submitJobBatchCall::abi_decode(calldata)
+        .map_err(|e| format!("submitJobBatch calldata does not decode: {e}"))?;
+    let held: usize = decoded
+        .descriptors
+        .iter()
+        .map(|d| d.inputData.len() + d.callbackExtraData.len() + d.extraVerifierData.len())
+        .sum();
+    if held > calldata.len() {
+        return Err(format!(
+            "submitJobBatch calldata of {} bytes decodes to {held} bytes of descriptor data (its \
+             offsets alias)",
+            calldata.len()
+        ));
+    }
+    Ok(decoded.descriptors)
 }
 
 /// Compute the descriptor hash matching the on-chain `_hashDescriptorFields` (HemiProveBase).
@@ -657,6 +704,79 @@ pub fn verify_descriptor_hash(descriptor: &JobDescriptor, expected: B256) -> Res
 mod tests {
     use super::*;
     use alloy::sol_types::SolValue;
+
+    /// A `submitJobBatch` call's arguments built by hand: `entries` element offsets that all point at
+    /// ONE descriptor, whose three `bytes` fields all point at ONE blob of `blob` bytes.
+    fn aliased_batch(entries: usize, blob: usize) -> Vec<u8> {
+        let word = |v: usize| U256::from(v).to_be_bytes::<32>();
+        let mut data = IHemiProveCore::submitJobBatchCall::SELECTOR.to_vec();
+        // Head: the descriptors at 0xa0; the three other arrays share one empty array at 0x80.
+        for offset in [0xa0, 0x80, 0x80, 0x80] {
+            data.extend_from_slice(&word(offset));
+        }
+        data.extend_from_slice(&word(0));
+        // The descriptors: a length, then `entries` offsets (from the first of them) to the tuple.
+        data.extend_from_slice(&word(entries));
+        for _ in 0..entries {
+            data.extend_from_slice(&word(32 * entries));
+        }
+        // The tuple's ten head words: five fixed fields, three `bytes` offsets (all to the word
+        // after the head), two fixed fields.
+        for field in 0..10 {
+            data.extend_from_slice(&word(if (5..8).contains(&field) { 320 } else { 0 }));
+        }
+        data.extend_from_slice(&word(blob));
+        data.extend(std::iter::repeat_n(0xabu8, blob.div_ceil(32) * 32));
+        data
+    }
+
+    /// A batch whose calldata no contract checked (a forwarder's transaction is decoded too) is
+    /// refused when it names more entries than the router ever creates jobs for, before anything
+    /// is decoded, and when its offsets alias, so that it decodes to more than it holds. An
+    /// ordinary batch decodes as before.
+    #[test]
+    fn a_batch_that_decodes_to_more_than_it_holds_is_refused() {
+        // Ordinary: ten descriptors, each with its own data.
+        let mut honest = Vec::new();
+        for i in 0..MAX_BATCH_SIZE {
+            let mut d = full_descriptor();
+            d.inputData = vec![i as u8; 100 + i].into();
+            honest.push(d);
+        }
+        let calldata = IHemiProveCore::submitJobBatchCall {
+            descriptors: honest.clone(),
+            configs: vec![],
+            cycleConfigs: vec![],
+            bidConfigs: vec![],
+        }
+        .abi_encode();
+        let decoded = decode_submit_batch(&calldata).expect("an ordinary batch");
+        assert_eq!(decoded.len(), MAX_BATCH_SIZE);
+        for (got, want) in decoded.iter().zip(&honest) {
+            assert_eq!(compute_descriptor_hash(got), compute_descriptor_hash(want));
+        }
+        // The hand-built form decodes when it is small (so the two refusals below are of what
+        // would otherwise decode): two entries over one 64-byte blob hold 6 x 64 bytes.
+        let small = decode_submit_batch(&aliased_batch(2, 64));
+        assert!(
+            small
+                .as_ref()
+                .is_ok_and(|d| d.len() == 2 && d[1].extraVerifierData.len() == 64),
+            "{small:?}"
+        );
+        // 2,000 entries over one 64 KB blob: 384 MB if decoded. Refused on the length word.
+        let flood = aliased_batch(2_000, 65_536);
+        assert!(flood.len() < 140_000);
+        let refused = decode_submit_batch(&flood).unwrap_err();
+        assert!(refused.contains("2000 entries"), "{refused}");
+        // Within the router's limit, but aliased: 10 x 3 x 64 KB from 66 KB of calldata.
+        let refused = decode_submit_batch(&aliased_batch(MAX_BATCH_SIZE, 65_536)).unwrap_err();
+        assert!(refused.contains("alias"), "{refused}");
+        // A length word no array has.
+        let mut absurd = aliased_batch(1, 32);
+        absurd[4 + 0xa0..4 + 0xc0].copy_from_slice(&[0xff; 32]);
+        assert!(decode_submit_batch(&absurd).is_err());
+    }
 
     #[test]
     fn undecodable_descriptor_is_downcastable_through_anyhow() {
