@@ -1515,7 +1515,10 @@ Worth knowing:
 - **One miner per key.** Two miners on one key drive the same locks and replace each
   other's transactions. `run` holds `~/.zkminer/miner.lock`, so a second one from the same
   home refuses to start (including while the first is still draining); it can't see one in
-  another home or on another host. `--watch-only` takes no lock.
+  another home or on another host. `--watch-only` takes no lock. Do not delete the lock file: on
+  Windows it cannot be deleted or renamed while a miner holds it (the file is in use by
+  zkminer.exe). An account with no home directory (no user profile) is refused at start rather
+  than given the current folder for its lock, journal and stop requests.
 - **`PAGE:` lines need a human.** They say claiming has stopped (the deployment or proof
   system failed its check, the protocol is paused, the clock is off, funds are short) or a
   lock is at risk. The dashboard shows them; headless, they go to stderr. Either way `zkminer

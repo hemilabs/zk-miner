@@ -1706,9 +1706,7 @@ impl std::error::Error for InstanceLockBusy {}
 /// writes the journal or sends anything.
 pub(crate) fn hold_instance_lock(role: &str) -> Result<()> {
     static LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
-    let dir = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".zkminer");
+    let dir = instance_dir(dirs::home_dir())?;
     // Private to this user: anyone who can open the lock file can hold it (flock needs no write
     // access), and a held lock keeps a restarted miner from recovering its locks. (On Windows the
     // profile directory is already private to its user.)
@@ -1748,12 +1746,7 @@ pub(crate) fn hold_instance_lock(role: &str) -> Result<()> {
             .with_context(|| format!("open {}", path.display()))?
     };
     #[cfg(windows)]
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
+    let file = open_instance_lock(&path)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -1775,11 +1768,95 @@ pub(crate) fn hold_instance_lock(role: &str) -> Result<()> {
     Ok(())
 }
 
+/// Windows: open (or create) the instance lock at `path` shared for reading and writing, not for
+/// deleting: while it is held, no program of this user can delete or rename it, so a second miner
+/// can never lock a new `miner.lock` beside a running one (two miners on one key), nor a deleted one
+/// hide the running miner from `stop`, `status`, `doctor` and the stake commands' guard, whose
+/// probes open it for writing and still find it held.
+#[cfg(windows)]
+fn open_instance_lock(path: &Path) -> Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))
+}
+
+/// `<home>/.zkminer`, where the instance lock and everything a holder of it writes go; an account
+/// with no home directory is refused rather than given the current folder (other users may be able
+/// to write there: a stop request, the journal, the slash latch).
+fn instance_dir(home: Option<PathBuf>) -> Result<PathBuf> {
+    match home {
+        Some(home) => Ok(home.join(".zkminer")),
+        None => anyhow::bail!(
+            "refusing to start: this account has no home directory (no user profile, e.g. a \
+             logon that did not load one), so the miner's lock, job journal, slash latch and stop \
+             requests would go to the current folder, where other users may be able to write \
+             them. Log on once as this account (Windows then creates its profile), or run the \
+             miner as an account that has one (README: Windows service)"
+        ),
+    }
+}
+
 /// Who holds `~/.zkminer/miner.lock` ("miner", "benchmark", "stake", ...), as its holder recorded.
 pub(crate) fn instance_lock_holder() -> Option<String> {
     std::fs::read_to_string(zkminer_home().join("miner.lock.holder"))
         .ok()
         .map(|s| s.trim().to_string())
+}
+
+#[cfg(test)]
+mod instance_lock_tests {
+    use super::*;
+
+    /// An account with no home directory is refused, saying why, rather than given the current
+    /// folder for its lock, journal, latch and stop requests.
+    #[test]
+    fn an_account_with_no_home_directory_is_refused() {
+        let why = instance_dir(None).unwrap_err().to_string();
+        assert!(
+            why.contains("no home directory") && why.contains("current folder"),
+            "{why}"
+        );
+        assert_eq!(
+            instance_dir(Some(PathBuf::from("h"))).unwrap(),
+            PathBuf::from("h").join(".zkminer")
+        );
+    }
+
+    /// Windows: a held lock cannot be deleted or renamed by this user's own programs (a second
+    /// miner would lock a new file beside the running one), while the probes of `stop`, `status`
+    /// and `doctor` still open it and see it held, and a second miner is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_miner_lock_cannot_be_deleted_or_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("miner.lock");
+        let held = open_instance_lock(&path).unwrap();
+        held.try_lock().unwrap();
+        assert!(std::fs::remove_file(&path).is_err(), "delete refused");
+        assert!(
+            std::fs::rename(&path, dir.path().join("miner.lock.old")).is_err(),
+            "rename refused"
+        );
+        assert!(path.exists());
+        let probe = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let second = open_instance_lock(&path).unwrap();
+        assert!(matches!(
+            second.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop((held, probe, second));
+        std::fs::remove_file(&path).unwrap();
+    }
 }
 
 /// Whether new claims on a job of `proof_system_id` from `submitter` for `program_id` are held right
