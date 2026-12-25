@@ -154,6 +154,12 @@ pub fn event_id(code: &str) -> u32 {
         "KEY-IN-CLOUD-FOLDER" => 166,
         "CONFIG-UNLABELLED" => 167,
         "KEY-IN-POWERSHELL-LOG" => 168,
+        // The service account's logon right, the power source, and a config read with keys left
+        // out or read again.
+        "SERVICE-LOGON-RIGHT" => 198,
+        "ON-BATTERY" => 203,
+        "CONFIG-KEYS-IGNORED" => 204,
+        "CONFIG-READ" => 205,
         _ => 199,
     }
 }
