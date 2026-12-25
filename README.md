@@ -256,10 +256,33 @@ card, which worker is missing and where it looked.
 
 **From a release**, put the single-file provers there and unpack the AMD or Intel tarball into the
 same directory (`tar --zstd -xf zkminer-provers-amd-linux-x86_64.tar.zst -C ~/.zkminer/provers`).
-`zkminer` goes elsewhere (`~/.zkminer/zkminer`, or a directory on your `PATH`), with the four witness
-binaries beside it: `zkminer-witness-sandbox-probe`, `zkminer-witness-builder`,
-`zkminer-witness-broker` and `zkminer-prove-risc0-cpu`. A miner serving witness jobs looks for them
-in its own directory, and without them serves none, saying which is missing.
+`zkminer` goes in a directory of its own that holds programs only (`~/.zkminer/bin/`, or a
+directory on your `PATH` such as `/usr/local/bin`), with the four witness binaries beside it:
+`zkminer-witness-sandbox-probe`, `zkminer-witness-builder`, `zkminer-witness-broker` and
+`zkminer-prove-risc0-cpu` (and `zkminer-prove-sp1` again, for SP1 witness jobs). A miner serving
+witness jobs looks for them in its own directory, and without them serves none, saying which is
+missing.
+
+**Keep programs and secrets apart (Linux).** `~/.zkminer` itself holds the miner's own files (the
+key file, `config.toml`, `.env`, the lock journal, the logs): put no worker there. A worker that
+has run a requester's guest is confined, but it may still read the system's directories (`/usr`
+and `/opt`, whole) and, of the directory its own binary is in, what a release ships beside a
+worker; `zkminer-prove-risc0-cpu` and `zkminer-prove-sp1` are workers too. So:
+
+- workers only in `~/.zkminer/provers/`, `zkminer` and the witness binaries only in a directory
+  like `~/.zkminer/bin/`, and nothing else in either;
+- the key file, `.env` and a config whose RPC URLs carry a provider's key never below `/opt` or
+  `/usr`, not even beside an install there, and never in a directory on `LD_LIBRARY_PATH`: keep
+  them in `~/.zkminer` (a systemd unit's key in `/etc/zkminer/env`, which no worker reads).
+
+The miner checks this when it starts: if the key file, `.env`, such a config or a key file of the
+witness broker lies in a directory a worker reads (the whole directory of a worker binary counts:
+a worker of an older release read all of its own), it logs `PAGE: SECRETS-IN-WORKER-REACH`, naming
+the file and the directory, and starts no worker until the file or the binaries are moved and the
+miner restarted; `zkminer doctor` reports the same without starting anything. An install made as
+this README used to describe, with `zkminer` and the witness binaries in `~/.zkminer` itself, is
+such a case: move them to `~/.zkminer/bin/` and point your `PATH` or unit there.
+
 `zkminer-prove-risc0-cpu` is also the CPU unit of the RISC Zero Keccak STARK proof systems
 (`risczero.keccak-stark.v1.r2`, `risczero.groth16+keccak-stark.v1.r2`): it re-proves each of their GPU
 proofs with the Keccak identity stage. The miner looks for it in `~/.zkminer/provers/` and then beside

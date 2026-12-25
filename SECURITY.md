@@ -510,7 +510,13 @@ executor:
   anything else under `/proc/<pid>` is out of reach. The SP1 worker and its server keep all of
   `/proc`: the executor's memory monitor reads its runner child's `/proc/<pid>/{stat,statm,io,exe}`
   and the worker its server's `/proc/<pid>/stat`, at pids no rule can name ahead. Read also the
-  worker's own directory, `LD_LIBRARY_PATH`, and what the
+  worker's own executable and, of the directory it is in, only what a release ships beside a
+  worker (the worker binaries, `sp1-gpu-server*` and their `-lib` directories, `zkminer-rocm/`,
+  `zkminer-intel/`, `cuda12/`, shared libraries and their licence files): never that directory as
+  a whole, nor the list of its names, nor anything through a symbolic link in it, because a worker
+  installed beside the miner is in the directory that holds the key file. Read the directories of
+  `LD_LIBRARY_PATH` (one that is the worker's own directory or holds it, or is or holds
+  `~/.zkminer`, entry by entry in the same way), and what the
   backend proves with (`~/.risc0` or `RISC0_HOME`, `~/.sp1`); for witness proofs, the retention
   store (read), which only a worker that proves jobs is told of: a measure worker, which runs
   every requester's guest before any claim, and the Keccak unit get neither it nor a segment
@@ -528,10 +534,27 @@ executor:
   the dynamic loader and what the worker must start (SP1's executor runner in its temporary
   directory, the server's own Groth16 helper). Open only the GPU device nodes. Nothing else in the
   home directory is readable or writable: not the dotfiles, `~/.config` (autostart, `systemd
-  --user` units, `environment.d`), `~/.ssh`, `~/.zkminer` (keys, config, the provers; only a risc0
+  --user` units, `environment.d`), `~/.ssh`, nor `~/.zkminer`: the key file, the config, `.env`,
+  the lock journal and the logs are out of reach wherever the worker's binary is, and of the
+  provers a worker reads only what is shipped beside itself (only a risc0
   worker's own segment directory there is writable, to that worker); `~/.risc0`
   and `~/.sp1` (the server binaries included) are read-only. TCP bind and connect are denied by
   Landlock as well.
+- **Secrets and the paths a worker reads.** Those rules go by path, so a secret kept inside one
+  of them would be readable whatever its mode (a worker runs as the miner's user): `/usr` and
+  `/opt` are granted whole, and so are an operator's library directories. When it starts, the
+  miner therefore checks that the key file (with an `env` key, the unit's environment files),
+  `~/.zkminer/.env`, the config when one of its URLs carries a provider's key, and the witness
+  broker's key files lie outside every path a worker reads: the system's paths (`/etc` counts but
+  for the miner's own files there, which no worker is granted), the directories of
+  `LD_LIBRARY_PATH`, the SDKs' directories, and the whole directory of every worker binary it may
+  start (a worker of an older release read all of its own directory). One that does not is `PAGE:
+  SECRETS-IN-WORKER-REACH`, naming the file, the path and what to move, and the miner then starts
+  no worker that runs guests until it is restarted without it; `zkminer doctor` fails on the same.
+  The documented layout keeps them apart: workers in `~/.zkminer/provers/`, `zkminer` and the
+  witness binaries in a directory of their own (`~/.zkminer/bin/`), the miner's own files in
+  `~/.zkminer`. Commands other than `zkminer run` (`benchmark`, `simulate`) start workers without
+  this check.
 - **Filesystems within reach.** Landlock decides what may be opened, read, written or executed,
   but not the path walk: `stat`, `access`, `readlink`, `getxattr`, `statfs`, and the lookups of
   an `open` that Landlock then refuses, go through every directory on the way. On a network
