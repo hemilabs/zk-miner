@@ -2135,8 +2135,9 @@ Worth knowing:
   stops answering and is killed by its watchdog, in a proof before it completes one (a card
   whose driver hangs: from the second such proof in a row it pages `CARD-HUNG`; restart the
   display driver, Win+Ctrl+Shift+B on Windows, or the PC, and keep Windows' GPU hang recovery,
-  TDR, on). After the 5 minutes the miner starts a fresh worker on the card by itself, within
-  about 30 seconds, and the card takes new jobs again only once that worker has started; a
+  TDR, on). Each time in a row a card is set aside again with no proof completed between, it
+  stays out twice as long, up to 2 hours. After that time the miner starts a fresh worker on the
+  card by itself, within about 30 seconds, and the card takes new jobs again only once that worker has started; a
   benchmark run does not bring a card set aside back early. A lock already held whose only cards
   are set aside waits for one to come back (no attempt spent, its submitter not marked), and is
   released before its deadline if none does. When that is true of every zkVM the miner serves it claims nothing and

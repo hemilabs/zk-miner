@@ -481,6 +481,9 @@ const MAX_RESPAWN_FAILURES: u32 = 3;
 /// for the whole process, with no self-heal until a manual restart.
 const RETIRE_COOLDOWN: Duration = Duration::from_secs(300);
 
+/// The longest a slot is set aside (`retire_cooldown`).
+const RETIRE_COOLDOWN_MAX: Duration = Duration::from_secs(2 * 3600);
+
 /// Backoff durations for respawn attempts.
 const RESPAWN_BACKOFF: [Duration; 3] = [
     Duration::from_secs(1),
@@ -1313,6 +1316,11 @@ struct WorkerSlot {
     /// completed proof. Each also counts in `deaths_without_proof`, so a card that hangs is set
     /// aside as one whose worker dies; this count only says when to page (`note_hang`).
     hangs_without_proof: u32,
+    /// How many times in a row this slot was set aside for deaths or hangs mid-proof with no proof
+    /// completed since (`note_death_mid_proof`): each doubles its cooldown (`retire_cooldown`), so a
+    /// card whose worker starts but fails every proof is not handed three jobs every five minutes
+    /// for ever.
+    set_asides_without_proof: u32,
     /// When this slot's last exchange with its worker (a proof, benchmark, warm-up or
     /// measurement) ended: M9's growth net tells a settled idle footprint by it.
     last_use: Option<LastUse>,
@@ -7897,6 +7905,7 @@ impl WorkerPool {
                                 proofs_since_spawn: 0,
                                 deaths_without_proof: 0,
                                 hangs_without_proof: 0,
+                                set_asides_without_proof: 0,
                                 last_use: None,
                             }),
                             vram_bytes: gpu_vram_bytes(
@@ -7955,6 +7964,7 @@ impl WorkerPool {
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
                         hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_use: None,
                     };
                     if let Some(reason) = declined {
@@ -8069,6 +8079,7 @@ impl WorkerPool {
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
                         hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -8193,6 +8204,7 @@ impl WorkerPool {
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
                         hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -18997,6 +19009,7 @@ impl WorkerPool {
         if let Ok(WorkerResponse::ProofResult { .. }) = &proof_response {
             slot.deaths_without_proof = 0;
             slot.hangs_without_proof = 0;
+            slot.set_asides_without_proof = 0;
             let began = eta_track
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -19361,11 +19374,12 @@ impl WorkerPool {
         if slot.deaths_without_proof < MAX_RESPAWN_FAILURES {
             return;
         }
+        slot.set_asides_without_proof = slot.set_asides_without_proof.saturating_add(1);
         tracing::error!(
-            "Worker {key} died in each of its last {} proofs without completing one; the card is \
-             set aside for {} min and then tried again",
+            "Worker {key} died or stopped answering in each of its last {} proofs without \
+             completing one; the card is set aside for {} min and then tried again",
             slot.deaths_without_proof,
-            RETIRE_COOLDOWN.as_secs() / 60
+            Self::retire_cooldown(slot).as_secs() / 60
         );
         slot.deaths_without_proof = 0;
         slot.consecutive_failures = slot.consecutive_failures.max(MAX_RESPAWN_FAILURES);
@@ -19383,10 +19397,10 @@ impl WorkerPool {
         if hangs >= 2 {
             tracing::error!(
                 "PAGE: CARD-HUNG {key} — its worker stopped answering in {hangs} proofs in a row \
-                 and was killed each time; after {MAX_RESPAWN_FAILURES} the card is set aside for \
-                 {} min and then tried again. If it goes on, restart the display driver \
-                 (Win+Ctrl+Shift+B on Windows) or the PC, and keep the driver's hang recovery on.",
-                RETIRE_COOLDOWN.as_secs() / 60
+                 and was killed each time; after {MAX_RESPAWN_FAILURES} the card is set aside \
+                 (5 min, twice as long each time it fails again, up to 2 h) and then tried again. \
+                 If it goes on, restart the display driver (Win+Ctrl+Shift+B on Windows) or the \
+                 PC, and keep the driver's hang recovery on."
             );
         }
         Self::note_death_mid_proof(slot, key);
@@ -19697,7 +19711,17 @@ impl WorkerPool {
         slot.consecutive_failures < MAX_RESPAWN_FAILURES
             || slot
                 .last_failure
-                .is_some_and(|t| t.elapsed() >= RETIRE_COOLDOWN)
+                .is_some_and(|t| t.elapsed() >= Self::retire_cooldown(slot))
+    }
+
+    /// How long `slot` stays set aside once retired: `RETIRE_COOLDOWN`, doubled for each time in a
+    /// row it was set aside for deaths or hangs mid-proof with no proof completed since, up to
+    /// `RETIRE_COOLDOWN_MAX`.
+    fn retire_cooldown(slot: &WorkerSlot) -> Duration {
+        let doublings = slot.set_asides_without_proof.saturating_sub(1).min(16);
+        RETIRE_COOLDOWN
+            .saturating_mul(1u32 << doublings)
+            .min(RETIRE_COOLDOWN_MAX)
     }
 
     /// Whether a slot with no live worker counts toward its backend's health, which is what new
@@ -19717,7 +19741,7 @@ impl WorkerPool {
             && slot.consecutive_failures >= MAX_RESPAWN_FAILURES
             && slot
                 .last_failure
-                .is_none_or(|t| t.elapsed() >= RETIRE_COOLDOWN)
+                .is_none_or(|t| t.elapsed() >= Self::retire_cooldown(slot))
     }
 
     /// Tries a fresh worker on every prove slot whose retirement's cooldown is over
@@ -19766,7 +19790,7 @@ impl WorkerPool {
                     tracing::warn!(
                         "Worker {key} still cannot start after its cooldown ({msg}): its card stays \
                          set aside for another {} min",
-                        RETIRE_COOLDOWN.as_secs() / 60
+                        Self::retire_cooldown(&slot).as_secs() / 60
                     );
                     slot.last_spawn_error = Some(msg);
                     slot.last_failure = Some(Instant::now());
@@ -19837,7 +19861,7 @@ impl WorkerPool {
         // so a transient (driver/thermal reset) doesn't kill the GPU for the process.
         if slot.consecutive_failures >= MAX_RESPAWN_FAILURES {
             if let Some(last) = slot.last_failure {
-                if last.elapsed() >= RETIRE_COOLDOWN {
+                if last.elapsed() >= Self::retire_cooldown(slot) {
                     tracing::info!(
                         "Worker {}:{} cooled down after {:?} idle — clearing retirement, retrying",
                         slot.backend,
@@ -20364,6 +20388,7 @@ impl WorkerPool {
                     proofs_since_spawn: 0,
                     deaths_without_proof: 0,
                     hangs_without_proof: 0,
+                    set_asides_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -20409,6 +20434,7 @@ impl WorkerPool {
                     proofs_since_spawn: 0,
                     deaths_without_proof: 0,
                     hangs_without_proof: 0,
+                    set_asides_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -20482,6 +20508,7 @@ impl WorkerPool {
                 proofs_since_spawn: 0,
                 deaths_without_proof: 0,
                 hangs_without_proof: 0,
+                set_asides_without_proof: 0,
                 last_use: None,
             }),
             vram_bytes: None,
@@ -21916,6 +21943,7 @@ mod tests {
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
             hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_spawn_error: None,
             last_use: None,
         };
@@ -22365,6 +22393,7 @@ mod tests {
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
                         hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -26046,6 +26075,7 @@ mod tests {
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
             hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         }
     }
@@ -26107,6 +26137,37 @@ mod tests {
             let skipped = src[..at].rfind(&skip).expect("the skip is there");
             assert!(at - skipped < 400, "right before the respawn");
         }
+    }
+
+    /// Each time in a row a card is set aside for deaths or hangs mid-proof with no proof
+    /// completed since, it stays out twice as long (5, 10, 20 min ... up to 2 h), so a card whose
+    /// worker starts but fails every proof is not handed three jobs every five minutes for ever. A
+    /// completed proof starts it over.
+    #[test]
+    fn a_card_set_aside_again_and_again_stays_out_longer_each_time() {
+        let mut slot = slot_with(0, None, false);
+        let mut cooldowns = Vec::new();
+        for _ in 0..7 {
+            for _ in 0..MAX_RESPAWN_FAILURES {
+                slot.consecutive_failures = 0;
+                WorkerPool::note_death_mid_proof(&mut slot, "risc0:cuda:0");
+            }
+            cooldowns.push(WorkerPool::retire_cooldown(&slot).as_secs() / 60);
+        }
+        assert_eq!(cooldowns, [5, 10, 20, 40, 80, 120, 120]);
+        slot.last_failure = Some(Instant::now() - RETIRE_COOLDOWN - Duration::from_secs(1));
+        assert!(!WorkerPool::slot_eligible(&slot), "5 min is not enough now");
+        // (Only where the clock goes back two hours: an `Instant` cannot precede the boot.)
+        if let Some(long_ago) = Instant::now().checked_sub(RETIRE_COOLDOWN_MAX) {
+            slot.last_failure = Some(long_ago);
+            assert!(WorkerPool::slot_eligible(&slot));
+        }
+        // Started over by a completed proof (in `prove_on_slot`).
+        let src = include_str!("dispatcher.rs");
+        assert!(src.contains(concat!(
+            "            slot.hangs_without_proof = 0;\n",
+            "            slot.set_asides_without_proof = 0;"
+        )));
     }
 
     /// A dead slot inside its own respawn backoff window must not be considered dispatchable:
@@ -26256,6 +26317,7 @@ mod tests {
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
             hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         };
         let result = WorkerPool::respawn(&mut slot);
@@ -26286,6 +26348,7 @@ mod tests {
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
             hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         };
         // With consecutive_failures=1, backoff is RESPAWN_BACKOFF[1] = 5s.
@@ -26315,6 +26378,7 @@ mod tests {
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
             hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         };
         let result = WorkerPool::respawn(&mut slot);
@@ -26408,6 +26472,7 @@ mod tests {
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
             hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         };
         let result = pool.ensure_alive(&mut slot, &pid);
@@ -26442,6 +26507,7 @@ mod tests {
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
             hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         };
         let result = pool.ensure_alive(&mut slot, &pid);
@@ -26699,6 +26765,7 @@ mod declined_backend_tests {
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
             hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         }
     }
@@ -27401,6 +27468,7 @@ impl WorkerSlot {
             proofs_since_spawn: self.proofs_since_spawn,
             deaths_without_proof: 0,
             hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: self.last_use,
         }
     }
@@ -27425,6 +27493,7 @@ impl WorkerSlot {
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
             hangs_without_proof: 0,
+            set_asides_without_proof: 0,
             last_use: None,
         }
     }
@@ -27465,6 +27534,7 @@ mod bus_id_locking_tests {
                     proofs_since_spawn: 0,
                     deaths_without_proof: 0,
                     hangs_without_proof: 0,
+                    set_asides_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -28210,6 +28280,7 @@ mod spill_and_cap_tests {
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
                         hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_spawn_error: None,
                         last_use: None,
                     }),
@@ -29121,6 +29192,7 @@ mod learned_host_peak_tests {
                 proofs_since_spawn: 0,
                 deaths_without_proof: 0,
                 hangs_without_proof: 0,
+                set_asides_without_proof: 0,
                 last_spawn_error: None,
                 last_use: None,
             }),
@@ -30001,6 +30073,7 @@ mod recycle_tests {
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
                         hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_spawn_error: None,
                         last_use: None,
                     }),
@@ -30314,6 +30387,7 @@ mod sp1_metal_coexist_tests {
                         consecutive_failures: 0,
                         deaths_without_proof: 0,
                         hangs_without_proof: 0,
+                        set_asides_without_proof: 0,
                         last_failure: None,
                         declined: None,
                         last_spawn_error: None,
