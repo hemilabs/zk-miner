@@ -3853,11 +3853,6 @@ fn unix_now() -> u64 {
 /// running out, means the growth may be what ran out.
 const FOREIGN_GROWTH_TOLERANCE: u64 = 256 * 1024 * 1024;
 
-/// SP1 proofs in a row that may fail on a slot (`WorkerPool::sp1_prove_errors`) before its worker,
-/// and so its GPU server, is restarted. Two: one bad program costs no restart, and a server that
-/// can no longer prove costs two jobs rather than every job until the miner restarts.
-const SP1_PROVE_ERRORS_BEFORE_RECYCLE: u32 = 2;
-
 /// Whether an SP1 out-of-memory may be recorded as the card's (`PendingSp1Cap::record`): only when
 /// what another program held is known both when the proof was admitted and when it ran out, and did
 /// not grow by more than [`FOREIGN_GROWTH_TOLERANCE`]. A card that could not be read either time,
@@ -4835,12 +4830,6 @@ pub struct WorkerPool {
     /// By slot key, since when the card has had room for a larger SP1 configuration than its worker
     /// runs at (`regrow_sp1_slots` acts once that has lasted [`SP1_REGROW_SETTLE`]).
     sp1_regrow_fits_since: Mutex<HashMap<String, Instant>>,
-    /// SP1 proofs in a row that failed on each slot, other than for its memory or its program
-    /// (`note_sp1_prove_error`). A proof's failure reaches the worker as its server's bare
-    /// "controller task failed", whatever went wrong inside, so a server left unable to prove (an
-    /// out-of-memory its fork did not report, say) failed every proof it was given while the
-    /// worker, which answered, was kept.
-    sp1_prove_errors: Mutex<HashMap<String, u32>>,
     /// Slots whose running proof Windows is paging off its card (`SpillWatch`), for the dashboard.
     /// Shared with each proof's watch thread; read without a slot's lock (`gpu_spills`).
     gpu_spills: Arc<Mutex<HashMap<String, GpuSpill>>>,
@@ -6287,7 +6276,6 @@ impl WorkerPool {
             sp1_run_caps: Mutex::new(HashMap::new()),
             sp1_regrow_waits: Mutex::new(HashMap::new()),
             sp1_regrow_fits_since: Mutex::new(HashMap::new()),
-            sp1_prove_errors: Mutex::new(HashMap::new()),
             gpu_spills: Arc::new(Mutex::new(HashMap::new())),
             admitted_foreign: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "testing"))]
@@ -18182,10 +18170,6 @@ impl WorkerPool {
                 );
                 if slot.backend == zkminer_prover_protocol::BACKEND_SP1 {
                     self.confirm_sp1_shard_cap(key, &slot, entry.vram_bytes, program_hash(elf));
-                    self.sp1_prove_errors
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(key);
                 }
                 low_water.sample();
                 self.learn_host_peak(key, po2, low_water.tree_ram_peak(), low_water.tree_peak());
@@ -18208,8 +18192,9 @@ impl WorkerPool {
                     succinct,
                 }))
             }
-            // A witness proof's execution that did not reproduce its bundle. The worker and its slot
-            // are fine: the outcome is the job's, and typed, so the caller never reads it from text.
+            // A witness proof's execution that did not reproduce its bundle. The outcome is the
+            // job's, not the slot's, and typed, so the caller never reads it from text. Its
+            // worker answers no later job all the same (`end_unproven_worker`).
             WorkerResponse::JournalDiverged {
                 journal,
                 journal_len,
@@ -18223,6 +18208,7 @@ impl WorkerPool {
                     "Witness proof on {key} diverged from its bundle (exit kind {exit_kind}, code \
                      {exit_code}, {journal_len} journal bytes, {cycles} cycles): nothing proven"
                 );
+                Self::end_unproven_worker(&mut slot, entry, key);
                 Ok(SlotProof::JournalDiverged(JournalDivergence {
                     slot_key: key.to_string(),
                     journal,
@@ -18359,29 +18345,43 @@ impl WorkerPool {
                     } else {
                         Self::mark_slot_failed(&mut slot, entry);
                     }
-                } else if slot.backend == zkminer_prover_protocol::BACKEND_SP1
-                    && !matches!(kind, ErrorKind::InvalidInput | ErrorKind::ProgramMismatch)
-                    && self.note_sp1_prove_error(key)
-                {
-                    // A fresh worker brings a fresh server. Not counted as a failure: a program
-                    // that cannot be proved fails the same way on a healthy server.
-                    tracing::warn!(
-                        "Worker {key}: {SP1_PROVE_ERRORS_BEFORE_RECYCLE} SP1 proofs in a row failed; \
-                         restarting it and its GPU server"
-                    );
-                    entry.clear_pid();
-                    if let Some(h) = slot.handle.as_mut() {
-                        h.kill();
-                    }
-                    Self::mark_slot_dead(&mut slot, entry);
+                } else {
+                    // Whatever else it says went wrong: not counted against the slot (a program
+                    // that cannot be proved fails the same way on a healthy worker), and its
+                    // worker answers no later job (`end_unproven_worker`). For SP1 the fresh
+                    // worker brings a fresh GPU server, which may be what could no longer prove.
+                    Self::end_unproven_worker(&mut slot, entry, key);
                 }
                 Err(anyhow::Error::new(typed))
             }
             WorkerResponse::Cancelled { .. } => {
+                Self::end_unproven_worker(&mut slot, entry, key);
                 bail!("Proof cancelled for worker {key}")
             }
-            other => bail!("Unexpected response from {key}: {other:?}"),
+            other => {
+                Self::end_unproven_worker(&mut slot, entry, key);
+                bail!("Unexpected response from {key}: {other:?}")
+            }
         }
+    }
+
+    /// Ends the worker of `slot` after a request it answered with anything but a proof (an error
+    /// of any kind, a diverged witness run, a frame that is no answer to a proof).
+    ///
+    /// A proof's guest may take over the worker that proves it, and a worker that was kept after
+    /// such an answer went on to answer the next jobs it was handed: up to the proofs a worker
+    /// runs before it is recycled, each failed, and each job blamed, by one frame. Honest proofs
+    /// rarely fail, so the cost is a worker start per failed job. Not a failure of the slot.
+    fn end_unproven_worker(slot: &mut WorkerSlot, entry: &WorkerEntry, key: &str) {
+        tracing::info!(
+            "Worker {key} answered without a proof: ending it, the next proof starts a fresh one"
+        );
+        // PID first: the kill reaps, after which the number may be reused.
+        entry.clear_pid();
+        if let Some(h) = slot.handle.as_mut() {
+            h.retire();
+        }
+        Self::mark_slot_dead(slot, entry);
     }
 
     /// Cancel an in-flight proof on a specific backend.
@@ -18425,23 +18425,6 @@ impl WorkerPool {
             }
         }
         Ok(())
-    }
-
-    /// Counts a failed SP1 proof on `key` (see `sp1_prove_errors`): true, and the count starts
-    /// over, at the [`SP1_PROVE_ERRORS_BEFORE_RECYCLE`]th in a row, when its worker is to be
-    /// restarted.
-    fn note_sp1_prove_error(&self, key: &str) -> bool {
-        let mut errors = self
-            .sp1_prove_errors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let n = errors.entry(key.to_string()).or_insert(0);
-        *n += 1;
-        if *n >= SP1_PROVE_ERRORS_BEFORE_RECYCLE {
-            errors.remove(key);
-            return true;
-        }
-        false
     }
 
     /// Mark a worker slot as failed: clear handle, zero PID, increment failure counter.
@@ -21877,39 +21860,6 @@ mod tests {
         });
         assert!(r.unwrap_err().is::<BenchmarkLowered>());
         assert_eq!(runs.get(), SPILL_RUN_ATTEMPTS);
-    }
-
-    /// The second SP1 proof in a row to fail restarts its worker, and the count starts over; a
-    /// proof that succeeds clears it.
-    #[test]
-    fn a_second_sp1_prove_error_in_a_row_restarts_the_worker() {
-        let pool = pool_with_keys(&["sp1:cuda:0", "sp1:cuda:1"]);
-        assert!(!pool.note_sp1_prove_error("sp1:cuda:0"));
-        assert!(!pool.note_sp1_prove_error("sp1:cuda:1"), "per slot");
-        assert!(pool.note_sp1_prove_error("sp1:cuda:0"));
-        assert!(
-            !pool.note_sp1_prove_error("sp1:cuda:0"),
-            "the count started over"
-        );
-        // A proved SP1 proof clears its slot's count, where it confirms the slot's cap.
-        let production = include_str!("dispatcher.rs")
-            .split_once(
-                "
-#[cfg(test)]",
-            )
-            .unwrap()
-            .0;
-        let success = production
-            .split_once(
-                "self.confirm_sp1_shard_cap(key, &slot, entry.vram_bytes, program_hash(elf));",
-            )
-            .expect("the success path")
-            .1;
-        assert!(
-            success[..200].contains(".sp1_prove_errors") && success[..300].contains(".remove(key)"),
-            "{}",
-            &success[..300]
-        );
     }
 
     #[test]

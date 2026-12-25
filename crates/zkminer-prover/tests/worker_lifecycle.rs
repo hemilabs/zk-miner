@@ -2436,6 +2436,66 @@ fn a_replaced_sp1_measure_worker_is_set_up_before_the_next_request() {
     );
 }
 
+// ---- A prove worker that answered without a proof is not asked again ----
+
+/// A proof's guest may take over the worker that proves it. Kept after an error, such a worker
+/// failed the next jobs it was handed, other submitters' among them, with one frame each: here one
+/// that proves its first job and answers every later one "this ELF is not the job's program". The
+/// worker is ended after any request it did not answer with a proof, so the job after the failed
+/// one is proved by a fresh worker, and that is not held against the card.
+#[test]
+fn a_prove_worker_that_answered_without_a_proof_is_not_asked_again() {
+    use zkminer_prover_protocol::types::{ErrorKind, WorkerProofError};
+    for kind in ["program_mismatch", "invalid_input", "proof_failed"] {
+        let mut env = mock_env("", "");
+        env.insert("MOCK_PROVE_ERROR_KIND".to_string(), kind.to_string());
+        env.insert("MOCK_PROVE_ERROR_AFTER".to_string(), "1".to_string());
+        let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+        pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+            .expect("failed to spawn mock worker");
+        let prove = |pool: &WorkerPool| {
+            pool.prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+        };
+        let first = pool.test_pid("mock:generic").unwrap();
+        prove(&pool).expect("its first job is proved");
+        assert_eq!(
+            pool.test_pid("mock:generic"),
+            Some(first),
+            "a proof keeps its worker"
+        );
+
+        let err = prove(&pool).expect_err("it fails the second");
+        let typed = err
+            .downcast_ref::<WorkerProofError>()
+            .unwrap_or_else(|| panic!("{kind}: typed: {err:#}"));
+        assert!(
+            matches!(
+                (kind, &typed.kind),
+                ("program_mismatch", ErrorKind::ProgramMismatch)
+                    | ("invalid_input", ErrorKind::InvalidInput)
+                    | ("proof_failed", ErrorKind::ProofFailed)
+            ),
+            "{kind}: {:?}",
+            typed.kind
+        );
+        assert_eq!(
+            pool.test_has_handle("mock:generic"),
+            Some(false),
+            "{kind}: the worker that answered without a proof was kept"
+        );
+        assert!(!process_exists(first), "{kind}: and still runs");
+        assert_eq!(
+            pool.test_consecutive_failures("mock:generic"),
+            Some(0),
+            "{kind}: a job's failure is not the card's"
+        );
+
+        let out = prove(&pool).expect("the next job is proved by a fresh worker");
+        assert_eq!(out.cycles, 1000);
+        assert_ne!(pool.test_pid("mock:generic"), Some(first));
+    }
+}
+
 // ---- A worker cannot keep the miner waiting ----
 
 /// More than any pipe holds, so that sending it to a worker that does not read waits.

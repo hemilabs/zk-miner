@@ -58,8 +58,10 @@
 //!   `unknown` for `None`. Default: 0.
 //! - `MOCK_PROTOCOL_VERSION`: the protocol version HelloAck reports. Default: this build's.
 //! - `MOCK_PROVE_ERROR_KIND`: answer every Prove with a `WorkerResponse::Error` of this kind
-//!   (`resource_exhausted`, `proof_failed` or `invalid_input`), and `MOCK_PROVE_ERROR_MESSAGE` as
-//!   its message.
+//!   (`resource_exhausted`, `proof_failed`, `invalid_input` or `program_mismatch`), and
+//!   `MOCK_PROVE_ERROR_MESSAGE` as its message. `MOCK_PROVE_ERROR_AFTER`: how many Proves this
+//!   process answers with a proof first (default 0), as a worker that a proof's guest took over
+//!   may fail every later job.
 //! - `MOCK_OOM_UNLESS_CAP_AT_MOST`: answer a Prove, and a Benchmark, with a `ResourceExhausted`
 //!   error unless `ZKMINER_SP1_ELEMENT_THRESHOLD_CAP` (the SP1 shard-size cap the dispatcher spawns
 //!   a worker with) is set to at most this: a program, or a card, that fits only at the smaller size.
@@ -300,6 +302,11 @@ fn main() {
         .map(|v| v.trim().parse().expect("MOCK_DEAF_AFTER_COMMANDS"));
     let mut commands = 0u32;
     let mut first = true;
+    let prove_error_after: u32 = std::env::var("MOCK_PROVE_ERROR_AFTER")
+        .ok()
+        .map(|v| v.trim().parse().expect("MOCK_PROVE_ERROR_AFTER"))
+        .unwrap_or(0);
+    let mut proves = 0u32;
     let lie_after: Option<u32> = std::env::var("MOCK_EXECUTE_LIE_AFTER")
         .ok()
         .map(|v| v.trim().parse().expect("MOCK_EXECUTE_LIE_AFTER"));
@@ -455,10 +462,14 @@ fn main() {
                     continue;
                 }
                 let oom = oom_at_cap;
+                let proved_before = proves;
+                proves += 1;
                 let error_kind = match std::env::var("MOCK_PROVE_ERROR_KIND").as_deref() {
+                    Ok(_) if proved_before < prove_error_after => None,
                     Ok("resource_exhausted") => Some(ErrorKind::ResourceExhausted),
                     Ok("proof_failed") => Some(ErrorKind::ProofFailed),
                     Ok("invalid_input") => Some(ErrorKind::InvalidInput),
+                    Ok("program_mismatch") => Some(ErrorKind::ProgramMismatch),
                     Ok(other) => panic!("MOCK_PROVE_ERROR_KIND={other}"),
                     Err(_) => oom.then_some(ErrorKind::ResourceExhausted),
                 };

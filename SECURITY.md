@@ -805,6 +805,13 @@ such a worker can make the miner believe, on every platform:
   and given up to a claimed proof that needs the memory), so SP1 jobs are measured no faster than
   its measure workers are set up: `ZKMINER_SP1_MEASURE_WORKERS` (default 2, 1 on macOS, at most
   8) raises that on a host with cores and memory to spare.
+- **A prove worker that answers without a proof is replaced.** A worker that answers a proof
+  request with anything but a proof (an error of any kind: the guest failed, its input or its
+  program was refused; or a witness run that did not reproduce its bundle) is ended, and the next
+  proof on that card starts a fresh one. Before, only an out-of-memory ended it, and a worker that
+  a guest had taken over could fail each of the next jobs it was handed, and have each blamed,
+  with one frame. It is not held against the card. The cost is a worker start per failed job
+  (for SP1 its GPU server too), and honest proofs rarely fail.
 
 ## Windows workers: Low integrity
 
