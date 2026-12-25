@@ -470,6 +470,49 @@ pub fn todays_log_path() -> PathBuf {
     ))
 }
 
+/// The target of a log line for the log file only: what the miner also printed to its console
+/// itself (a force exit's report, the last error, the headless banner), which the console's log
+/// layer would print a second time.
+pub const FILE_ONLY: &str = "zkminer::file_only";
+
+/// The log file's writer guard, kept until [`flush_file_log`] (dropping it writes out what the
+/// file's writer still holds).
+static FILE_GUARD: std::sync::Mutex<Option<tracing_appender::non_blocking::WorkerGuard>> =
+    std::sync::Mutex::new(None);
+
+/// Keep the log file's writer guard (a run's) until the process exits ([`flush_file_log`]).
+pub fn keep_file_guard(guard: tracing_appender::non_blocking::WorkerGuard) {
+    *FILE_GUARD.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard);
+}
+
+/// Whether this process logs to a file ([`keep_file_guard`]).
+pub fn file_log_active() -> bool {
+    FILE_GUARD
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some()
+}
+
+/// Before the process exits: what the log file's writer still holds is written out (a force exit
+/// or an exit code skips the destructors that did it). Lines logged after it reach no file. On a
+/// thread of its own, given 2 s: the writer's shutdown may print with `println!`, which waits on a
+/// paused console and panics on one gone away, and an exit must still exit.
+pub fn flush_file_log() {
+    let Some(guard) = FILE_GUARD.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+        return;
+    };
+    let (done, wait) = std::sync::mpsc::channel();
+    let dropper = std::thread::Builder::new()
+        .name("zkminer-log-flush".into())
+        .spawn(move || {
+            drop(guard);
+            let _ = done.send(());
+        });
+    if dropper.is_ok() {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+    }
+}
+
 /// The daily rolling `zkminer.log` in `dir`, two weeks of it (the dashboard's and a headless run's).
 pub fn rolling_file(dir: &Path) -> tracing_appender::rolling::RollingFileAppender {
     // The directory first, as the dashboard's path does (W10-DOC): the builder prunes old files
@@ -545,7 +588,7 @@ where
                 .with_target(false)
                 .with_ansi(ansi)
                 .with_filter(tracing_subscriber::filter::filter_fn(move |m| {
-                    worker_to_stderr || m.target() != "worker"
+                    (worker_to_stderr || m.target() != "worker") && m.target() != FILE_ONLY
                 }))
                 .with_filter(writer_filter(filter)),
         )

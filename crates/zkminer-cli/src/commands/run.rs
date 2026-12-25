@@ -955,8 +955,9 @@ pub(crate) fn force_exit() -> ! {
     let live = held.live(now);
     if let Some(caveat) = held.caveat() {
         writeln_err(&format!("\n{caveat}"));
+        tracing::warn!("{caveat}");
     }
-    writeln_err(&format!(
+    let report = format!(
         "\nForce exit — in-flight jobs left locked on-chain{}.",
         if live.is_empty() {
             String::new()
@@ -970,7 +971,11 @@ pub(crate) fn force_exit() -> ! {
                     .unwrap_or_else(|| "soon".into())
             )
         }
-    ));
+    );
+    // In the log file too: the console may show nothing (a service's), and the file is what is
+    // read afterwards.
+    tracing::error!(target: crate::logging::FILE_ONLY, "{}", report.trim());
+    writeln_err(&report);
     // A stake being sent or not yet confirmed: say what to check, and answer its request.
     if let Some(left) = zkminer_tui::stake::stake_in_flight() {
         if let Some(note) = zkminer_tui::stake::outstanding_note(&left) {
@@ -7247,7 +7252,7 @@ pub async fn run(
         let first = super::signals_windows::first_interrupt_does();
         #[cfg(not(windows))]
         let first = "it finishes the jobs in flight first";
-        say_out(&format!(
+        let banner = format!(
             "zkminer running in headless mode. Press Ctrl+C{} to stop ({first}). SIGTERM (`kill`, \
              `docker stop`, a plain systemd stop) releases every held job at once, at a 5-30% \
              penalty each.",
@@ -7256,7 +7261,9 @@ pub async fn run(
             } else {
                 " (or run `zkminer stop`)"
             }
-        ));
+        );
+        tracing::info!(target: crate::logging::FILE_ONLY, "{banner}");
+        say_out(&banner);
         // Wait for the FIRST signal.
         #[cfg(any(unix, windows))]
         while *sig_rx.borrow() == 0 {

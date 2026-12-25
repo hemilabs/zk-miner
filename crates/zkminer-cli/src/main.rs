@@ -747,12 +747,19 @@ fn rust_log_in_use(rust_log: Option<String>) -> Option<String> {
 /// every URL cut to its scheme and host: an RPC client's error embeds the request URL, and an
 /// operator's RPC URL carries its API key in the path, the query or the userinfo.
 fn main() -> std::process::ExitCode {
+    // A panic that unwinds out of the run still writes out the console and the log file, and
+    // puts the console's mode back.
+    let _exit = console::BeforeExit;
     let code = match run_cli() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
+            let text = format!("Error: {}", main_error_text(&e));
+            if logging::file_log_active() {
+                tracing::error!(target: logging::FILE_ONLY, "{text}");
+            }
             // Through the console queue, after what a run queued before it: a stderr nobody reads
             // (a stalled service pipe, a paused console) must not keep the process from exiting.
-            console::err_line(&format!("Error: {}", main_error_text(&e)));
+            console::err_line(&text);
             std::process::ExitCode::FAILURE
         }
     };
@@ -901,8 +908,6 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
     // to a file and shut down. Run headless instead, and say so.
     let no_terminal = tui_requested && !stdout_is_terminal();
     let is_tui = tui_requested && !no_terminal;
-    // Hold the log guard until main() returns so the non-blocking writer flushes on shutdown.
-    let mut _log_guard: Option<tracing_appender::non_blocking::WorkerGuard> = None;
     let log_filter_warning: Option<String>;
 
     if is_tui {
@@ -933,7 +938,8 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             .build(&log_dir)
             .unwrap_or_else(|_| tracing_appender::rolling::daily(&log_dir, "zkminer.log"));
         let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-        _log_guard = Some(guard);
+        // Kept until the process exits, so the non-blocking writer flushes then.
+        logging::keep_file_guard(guard);
 
         let (filter, rust_log_refused) = log_filter(
             cli.verbose,
@@ -972,6 +978,8 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         } else {
             zkminer_prover::worker::WorkerOutput::Tally
         });
+        // The lines a worker's output forwards to stderr go through the console queue as well.
+        zkminer_prover::worker::set_forward_line_writer(console::err_line);
         // `doctor` prints its own report; the probes' INFO lines would only interleave with it.
         let quiet = if matches!(cli.command, Commands::Doctor) {
             "error"
@@ -987,7 +995,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         if matches!(cli.command, Commands::Run { mock: false, .. }) {
             // A headless run (a service's included) also keeps the rolling file and its pages,
             // which a service wrapper may otherwise drop with stderr (review 6 D1).
-            _log_guard = Some(logging::init_headless_run(&filter, &logging::logs_dir()));
+            logging::keep_file_guard(logging::init_headless_run(&filter, &logging::logs_dir()));
             // NSSM keeps every file it rotates: keep the newest few of the service's.
             #[cfg(windows)]
             commands::windows_service::prune_rotated_service_logs();

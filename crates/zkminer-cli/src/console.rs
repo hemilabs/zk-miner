@@ -335,8 +335,19 @@ pub fn before_exit() {
     if let Some(queue) = QUEUE.get() {
         queue.flush(EXIT_FLUSH);
     }
+    crate::logging::flush_file_log();
     #[cfg(windows)]
     restore_console_mode();
+}
+
+/// [`before_exit`] when dropped: held by `main`, so a panic that unwinds out of the run puts the
+/// console's mode back as well (a crash or a kill cannot).
+pub struct BeforeExit;
+
+impl Drop for BeforeExit {
+    fn drop(&mut self) {
+        before_exit();
+    }
 }
 
 /// Windows: the console input `zkminer run` turned QuickEdit off on (null: none), and its mode

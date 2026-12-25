@@ -469,6 +469,29 @@ pub enum WorkerOutput {
 /// The current [`WorkerOutput`], as its index.
 static WORKER_OUTPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
+/// Where a forwarded `[WITSUM]` / `[EVALCHECK_DIFF]` line goes on stderr: the miner's console queue
+/// ([`set_forward_line_writer`]), so that a stderr nobody reads (a paused console, a service
+/// wrapper's stalled pipe) holds no worker's drain thread, and through it the worker.
+static FORWARD_LINE: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Send forwarded worker lines to `write` ([`FORWARD_LINE`]); the first call wins.
+pub fn set_forward_line_writer(write: fn(&str)) {
+    let _ = FORWARD_LINE.set(write);
+}
+
+/// A forwarded line, to [`FORWARD_LINE`]'s writer, or to stderr itself where none is set. Not
+/// `eprintln!`, which panics on a terminal gone away (a hung-up session the miner outlives),
+/// taking the drain thread with it.
+fn forward_line(line: &str) {
+    match FORWARD_LINE.get() {
+        Some(write) => write(line),
+        None => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+    }
+}
+
 /// Set what happens to the output of every worker from now on (see [`WorkerOutput`]).
 pub fn set_worker_output(mode: WorkerOutput) {
     let index = match mode {
@@ -1582,10 +1605,7 @@ impl WorkerHandle {
                             );
                         }
                         if line.starts_with("[WITSUM]") || line.starts_with("[EVALCHECK_DIFF]") {
-                            // Not `eprintln!`, which panics on a terminal gone away (a hung-up
-                            // session the miner now outlives), taking this drain thread with it.
-                            use std::io::Write;
-                            let _ = writeln!(std::io::stderr(), "[worker:{backend_name}] {line}");
+                            forward_line(&format!("[worker:{backend_name}] {line}"));
                         }
                         tracing::warn!(target: "worker", "[worker:{backend_name}] {line}");
                     };
