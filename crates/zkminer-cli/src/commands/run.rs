@@ -807,6 +807,89 @@ async fn check_dashboard(state: &zkminer_tui::state::SharedState) {
     }
 }
 
+/// How the dashboard ended when no stop had begun: `run_tui` returned on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DashboardEnd {
+    /// With no error: only once a force exit took the terminal back (the process is exiting).
+    Closed,
+    /// Drawing on the terminal failed: its console or the terminal itself went away.
+    Failed,
+    /// Its task panicked.
+    Panicked,
+}
+
+/// What the miner does then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterDashboard {
+    /// Stop as a drain does: the proofs in flight finish, and the locks nothing works on are
+    /// released.
+    Drain,
+    /// Carry on without it, as a headless miner, paged (`DASHBOARD-GONE`).
+    Headless,
+}
+
+/// What the miner does when the dashboard ended before any stop began (`ended`), on Windows
+/// (`windows`) or elsewhere. On Windows nothing else tells the miner that its terminal went away
+/// when its console host is ended, by a crash or by a Low worker a requester's guest broke out of:
+/// no console event comes, every console write then fails, and a drain would release the locks no
+/// proof is running for at their penalty and exit, with nothing to start the miner again. So the
+/// miner carries on without the dashboard, and a stop is asked for with `zkminer stop` (or a
+/// console event, which still arrives when the window is closed). Elsewhere a terminal that went
+/// away also hangs the miner up (SIGHUP), which starts a drain: that stays as it was.
+fn after_dashboard_end(ended: DashboardEnd, windows: bool) -> AfterDashboard {
+    match ended {
+        DashboardEnd::Failed | DashboardEnd::Panicked if windows => AfterDashboard::Headless,
+        DashboardEnd::Closed | DashboardEnd::Failed | DashboardEnd::Panicked => {
+            AfterDashboard::Drain
+        }
+    }
+}
+
+/// The page, and the line for the terminal (when it still shows anything), of a dashboard that
+/// ended (`why`) and that the miner carries on without ([`AfterDashboard::Headless`]); `log` is
+/// where its log is written.
+fn dashboard_gone_message(why: &str, log: &Path) -> String {
+    format!(
+        "the dashboard ended ({why}) and the miner carries on without it: it keeps mining and \
+         driving its locks, with its log in {}. `zkminer status` shows what it holds; to stop it, \
+         run `zkminer stop` from another terminal (`--keep-locks` keeps the locks for the next \
+         start)",
+        log.display()
+    )
+}
+
+#[cfg(test)]
+mod dashboard_end_tests {
+    use super::*;
+
+    /// On Windows a dashboard that can no longer draw (its console host ended: no event, every
+    /// write fails) or that panicked costs no lock: the miner carries on headless. Elsewhere it
+    /// drains as before (the terminal going away hangs the miner up, which drains too), and a
+    /// dashboard closed for a force exit drains everywhere (the process is exiting anyway).
+    #[test]
+    fn a_dashboard_that_cannot_draw_costs_no_lock_on_windows() {
+        use AfterDashboard::*;
+        use DashboardEnd::*;
+        assert_eq!(after_dashboard_end(Failed, true), Headless);
+        assert_eq!(after_dashboard_end(Panicked, true), Headless);
+        assert_eq!(after_dashboard_end(Closed, true), Drain);
+        for how in [Failed, Panicked, Closed] {
+            assert_eq!(after_dashboard_end(how, false), Drain, "{how:?}");
+        }
+        let text = dashboard_gone_message(
+            "The pipe is being closed. (os error 232)",
+            Path::new(r"C:\Users\op\.zkminer\logs\zkminer.log.2026-12-24"),
+        );
+        assert!(
+            text.contains("os error 232")
+                && text.contains("carries on")
+                && text.contains("`zkminer stop`")
+                && text.contains(r"logs\zkminer.log.2026-12-24"),
+            "{text}"
+        );
+    }
+}
+
 /// Report a step of the shutdown to the operator: on the dashboard's shutdown panel while it is open,
 /// else on stdout. (Each caller also logs it.)
 pub(crate) async fn shutdown_say(state: &zkminer_tui::state::SharedState, msg: impl Into<String>) {
@@ -7216,18 +7299,46 @@ pub async fn run(
             Some(r) => {
                 // Terminal is restored (raw mode off) and the TUI no longer owns the keyboard.
                 TUI_UP.store(false, std::sync::atomic::Ordering::SeqCst);
-                match r {
-                    Ok(Ok(())) => tracing::warn!("the dashboard closed — stopping (draining)"),
-                    Ok(Err(e)) => {
-                        tracing::error!(
-                            "TUI exited with an error: {e:#} — continuing into shutdown"
-                        )
+                let (how, why) = match &r {
+                    Ok(Ok(())) => (DashboardEnd::Closed, String::new()),
+                    Ok(Err(e)) => (DashboardEnd::Failed, format!("{e:#}")),
+                    Err(e) => (DashboardEnd::Panicked, e.to_string()),
+                };
+                match after_dashboard_end(how, cfg!(windows)) {
+                    AfterDashboard::Drain => {
+                        match how {
+                            DashboardEnd::Closed => {
+                                tracing::warn!("the dashboard closed — stopping (draining)")
+                            }
+                            DashboardEnd::Failed => tracing::error!(
+                                "TUI exited with an error: {why} — continuing into shutdown"
+                            ),
+                            DashboardEnd::Panicked => {
+                                tracing::error!("TUI task failed: {why} — continuing into shutdown")
+                            }
+                        }
+                        raise_stage(&sig_tx, 1);
                     }
-                    Err(e) => {
-                        tracing::error!("TUI task failed: {e} — continuing into shutdown")
+                    AfterDashboard::Headless => {
+                        let gone = dashboard_gone_message(&why, &crate::logging::todays_log_path());
+                        tracing::error!("PAGE: DASHBOARD-GONE — {gone}");
+                        // For a terminal that still shows something (the dashboard panicked).
+                        say_out(&format!("\nDASHBOARD GONE — {gone}."));
+                        // The status line a headless run logs (dropping its handle detaches it).
+                        if config.prover.status_line_secs > 0 {
+                            drop(spawn_status_line(
+                                state.clone(),
+                                Duration::from_secs(config.prover.status_line_secs),
+                            ));
+                        }
+                        // As a headless run: until the first stop (`zkminer stop`, a console event).
+                        while *sig_rx.borrow() == 0 {
+                            if sig_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
-                raise_stage(&sig_tx, 1);
             }
         }
         // Release the signal handler so the drain below still has the abandon/force ladder.

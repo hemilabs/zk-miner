@@ -1285,18 +1285,22 @@ Worth knowing:
   `docker exec <container> zkminer stop --keep-locks` (not `--wait`, which ends with the
   container); for a new image, start the new container on the same volume promptly. On
   Windows, the workers have consoles of their own, so Ctrl+C reaches only the miner.
-  Closing the console window gives the miner only seconds, so it stops as keep-locks: the
-  locks stay held for the next start (a lock too close to its deadline is released), and its
-  workers end with it. Signing out, restarting or shutting Windows down ends the miner without
-  warning (Windows does not tell a program that loads its graphics libraries, as the miner
-  does, that it is shutting down): it releases nothing, its locks stay in the journal, and a
+  Closing the console window gives the miner only seconds, so it stops as keep-locks: the locks
+  stay held for the next start (a lock too close to its deadline is released), and its workers end
+  with it. A dashboard that can no longer draw (its console's host process was ended, which sends
+  no event, or it failed) does not stop the miner on Windows: it carries on without it as a
+  headless miner would, mining and driving its locks, and pages `DASHBOARD-GONE`; stop it with
+  `zkminer stop`. With Low-integrity workers the miner labels its console's host as it labels
+  itself, so that no worker can end it. Signing out, restarting or shutting Windows down ends the
+  miner without warning (Windows does not tell a program that loads its graphics libraries, as the
+  miner does, that it is shutting down): it releases nothing, its locks stay in the journal, and a
   proof it was in the middle of counts as an interrupted one. Windows Update restarts a PC by
-  itself. Nothing starts the miner again unless you set that up: run it as the service below
-  (it starts at boot, before anyone signs in), or start it again yourself by the time `zkminer
-  status` prints. A restart of Windows does not wait for a service's drain either: the service
-  is ended seconds after it is asked to stop, with its locks kept. Before a restart you choose,
-  `zkminer stop --keep-locks --wait`. To be told when no miner is running with locks held,
-  schedule `zkminer status` (exit status 2) every few minutes; the event-log alert cannot say it.
+  itself. Nothing starts the miner again unless you set that up: run it as the service below (it
+  starts at boot, before anyone signs in), or start it again yourself by the time `zkminer status`
+  prints. A restart of Windows does not wait for a service's drain either: the service is ended
+  seconds after it is asked to stop, with its locks kept. Before a restart you choose, `zkminer
+  stop --keep-locks --wait`. To be told when no miner is running with locks held, schedule
+  `zkminer status` (exit status 2) every few minutes; the event-log alert cannot say it.
 
   Exit status 75 means it stopped with locks still held (or by keep-locks): start it again
   well before their deadlines. A miner killed outright (SIGKILL) picks its locks up the same way.

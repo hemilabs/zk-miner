@@ -663,8 +663,9 @@ fn console_host_finding(host: zkminer_prover::windows_sandbox::ConsoleHost) -> (
             Level::Warn,
             format!(
                 "this terminal's{} cannot be closed to Low-integrity workers: {why}. A requester's \
-                 guest that broke out of a worker could end it, and the terminal with it. Start the \
-                 miner from a terminal this account opened itself, not elevated",
+                 guest that broke out of a worker could end it, and the terminal with it (a miner \
+                 then carries on without its dashboard, paged DASHBOARD-GONE). Start the miner \
+                 from a terminal this account opened itself, not elevated",
                 pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
             ),
         ),

@@ -666,8 +666,9 @@ pub fn protect_console_host() {
         tracing::warn!(
             "the console host of the miner's terminal{} is not closed to Low-integrity workers: \
              {why}. A requester's guest that broke out of a worker could end it, and the terminal \
-             with it. Start the miner from a terminal this account opened itself, not elevated, \
-             to have it protected (`zkminer doctor` checks the terminal it is run in)",
+             with it (the miner would then carry on without its dashboard, paged \
+             DASHBOARD-GONE). Start the miner from a terminal this account opened itself, not \
+             elevated, to have it protected (`zkminer doctor` checks the terminal it is run in)",
             pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
         );
     }
