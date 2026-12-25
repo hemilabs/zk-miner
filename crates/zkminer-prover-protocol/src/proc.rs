@@ -67,6 +67,9 @@ const REAP_BUDGET: Duration = Duration::from_millis(200);
 /// Exists so a caller that must fit inside someone else's deadline can assert against the real
 /// number instead of a guess. The SP1 worker's handshake budget test does exactly that: before
 /// this existed it compared two constants and could not fail when the overhead grew.
+///
+/// Not in it: the spawn itself, which nothing bounds (the child's `timeout` starts once it has
+/// started). Such a caller also counts the time its calls really took.
 pub fn max_overhead() -> Duration {
     DRAIN_JOIN_BUDGET
         + REAP_BUDGET
@@ -227,7 +230,8 @@ impl Drop for ChildGuard {
 /// The bound is `timeout` plus a bounded tail: up to `DRAIN_JOIN_BUDGET` past it waiting for the
 /// capture threads, up to `REAP_BUDGET` reaping a killed child, and up to
 /// `(SPAWN_ATTEMPTS - 1) * SPAWN_RETRY_DELAY` of spawn retries. `max_overhead()` names the sum,
-/// and the SP1 worker's handshake-budget test asserts against it rather than guessing.
+/// and the SP1 worker's handshake-budget test asserts against it rather than guessing. `timeout`
+/// counts from when the child has started: the spawn's own time, which nothing bounds, comes on top.
 ///
 /// Deliberate details, each of which was a defect in one of the call sites this replaces:
 ///
@@ -277,8 +281,6 @@ fn run(
     cap: u64,
     stdout_sink: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
 ) -> Outcome {
-    let deadline = Instant::now() + timeout;
-
     cmd.stdin(Stdio::null()).stderr(Stdio::piped());
     match &stdout_sink {
         Some(_) => cmd.stdout(Stdio::piped()),
@@ -286,6 +288,7 @@ fn run(
     };
 
     // Retry a transient spawn failure, inside the same budget.
+    let retry_until = Instant::now() + timeout;
     let mut child = None;
     let mut last_err = None;
     for attempt in 0..SPAWN_ATTEMPTS {
@@ -299,7 +302,7 @@ fn run(
                 last_err = Some(e);
                 if !transient
                     || attempt + 1 == SPAWN_ATTEMPTS
-                    || Instant::now() + SPAWN_RETRY_DELAY >= deadline
+                    || Instant::now() + SPAWN_RETRY_DELAY >= retry_until
                 {
                     break;
                 }
@@ -315,6 +318,14 @@ fn run(
             return Outcome::SpawnFailed { err, transient };
         }
     };
+    // The child's budget starts once it has started. A spawn the system holds up (an anti-virus
+    // scan of a large image it has not seen, on its first start, takes seconds) must not use up the
+    // time the child is given to run: the child was killed at the first poll and reported
+    // `TimedOut` without having run. The spawn's own time is outside `timeout`, and outside
+    // `max_overhead`, because nothing here can bound it (neither CreateProcess nor fork/exec can be
+    // interrupted): a caller that must fit inside someone else's deadline counts the time each call
+    // really took, as the SP1 worker's handshake does.
+    let deadline = Instant::now() + timeout;
 
     let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut drainers = Vec::new();

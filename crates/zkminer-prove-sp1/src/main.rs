@@ -584,6 +584,8 @@ mod server_search_path_tests {
 const PROGRAM_ID_CHECK_ENV: &str = "ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK";
 
 fn main() {
+    // The handshake's probes count their time from here (`handshake_probe_timeout`).
+    let _ = WORKER_STARTED.set(Instant::now());
     // Windows, first, before any GPU runtime or library is touched: libraries loaded by name come
     // from beside this binary or System32 only, never from its current directory or `PATH`
     // (`zkminer_prover_protocol::trust::restrict_library_search`), as in the miner.
@@ -2945,12 +2947,17 @@ fn sp1_usability() -> Result<(), String> {
             return Err(why);
         }
     }
-    let (gpu_available, _) = detect_gpu();
-    if warmup::drives_cuda() && !gpu_available && !nvidia_gpu_in_proc() {
-        return Err(format!(
-            "no NVIDIA GPU detected ({NO_NVIDIA_GPU_SEEN}) and this SP1 worker is CUDA-only -- it \
-             has no CPU proving path"
-        ));
+    // Asked only of a CUDA server's worker, the one it matters to, and within what is left of the
+    // handshake: no time left reads as no answer, which only the second witness can make a decline.
+    if warmup::drives_cuda() {
+        let gpu_available = handshake_probe_timeout(NVIDIA_SMI_TIMEOUT, handshake_elapsed())
+            .is_some_and(|timeout| detect_gpu_within(timeout).0);
+        if !gpu_available && !nvidia_gpu_in_proc() {
+            return Err(format!(
+                "no NVIDIA GPU detected ({NO_NVIDIA_GPU_SEEN}) and this SP1 worker is CUDA-only -- \
+                 it has no CPU proving path"
+            ));
+        }
     }
 
     // If the server binary is already present it must actually EXECUTE. A prebuilt
@@ -2983,10 +2990,21 @@ fn sp1_usability() -> Result<(), String> {
 /// SP1 version, whatever its exit status ([`server_refusal`]: no server of another version, and none
 /// that cannot start, is ever replaced or started), then it must list what this worker needs of it
 /// (`server_capability`). A probe that cannot tell (it timed out, the wait failed, the start failed
-/// for a moment) leaves SP1 advertised: only what provably cannot work is declined.
+/// for a moment, the handshake had no time left for it) leaves SP1 advertised: only what provably
+/// cannot work is declined. Inside the handshake: each probe has what is left of the host's
+/// budget (`handshake_probe_timeout`).
 fn server_runs_here(server: &std::path::Path) -> Result<(), String> {
+    let Some(version_timeout) = handshake_probe_timeout(PROBE_TIMEOUT, handshake_elapsed()) else {
+        // As a timeout: no verdict, and the server is checked again before it starts.
+        tracing::warn!(
+            "no time was left in the handshake to run {} --version; leaving SP1 advertised, and \
+             checking the server again before it starts",
+            server.display()
+        );
+        return Ok(());
+    };
     let probed = Instant::now();
-    let (outcome, stdout) = probe_server_version(server, PROBE_TIMEOUT);
+    let (outcome, stdout) = probe_server_version(server, version_timeout);
     if let Outcome::Ran { code, stderr, .. } = &outcome {
         if let Some(refusal) = server_refusal(server, *code, &stdout, stderr) {
             return Err(refusal);
@@ -2997,44 +3015,34 @@ fn server_runs_here(server: &std::path::Path) -> Result<(), String> {
         // It runs and is this worker's version. Then what it can do: see `server_capability`. Only
         // here, where `--version` came back, so the two probes fit the handshake: the second has
         // what is left of the first's budget, and at least a second (the binary is in the page
-        // cache by now).
+        // cache by now), if the handshake still has that.
         #[cfg(any(target_os = "linux", windows))]
-        Outcome::Ran { .. } => {
-            let timeout = PROBE_TIMEOUT
-                .saturating_sub(probed.elapsed())
-                .max(Duration::from_secs(1));
-            match server_capability(&server, timeout) {
-                Capability::Present => Ok(()),
-                Capability::Absent(why) => Err(why),
-                Capability::Unknown(why) => {
-                    tracing::warn!(
-                        "could not ask {} what it can do (--capabilities: {why}); leaving SP1 \
-                         advertised, and checking again before its server starts",
-                        server.display()
-                    );
-                    Ok(())
-                }
+        Outcome::Ran { .. } => match capability_in_handshake(&server, probed) {
+            Capability::Present => Ok(()),
+            Capability::Absent(why) => Err(why),
+            Capability::Unknown(why) => {
+                tracing::warn!(
+                    "could not ask {} what it can do (--capabilities: {why}); leaving SP1 \
+                     advertised, and checking again before its server starts",
+                    server.display()
+                );
+                Ok(())
             }
-        }
+        },
         // On a Mac: that it is the Metal build (SP1 Metal port V0's `--capabilities`).
         #[cfg(target_os = "macos")]
-        Outcome::Ran { .. } => {
-            let timeout = PROBE_TIMEOUT
-                .saturating_sub(probed.elapsed())
-                .max(Duration::from_secs(1));
-            match server_capability(&server, timeout) {
-                Capability::Present => Ok(()),
-                Capability::Absent(why) => Err(why),
-                Capability::Unknown(why) => {
-                    tracing::warn!(
-                        "could not tell whether {} is the Metal build of sp1-gpu-server ({why}); \
+        Outcome::Ran { .. } => match capability_in_handshake(&server, probed) {
+            Capability::Present => Ok(()),
+            Capability::Absent(why) => Err(why),
+            Capability::Unknown(why) => {
+                tracing::warn!(
+                    "could not tell whether {} is the Metal build of sp1-gpu-server ({why}); \
                          leaving SP1 advertised, and checking again before its server starts",
-                        server.display()
-                    );
-                    Ok(())
-                }
+                    server.display()
+                );
+                Ok(())
             }
-        }
+        },
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         Outcome::Ran { .. } => {
             let _ = probed;
@@ -3054,7 +3062,7 @@ fn server_runs_here(server: &std::path::Path) -> Result<(), String> {
                  timeout, so it will wedge where we gave up, and the job will be killed by \
                  the proving watchdog and released. Anything it managed to say first: {}",
                 server.display(),
-                PROBE_TIMEOUT,
+                version_timeout,
                 if stderr.trim().is_empty() {
                     "(nothing)"
                 } else {
@@ -3090,7 +3098,7 @@ fn server_runs_here(server: &std::path::Path) -> Result<(), String> {
                 "{} --version exited, but its output was still open after {:?}; leaving SP1 \
                  advertised, and checking the server again before it starts. Anything it said: {}",
                 server.display(),
-                PROBE_TIMEOUT,
+                version_timeout,
                 if stderr.trim().is_empty() {
                     "(nothing)"
                 } else {
@@ -3310,14 +3318,67 @@ fn metal_capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str)
 /// floor is set by what an HONEST `--version` costs — the server here is 236 MB, and on a
 /// cold page cache under the memory pressure this project documents (provers measured at
 /// ~25 GB RSS) the loader alone can take seconds, so too tight a budget would SIGKILL a
-/// healthy check. 5s, with `nvidia-smi` separately bounded, keeps the handshake's worst case
-/// near 7.5s; `the_handshake_budget_is_not_oversubscribed` asserts the sum.
+/// healthy check. 5s is what it gets when the handshake has that much left
+/// (`handshake_probe_timeout`); `the_handshake_budget_is_not_oversubscribed` checks that the
+/// probes answer inside the host's cap however long each takes.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long `nvidia-smi` may take. It is the other fork in the handshake, and the one most
 /// likely to hang: after an Xid, a bus fall-off or an ECC remap it blocks in the driver, in
 /// uninterruptible sleep, on exactly the sick host this check exists to characterise.
 const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// When this worker started. The host starts its clock on the Hello handshake once it has started
+/// the worker, so the handshake's probes count their time from here
+/// ([`handshake_probe_timeout`]).
+static WORKER_STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Kept from the handshake's budget for the answer: writing it, the host reading it, and the
+/// moments between this worker's start and the host's Hello.
+const HANDSHAKE_ANSWER_RESERVE: Duration = Duration::from_millis(500);
+
+/// Kept from the handshake's budget for each probe's own spawn, which the runner does not bound
+/// or count (`proc::max_overhead`): starting a large image the system has not seen yet waits for an
+/// anti-virus scan. A spawn that takes longer is seen by the next probe, in what is then left.
+const SPAWN_ALLOWANCE: Duration = Duration::from_secs(1);
+
+/// The shortest timeout a handshake probe is run with; with less left it is not run.
+const MIN_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long this worker has run (`WORKER_STARTED`), which is what the handshake has spent.
+fn handshake_elapsed() -> Duration {
+    WORKER_STARTED
+        .get()
+        .map_or(Duration::ZERO, Instant::elapsed)
+}
+
+/// The timeout of one more probe that wants `want`, when the handshake has spent `elapsed`: what
+/// is left of the host's `HANDSHAKE_TIMEOUT` once this probe's runner tail (`proc::max_overhead`),
+/// its spawn (`SPAWN_ALLOWANCE`) and the answer (`HANDSHAKE_ANSWER_RESERVE`) are set aside, at
+/// most `want`. `None` when that is under `MIN_PROBE_TIMEOUT`: the probe is not run, and its
+/// question stays open, which declines nothing. A worker the host ends for an unanswered
+/// handshake is a failed slot; one that answers in time with a question open is checked again
+/// before its server starts.
+fn handshake_probe_timeout(want: Duration, elapsed: Duration) -> Option<Duration> {
+    let left = proc::HANDSHAKE_TIMEOUT
+        .saturating_sub(elapsed)
+        .saturating_sub(HANDSHAKE_ANSWER_RESERVE + SPAWN_ALLOWANCE + proc::max_overhead());
+    let timeout = want.min(left);
+    (timeout >= MIN_PROBE_TIMEOUT).then_some(timeout)
+}
+
+/// [`server_capability`] inside the handshake: with what `--version` (started at `probed`) left
+/// of `PROBE_TIMEOUT`, at least a second, if the handshake still has that.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn capability_in_handshake(server: &std::path::Path, probed: Instant) -> Capability {
+    let want = PROBE_TIMEOUT
+        .saturating_sub(probed.elapsed())
+        .max(Duration::from_secs(1));
+    match handshake_probe_timeout(want, handshake_elapsed()) {
+        Some(timeout) => server_capability(server, timeout),
+        None => Capability::Unknown("no time was left in the handshake to ask".to_string()),
+    }
+}
 
 /// Upper bound on captured probe stderr. A loader error is one line; anything willing to
 /// write more than this is not telling us something we will read.
@@ -3526,6 +3587,51 @@ mod second_witness_tests {
         assert!(!super::started_for_a_card(None));
         assert!(!super::started_for_a_card(Some("")));
         assert!(!super::started_for_a_card(Some("cpu")));
+    }
+}
+
+#[cfg(test)]
+mod handshake_budget_tests {
+    use super::*;
+
+    /// The handshake's probes (nvidia-smi, `--version`, `--capabilities`) answer inside the host's
+    /// cap however long each takes: each is taken to use its whole timeout, the runner's whole tail
+    /// and a spawn of the whole allowance, from any start-up time that leaves room for the answer.
+    /// A worker that starts quickly gives the first two probes all they ask for.
+    #[test]
+    fn the_handshake_budget_is_not_oversubscribed() {
+        let answered_at = |startup: Duration| {
+            let mut elapsed = startup;
+            for want in [NVIDIA_SMI_TIMEOUT, PROBE_TIMEOUT, PROBE_TIMEOUT] {
+                if let Some(timeout) = handshake_probe_timeout(want, elapsed) {
+                    assert!(timeout <= want);
+                    elapsed += SPAWN_ALLOWANCE + timeout + proc::max_overhead();
+                }
+            }
+            elapsed + HANDSHAKE_ANSWER_RESERVE
+        };
+        for ms in (0..=proc::HANDSHAKE_TIMEOUT.as_millis() as u64).step_by(100) {
+            let startup = Duration::from_millis(ms);
+            if startup + HANDSHAKE_ANSWER_RESERVE <= proc::HANDSHAKE_TIMEOUT {
+                let at = answered_at(startup);
+                assert!(
+                    at <= proc::HANDSHAKE_TIMEOUT,
+                    "{startup:?}: answered at {at:?}"
+                );
+            }
+        }
+        assert_eq!(
+            handshake_probe_timeout(NVIDIA_SMI_TIMEOUT, Duration::from_millis(300)),
+            Some(NVIDIA_SMI_TIMEOUT)
+        );
+        assert_eq!(
+            handshake_probe_timeout(PROBE_TIMEOUT, Duration::from_millis(800)),
+            Some(PROBE_TIMEOUT)
+        );
+        assert_eq!(
+            handshake_probe_timeout(PROBE_TIMEOUT, proc::HANDSHAKE_TIMEOUT),
+            None
+        );
     }
 }
 
@@ -5027,6 +5133,11 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
 }
 
 fn detect_gpu() -> (bool, Option<String>) {
+    detect_gpu_within(NVIDIA_SMI_TIMEOUT)
+}
+
+/// [`detect_gpu`], giving `nvidia-smi` `timeout`.
+fn detect_gpu_within(timeout: Duration) -> (bool, Option<String>) {
     // A Mac has no nvidia-smi to ask: its one GPU is the Apple GPU, which the Metal build of the
     // server drives (SP1 Metal port ZS1). An unsupported Mac reports none; `metal_device` says why.
     #[cfg(target_os = "macos")]
@@ -5040,7 +5151,7 @@ fn detect_gpu() -> (bool, Option<String>) {
     let (outcome, stdout) = proc::output_with_timeout_capturing_stdout(
         zkminer_prover_protocol::trust::nvidia_smi()
             .args(["--query-gpu=name", "--format=csv,noheader,nounits"]),
-        NVIDIA_SMI_TIMEOUT,
+        timeout,
         16 * 1024,
     );
     if let Outcome::Ran { success: true, .. } = outcome {
