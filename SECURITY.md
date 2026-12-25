@@ -875,7 +875,22 @@ such a worker can make the miner believe, on every platform:
   proof on that card starts a fresh one. Before, only an out-of-memory ended it, and a worker that
   a guest had taken over could fail each of the next jobs it was handed, and have each blamed,
   with one frame. It is not held against the card. The cost is a worker start per failed job
-  (for SP1 its GPU server too), and honest proofs rarely fail.
+  (for SP1 its GPU server too), and honest proofs rarely fail. So is a proof the miner's own
+  check refuses, and the job is proven again on a fresh worker: a RISC Zero Groth16 seal that does
+  not verify for the job's program and journal, a Keccak STARK job's succinct receipt that is
+  missing, does not verify or proves another claim (checked before the CPU unit is given it), or
+  a witness job's journal that is not its bundle's. Such a refusal is not held against the
+  witness job's caller (it is counted apart, every second one a strike) nor its card.
+- **A prove worker that answers with proofs serves up to 20 jobs, of any requesters.** It is
+  replaced after 20 proofs on a discrete card (`ZKMINER_RECYCLE_AFTER_PROOFS`; 200 on a Mac's GPU,
+  `ZKMINER_METAL_RECYCLE_AFTER_PROOFS`), not after each: a start costs a GPU context and, for SP1,
+  its GPU server. So a guest that took over the prove worker of one requester's job sits in the
+  process that proves the next jobs on that card, up to that recycle, whoever submitted them. It
+  can fail them (each failure ends it, as above), and what it can make the miner publish for them
+  is bounded by what the miner checks of every proof: its journal is held to the job's binding,
+  a witness job's journal must be the one its bundle recorded, and a risc0 Groth16 seal must
+  verify for the job's program and that journal before it is sent (an SP1 seal is checked by the
+  chain only: see "Known limits").
 - **What a worker sends while the miner waits is bounded.** A frame that answers nothing the miner
   asked for is logged by its kind and size, never its contents (one frame may be 256 MiB), and the
   sixteenth such frame of a request, stale answers included, fails the request and ends the
