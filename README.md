@@ -836,12 +836,13 @@ address it does not listen on.
   account other than its own, SYSTEM, LOCAL SERVICE and NETWORK SERVICE. The chain then counts as
   unreachable, and `PAGE: RPC-LISTENER-UNTRUSTED` says who listens. `zkminer doctor` shows it on
   its `RPC listener` line.
-- A node run as another account (a user of its own, or a service with an account of its own such
-  as `NT SERVICE\geth`) is named in `[chain] rpc_listener_accounts = ['NT SERVICE\geth']` (account
-  names as Windows writes them, or SIDs; `'*'` for any account). Windows does not show a standard
-  account another account's processes, a service's usually included, so the miner cannot see who
-  such a listener is: with any name in that list it trusts a listener it cannot read, which while
-  your node is down may be any account's.
+- A node run as another account (a user of its own, or a Windows service, SYSTEM's included) is
+  named in `[chain] rpc_listener_accounts = ['NT SERVICE\geth']` (account names as Windows writes
+  them, or SIDs; `'*'` for any account). Windows does not show a standard account another account's
+  processes, a service's usually included, so the miner cannot see who such a listener is: with any
+  name in that list it trusts a listener it cannot read, which while your node is down may be any
+  account's. (SYSTEM, LOCAL SERVICE and NETWORK SERVICE need no entry when the miner can read the
+  listener's process: `zkminer doctor`'s `RPC listener` line says whether it can.)
 - The safest set-up: the node runs as the miner's own account, starts before the miner, and no
   other account logs on to the mining PC. On Linux and macOS nothing checks who listens.
 - A node on this machine is never reached through a proxy: neither a proxy variable nor Windows'
