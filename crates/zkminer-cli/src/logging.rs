@@ -106,6 +106,8 @@ pub fn event_id(code: &str) -> u32 {
         "LOW-IL-WARMUP-FAILED" => 119,
         "RUNNING-AS-ROOT" => 120,
         "WORKERS-UNCAPPED" => 121,
+        "LOW-DIR-REPAIRED" => 122,
+        "LOW-DIR-REPLACED" => 123,
         // The job journal.
         "JOURNAL-CORRUPT" => 130,
         "JOURNAL-UNUSABLE" => 131,
@@ -129,6 +131,7 @@ pub fn event_id(code: &str) -> u32 {
         "HOST-RELEASE" => 154,
         "BACKEND-UNAVAILABLE" => 155,
         "SETUP-FAILING" => 156,
+        "SEGMENT-DISK-UNREADABLE" => 157,
         // Key copies.
         "KEY-FILE-READABLE" => 160,
         "SECRETS-IN-SNAPSHOT" => 161,
@@ -661,6 +664,9 @@ mod tests {
         );
         assert_eq!(event_id("SECRETS-IN-SNAPSHOT"), 161);
         assert_eq!(event_id("SECRET-WAS-OPEN"), 163);
+        assert_eq!(event_id("LOW-DIR-REPAIRED"), 122);
+        assert_eq!(event_id("LOW-DIR-REPLACED"), 123);
+        assert_eq!(event_id("SEGMENT-DISK-UNREADABLE"), 157);
         assert_eq!(event_id("PAGE"), 199);
         assert_eq!(event_id("SOMETHING-NEW"), 199);
     }
