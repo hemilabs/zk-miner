@@ -25442,8 +25442,10 @@ mod tests {
                 .unwrap_or(after.len());
             &after[..end]
         };
+        // `execute_cycles` charges through `reserve_measure_charge`.
+        assert!(body("pub fn execute_cycles(").contains("self.reserve_measure_charge("));
         for f in [
-            "pub fn execute_cycles(",
+            "fn reserve_measure_charge(",
             "pub fn derive_program_id(",
             "pub fn warm_measure_worker(",
         ] {
@@ -30085,9 +30087,10 @@ mod learned_host_peak_tests {
         );
     }
 
-    /// A worker that died while the host was out of memory raises its card's figure only when the
-    /// proof went over what it was charged: a shortage from elsewhere leaves the figure alone (it
-    /// only ever rises, so each such raise would stay for good), as the out-of-memory error path does.
+    /// A worker that died while the host was out of memory raises its card's figure unless, by the
+    /// miner's own reading, the commit went to something other than its processes while the proof
+    /// stayed within what it was charged (the death path), or the proof stayed within it (the
+    /// out-of-memory error path, reached only when the commit went elsewhere).
     #[test]
     fn a_shortage_from_outside_does_not_raise_the_cards_figure() {
         let src = include_str!("dispatcher.rs");
@@ -30097,12 +30100,16 @@ mod learned_host_peak_tests {
         let raise = "self.raise_learned_after_shortage(key, po2);";
         let calls: Vec<usize> = src.match_indices(raise).map(|(i, _)| i).collect();
         assert_eq!(calls.len(), 2, "one raise per shortage path");
-        for at in calls {
+        let gates = [
+            "if !(foreign && self.stayed_within_charge(key, po2, want, &low_water)) {",
+            "if !self.stayed_within_charge(key, po2, want, &low_water) {",
+        ];
+        for (at, gate) in calls.into_iter().zip(gates) {
             let before = &src[..at];
-            let gate = before.rfind("if !outside {").expect("each raise is gated");
+            let start = before.rfind(gate).expect("each raise is gated");
             assert!(
-                !before[gate..].contains('}'),
-                "the raise at byte {at} is not inside `if !outside`"
+                !before[start..].contains('}'),
+                "the raise at byte {at} is not inside `{gate}`"
             );
         }
     }
