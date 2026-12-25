@@ -2659,7 +2659,7 @@ fn gpu_vram_bytes(
     // thread, and it does so AFTER `detect_nvidia_via_smi` has already bounded out and logged
     // "nvidia-smi did not answer". That misleading line would be the last thing in the log.
     let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new("nvidia-smi")
+        zkminer_prover_protocol::trust::nvidia_smi()
             .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
             .args([
                 "--query-gpu=memory.total",
@@ -2815,7 +2815,7 @@ fn nvidia_smi_query(query: &str, device_index: u32) -> Option<String> {
 /// spend a second timeout on the same stall.
 fn nvidia_smi_query_outcome(query: &str, device_index: u32) -> Result<String, bool> {
     let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new("nvidia-smi")
+        zkminer_prover_protocol::trust::nvidia_smi()
             .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
             .args([
                 query,

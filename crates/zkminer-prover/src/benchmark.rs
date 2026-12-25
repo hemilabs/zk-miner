@@ -1538,7 +1538,7 @@ fn read_nvidia_power_by_card(proving_bus_ids: &[String], out: &mut BTreeMap<Stri
     // it, so an unbounded `Command::output()` here would hang the benchmark through that join.
     // Same hazard the SP1 handshake probe was fixed for; same shared runner.
     let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new("nvidia-smi").args([
+        zkminer_prover_protocol::trust::nvidia_smi().args([
             "--query-gpu=pci.bus_id,power.draw",
             "--format=csv,noheader,nounits",
         ]),
@@ -3540,7 +3540,7 @@ fn gpu_fingerprint() -> String {
     // before it does anything.
     {
         let (outcome, text) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-            std::process::Command::new("nvidia-smi").args([
+            zkminer_prover_protocol::trust::nvidia_smi().args([
                 "--query-gpu=name,driver_version",
                 "--format=csv,noheader,nounits",
             ]),
