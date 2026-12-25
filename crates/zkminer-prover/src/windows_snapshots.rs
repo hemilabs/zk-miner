@@ -12,8 +12,10 @@
 //! process reads either through `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy<N>\<path>`.
 //!
 //! [`inspect`] lists the snapshot devices in the object manager's `\Device` directory (any user may)
-//! and looks at each copy of the key file, `~/.zkminer/.env`, PowerShell's command histories and the
-//! user's registry hive in the snapshots of the volume that holds them:
+//! and looks at each copy of the key file (and of `~/.zkminer/key`, whatever the config says: a key
+//! moved from there left its old copies), `~/.zkminer/.env`, PowerShell's command histories, the
+//! user's registry hive, the miner's config (and `~/.zkminer/config.toml`) and the witness broker's
+//! config and key files in the snapshots of the volume that holds them:
 //!
 //! - a copy of the key file this account can read, with no label that keeps Low processes from
 //!   reading it (no-read-up and no-execute-up: `windows_sandbox::label_keeps_low_from_reading`),
@@ -21,12 +23,24 @@
 //! - such a `.env` or history copy is read here (the miner, at Medium, is trusted with the key) and
 //!   searched for the key variable's *name* only; a hit is an exposure. The value is never looked
 //!   at or logged, and the buffers are zeroed;
-//! - the hive is copied (with its `.LOG1`/`.LOG2`) to a fresh directory Low processes cannot read,
-//!   loaded as an application hive (`RegLoadAppKeyW`, no privilege), and `Environment\<variable>`
-//!   is checked for existence; the copies are then deleted.
+//! - the hive and its transaction logs (`.LOG1`, `.LOG2`) are read in place, a chunk at a time
+//!   through buffers zeroed afterwards, for a registry value record named as the variable
+//!   ([`value_record_named`]), in use or freed: a value deleted since leaves its record, and its
+//!   data, in the file until the cell is reused, and a Low process that reads the copy finds them
+//!   as well as this does. No hive is loaded: `RegLoadAppKeyW`, which loaded a copy before, fails
+//!   on a hive whose keys carry more than one security descriptor, as a real profile's do
+//!   (error 1009 on the default profile's), so a `setx` copy was only ever "unchecked".
 //!
-//! What cannot be checked (access denied, a hive that does not load) is "unknown": `zkminer doctor`
-//! warns and the miner pages (`SNAPSHOT-UNCHECKED`) but starts its workers. An exposure pages
+//! - a copy of the config a Low process can read is read here and searched for a URL with more
+//!   than a scheme and a host (where RPC providers put API keys), and a copy of a broker file whose
+//!   label and DACL let a Low worker of this user in (one from before the miner gave it its DACL) is
+//!   open as it is. Either holds a provider's key at most, never the signing key: said
+//!   (`PROVIDER-KEYS-IN-SNAPSHOT`, a warning: replace the key at the provider, or delete the restore
+//!   points), and the workers start. Refusing them would stop every proof, held locks' included,
+//!   for what one call to the provider fixes.
+//!
+//! What cannot be checked (access denied, a log of the hive that cannot be read) is "unknown":
+//! `zkminer doctor` warns and the miner pages (`SNAPSHOT-UNCHECKED`) but starts its workers. An exposure pages
 //! `SECRETS-IN-SNAPSHOT` and keeps Low workers from starting, as `SECRETS-UNLABELLED` does
 //! ([`protect`], called from `windows_sandbox::protect_secrets`). The journal is not looked at: it
 //! holds no key. Without snapshots this costs one directory listing.
@@ -59,9 +73,15 @@ const SHADOW_COPY_DEVICE: &str = "HarddiskVolumeShadowCopy";
 /// A history or `.env` copy larger than this is not read ("unknown").
 const MAX_TEXT_BYTES: u64 = 64 << 20;
 
+/// How much of a hive is read at a time ([`file_has_value_named`]).
+const HIVE_CHUNK: usize = 1 << 20;
+
+/// The bytes of a registry value record (`vk`) before its name: the signature, the name's length
+/// (u16), the data's size and offset and the type (u32 each), the flags and a spare (u16 each).
+const VALUE_HEADER: usize = 20;
+
 type Handle = *mut c_void;
 /// A registry key (`HKEY`), as `windows_account` declares it.
-type Hkey = isize;
 
 #[repr(C)]
 struct UnicodeString {
@@ -134,29 +154,6 @@ extern "system" {
         sddl: *mut *mut u16,
         length: *mut u32,
     ) -> i32;
-    fn RegLoadAppKeyW(
-        file: *const u16,
-        key: *mut Hkey,
-        access: u32,
-        options: u32,
-        reserved: u32,
-    ) -> i32;
-    fn RegOpenKeyExW(
-        key: Hkey,
-        sub_key: *const u16,
-        options: u32,
-        access: u32,
-        out: *mut Hkey,
-    ) -> i32;
-    fn RegQueryValueExW(
-        key: Hkey,
-        name: *const u16,
-        reserved: *mut u32,
-        kind: *mut u32,
-        data: *mut u8,
-        length: *mut u32,
-    ) -> i32;
-    fn RegCloseKey(key: Hkey) -> i32;
 }
 
 fn wide(s: &OsStr) -> Vec<u16> {
@@ -170,6 +167,9 @@ pub struct SnapshotReport {
     pub exposed: Vec<String>,
     /// What could not be checked, and why.
     pub unknown: Vec<String>,
+    /// Copies that may hold a provider's key (the config, a broker file) a Low-integrity worker
+    /// can read, each named with its snapshot.
+    pub provider: Vec<String>,
 }
 
 impl SnapshotReport {
@@ -189,6 +189,22 @@ impl SnapshotReport {
                  Then treat the key as exposed and rotate it: unstake, withdraw, and move the HEMI \
                  to a new key",
                 self.exposed.join("; ")
+            )
+        })
+    }
+
+    /// With copies that may hold a provider's key open to Low workers: what, and what to do
+    /// (`PROVIDER-KEYS-IN-SNAPSHOT`; no refusal).
+    pub fn provider_warning(&self) -> Option<String> {
+        (!self.provider.is_empty()).then(|| {
+            format!(
+                "old copies of files that may hold a provider's API key are kept in Volume Shadow \
+                 Copies (restore points), where a Low-integrity worker can read them: {}. They \
+                 hold no signing key, so the workers still start. If such a copy held a provider's \
+                 key (an RPC URL's, a broker key file's), replace that key at the provider; or, as \
+                 an administrator, delete the restore points made before the miner protected the \
+                 file (`vssadmin list shadows`, then `vssadmin delete shadows /shadow={{id}}`)",
+                self.provider.join("; ")
             )
         })
     }
@@ -213,15 +229,25 @@ impl SnapshotReport {
 /// [`inspect`] for the miner's start, with the account's home and roaming application data: pages
 /// `SECRETS-IN-SNAPSHOT` (and returns it, so that no Low worker starts) on an exposure, and
 /// `SNAPSHOT-UNCHECKED` on what could not be checked.
-pub(crate) fn protect(key_file: Option<&Path>, key_env_vars: &[String]) -> Result<(), String> {
+pub(crate) fn protect(
+    key_file: Option<&Path>,
+    key_env_vars: &[String],
+    config: Option<&Path>,
+    broker_files: &[PathBuf],
+) -> Result<(), String> {
     let report = inspect(
         key_file,
         key_env_vars,
         dirs::home_dir().as_deref(),
         dirs::config_dir().as_deref(),
+        config,
+        broker_files,
     );
     if let Some(warning) = report.warning() {
         tracing::warn!("PAGE: SNAPSHOT-UNCHECKED — {warning}");
+    }
+    if let Some(warning) = report.provider_warning() {
+        tracing::warn!("PAGE: PROVIDER-KEYS-IN-SNAPSHOT — {warning}");
     }
     match report.refusal() {
         Some(why) => {
@@ -242,8 +268,14 @@ enum Kind {
     KeyFile,
     /// `.env` or a command history: an unlabelled copy is searched for the variable's name.
     Text,
-    /// The user's registry hive (`NTUSER.DAT`): `Environment\<variable>` is looked for.
+    /// The user's registry hive (`NTUSER.DAT`): a value named as the variable is looked for.
     Hive,
+    /// The miner's config: an unlabelled copy is searched for a URL that may carry a provider's
+    /// key ([`has_keyed_url`]).
+    Config,
+    /// A witness broker file: a copy whose label and DACL let a Low worker in may hold a
+    /// provider's key ([`broker_label`]).
+    BrokerFile,
 }
 
 /// A live path and what it is; a history directory is listed in each snapshot instead, so that
@@ -253,16 +285,20 @@ enum Target {
     HistoryDir(PathBuf),
 }
 
-/// The copies of the key file, `<home>/.zkminer/.env`, the command histories below `appdata`
-/// (PSReadLine's, as `windows_sandbox::command_histories` names them) and `<home>/NTUSER.DAT` in
-/// the snapshots of their volumes that a Low-integrity worker can read, and what could not be
-/// checked. Reads label metadata, and the copies of `.env`, histories and the hive as described in
-/// the module docs; never a live file's contents.
+/// The copies of the key file and `<home>/.zkminer/key`, `<home>/.zkminer/.env`, the command
+/// histories below `appdata` (PSReadLine's, as `windows_sandbox::command_histories` names them),
+/// `<home>/NTUSER.DAT`, the miner's config (`config`) and `<home>/.zkminer/config.toml`, and the
+/// witness broker's config and key files (`broker_files`) in the snapshots of their volumes that a
+/// Low-integrity worker can read, and what could not be checked. Reads label and DACL metadata,
+/// and the copies of `.env`, histories, the hive and the config as described in the module docs;
+/// never a live file's contents.
 pub fn inspect(
     key_file: Option<&Path>,
     key_env_vars: &[String],
     home: Option<&Path>,
     appdata: Option<&Path>,
+    config: Option<&Path>,
+    broker_files: &[PathBuf],
 ) -> SnapshotReport {
     let mut report = SnapshotReport::default();
     let devices = match shadow_copy_devices() {
@@ -283,9 +319,26 @@ pub fn inspect(
         targets.push(Target::File(key.to_path_buf(), Kind::KeyFile));
     }
     if let Some(home) = home {
-        targets.push(Target::File(home.join(".zkminer").join(".env"), Kind::Text));
+        let state = home.join(".zkminer");
+        // Whatever the config says: a key moved from there, or an older config, left its copies.
+        let (default_key, default_config) = (state.join("key"), state.join("config.toml"));
+        if !key_file.is_some_and(|k| same_path(k, &default_key)) {
+            targets.push(Target::File(default_key, Kind::KeyFile));
+        }
+        targets.push(Target::File(state.join(".env"), Kind::Text));
         targets.push(Target::File(home.join("NTUSER.DAT"), Kind::Hive));
+        if !config.is_some_and(|c| same_path(c, &default_config)) {
+            targets.push(Target::File(default_config, Kind::Config));
+        }
     }
+    if let Some(config) = config {
+        targets.push(Target::File(config.to_path_buf(), Kind::Config));
+    }
+    targets.extend(
+        broker_files
+            .iter()
+            .map(|file| Target::File(file.clone(), Kind::BrokerFile)),
+    );
     if let Some(appdata) = appdata {
         targets.push(Target::HistoryDir(
             appdata
@@ -376,6 +429,17 @@ fn key_var_names(key_env_vars: &[String]) -> Vec<String> {
     names
 }
 
+/// Whether `a` and `b` name one path, made absolute and with case ignored (as Windows compares).
+fn same_path(a: &Path, b: &Path) -> bool {
+    let plain = |p: &Path| {
+        std::path::absolute(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    plain(a) == plain(b)
+}
+
 fn is_history_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -391,6 +455,9 @@ fn record(report: &mut SnapshotReport, live: &Path, device: &str, verdict: Verdi
         Verdict::Unknown(why) => report
             .unknown
             .push(format!("{} as kept in {device} ({why})", live.display())),
+        Verdict::ProviderKey(why) => report
+            .provider
+            .push(format!("{} as kept in {device} ({why})", live.display())),
     }
 }
 
@@ -403,6 +470,8 @@ enum Verdict {
     Safe,
     Exposed(String),
     Unknown(String),
+    /// Open to a Low worker, and may hold a provider's key (no signing key).
+    ProviderKey(String),
 }
 
 /// A copy's label.
@@ -443,7 +512,19 @@ fn verdict(kind: Kind, label: Label, look: impl FnOnce() -> Content) -> Verdict 
                     .to_string(),
             ),
             (Kind::Hive, Content::Hit) => Verdict::Exposed(
-                "the user's registry environment kept the key's variable (setx)".to_string(),
+                "the user's registry hive holds a value named as the key's variable: a setx copy, \
+                 or one deleted since whose bytes stay in the file"
+                    .to_string(),
+            ),
+            (Kind::Config, Content::Hit) => Verdict::ProviderKey(
+                "a copy of the miner's config a Low process can read (no label, or one without \
+                 no-execute-up), with an RPC URL that may carry a provider's key"
+                    .to_string(),
+            ),
+            (Kind::BrokerFile, Content::Hit) => Verdict::ProviderKey(
+                "a copy of a witness broker file a Low process can read, from before the miner \
+                 gave it its DACL"
+                    .to_string(),
             ),
             (_, Content::Miss) => Verdict::Safe,
             (_, Content::Unreadable(e)) => {
@@ -455,14 +536,69 @@ fn verdict(kind: Kind, label: Label, look: impl FnOnce() -> Content) -> Verdict 
 
 /// [`verdict`] on the snapshot copy `copy`.
 fn judge(copy: &Path, kind: Kind, names: &[String]) -> Verdict {
-    verdict(kind, label_of(copy), || match kind {
+    let label = match kind {
+        Kind::BrokerFile => broker_label(copy),
+        _ => label_of(copy),
+    };
+    verdict(kind, label, || match kind {
         Kind::KeyFile => match std::fs::File::open(copy) {
             Ok(_) => Content::Hit,
             Err(e) => Content::Unreadable(e.to_string()),
         },
         Kind::Text => search_file(copy, names),
         Kind::Hive => hive_check(copy, names),
+        Kind::Config => match read_copy(copy) {
+            Ok(bytes) if has_keyed_url(&bytes.0) => Content::Hit,
+            Ok(_) => Content::Miss,
+            Err(e) => Content::Unreadable(e),
+        },
+        // Open as it is: a broker key file is a key, its config names them.
+        Kind::BrokerFile => Content::Hit,
     })
+}
+
+/// A broker file's copy as a label: closed (as [`Label::NoReadUp`]) when its label or its DACL
+/// keeps a Low worker out (`windows_sandbox::broker_file_kept`: only SYSTEM, the marker and the
+/// broker's capability may read it), open otherwise.
+fn broker_label(copy: &Path) -> Label {
+    match label_of(copy) {
+        Label::Open => {}
+        other => return other,
+    }
+    let ids = zkminer_prover_protocol::logon::marker_sid()
+        .and_then(|marker| Ok((marker, crate::windows_sandbox::broker_capability()?)));
+    match ids.and_then(|(marker, broker)| {
+        crate::windows_sandbox::broker_file_kept(copy, &marker, &broker)
+    }) {
+        Ok(true) => Label::NoReadUp,
+        Ok(false) => Label::Open,
+        Err(e) => Label::Unreadable(format!("its DACL could not be judged: {e}")),
+    }
+}
+
+/// Whether `text` holds a URL with more than a scheme and a host: user information, a path other
+/// than `/`, a query or a fragment, where RPC providers put API keys (`.../v2/<key>`,
+/// `?apikey=`). A public endpoint with a path is counted too: this is a warning.
+fn has_keyed_url(text: &[u8]) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.windows(3).position(|w| w == b"://") {
+        let after = &rest[at + 3..];
+        let end = after
+            .iter()
+            .position(|&b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'<' | b'>'))
+            .unwrap_or(after.len());
+        let url = &after[..end];
+        let host_end = url
+            .iter()
+            .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+            .unwrap_or(url.len());
+        let (authority, tail) = url.split_at(host_end);
+        if authority.contains(&b'@') || !(tail.is_empty() || tail == b"/") {
+            return true;
+        }
+        rest = &after[end..];
+    }
+    false
 }
 
 /// Whether `e` says the file (or a directory above it) is not there.
@@ -561,27 +697,27 @@ impl Drop for Zeroed {
 
 /// Whether `copy` names any of `names` ([`mentions_name`]). Its bytes are held only here, zeroed.
 fn search_file(copy: &Path, names: &[String]) -> Content {
-    let mut file = match std::fs::File::open(copy) {
-        Ok(f) => f,
-        Err(e) => return Content::Unreadable(e.to_string()),
-    };
-    let length = match file.metadata() {
-        Ok(m) => m.len(),
-        Err(e) => return Content::Unreadable(e.to_string()),
-    };
+    match read_copy(copy) {
+        Ok(bytes) if names.iter().any(|name| mentions_name(&bytes.0, name)) => Content::Hit,
+        Ok(_) => Content::Miss,
+        Err(e) => Content::Unreadable(e),
+    }
+}
+
+/// The bytes of `copy`, at most [`MAX_TEXT_BYTES`], in a buffer zeroed when dropped.
+fn read_copy(copy: &Path) -> Result<Zeroed, String> {
+    let mut file = std::fs::File::open(copy).map_err(|e| e.to_string())?;
+    let length = file.metadata().map_err(|e| e.to_string())?.len();
     if length > MAX_TEXT_BYTES {
-        return Content::Unreadable(format!("larger than {} MiB", MAX_TEXT_BYTES >> 20));
+        return Err(format!("larger than {} MiB", MAX_TEXT_BYTES >> 20));
     }
     // Room for it all, so that reading never moves (and leaves behind) a partial copy.
     let mut bytes = Zeroed(Vec::with_capacity(length as usize + 1));
-    if let Err(e) = (&mut file).take(MAX_TEXT_BYTES).read_to_end(&mut bytes.0) {
-        return Content::Unreadable(e.to_string());
-    }
-    if names.iter().any(|name| mentions_name(&bytes.0, name)) {
-        Content::Hit
-    } else {
-        Content::Miss
-    }
+    (&mut file)
+        .take(MAX_TEXT_BYTES)
+        .read_to_end(&mut bytes.0)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 /// Whether `haystack` holds `name` (case-insensitive in ASCII) as a whole word: not inside a
@@ -640,122 +776,110 @@ fn mentions_name_in_utf16(haystack: &[u8], name: &str, little: bool) -> bool {
     })
 }
 
-/// Whether the hive `copy` (a snapshot's `NTUSER.DAT`) keeps any of `names` in `Environment`:
-/// copied with its logs to a fresh directory Low processes cannot read, loaded there, and deleted.
+/// Whether the hive `copy` (a snapshot's `NTUSER.DAT`) or its transaction logs beside it (`.LOG1`,
+/// `.LOG2`: changes not yet written to it) hold a registry value named any of `names`, in use or
+/// freed ([`file_has_value_named`]). A missing log is no part of the hive; one that cannot be read
+/// leaves the hive unchecked.
 fn hive_check(copy: &Path, names: &[String]) -> Content {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "zkminer-hive-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    let checked = (|| -> io::Result<bool> {
-        crate::windows_sandbox::make_no_read_up_dir(&dir)?;
-        let hive = dir.join("ntuser.dat");
-        copy_zeroed(copy, &hive)?;
-        for log in ["LOG1", "LOG2"] {
-            let mut from = copy.as_os_str().to_os_string();
-            from.push(format!(".{log}"));
-            // A missing or unreadable log: the hive loads (or fails to) without it.
-            let _ = copy_zeroed(Path::new(&from), &dir.join(format!("ntuser.dat.{log}")));
-        }
-        hive_has_env_value(&hive, names)
-    })();
-    remove_dir_retrying(&dir);
-    match checked {
-        Ok(true) => Content::Hit,
-        Ok(false) => Content::Miss,
-        Err(e) => Content::Unreadable(e.to_string()),
+    match file_has_value_named(copy, names) {
+        Ok(true) => return Content::Hit,
+        Ok(false) => {}
+        Err(e) => return Content::Unreadable(e.to_string()),
     }
-}
-
-/// Copy `from` to a new file `to` through a buffer zeroed afterwards.
-fn copy_zeroed(from: &Path, to: &Path) -> io::Result<()> {
-    let mut input = std::fs::File::open(from)?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)?;
-    let mut buffer = Zeroed(vec![0u8; 64 << 10]);
-    loop {
-        let n = input.read(&mut buffer.0)?;
-        if n == 0 {
-            return Ok(());
-        }
-        output.write_all(&buffer.0[..n])?;
-    }
-}
-
-/// Remove `dir`, waiting briefly for an unloaded hive's file to be let go.
-fn remove_dir_retrying(dir: &Path) {
-    for _ in 0..20 {
-        match std::fs::remove_dir_all(dir) {
-            Ok(()) => return,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+    let mut unread = Vec::new();
+    for log in ["LOG1", "LOG2"] {
+        let mut path = copy.as_os_str().to_os_string();
+        path.push(format!(".{log}"));
+        match file_has_value_named(Path::new(&path), names) {
+            Ok(true) => return Content::Hit,
+            Ok(false) => {}
+            Err(e) if is_absent(&e) => {}
+            Err(e) => unread.push(format!("its .{log} ({e})")),
         }
     }
-    tracing::warn!("could not remove {}", dir.display());
-}
-
-/// An open registry key, closed on drop (an application hive is unloaded with its last key).
-struct Key(Hkey);
-
-impl Drop for Key {
-    fn drop(&mut self) {
-        // SAFETY: a key this value opened.
-        unsafe { RegCloseKey(self.0) };
+    if unread.is_empty() {
+        Content::Miss
+    } else {
+        Content::Unreadable(unread.join(", "))
     }
 }
 
-/// Whether the hive file `hive` has any of `names` in its `Environment` key. Existence only: no
-/// value's data is read.
-fn hive_has_env_value(hive: &Path, names: &[String]) -> io::Result<bool> {
-    const KEY_READ: u32 = 0x0002_0019;
-    const KEY_QUERY_VALUE: u32 = 0x0001;
-    const REG_PROCESS_APPKEY: u32 = 0x1;
-    const ERROR_FILE_NOT_FOUND: i32 = 2;
-    let file = wide(hive.as_os_str());
-    let mut root: Hkey = 0;
-    // SAFETY: a NUL-terminated path and an out-pointer; the key is owned at once.
-    let status =
-        unsafe { RegLoadAppKeyW(file.as_ptr(), &mut root, KEY_READ, REG_PROCESS_APPKEY, 0) };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status));
-    }
-    let root = Key(root);
-    let sub = wide(OsStr::new("Environment"));
-    let mut env: Hkey = 0;
-    // SAFETY: an open key, a NUL-terminated name and an out-pointer; the key is owned at once.
-    let status = unsafe { RegOpenKeyExW(root.0, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut env) };
-    if status == ERROR_FILE_NOT_FOUND {
+/// Whether the file at `path` holds a registry value record named any of `names`
+/// ([`value_record_named`]): read in place a chunk ([`HIVE_CHUNK`]) at a time, the end of each kept
+/// for the next so that a record across two is seen whole, through a buffer zeroed afterwards
+/// (what it held may be the key).
+fn file_has_value_named(path: &Path, names: &[String]) -> io::Result<bool> {
+    let longest = names
+        .iter()
+        .map(|n| n.encode_utf16().count())
+        .max()
+        .unwrap_or(0);
+    if longest == 0 {
         return Ok(false);
     }
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status));
-    }
-    let env = Key(env);
-    for name in names {
-        let value = wide(OsStr::new(name));
-        // SAFETY: an open key and a NUL-terminated name; no data is asked for.
-        let status = unsafe {
-            RegQueryValueExW(
-                env.0,
-                value.as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        match status {
-            0 => return Ok(true),
-            ERROR_FILE_NOT_FOUND => {}
-            e => return Err(io::Error::from_raw_os_error(e)),
+    let overlap = VALUE_HEADER + 2 * longest;
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = Zeroed(vec![0u8; HIVE_CHUNK + overlap]);
+    let mut kept = 0;
+    loop {
+        let read = file.read(&mut buffer.0[kept..])?;
+        if read == 0 {
+            return Ok(false);
         }
+        let filled = kept + read;
+        let window = &buffer.0[..filled];
+        if names.iter().any(|name| value_record_named(window, name)) {
+            return Ok(true);
+        }
+        let carry = overlap.min(filled);
+        buffer.0.copy_within(filled - carry..filled, 0);
+        kept = carry;
     }
-    Ok(false)
+}
+
+/// Whether `bytes` holds a registry value record named `name` (ASCII case ignored), as the hive
+/// format lays one out: `vk`, the name's length in bytes, and after [`VALUE_HEADER`] the name, in
+/// single bytes (Latin-1) when bit 0 of the flags says so, else in UTF-16LE. Wherever it lies: an
+/// allocated cell or a freed one, the file or a log's copy of a page.
+fn value_record_named(bytes: &[u8], name: &str) -> bool {
+    let wanted: Vec<u16> = name.encode_utf16().collect();
+    if wanted.is_empty() {
+        return false;
+    }
+    let same = |found: u16, want: u16| {
+        found == want
+            || matches!(
+                (u8::try_from(found), u8::try_from(want)),
+                (Ok(a), Ok(b)) if a.is_ascii() && a.eq_ignore_ascii_case(&b)
+            )
+    };
+    bytes
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| *pair == b"vk")
+        .any(|(at, _)| {
+            let Some(header) = bytes.get(at..at + VALUE_HEADER) else {
+                return false;
+            };
+            let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
+            let single_bytes = u16::from_le_bytes([header[16], header[17]]) & 1 != 0;
+            let Some(stored) = bytes.get(at + VALUE_HEADER..at + VALUE_HEADER + length) else {
+                return false;
+            };
+            if single_bytes {
+                stored.len() == wanted.len()
+                    && stored
+                        .iter()
+                        .zip(&wanted)
+                        .all(|(&b, &w)| same(u16::from(b), w))
+            } else {
+                stored.len() == 2 * wanted.len()
+                    && stored
+                        .chunks_exact(2)
+                        .zip(&wanted)
+                        .all(|(pair, &w)| same(u16::from_le_bytes([pair[0], pair[1]]), w))
+            }
+        })
 }
 
 /// The mount point of the volume holding `path` (`C:\`), which need not exist.
@@ -1316,14 +1440,174 @@ mod tests {
         assert!(parse_directory_buffer(&[]).is_empty());
     }
 
+    /// A config copy is a provider's key at most: one with a URL past its host is said (a
+    /// warning, never a refusal), one with bare hosts is not; a broker file's copy is said when
+    /// open at all; neither is a signing-key exposure.
+    #[test]
+    fn copies_that_may_hold_a_provider_key_are_said_not_refused() {
+        assert!(has_keyed_url(
+            b"rpc_url = \"https://eth-mainnet.g.alchemy.com/v2/abc\""
+        ));
+        assert!(has_keyed_url(
+            b"rpc_url = 'https://rpc.example.org/?apikey=abc'"
+        ));
+        assert!(has_keyed_url(b"url = \"wss://user:pass@node.example.org\""));
+        assert!(has_keyed_url(b"a = \"https://rpc.example.org#k\""));
+        assert!(!has_keyed_url(
+            b"rpc_url = \"https://rpc.example.org/\"\nb = \"https://x.org\""
+        ));
+        assert!(!has_keyed_url(b"no urls here"));
+        let provider = |kind| verdict(kind, Label::Open, || Content::Hit);
+        for kind in [Kind::Config, Kind::BrokerFile] {
+            assert!(
+                matches!(provider(kind), Verdict::ProviderKey(_)),
+                "{kind:?}"
+            );
+            assert_eq!(
+                verdict(kind, Label::NoReadUp, || unreachable!()),
+                Verdict::Safe
+            );
+        }
+        assert_eq!(
+            verdict(Kind::Config, Label::Open, || Content::Miss),
+            Verdict::Safe
+        );
+        let mut report = SnapshotReport::default();
+        record(
+            &mut report,
+            Path::new(r"C:\zk\config.toml"),
+            "HarddiskVolumeShadowCopy3",
+            provider(Kind::Config),
+        );
+        assert!(report.refusal().is_none() && report.warning().is_none());
+        let warning = report.provider_warning().unwrap();
+        assert!(
+            warning.contains(r"C:\zk\config.toml as kept in HarddiskVolumeShadowCopy3")
+                && warning.contains("replace that key at the provider")
+                && warning.contains("the workers still start"),
+            "{warning}"
+        );
+        assert!(same_path(Path::new(r"C:\A\Key"), Path::new(r"c:\a\key")));
+        assert!(!same_path(Path::new(r"C:\A\Key"), Path::new(r"C:\A\Key2")));
+    }
+
+    /// A registry value record is found by its name however it is stored (single bytes or
+    /// UTF-16LE, any case), not by a longer or shorter name, not by the name outside a record, and
+    /// not past the end of what was read.
+    #[test]
+    fn a_value_record_is_found_by_its_name() {
+        let record = |name: &[u8], single_bytes: bool| {
+            let mut r = b"vk".to_vec();
+            r.extend((name.len() as u16).to_le_bytes());
+            r.extend([0u8; 12]);
+            r.extend(u16::from(single_bytes).to_le_bytes());
+            r.extend([0u8; 2]);
+            r.extend(name);
+            r
+        };
+        let utf16 =
+            |name: &str| -> Vec<u8> { name.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let padded = |r: Vec<u8>| [b"junk vk".to_vec(), r, b"more".to_vec()].concat();
+        let name = "ZKMINER_PRIVATE_KEY";
+        assert!(value_record_named(
+            &padded(record(b"zkminer_private_key", true)),
+            name
+        ));
+        assert!(value_record_named(
+            &padded(record(&utf16("Zkminer_Private_Key"), false)),
+            name
+        ));
+        assert!(!value_record_named(
+            &padded(record(b"ZKMINER_PRIVATE_KEY_OLD", true)),
+            name
+        ));
+        assert!(!value_record_named(
+            &padded(record(b"ZKMINER_PRIVATE_KE", true)),
+            name
+        ));
+        // Single bytes read as UTF-16, or the other way round, are another name.
+        assert!(!value_record_named(
+            &padded(record(&utf16(name), true)),
+            name
+        ));
+        assert!(!value_record_named(
+            &padded(record(name.as_bytes(), false)),
+            name
+        ));
+        assert!(!value_record_named(b"setx ZKMINER_PRIVATE_KEY 0x", name));
+        let whole = record(name.as_bytes(), true);
+        assert!(
+            !value_record_named(&whole[..whole.len() - 1], name),
+            "cut short"
+        );
+        assert!(!value_record_named(&whole, ""));
+    }
+
+    /// A record across two reads of a hive is seen whole, and one after a long stretch of other
+    /// bytes is found; a file without it is not.
+    #[test]
+    fn a_value_record_across_two_reads_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = b"vk".to_vec();
+        record.extend(6u16.to_le_bytes());
+        record.extend([0u8; 12]);
+        record.extend(1u16.to_le_bytes());
+        record.extend([0u8; 2]);
+        record.extend(b"MY_KEY");
+        let names = key_var_names(&["MY_KEY".into()]);
+        for start in [
+            HIVE_CHUNK - 3,
+            HIVE_CHUNK - VALUE_HEADER,
+            3 * HIVE_CHUNK + 1,
+        ] {
+            let file = dir.path().join(format!("hive-{start}"));
+            let mut bytes = vec![0u8; start];
+            bytes.extend(&record);
+            bytes.extend([0u8; 100]);
+            std::fs::write(&file, &bytes).unwrap();
+            assert!(file_has_value_named(&file, &names).unwrap(), "at {start}");
+        }
+        let none = dir.path().join("none");
+        std::fs::write(&none, vec![0u8; 2 * HIVE_CHUNK]).unwrap();
+        assert!(!file_has_value_named(&none, &names).unwrap());
+    }
+
+    /// The default profile's hive, whose keys carry many security descriptors, as a real profile's
+    /// do (`RegLoadAppKeyW` refuses it: error 1009), is checked, not called unchecked.
+    #[test]
+    fn a_real_profile_hive_is_checked() {
+        let hive = Path::new(r"C:\Users\Default\NTUSER.DAT");
+        if !hive.is_file() {
+            return;
+        }
+        assert_eq!(hive_check(hive, &key_var_names(&[])), Content::Miss);
+    }
+
     /// A hive made here (`RegLoadAppKeyW` makes one for a missing file), with and without the
     /// variable, read back as a snapshot's copy would be.
     #[test]
     fn a_hive_copy_is_checked_for_the_variable() {
+        type Hkey = isize;
         const KEY_ALL_ACCESS: u32 = 0x000F_003F;
         const REG_SZ: u32 = 1;
+        /// An open registry key, closed on drop (an application hive is unloaded with its last).
+        struct Key(Hkey);
+        impl Drop for Key {
+            fn drop(&mut self) {
+                // SAFETY: a key this test opened.
+                unsafe { RegCloseKey(self.0) };
+            }
+        }
         #[link(name = "advapi32")]
         extern "system" {
+            fn RegLoadAppKeyW(
+                file: *const u16,
+                key: *mut Hkey,
+                access: u32,
+                options: u32,
+                reserved: u32,
+            ) -> i32;
+            fn RegCloseKey(key: Hkey) -> i32;
             fn RegCreateKeyExW(
                 key: Hkey,
                 sub_key: *const u16,
@@ -1404,12 +1688,10 @@ mod tests {
             hive_check(&dir.path().join("none.dat"), &names),
             Content::Unreadable(_)
         ));
-        assert_eq!(
+        assert!(matches!(
             verdict(Kind::Hive, Label::Open, || check(&with)),
-            Verdict::Exposed(
-                "the user's registry environment kept the key's variable (setx)".to_string()
-            )
-        );
+            Verdict::Exposed(why) if why.contains("a setx copy")
+        ));
     }
 
     /// The label of a file made here, read the way a snapshot's copy is.

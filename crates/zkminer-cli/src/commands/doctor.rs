@@ -557,6 +557,8 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
             &zkminer_config::wallet::key_env_names(&config.wallet),
             Some(&home),
             dirs::config_dir().as_deref(),
+            config.source.as_deref(),
+            &super::run::broker_files(config),
         );
         if let Some(refusal) = snapshots.refusal() {
             report.say(
@@ -567,6 +569,13 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
         }
         if let Some(warning) = snapshots.warning() {
             report.say(Level::Warn, "key", warning);
+        }
+        if let Some(warning) = snapshots.provider_warning() {
+            report.say(
+                Level::Warn,
+                "config",
+                format!("{warning} (PAGE: PROVIDER-KEYS-IN-SNAPSHOT)"),
+            );
         }
     }
     // A proxy that carries an endpoint's requests (a variable, or Windows' own setting); for an

@@ -1668,12 +1668,16 @@ Worth knowing:
   or `NTUSER.DAT` from while a `setx` copy of the key's variable existed. At start (and in
   `zkminer doctor`) the miner looks at the snapshots of those files' drive: a copy of the key
   file a Low process can read (no label, or the label builds before this release set: no-read-up
-  without no-execute-up, which a Low process reads through an execute mapping), or such a `.env`
-  or history copy, or a snapshot hive's `Environment`, that
-  names the key's variable (it looks for the name only, in plain text and in UTF-16, which
-  PowerShell's `>` writes) keeps the workers from starting (`PAGE:
-  SECRETS-IN-SNAPSHOT`); a copy it cannot check is only paged (`PAGE: SNAPSHOT-UNCHECKED`) and
-  warned of. To remove them, as an administrator: `vssadmin list shadows` shows each snapshot's
+  without no-execute-up, which a Low process reads through an execute mapping), `~\.zkminer\key`
+  included whatever the config says now (a key moved from there left its copies), or such a
+  `.env` or history copy that names the key's variable (it looks for the name only, in plain text
+  and in UTF-16, which PowerShell's `>` writes), or a snapshot hive (or its `.LOG1`/`.LOG2`) that
+  holds a value of that name, even one deleted since whose bytes stay in the file, keeps the
+  workers from starting (`PAGE: SECRETS-IN-SNAPSHOT`); a copy it cannot check is only paged
+  (`PAGE: SNAPSHOT-UNCHECKED`) and warned of. An open copy of the config with an RPC URL past its
+  host, or of a witness broker file from before the miner gave it its DACL, may hold a provider's
+  key, never the signing key: it is paged (`PAGE: PROVIDER-KEYS-IN-SNAPSHOT`, and a doctor
+  warning) and the workers start; replace the key at the provider, or delete the restore points. To remove them, as an administrator: `vssadmin list shadows` shows each snapshot's
   id and its "Shadow Copy Volume" (the `HarddiskVolumeShadowCopy<N>` device the page names), and
   `vssadmin delete shadows /shadow={id}` deletes one (or System Protection > Configure > Delete,
   which deletes every restore point of the drive). Those restore points are then gone. A key that

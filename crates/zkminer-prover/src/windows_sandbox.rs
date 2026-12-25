@@ -2246,7 +2246,7 @@ pub fn protect_secrets(
         tracing::error!("PAGE: SECRETS-UNLABELLED — {why}. {HELD_LOCKS_WAIT}");
     }
     // Old unlabelled copies in restore points refuse Low workers too (pages its own).
-    let snapshots = crate::windows_snapshots::protect(key_file, &names);
+    let snapshots = crate::windows_snapshots::protect(key_file, &names, config, broker_files);
     *PROTECTED.lock().unwrap_or_else(|p| p.into_inner()) = Some(Protected {
         key_file: key_file.map(Path::to_path_buf),
         wallet: wallet.clone(),
@@ -2397,7 +2397,10 @@ fn secrets_labelled() -> Result<(), String> {
         if let Err(why) = &labelled {
             tracing::error!("PAGE: SECRETS-UNLABELLED — {why}. {HELD_LOCKS_WAIT}");
         }
-        let labelled = both(labelled, crate::windows_snapshots::protect(None, &[]));
+        let labelled = both(
+            labelled,
+            crate::windows_snapshots::protect(None, &[], config.as_deref(), &[]),
+        );
         *state = Some(labelled);
     }
     state.clone().unwrap_or(Ok(()))
@@ -2525,7 +2528,7 @@ pub(crate) fn kept_private(grantees: &[String], marker: &str, broker: &str) -> b
 }
 
 /// Whether the DACL of `path` keeps it to the miner and the broker ([`kept_private`]).
-fn broker_file_kept(path: &Path, marker: &str, broker: &str) -> io::Result<bool> {
+pub(crate) fn broker_file_kept(path: &Path, marker: &str, broker: &str) -> io::Result<bool> {
     use crate::windows_account::{dacl_grantees, file_dacl, READ_RIGHTS};
     let descriptor = file_dacl(path)?;
     let grantees = dacl_grantees(&descriptor, READ_RIGHTS, false).map_err(io::Error::other)?;
@@ -2533,7 +2536,7 @@ fn broker_file_kept(path: &Path, marker: &str, broker: &str) -> io::Result<bool>
 }
 
 /// The broker's role's capability SID, as a string.
-fn broker_capability() -> io::Result<String> {
+pub(crate) fn broker_capability() -> io::Result<String> {
     Ok(
         zkminer_witness_winsandbox::container_sid(zkminer_witness_winsandbox::Role::Broker)
             .map_err(|e| io::Error::other(e.to_string()))?
