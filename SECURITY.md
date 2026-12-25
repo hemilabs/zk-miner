@@ -952,7 +952,14 @@ escape its executor:
   labelled) carry a Medium label with no-write-up, no-read-up and no-execute-up, read back after
   it is set: a Low worker gets no access to them at all, so it can neither read them nor hold one
   open with no sharing, which would keep the miner from replacing it (a journal that cannot be
-  saved stops every claim). `~/.zkminer` carries it too, on the directory itself and inherited by
+  saved stops every claim). The label does not keep an AppContainer out of a file whose DACL
+  grants it (`ALL APPLICATION PACKAGES`, which `C:\Program Files` gives what is made below it, a
+  package or a capability: measured), nor another account: so the config file is also held to
+  the key file's rule by its DACL, whatever the workers' integrity: made this account's and
+  SYSTEM's alone at every start when the account owns it, otherwise paged (`CONFIG-READABLE`,
+  with the `icacls` commands) and failed by `zkminer doctor`, and no witness sandbox (broker,
+  builder runner, execute worker) starts while it, a broker file or a registry copy of the key's
+  variable is open to them, looked at again before each one. `~/.zkminer` carries it too, on the directory itself and inherited by
   every file made directly in it later, not by its subdirectories: a Low worker can neither list
   it nor hold it open (a handle on the directory with no sharing made every save into it fail),
   and a file an editor, a restore or an unpack writes there is born closed. Its `provers` and

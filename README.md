@@ -1533,12 +1533,16 @@ Worth knowing:
   Install the miner, its workers and `nssm.exe` (the program the service actually starts) in a
   directory only administrators can write (`C:\Program Files\zkminer`), not in a new folder under
   `C:\`, which every local user can write to: a user who can replace any of them runs code as
-  the miner's account, key included. Keep a `--config` file there too, or in the account's own
-  `.zkminer`. (A file there inherits read for every local user and every AppContainer, the witness
-  sandboxes included: witness serving's self-test fails, naming the file, while one of its
-  sandboxes can read it. `.zkminer` grants them nothing; a config kept in `C:\Program Files` needs
-  `icacls "<file>" /inheritance:r /grant:r <account>:F *S-1-5-18:F *S-1-5-32-544:F`, which the
-  failure prints with the account's SID.) `zkminer doctor` fails when any of these, or its directory, is owned or can be
+  the miner's account, key included. Keep its config in the account's own `.zkminer` (`zkminer
+  init` run as the account writes it there, private to it), not in `C:\Program Files\zkminer`:
+  a file made there inherits reading for every local user and for every AppContainer (`ALL
+  APPLICATION PACKAGES`), and an AppContainer, the witness sandboxes among them, reads a file
+  its DACL grants whatever the label the miner sets, so they and every other account could read
+  the RPC URLs and the provider keys in them. A config the account does not own that others can
+  open is paged at start (`PAGE: CONFIG-READABLE`, with the `icacls` commands that make it the
+  account's and SYSTEM's alone) and fails `zkminer doctor`, witness serving's self-test fails
+  naming it, and no witness sandbox starts beside it; one the account owns is made private at
+  start. `zkminer doctor` fails when any of these, or its directory, is owned or can be
   written by anyone but SYSTEM, Administrators, TrustedInstaller and the miner's account, or
   stands below a directory someone else owns or may rename. `zkminer run` itself (as a service or
   not) refuses to start with a configuration file or key file that another account, or a

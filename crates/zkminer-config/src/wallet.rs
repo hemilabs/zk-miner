@@ -501,6 +501,80 @@ fn key_file_readable_text(path: &str, exposure: &KeyFileExposure) -> String {
     )
 }
 
+/// Windows, read only: who besides this user, SYSTEM and Administrators may open the file at
+/// `path` that holds secrets the miner reads (its config), by the key file's rule
+/// ([`key_file_exposure`], AppContainers included), with the `icacls` commands; `None` when no one
+/// may. `Err` when its owner and DACL cannot be read (it may well be open).
+#[cfg(windows)]
+pub fn secret_file_exposure(
+    path: &std::path::Path,
+) -> std::result::Result<Option<KeyFileExposure>, String> {
+    let user = current_user_sid().map_err(|e| format!("this account could not be read ({e})"))?;
+    let view = win_security::acl_view_of(path).map_err(|e| {
+        format!(
+            "the owner and ACL of {} could not be read ({e})",
+            path.display()
+        )
+    })?;
+    Ok(key_file_exposure(&view, &user, path))
+}
+
+/// Windows, before a command starts a worker or a sandbox: the file at `path` that holds secrets
+/// the miner reads (`what`, as the message names it: its config, whose RPC URLs may carry a
+/// provider's key) private to this account by the key file's rule ([`key_file_exposure`]): no
+/// entry for another account, a group (Users, Everyone) or an AppContainer (`ALL APPLICATION
+/// PACKAGES`, a package or capability SID), which reads a file through the Medium label the miner
+/// sets (measured). A file kept where every account may read (`C:\Program Files` gives Users and
+/// every AppContainer reading to what is made below it) has such entries. One this account owns
+/// is given the DACL a private file is made with ([`create_private`]: this account and SYSTEM),
+/// read back: `Ok(what it had)`, empty when it was private already. `Err` with the `icacls`
+/// commands when another account owns it (it is not this account's to change), the DACL does not
+/// take, or its owner and DACL cannot be read.
+#[cfg(windows)]
+pub fn ensure_private_secret_file(
+    path: &std::path::Path,
+    what: &str,
+) -> std::result::Result<Vec<String>, String> {
+    let user = current_user_sid().map_err(|e| format!("this account could not be read ({e})"))?;
+    let read = || {
+        win_security::acl_view_of(path).map_err(|e| {
+            format!(
+                "the owner and ACL of {what} {} could not be read ({e})",
+                path.display()
+            )
+        })
+    };
+    let view = read()?;
+    let Some(before) = key_file_exposure(&view, &user, path) else {
+        return Ok(Vec::new());
+    };
+    let refusal = |exposure: &KeyFileExposure| {
+        format!(
+            "{what} {} can be opened by others ({}): other accounts of this PC, and AppContainers \
+             (the witness sandboxes among them), which read it whatever its label. As its owner or \
+             an administrator, in cmd or PowerShell, run `{}`",
+            path.display(),
+            exposure.why,
+            exposure.fix
+        )
+    };
+    if view.owner.as_deref() != Some(user.as_str()) {
+        return Err(refusal(&before));
+    }
+    if let Err(e) =
+        win_security::set_protected_dacl(path, &format!("D:P(A;;FA;;;{user})(A;;FA;;;SY)"))
+    {
+        return Err(format!(
+            "{} (this account could not change it: {e})",
+            refusal(&before)
+        ));
+    }
+    match key_file_exposure(&read()?, &user, path) {
+        None => Ok(vec![before.why]),
+        Some(after) => Err(refusal(&after)),
+    }
+}
+
 /// Windows: the owner of the file at `path`, as a SID string, for a report.
 #[cfg(windows)]
 pub fn file_owner_sid(path: &std::path::Path) -> Option<String> {
@@ -755,6 +829,10 @@ fn account_of(sid: &str) -> String {
         "S-1-5-32-546" => "Guests",
         "S-1-5-7" => "ANONYMOUS LOGON",
         "S-1-3-4" => "OWNER RIGHTS",
+        "S-1-15-2-1" => "ALL APPLICATION PACKAGES: every AppContainer",
+        "S-1-15-2-2" => "ALL RESTRICTED APPLICATION PACKAGES",
+        _ if sid.starts_with("S-1-15-2-") => "an AppContainer",
+        _ if sid.starts_with("S-1-15-3-") => "an AppContainer capability",
         _ => return sid.to_string(),
     };
     format!("{sid} ({name})")
@@ -924,6 +1002,76 @@ mod win_security {
         }
         let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
         super::acl_view(&bytes).map_err(std::io::Error::other)
+    }
+
+    /// Give the file `path` names the DACL of `sddl` (a `D:P(...)` string), protected: nothing
+    /// inherited from its folder. The owner and the label stay as they are.
+    pub(super) fn set_protected_dacl(path: &std::path::Path, sddl: &str) -> std::io::Result<()> {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl: *const u16,
+                revision: u32,
+                descriptor: *mut *mut c_void,
+                size: *mut u32,
+            ) -> i32;
+            fn GetSecurityDescriptorDacl(
+                descriptor: *mut c_void,
+                present: *mut i32,
+                dacl: *mut *mut c_void,
+                defaulted: *mut i32,
+            ) -> i32;
+            fn SetNamedSecurityInfoW(
+                name: *const u16,
+                object_type: i32,
+                information: u32,
+                owner: *mut c_void,
+                group: *mut c_void,
+                dacl: *mut c_void,
+                sacl: *mut c_void,
+            ) -> u32;
+        }
+        const PROTECTED_DACL: u32 = 0x8000_0000;
+        let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        // SAFETY: NUL-terminated strings and out-pointers; the DACL points into the descriptor,
+        // which is freed after the call that reads it.
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let (mut present, mut dacl, mut defaulted) = (0, std::ptr::null_mut(), 0);
+            let status =
+                if GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+                    == 0
+                    || present == 0
+                {
+                    u32::MAX
+                } else {
+                    SetNamedSecurityInfoW(
+                        name.as_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL | PROTECTED_DACL,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        dacl,
+                        std::ptr::null_mut(),
+                    )
+                };
+            LocalFree(descriptor);
+            match status {
+                0 => Ok(()),
+                u32::MAX => Err(std::io::Error::other("the new DACL could not be read")),
+                e => Err(std::io::Error::from_raw_os_error(e as i32)),
+            }
+        }
     }
 
     /// The self-relative binary form of the security descriptor `sddl`, for tests of
@@ -1893,6 +2041,56 @@ mod tests {
     /// Windows: the state directory is judged by who may get in: a DACL inherited from a private
     /// profile is fine, an entry for Authenticated Users (an inherit-only one too: it reaches what
     /// is made inside) or another owner is not; CREATOR OWNER is this user for what this user makes.
+    /// A config written in a folder that grants every AppContainer and every user reading, as
+    /// `C:\Program Files` does to what is made below it, can be opened by them (the label the
+    /// miner sets keeps neither out); this account owns it, so it is made private, read back, and
+    /// left as it is the next time. AppContainer SIDs are named as such.
+    #[cfg(windows)]
+    #[test]
+    fn a_config_others_can_open_is_made_private_when_this_account_owns_it() {
+        let user = current_user_sid().unwrap();
+        let dir = temp_dir("config-private");
+        let folder = dir.join("Program Files like");
+        std::fs::create_dir(&folder).unwrap();
+        win_security::set_protected_dacl(
+            &folder,
+            &format!(
+                "D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;AC)(A;OICI;0x1200a9;;;BU)"
+            ),
+        )
+        .unwrap();
+        let config = folder.join("config.toml");
+        std::fs::write(&config, b"[chain]\n").unwrap();
+        let open = secret_file_exposure(&config)
+            .unwrap()
+            .expect("open to others");
+        assert!(
+            open.why.contains("S-1-15-2-1 (ALL APPLICATION PACKAGES")
+                && open.why.contains("S-1-5-32-545 (Users)"),
+            "{open:?}"
+        );
+        let had = ensure_private_secret_file(&config, "the config").unwrap();
+        assert!(
+            had.join(" ").contains("ALL APPLICATION PACKAGES"),
+            "{had:?}"
+        );
+        assert_eq!(secret_file_exposure(&config).unwrap(), None);
+        assert_eq!(
+            ensure_private_secret_file(&config, "the config").unwrap(),
+            Vec::<String>::new()
+        );
+        // Still this account's to read and write.
+        std::fs::write(&config, b"[chain]\nrpc_url = \"x\"\n").unwrap();
+        assert!(std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("rpc_url"));
+        assert_eq!(
+            account_of("S-1-15-3-1024-1"),
+            "S-1-15-3-1024-1 (an AppContainer capability)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_state_directory_is_private_only_to_this_account() {

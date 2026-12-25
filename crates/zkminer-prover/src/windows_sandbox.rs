@@ -1912,15 +1912,31 @@ fn other_key_copies(
             unlabelled.join(", ")
         ));
     }
-    for (wallet, var) in wallet.iter().flat_map(|w| {
-        zkminer_config::wallet::key_env_names(w)
-            .into_iter()
-            .map(move |n| (*w, n))
-    }) {
-        // A machine-wide or service copy too: every user of the PC reads it, and so does every
-        // Low-integrity process of theirs, this user's workers included.
+    if let Some(wallet) = wallet {
+        wrong.extend(key_env_copies_found(wallet, copies));
+    }
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{}; no Low worker is started until it is fixed",
+        wrong.join("; ")
+    ))
+}
+
+/// The copies kept in the registry (`copies`: `wallet_win::persisted_key_env_copies`) of any
+/// variable the key is or was given as (`wallet::key_env_names`), each said with where it is and
+/// the steps that keep the key ([`other_key_copies`]). A machine-wide or service copy too: every
+/// user of the PC reads it, and so does every Low-integrity process and every AppContainer of
+/// theirs, this user's workers and sandboxes included.
+fn key_env_copies_found(
+    wallet: &zkminer_config::config::WalletConfig,
+    copies: impl Fn(&str) -> Vec<zkminer_config::wallet_win::KeyEnvCopy>,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    for var in zkminer_config::wallet::key_env_names(wallet) {
         for copy in copies(&var) {
-            wrong.push(format!(
+            found.push(format!(
                 "{} holds a copy of the key's variable, a full copy of a key, which {} can read, \
                  Low-integrity workers included. In this order: {}",
                 copy.location,
@@ -1933,13 +1949,7 @@ fn other_key_copies(
             ));
         }
     }
-    if wrong.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "{}; no Low worker is started until it is fixed",
-        wrong.join("; ")
-    ))
+    found
 }
 
 /// `a` and `b`, with both errors when both failed.
@@ -2175,18 +2185,42 @@ pub fn label_written_secrets(
 /// a Low process can read kept in a Volume Shadow Copy (`SECRETS-IN-SNAPSHOT`,
 /// [`crate::windows_snapshots`]). The key file is the one `wallet` names if the key comes from one.
 ///
-/// The miner's config file (`config`) is labelled like the key file. The witness broker's config
-/// and key files (`broker_files`) are kept by their DACL instead: the broker reads them at Low in
-/// its AppContainer, and what tells it from a Low worker is the DACL's grant to its capability
-/// (which reaches an AppContainer through a Medium label too). They get a DACL that grants them to
-/// the miner and the broker and to no Low worker ([`protect_broker_files`]); one that cannot be
-/// given it refuses Low workers the same way.
+/// The miner's config file (`config`) is labelled like the key file, and, whatever the workers'
+/// integrity, made private to this account by its DACL as a key file is
+/// (`wallet::ensure_private_secret_file`): an AppContainer reads a file its DACL grants through the
+/// label (measured), and one kept below `C:\Program Files` grants every AppContainer and every
+/// account reading. One another account owns is paged (`CONFIG-READABLE`, with the `icacls`
+/// commands): the miner goes on, and no witness sandbox starts ([`secrets_closed_to_sandboxes`]).
+/// The witness broker's config and key files (`broker_files`) are kept by their DACL instead of a
+/// label: the broker reads them at Low in its AppContainer, and what tells it from a Low worker is
+/// the DACL's grant to its capability. They get a DACL that grants them to the miner and the
+/// broker alone ([`protect_broker_files`]); one that cannot be given it refuses Low workers the
+/// same way, and the broker.
 pub fn protect_secrets(
     wallet: &zkminer_config::config::WalletConfig,
     journal: &Path,
     config: Option<&Path>,
     broker_files: &[PathBuf],
 ) {
+    // Whatever the workers' integrity: an AppContainer reads through a label.
+    if let Some(config) = config {
+        match zkminer_config::wallet::ensure_private_secret_file(config, "the miner's config file")
+        {
+            Ok(had) if had.is_empty() => {}
+            Ok(had) => tracing::warn!(
+                "the miner's config file {} could be opened by others ({}): it is now this \
+                 account's alone (and SYSTEM's)",
+                config.display(),
+                had.join("; ")
+            ),
+            Err(why) => tracing::error!("PAGE: CONFIG-READABLE — {why}. {CONFIG_READABLE_MEANS}"),
+        }
+    }
+    *SANDBOX_GUARD.lock().unwrap_or_else(|p| p.into_inner()) = Some(SandboxGuard {
+        wallet: wallet.clone(),
+        config: config.map(Path::to_path_buf),
+        broker_files: broker_files.to_vec(),
+    });
     if !low_il_workers() {
         page_medium_workers();
         return;
@@ -2245,17 +2279,97 @@ pub fn protect_secrets(
     });
 }
 
+/// What [`protect_secrets`] was given, for [`secrets_closed_to_sandboxes`]: whatever the workers'
+/// integrity, the witness sandboxes run in AppContainers.
+#[derive(Clone)]
+struct SandboxGuard {
+    wallet: zkminer_config::config::WalletConfig,
+    config: Option<PathBuf>,
+    broker_files: Vec<PathBuf>,
+}
+
+static SANDBOX_GUARD: Mutex<Option<SandboxGuard>> = Mutex::new(None);
+
+/// What a config file other accounts or AppContainers can open means, said with its page
+/// (`CONFIG-READABLE`).
+const CONFIG_READABLE_MEANS: &str = "Its RPC URLs may carry a provider's key. The miner goes on \
+     (its Low-integrity workers cannot read it: the label keeps them out); no witness sandbox \
+     starts until it is fixed, as an AppContainer reads it whatever its label";
+
 /// Before a witness sandbox's process (the broker, the builder runner, the execute worker: an
-/// AppContainer, at Low) starts, and before witness serving starts at all: whether the secrets are
-/// closed to it as they must be to a Low worker ([`secrets_labelled`], looked at again first). Every
-/// AppContainer is granted reading this user's registry environment, so a `setx` copy of the key's
-/// variable is as open to a broker an endpoint's answer took over as to a worker a guest broke out
-/// of. `Ok` with the workers at Medium (the opt-out: nothing is closed, and it is paged).
+/// AppContainer, at Low) starts, and before witness serving starts at all: whether what it could
+/// read is closed to it, looked at now. An AppContainer reads a file whose DACL grants it (`ALL
+/// APPLICATION PACKAGES`, which `C:\Program Files` gives what is made below it, a package or a
+/// capability) through the Medium label that keeps a Low worker out (measured), and every one is
+/// granted reading this user's registry environment: so, whatever the workers' integrity, the
+/// miner's config file (its RPC URLs may carry a provider's key) and the witness broker's files
+/// must be private by their DACL, and no copy of the key's variable may be kept in the registry
+/// (`setx`); and with Low workers, every secret labelled as before a Low worker
+/// ([`secrets_labelled`]). Refused when [`protect_secrets`] never ran in this process: nothing was
+/// looked at.
 pub fn secrets_closed_to_sandboxes() -> Result<(), String> {
+    let guard = SANDBOX_GUARD
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let Some(guard) = guard else {
+        return Err(
+            "the miner's secrets were not looked at in this process before a sandbox \
+                    start (`protect_secrets`)"
+                .into(),
+        );
+    };
+    sandbox_reach(
+        &guard,
+        zkminer_config::wallet::secret_file_exposure,
+        zkminer_config::wallet_win::persisted_key_env_copies,
+        broker_files_exposed,
+    )?;
     if !low_il_workers() {
         return Ok(());
     }
     secrets_labelled()
+}
+
+/// [`secrets_closed_to_sandboxes`]' look at what an AppContainer could read whatever the workers'
+/// integrity, with `exposure` judging a file's DACL (`wallet::secret_file_exposure`), `copies`
+/// listing a variable's copies in the registry and `broker_exposed` the broker's files a Low
+/// worker or another AppContainer could read ([`broker_files_exposed`]).
+fn sandbox_reach(
+    guard: &SandboxGuard,
+    exposure: impl Fn(&Path) -> Result<Option<zkminer_config::wallet::KeyFileExposure>, String>,
+    copies: impl Fn(&str) -> Vec<zkminer_config::wallet_win::KeyEnvCopy>,
+    broker_exposed: impl Fn(&[PathBuf]) -> Vec<(PathBuf, Result<bool, String>)>,
+) -> Result<(), String> {
+    let mut wrong = Vec::new();
+    if let Some(config) = &guard.config {
+        match exposure(config) {
+            Ok(None) => {}
+            Ok(Some(e)) => wrong.push(format!(
+                "the miner's config file {} can be opened by others ({}): as its owner or an \
+                 administrator, in cmd or PowerShell, run `{}`",
+                config.display(),
+                e.why,
+                e.fix
+            )),
+            Err(e) => wrong.push(e),
+        }
+    }
+    wrong.extend(key_env_copies_found(&guard.wallet, copies));
+    for (file, fixable) in broker_exposed(&guard.broker_files) {
+        wrong.push(match fixable {
+            Ok(_) => format!(
+                "the witness broker's file {} can be read beyond the miner and the broker (it is \
+                 given their DACL when the broker starts)",
+                file.display()
+            ),
+            Err(e) => format!("the witness broker's file {} ({e})", file.display()),
+        });
+    }
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(wrong.join("; "))
 }
 
 /// Before a Low worker: whether the secrets are labelled ([`protect_secrets`], looked at again
@@ -2397,33 +2511,43 @@ fn broker_file_sddl(marker_ace: &str, broker: &str) -> String {
     format!("D:P(A;;FA;;;SY){marker_ace}(A;;FR;;;{broker})(A;;0x100000;;;OW)")
 }
 
-/// Whether a token that holds none of `grantees` but this user's ordinary SIDs (a Low worker:
-/// the marker deny-only, no AppContainer) is kept from reading a file whose DACL grants reading
-/// to `grantees` (`windows_account::dacl_grantees`): every one is SYSTEM, the marker (`marker`)
-/// or an AppContainer or capability SID (`S-1-15-...`).
-pub(crate) fn kept_from_low_workers(grantees: &[String], marker: &str) -> bool {
+/// Whether a file whose DACL grants reading to `grantees` (`windows_account::dacl_grantees`) is
+/// kept from every reader but the miner, the operator's programs and the witness broker: every
+/// grantee is SYSTEM, the marker (`marker`: a Low worker holds it deny-only) or the broker's own
+/// capability (`broker`). Not this user (its Low workers are it too), and no other AppContainer
+/// SID: `ALL APPLICATION PACKAGES`, a package's or another capability would let every
+/// AppContainer, or another one, read the broker's provider keys, the builder runner and the
+/// execute worker among them.
+pub(crate) fn kept_private(grantees: &[String], marker: &str, broker: &str) -> bool {
     grantees.iter().all(|sid| {
-        sid == "S-1-5-18" || sid.eq_ignore_ascii_case(marker) || sid.starts_with("S-1-15-")
+        sid == "S-1-5-18" || sid.eq_ignore_ascii_case(marker) || sid.eq_ignore_ascii_case(broker)
     })
 }
 
-/// Whether the DACL of `path` keeps Low workers from reading it ([`kept_from_low_workers`]).
-fn broker_file_kept(path: &Path, marker: &str) -> io::Result<bool> {
+/// Whether the DACL of `path` keeps it to the miner and the broker ([`kept_private`]).
+fn broker_file_kept(path: &Path, marker: &str, broker: &str) -> io::Result<bool> {
     use crate::windows_account::{dacl_grantees, file_dacl, READ_RIGHTS};
     let descriptor = file_dacl(path)?;
     let grantees = dacl_grantees(&descriptor, READ_RIGHTS, false).map_err(io::Error::other)?;
-    Ok(kept_from_low_workers(&grantees, marker))
+    Ok(kept_private(&grantees, marker, broker))
 }
 
-/// [`broker_file_sddl`] for this process (its marker) and the broker's role.
-fn own_broker_file_sddl() -> io::Result<(String, String)> {
-    let marker = zkminer_prover_protocol::logon::marker_sid()?;
-    let ace = zkminer_prover_protocol::logon::own_marker_ace("FA")?;
-    let broker =
+/// The broker's role's capability SID, as a string.
+fn broker_capability() -> io::Result<String> {
+    Ok(
         zkminer_witness_winsandbox::container_sid(zkminer_witness_winsandbox::Role::Broker)
             .map_err(|e| io::Error::other(e.to_string()))?
-            .to_string_sid();
-    Ok((broker_file_sddl(&ace, &broker), marker))
+            .to_string_sid(),
+    )
+}
+
+/// [`broker_file_sddl`] for this process (its marker) and the broker's role: (the DACL, the
+/// marker, the broker's capability).
+fn own_broker_file_sddl() -> io::Result<(String, String, String)> {
+    let marker = zkminer_prover_protocol::logon::marker_sid()?;
+    let ace = zkminer_prover_protocol::logon::own_marker_ace("FA")?;
+    let broker = broker_capability()?;
+    Ok((broker_file_sddl(&ace, &broker), marker, broker))
 }
 
 /// Give each of `files` that exists (the witness broker's config and the key files it names)
@@ -2443,7 +2567,7 @@ pub fn protect_broker_files(files: &[PathBuf]) -> Result<(), String> {
         }
     }
     if !present.is_empty() {
-        let (sddl, marker) = match own_broker_file_sddl() {
+        let (sddl, marker, broker) = match own_broker_file_sddl() {
             Ok(v) => v,
             Err(e) => return Err(format!("the witness broker's files: their DACL ({e})")),
         };
@@ -2452,7 +2576,7 @@ pub fn protect_broker_files(files: &[PathBuf]) -> Result<(), String> {
                 let file = open_for(path, READ_CONTROL_RIGHT | WRITE_DAC)?;
                 set_dacl(file.as_raw_handle(), d.0)
             });
-            match (broker_file_kept(path, &marker), set) {
+            match (broker_file_kept(path, &marker, &broker), set) {
                 (Ok(true), _) => None,
                 (Ok(false), Err(e)) => Some(format!("{} ({e})", path.display())),
                 (Ok(false), Ok(())) => Some(format!("{} (the DACL did not take)", path.display())),
@@ -2471,11 +2595,12 @@ pub fn protect_broker_files(files: &[PathBuf]) -> Result<(), String> {
     }
     let one = failed.len() == 1;
     Err(format!(
-        "the witness broker's {} {} could not be made unreadable to Low-integrity workers (their \
-         DACL keeps the workers out, as the broker reads {} at Low in its AppContainer): no \
-         worker is started until {} fixed. Setting the DACL needs the right to change it, which this account \
-         has on its own files: as an administrator, make the account the owner (`icacls \"<file>\" \
-         /setowner <account>`), then start the miner again",
+        "the witness broker's {} {} could not be made private to the miner and the broker (their \
+         DACL keeps Low-integrity workers and every other AppContainer out, as the broker reads {} \
+         at Low in its AppContainer): no Low worker and no broker is started until {} fixed. \
+         Setting the DACL needs the right to change it, which this account has on its own files: \
+         as an administrator, make the account the owner (`icacls \"<file>\" /setowner \
+         <account>`), then start the miner again",
         if one { "file" } else { "files" },
         failed.join(", "),
         if one { "it" } else { "them" },
@@ -2488,15 +2613,19 @@ pub fn protect_broker_files(files: &[PathBuf]) -> Result<(), String> {
 /// ([`protect_broker_files`] does at the miner's start): it may change the file's DACL; or, for one
 /// whose presence could not be told ([`secret_present`]), why.
 pub fn broker_files_exposed(files: &[PathBuf]) -> Vec<(PathBuf, Result<bool, String>)> {
-    let marker = zkminer_prover_protocol::logon::marker_sid().ok();
+    let ids = zkminer_prover_protocol::logon::marker_sid()
+        .and_then(|marker| Ok((marker, broker_capability()?)))
+        .ok();
     files
         .iter()
         .filter_map(|p| {
-            let fixable = match (secret_present(p), &marker) {
+            let fixable = match (secret_present(p), &ids) {
                 (Ok(false), _) => return None,
                 (Err(e), _) => Err(e),
                 (Ok(true), None) => Ok(false),
-                (Ok(true), Some(marker)) if broker_file_kept(p, marker).unwrap_or(false) => {
+                (Ok(true), Some((marker, broker)))
+                    if broker_file_kept(p, marker, broker).unwrap_or(false) =>
+                {
                     return None
                 }
                 (Ok(true), Some(_)) => Ok(open_for(p, READ_CONTROL_RIGHT | WRITE_DAC).is_ok()),
@@ -4739,16 +4868,18 @@ mod tests {
             .unwrap()
     }
 
-    /// The witness broker's files are kept from Low workers by their DACL alone: SYSTEM, the marker
-    /// and AppContainer or capability SIDs may be granted reading; this user, its groups or anyone
-    /// else may not.
+    /// The witness broker's files are kept to the miner and the broker by their DACL alone:
+    /// SYSTEM, the marker and the broker's own capability may be granted reading; this user, its
+    /// groups, anyone else, and every other AppContainer SID may not (`ALL APPLICATION PACKAGES`
+    /// would let the builder runner and the execute worker read the broker's provider keys).
     #[test]
     fn a_broker_file_is_kept_only_by_grants_a_low_worker_lacks() {
-        let marker = "S-1-5-15";
+        let (marker, broker) = ("S-1-5-15", "S-1-15-3-1024-1-2-3");
         let ok = |sids: &[&str]| {
-            kept_from_low_workers(
+            kept_private(
                 &sids.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
                 marker,
+                broker,
             )
         };
         assert!(ok(&[]));
@@ -4757,11 +4888,62 @@ mod tests {
         assert!(!ok(&["S-1-5-32-544"]));
         assert!(!ok(&["S-1-3-4"]));
         assert!(!ok(&["S-1-1-0"]));
+        assert!(!ok(&["S-1-15-2-1"]), "ALL APPLICATION PACKAGES");
+        assert!(!ok(&["S-1-15-2-2"]));
+        assert!(!ok(&["S-1-15-2-1-2-3-4-5-6-7"]), "a package");
+        assert!(!ok(&["S-1-15-3-1024-9-9-9"]), "another capability");
         assert!(broker_file_sddl(
             "(XA;;FA;;;S-1-5-15;(Member_of {SID(S-1-5-21-1)}))",
             "S-1-15-3-9"
         )
         .starts_with("D:P(A;;FA;;;SY)(XA;;FA;;;S-1-5-15;"));
+    }
+
+    /// No witness sandbox starts while the miner's config can be opened by others (an AppContainer
+    /// reads it through the label), a copy of the key's variable is kept in the registry, or a
+    /// broker file is readable beyond the miner and the broker; each is said with its remedy.
+    #[test]
+    fn a_sandbox_is_refused_beside_what_an_appcontainer_could_read() {
+        let guard = SandboxGuard {
+            wallet: zkminer_config::config::WalletConfig::default(),
+            config: Some(PathBuf::from(r"C:\Program Files\zkminer\config.toml")),
+            broker_files: vec![PathBuf::from(r"C:\broker\rpc.key")],
+        };
+        let none = |_: &Path| Ok(None);
+        let no_copies = |_: &str| Vec::new();
+        let private = |_: &[PathBuf]| Vec::new();
+        assert_eq!(sandbox_reach(&guard, none, no_copies, private), Ok(()));
+        let open = |_: &Path| {
+            Ok(Some(zkminer_config::wallet::KeyFileExposure {
+                why: "an entry (allowed, rights 0x1200a9) for S-1-15-2-1 (ALL APPLICATION \
+                      PACKAGES: every AppContainer)"
+                    .into(),
+                fix: r#"icacls "C:\Program Files\zkminer\config.toml" /inheritance:r"#.into(),
+            }))
+        };
+        let why = sandbox_reach(&guard, open, no_copies, private).unwrap_err();
+        assert!(
+            why.contains("config.toml can be opened by others")
+                && why.contains("ALL APPLICATION PACKAGES")
+                && why.contains("run `icacls"),
+            "{why}"
+        );
+        let unreadable = |_: &Path| Err("the owner and ACL could not be read".to_string());
+        assert!(sandbox_reach(&guard, unreadable, no_copies, private).is_err());
+        let a_copy = |var: &str| {
+            vec![zkminer_config::wallet_win::KeyEnvCopy {
+                location: format!(r"HKCU\Environment\{var}"),
+                machine_wide: false,
+            }]
+        };
+        let why = sandbox_reach(&guard, none, a_copy, private).unwrap_err();
+        assert!(
+            why.contains(r"HKCU\Environment\ZKMINER_PRIVATE_KEY"),
+            "{why}"
+        );
+        let exposed = |files: &[PathBuf]| vec![(files[0].clone(), Ok(true))];
+        let why = sandbox_reach(&guard, none, no_copies, exposed).unwrap_err();
+        assert!(why.contains(r"C:\broker\rpc.key"), "{why}");
     }
 
     /// The broker's config and key files get a DACL a Low worker cannot read through, the miner

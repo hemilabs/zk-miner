@@ -1051,16 +1051,17 @@ impl BrokerProcess {
                 format!("granting {} to the broker's AppContainer", file.display())
             })?;
         }
-        // With Low workers, then given the DACL that grants them to the miner and the broker's role
-        // and to no Low worker (`windows_sandbox::protect_broker_files`, as at the miner's start:
-        // the broker is at Low in its AppContainer too, and the DACL, through its grant to the
-        // broker's capability, is what tells the two apart), whatever the grant made of the file's
-        // ACL. One that cannot be given it has refused Low workers at the start.
-        if zkminer_prover::windows_sandbox::low_il_workers() {
-            if let Err(why) = zkminer_prover::windows_sandbox::protect_broker_files(&files) {
-                tracing::warn!("{why}");
-            }
-        }
+        // Then given the DACL that grants them to the miner and the broker's role alone
+        // (`windows_sandbox::protect_broker_files`, as at the miner's start), whatever the grant
+        // made of the file's ACL and whatever the workers' integrity: the broker is at Low in its
+        // AppContainer like a Low worker, and the DACL, through its grant to the broker's
+        // capability, is what tells the two apart; and an AppContainer reads a file its DACL
+        // grants (one kept below `C:\Program Files` grants every one) whatever its label, so the
+        // builder runner and the execute worker would read the provider keys too. A file that
+        // cannot be given it is not opened to the broker: the broker is not started.
+        zkminer_prover::windows_sandbox::protect_broker_files(&files).map_err(|why| {
+            anyhow::anyhow!("the broker is not started beside files others could read: {why}")
+        })?;
         // Made this account's alone when it is made here; one that exists must let no other
         // account add to it ([`spool_dir_exposure`]), or that account could keep the broker's own
         // directory in it taken.

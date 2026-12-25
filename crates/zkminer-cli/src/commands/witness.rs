@@ -190,8 +190,10 @@ pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Re
 pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Result<()> {
     use zkminer_witness_host::{paths, spawner::Spawner};
     let config = ZkMinerConfig::load(config_path)?;
-    // Before a sandbox starts: no copy of the key in what it inherits.
+    // Before a sandbox starts: no copy of the key in what it inherits, and what an AppContainer
+    // could read made private or said (the broker is not started beside it).
     super::run::take_key_env(&config);
+    super::run::protect_secrets(&config);
     config.validate_network()?;
     let probe = match probe {
         Some(p) => p,

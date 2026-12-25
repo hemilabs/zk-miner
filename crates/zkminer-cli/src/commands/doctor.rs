@@ -280,6 +280,36 @@ fn secret_label_findings(
         .collect()
 }
 
+/// Windows: what to say of the miner's config file at `path` that others may open (`exposure`:
+/// `wallet::secret_file_exposure`), whatever the workers' integrity: another account of the PC, or
+/// an AppContainer (the witness sandboxes), which reads it through the label. A failure, as it is
+/// open now, miner or not: the miner makes it private at its start when this account owns it, and
+/// otherwise pages it (CONFIG-READABLE) and starts no witness sandbox.
+#[cfg(any(windows, test))]
+fn config_privacy_finding(
+    path: &Path,
+    exposure: Result<Option<zkminer_config::wallet::KeyFileExposure>, String>,
+) -> Option<(Level, String)> {
+    match exposure {
+        Ok(None) => None,
+        Ok(Some(e)) => Some((
+            Level::Fail,
+            format!(
+                "{} can be opened by others ({}): other accounts of this PC, and AppContainers (the \
+                 witness sandboxes among them), which read it whatever its label, could read its \
+                 RPC URLs and any provider key in them. The miner makes it this account's alone at \
+                 its start if this account owns it; otherwise it pages CONFIG-READABLE and starts \
+                 no witness sandbox. As its owner or an administrator, in cmd or PowerShell, run \
+                 `{}`, and replace a provider key it held",
+                path.display(),
+                e.why,
+                e.fix
+            ),
+        )),
+        Err(e) => Some((Level::Warn, e)),
+    }
+}
+
 /// Windows, Low-integrity workers on: what to say of the witness broker's config and key files a
 /// Low worker could read (`windows_sandbox::broker_files_exposed`), given as (file, whether this
 /// account can change its DACL, or why it could not be examined), and whether a miner runs
@@ -486,6 +516,15 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
                     format!("{}: its owner and ACL could not be read ({e})", state.display()),
                 ),
             }
+        }
+    }
+    // Whatever the workers' integrity: the config's DACL (an AppContainer reads through a label).
+    #[cfg(windows)]
+    if let Some(path) = config.source.as_deref() {
+        if let Some((level, finding)) =
+            config_privacy_finding(path, zkminer_config::wallet::secret_file_exposure(path))
+        {
+            report.say(level, "config", finding);
         }
     }
     // With Low-integrity workers, the label that keeps them from the key: there, or settable.
@@ -2912,6 +2951,31 @@ mod tests {
                 && text.contains("whatever its label"),
             "{text}"
         );
+    }
+
+    /// Windows: a config others may open fails, naming who and the remedy, miner or not; one that
+    /// is private says nothing; one whose ACL cannot be read is warned of.
+    #[test]
+    fn doctor_fails_a_config_others_can_open() {
+        let path = Path::new(r"C:\Program Files\zkminer\config.toml");
+        assert!(config_privacy_finding(path, Ok(None)).is_none());
+        let exposure = zkminer_config::wallet::KeyFileExposure {
+            why: "an entry (allowed, rights 0x1200a9) for S-1-15-2-1 (ALL APPLICATION PACKAGES: \
+                  every AppContainer)"
+                .into(),
+            fix: r#"icacls "C:\Program Files\zkminer\config.toml" /inheritance:r /grant:r "*S-1-5-21-1:F" "*S-1-5-18:F""#
+                .into(),
+        };
+        let (level, text) = config_privacy_finding(path, Ok(Some(exposure))).unwrap();
+        assert_eq!(level, Level::Fail);
+        assert!(
+            text.contains("ALL APPLICATION PACKAGES")
+                && text.contains("CONFIG-READABLE")
+                && text.contains(r#"run `icacls "C:\Program Files\zkminer\config.toml""#),
+            "{text}"
+        );
+        let (level, _) = config_privacy_finding(path, Err("unreadable".into())).unwrap();
+        assert_eq!(level, Level::Warn);
     }
 
     /// Windows, Low-integrity workers: a broker file a Low worker could read fails while a miner

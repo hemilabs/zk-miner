@@ -137,6 +137,7 @@ pub fn event_id(code: &str) -> u32 {
         "SECRETS-IN-SNAPSHOT" => 161,
         "SNAPSHOT-UNCHECKED" => 162,
         "SECRET-WAS-OPEN" => 163,
+        "CONFIG-READABLE" => 164,
         _ => 199,
     }
 }
@@ -667,6 +668,7 @@ mod tests {
         assert_eq!(event_id("LOW-DIR-REPAIRED"), 122);
         assert_eq!(event_id("LOW-DIR-REPLACED"), 123);
         assert_eq!(event_id("SEGMENT-DISK-UNREADABLE"), 157);
+        assert_eq!(event_id("CONFIG-READABLE"), 164);
         assert_eq!(event_id("PAGE"), 199);
         assert_eq!(event_id("SOMETHING-NEW"), 199);
     }

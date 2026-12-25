@@ -940,10 +940,6 @@ type VkeyFn = Arc<dyn Fn(&[u8]) -> Result<B256, (bool, String)> + Send + Sync>;
 /// worker), as `zkminer simulate` measures SP1 jobs. Its `setup` is held by `timeout` alone.
 async fn sp1_vkey_fn(config: &ZkMinerConfig, binary: &Path, timeout: Duration) -> Result<VkeyFn> {
     use zkminer_prover_protocol::BACKEND_SP1;
-    // Windows, with Low-integrity workers: the secrets unreadable to the worker that reads the
-    // requester's ELF, as every command that starts workers does first.
-    #[cfg(windows)]
-    super::run::protect_secrets(config);
     let binaries =
         std::collections::HashMap::from([(BACKEND_SP1.to_string(), binary.to_path_buf())]);
     let mut pool = zkminer_prover::dispatcher::WorkerPool::new(
@@ -1906,6 +1902,11 @@ fn prepare(config_path: Option<&Path>, opts: &WitnessSimOptions) -> Result<Prepa
     // No key is used; none must reach a sandbox or a worker either, and none is kept.
     super::run::take_key_env(&config);
     zkminer_config::wallet::forget_taken_key();
+    // Windows: before any sandbox or worker this simulation starts (the builder runner, the
+    // execute worker, the SP1 worker that reads the requester's ELF), the secrets closed to them,
+    // as every command that starts workers does first.
+    #[cfg(windows)]
+    super::run::protect_secrets(&config);
     let file = DescriptorFile::load(&opts.descriptor)?;
     let descriptor = file.descriptor();
     let descriptor_hash = zkminer_chain::descriptor::compute_descriptor_hash(&descriptor);
