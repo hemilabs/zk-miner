@@ -1409,6 +1409,9 @@ struct WorkerEntry {
     build: WorkerBuild,
 }
 
+/// A worker process as the pool knows it: its pid and its kernel start time (0 when unknown).
+type WorkerId = (u32, u64);
+
 /// A worker's build as its `Hello` names it: `(sdk_version, worker_version)`, `None` until a worker of
 /// the slot has completed its handshake (or when it named neither).
 #[derive(Debug, Default)]
@@ -5042,9 +5045,10 @@ pub struct WorkerPool {
     /// making room and recycling both wait for VRAM to come back with the slot's pid already cleared.
     /// That respawned worker's `sp1-gpu-server` then outlives the miner, holding its VRAM.
     closing: AtomicBool,
-    /// Slot key -> the pid of the worker the outage recycle stopped there (`stop_slots`), until its
+    /// Slot key -> the worker the outage recycle stopped there (`stop_slots`), by its pid and its
+    /// start time (a pid alone is reused: on Windows within a few hundred starts), until its
     /// proof's death is reported as [`WorkerRecycled`] (`take_recycled`).
-    recycled: Mutex<HashMap<String, u32>>,
+    recycled: Mutex<HashMap<String, WorkerId>>,
     /// Last time `make_measure_room` recycled an idle same-backend prove worker to fit a measurement.
     /// The standalone global cooldown behind L5: consumed AT KILL TIME so concurrent measurements do
     /// not each evict, and a measurement flood cannot thrash the warm prover with re-warm churn. See
@@ -18623,6 +18627,7 @@ impl WorkerPool {
         )));
         // Whose death a recycle reports (`take_recycled`): read before a death clears it.
         let proof_pid = entry.pid.load(Ordering::SeqCst);
+        let proof_worker = (proof_pid, entry.pid_starttime.load(Ordering::Acquire));
         let proof_response = handle.recv_proof(request_id, &on_progress);
         slot.note_used(UseKind::Proof);
 
@@ -18831,7 +18836,7 @@ impl WorkerPool {
 
             // Stopped by the outage recycle (`stop_slots`): reported as such, so the caller retries
             // it without counting an attempt against the job or the card.
-            if self.take_recycled(key, proof_pid) {
+            if self.take_recycled(key, proof_worker) {
                 return Err(anyhow::Error::new(WorkerRecycled {
                     slot_key: key.to_string(),
                 }));
@@ -19898,16 +19903,17 @@ impl WorkerPool {
             let Some((pid, start)) = entry.signal_target() else {
                 continue;
             };
+            let worker = (pid, start.unwrap_or(0));
             self.recycled
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(key.clone(), pid);
+                .insert(key.clone(), worker);
             // Not a failure of the slot: its death is not counted (see `intentional_kill`).
             entry.intentional_kill.store(true, Ordering::Release);
             Self::kill_worker_tree(&key, pid, start);
             if let Ok(mut slot) = entry.slot.try_lock() {
                 // Idle: no proof will report the death.
-                self.take_recycled(&key, pid);
+                self.take_recycled(&key, worker);
                 Self::mark_slot_dead(&mut slot, entry);
             }
             stopped.push((key, pid));
@@ -19943,10 +19949,11 @@ impl WorkerPool {
         stopped
     }
 
-    /// Whether `key`'s worker `pid` was stopped by `stop_slots`, forgetting it.
-    fn take_recycled(&self, key: &str, pid: u32) -> bool {
+    /// Whether `key`'s worker (pid and start time) was stopped by `stop_slots`, forgetting it. A
+    /// later worker that got the same pid back is not that worker: its death is its own.
+    fn take_recycled(&self, key: &str, worker: WorkerId) -> bool {
         let mut recycled = self.recycled.lock().unwrap_or_else(|p| p.into_inner());
-        if pid != 0 && recycled.get(key) == Some(&pid) {
+        if worker.0 != 0 && recycled.get(key) == Some(&worker) {
             recycled.remove(key);
             true
         } else {
@@ -29666,16 +29673,16 @@ mod recycle_tests {
         assert_eq!(pool.test_pid("risc0:cuda:1"), Some(4_000_000_002));
         // Busy: the dispatch clears it when it sees the death, and reports it once, for that pid.
         assert_eq!(pool.test_pid("risc0:cuda:0"), Some(4_000_000_001));
-        assert!(!pool.take_recycled("risc0:cuda:0", 4_000_000_009));
-        assert!(!pool.take_recycled("risc0:cuda:1", 4_000_000_002));
-        assert!(pool.take_recycled("risc0:cuda:0", 4_000_000_001));
-        assert!(!pool.take_recycled("risc0:cuda:0", 4_000_000_001));
+        assert!(!pool.take_recycled("risc0:cuda:0", (4_000_000_009, 1)));
+        assert!(!pool.take_recycled("risc0:cuda:1", (4_000_000_002, 1)));
+        assert!(pool.take_recycled("risc0:cuda:0", (4_000_000_001, 1)));
+        assert!(!pool.take_recycled("risc0:cuda:0", (4_000_000_001, 1)));
         drop(busy);
         // Idle: cleared now, and nothing is left to report.
         let stopped = pool.stop_slots(&["risc0:cuda:1".to_string()]);
         assert_eq!(stopped.len(), 1);
         assert_eq!(pool.test_pid("risc0:cuda:1"), Some(0));
-        assert!(!pool.take_recycled("risc0:cuda:1", 4_000_000_002));
+        assert!(!pool.take_recycled("risc0:cuda:1", (4_000_000_002, 1)));
         // A slot with no worker is not stopped.
         assert!(pool.stop_slots(&["risc0:cuda:1".to_string()]).is_empty());
     }
@@ -29697,8 +29704,30 @@ mod recycle_tests {
             .find("let proof_pid = entry.pid.load(Ordering::SeqCst);")
             .unwrap();
         assert!(pid < prove.find("handle.recv_proof(").unwrap());
-        assert!(prove.contains("if self.take_recycled(key, proof_pid) {"));
+        assert!(prove.contains(
+            "let proof_worker = (proof_pid, entry.pid_starttime.load(Ordering::Acquire));"
+        ));
+        assert!(prove.contains("if self.take_recycled(key, proof_worker) {"));
         assert!(prove.contains("return Err(anyhow::Error::new(WorkerRecycled {"));
+    }
+
+    /// A worker stopped by the outage recycle is known by its pid AND its start time: a later worker
+    /// of the slot that got the same pid back (Windows reuses pids within a few hundred starts) and
+    /// really dies is not reported as recycled (a free retry and a false note).
+    #[test]
+    fn a_recycled_worker_is_known_by_its_start_time_not_its_pid_alone() {
+        let pool = pool_with(&[("risc0:cuda:0", 4_000_000_001)]);
+        pool.workers["risc0:cuda:0"]
+            .pid_starttime
+            .store(111, Ordering::Release);
+        let busy = pool.workers["risc0:cuda:0"].slot.lock().unwrap();
+        assert_eq!(pool.stop_slots(&["risc0:cuda:0".to_string()]).len(), 1);
+        drop(busy);
+        assert!(
+            !pool.take_recycled("risc0:cuda:0", (4_000_000_001, 222)),
+            "the same pid, another process"
+        );
+        assert!(pool.take_recycled("risc0:cuda:0", (4_000_000_001, 111)));
     }
 
     /// With no worker holding sockets, only idle workers are stopped: a busy slot keeps its proof.
