@@ -3448,12 +3448,10 @@ pub const HOST_SHORT_FALL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 ///
 /// Never the exit code by itself. A worker runs a requester's guest, and one the guest took over
 /// exits with any code it likes: taken at its word, it had its failure read as the host's, which
-/// costs the job no attempt, is retried for as long as the host is waited for, and is held against
-/// neither the program nor its submitter.
+/// spares its slot and its card (the attempt counts against the job either way).
 ///
 /// Not everything is caught: a Rust allocation failure aborts with `0xC0000409`, which other
-/// aborts share, and a single large request that fails leaves commit where it was (whatever code
-/// the worker then exits with). Those read as the worker's failure. The other error, a card out of memory while another proof
+/// aborts share. Those read as the worker's failure. The other error, a card out of memory while another proof
 /// drained commit, costs the attempt and goes back to the same card at the same size (for SP1,
 /// lowered on the next out-of-memory there); a host shortage read as the card's excludes a healthy
 /// card from the job and, for SP1, lowers what the card proves at for good.
@@ -3462,13 +3460,30 @@ pub fn windows_failure_is_host_shortage(
     start: Option<u64>,
     lowest: Option<u64>,
 ) -> bool {
+    windows_failure_is_host_shortage_needing(exit_code, start, lowest, 0)
+}
+
+/// [`windows_failure_is_host_shortage`] for a proof that had `still_to_take` bytes of its commit
+/// charge still to take (its charge less what its worker was seen to commit at most): an exit code
+/// that says it could not get memory counts while free commit was below that too, not only at the
+/// low-water mark. A single large request that fails at the commit limit leaves free commit where
+/// it was, above the mark while under what the proof was about to ask for: the host's, not the
+/// card's.
+pub fn windows_failure_is_host_shortage_needing(
+    exit_code: Option<i32>,
+    start: Option<u64>,
+    lowest: Option<u64>,
+    still_to_take: u64,
+) -> bool {
     const STATUS_NO_MEMORY: u32 = 0xC000_0017;
     const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
     const STATUS_COMMITMENT_LIMIT: u32 = 0xC000_012D;
     const ERROR_COMMITMENT_LIMIT: u32 = 1455;
     // The miner's own measurement, which no worker chooses: commit was that short while it ran.
     let at_low_water = lowest.is_some_and(|l| l <= HOST_SHORT_LOW_WATER_BYTES);
-    let by_code = at_low_water
+    let short_of_its_need =
+        lowest.is_some_and(|l| l <= HOST_SHORT_LOW_WATER_BYTES.max(still_to_take));
+    let by_code = short_of_its_need
         && exit_code.is_some_and(|c| {
             matches!(
                 c as u32,
@@ -5413,6 +5428,41 @@ mod windows_commit_tests {
         let mut same = LearnedPeaks::new();
         learn_peak(&mut same, None, 37 * GIB, published);
         assert!(!learn_peak(&mut same, None, 37 * GIB, published));
+    }
+
+    /// An exit code that says the worker could not get memory counts as the host's also while free
+    /// commit was under what the proof still had to take: a single large request that fails at the
+    /// limit leaves free commit above the low-water mark. Never the code alone, and never above
+    /// both.
+    #[test]
+    fn a_failed_large_request_is_the_hosts_below_what_the_proof_still_needed() {
+        let code = Some(0xC000_012Du32 as i32);
+        let free = Some(10 * GIB);
+        assert!(!windows_failure_is_host_shortage(code, free, free));
+        assert!(windows_failure_is_host_shortage_needing(
+            code,
+            free,
+            free,
+            20 * GIB
+        ));
+        assert!(!windows_failure_is_host_shortage_needing(
+            code,
+            free,
+            free,
+            5 * GIB
+        ));
+        assert!(!windows_failure_is_host_shortage_needing(
+            None,
+            free,
+            free,
+            20 * GIB
+        ));
+        assert!(!windows_failure_is_host_shortage_needing(
+            Some(1),
+            free,
+            free,
+            20 * GIB
+        ));
     }
 
     /// A failure is the host's when free commit was at the low-water bound during the proof and

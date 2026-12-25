@@ -19175,10 +19175,16 @@ impl WorkerPool {
                 } else {
                     None
                 };
-                crate::memory::windows_failure_is_host_shortage(
+                // What the proof had still to take of its commit charge: a single large request
+                // that fails at the limit leaves free commit above the low-water mark.
+                let still_to_take = self
+                    .slot_commit_peak(key, po2)
+                    .saturating_sub(low_water.tree_peak().unwrap_or(0));
+                crate::memory::windows_failure_is_host_shortage_needing(
                     code,
                     low_water.started_at(),
                     low_water.lowest(),
+                    still_to_take,
                 )
             };
             #[cfg(not(any(unix, windows)))]
@@ -30047,7 +30053,7 @@ mod learned_host_peak_tests {
             .expect("the proof");
         assert!(watch < recv);
         let died = prove
-            .find("crate::memory::windows_failure_is_host_shortage(\n                    code,")
+            .find("crate::memory::windows_failure_is_host_shortage_needing(\n                    code,")
             .expect("a death is asked");
         // The death's own failure branch comes after the question.
         assert!(recv < died);
