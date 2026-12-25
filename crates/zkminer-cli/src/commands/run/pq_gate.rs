@@ -480,7 +480,38 @@ pub(super) fn configure(c: GateConfig) {
              read when the miner starts"
         );
     }
+    if let Some(rate) = c.hemi_per_eth {
+        // Said in figures, so that a rate typed on the wrong scale shows.
+        let p_wei = BASE_FEE_FLOOR_WEI.saturating_add(c.upload_tip_wei);
+        let (gas, hemi) = implied_job_cost(rate, p_wei, c.gas_headroom);
+        tracing::info!(
+            "Keccak STARK: priced at 1 ETH = {rate} HEMI ([witness] hemi_per_eth; 1 HEMI = {:.3e} \
+             ETH): a hash job's modelled {gas} gas (claim, session, fulfil; {}x headroom) at {:.2} \
+             gwei comes to about {hemi:.2} HEMI before its L1 data fee. If that is not the scale you \
+             meant, check the rate",
+            1.0 / rate,
+            c.gas_headroom,
+            p_wei as f64 / 1e9,
+        );
+    }
     let _ = CONFIG.set(c);
+}
+
+/// A hash job's modelled gas (its claim, a session below the hold, its fulfil with the default
+/// callback) and what it comes to in HEMI at `rate`, `p_wei` per gas and `gas_headroom`, without
+/// the L1 data fee: the start log's figure, in which a rate off by 1,000x shows.
+fn implied_job_cost(rate: f64, p_wei: u128, gas_headroom: f64) -> (u64, f64) {
+    /// The callback gas of a job that set none.
+    const DEFAULT_CALLBACK_GAS: u64 = 200_000;
+    let gas = CLAIM_GAS
+        + fulfil_tx(false, 8).gas
+        + DEFAULT_CALLBACK_GAS
+        + session_txs(Band::BelowHold, false)
+            .iter()
+            .map(|t| t.gas)
+            .sum::<u64>();
+    let eth = gas_headroom * gas as f64 * p_wei as f64 / 1e18;
+    (gas, eth * rate)
 }
 
 /// What this run observed.
@@ -1529,7 +1560,7 @@ mod tests {
             .expect_err("held")
             .detail
         };
-        let fine = gate(Some(10.0), Some(&rfc(7 * 86_400)));
+        let fine = gate(Some(30_000.0), Some(&rfc(7 * 86_400)));
         assert!(fine.rate_error.is_none());
         assert!(claim_terms(
             job(),
@@ -1541,9 +1572,9 @@ mod tests {
             1
         )
         .is_ok());
-        let far = gate(Some(10.0), Some(&rfc(60 * 86_400)));
+        let far = gate(Some(30_000.0), Some(&rfc(60 * 86_400)));
         assert!(held(&far, now).contains("more than 31 days ahead"));
-        let bad = gate(Some(10.0), Some("2027-01-31"));
+        let bad = gate(Some(30_000.0), Some("2027-01-31"));
         let why = held(&bad, now);
         assert!(why.contains("not an RFC 3339 timestamp"), "{why}");
         assert!(!why.contains("unset"), "{why}");
@@ -1602,6 +1633,30 @@ mod tests {
             GateConfig::from_config_at(&c, now).upload_tip_wei,
             u128::from(zkminer_config::pq::DEFAULT_PQ_UPLOAD_TIP_WEI)
         );
+    }
+
+    /// The start log's figure for a hash job's gas at the configured rate: a rate written with a
+    /// thousands separator (30.000 for thirty thousand) shows 1,000x too small. The pair itself is
+    /// refused at that scale.
+    #[test]
+    fn the_implied_price_shows_the_rates_scale() {
+        let (gas, right) = implied_job_cost(30_000.0, 110_000_000, 3.0);
+        let (_, typed) = implied_job_cost(30.0, 110_000_000, 3.0);
+        assert!(gas > 6_000_000 && gas < 9_000_000, "{gas}");
+        assert!((right / typed - 1_000.0).abs() < 1e-6, "{right} {typed}");
+        // 3 x the gas x 0.11 gwei, at 30,000 HEMI per ETH.
+        let expected = 3.0 * gas as f64 * 110_000_000.0 / 1e18 * 30_000.0;
+        assert!((right - expected).abs() < 1e-9, "{right} {expected}");
+        let mut c = zkminer_config::ZkMinerConfig::default();
+        c.witness.hemi_per_eth = Some(30.0);
+        c.witness.hemi_per_eth_expires = Some(
+            chrono::DateTime::from_timestamp(1_900_000_000 + 86_400, 0)
+                .unwrap()
+                .to_rfc3339(),
+        );
+        let g = GateConfig::from_config_at(&c, 1_900_000_000);
+        assert!(g.hemi_per_eth.is_none());
+        assert!(g.rate_error.unwrap().contains("thousands separator"));
     }
 
     /// The callback gas the requester set is priced on the fulfil: a larger limit costs more.

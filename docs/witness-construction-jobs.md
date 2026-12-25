@@ -2379,7 +2379,7 @@ key. The rows marked *(broker file)* below are keys of that file.
 | `[witness] probation_clamps` | ≥ 1 MiB artifact, 30 s | Clamps for probation callers |
 | `[witness] fulfil_da_cap_bytes` | 2,048 | Estimated DA bytes of the fulfil (max about 8,500) |
 | `[witness] da_backlog_hold_bytes` | 2,500,000 | Above this backlog, use the live per-transaction cap or skip |
-| `[witness] hemi_per_eth`, `hemi_per_eth_expires` | required | Exchange rate and expiry (≤ 31 days) |
+| `[witness] hemi_per_eth`, `hemi_per_eth_expires` | required | Exchange rate (HEMI one ETH buys, 100 to 100,000,000, written without thousands separators: `30000` or `30_000`, never `30.000`) and expiry (≤ 31 days) |
 | `[witness] k` | 1.5 | Simulation-cost multiplier in the reservation |
 | `[witness] unit_prices` | required | HEMI per CPU-second, per GiB-hour retained, per provider overage unit |
 | `[witness] credit_c` | 0.05 | Credit per HEMI of protocol fees paid |

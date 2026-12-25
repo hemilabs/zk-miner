@@ -3477,7 +3477,7 @@ fn keccak_stark_config(config: &Path, keys: u32) {
     let mut c = ZkMinerConfig::load(Some(config)).expect("read the miner config back");
     c.prover.pq.pq_uploader_keys = Some(keys);
     c.dev.da_backlog_bytes = Some(0);
-    c.witness.hemi_per_eth = Some(1.0);
+    c.witness.hemi_per_eth = Some(zkminer_config::witness::HEMI_PER_ETH_MIN);
     c.witness.hemi_per_eth_expires =
         Some((chrono::Utc::now() + chrono::Duration::days(20)).to_rfc3339());
     c.save(Some(config)).expect("write the miner config");
@@ -5773,7 +5773,7 @@ mod witness_support {
         }
         c.witness.callers = vec![world.submitter];
         c.witness.prover_address = Some(world.prover.address());
-        c.witness.hemi_per_eth = Some(1.0);
+        c.witness.hemi_per_eth = Some(zkminer_config::witness::HEMI_PER_ETH_MIN);
         c.witness.hemi_per_eth_expires =
             Some((chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339());
         c.witness.unit_prices = Some(UnitPrices {

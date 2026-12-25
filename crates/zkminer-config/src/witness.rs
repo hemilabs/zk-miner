@@ -360,8 +360,8 @@ pub fn validate(
         }
         match (w.hemi_per_eth, w.hemi_per_eth_expires.as_deref()) {
             (Some(r), Some(exp)) => {
-                if !(r.is_finite() && r > 0.0) {
-                    e.push("witness.hemi_per_eth must be positive".into());
+                if let Err(m) = rate_plausible(r) {
+                    e.push(m);
                 }
                 match rate_expiry(exp) {
                     Ok(t) if t <= now_unix => {
@@ -387,6 +387,30 @@ pub fn validate(
     }
 }
 
+/// The plausible range of `hemi_per_eth` (HEMI one ETH buys): a rate outside it is refused, as a
+/// scale typed wrong. The likely mistake is a thousands separator: TOML reads `30.000` (thirty
+/// thousand as many locales write it) as 30.0, and every ETH cost would be valued 1,000x too low.
+pub const HEMI_PER_ETH_MIN: f64 = 100.0;
+pub const HEMI_PER_ETH_MAX: f64 = 100_000_000.0;
+
+/// Whether `rate` is a plausible `hemi_per_eth` (see [`HEMI_PER_ETH_MIN`]); the error names the
+/// key, the range and the likely mistake.
+pub fn rate_plausible(rate: f64) -> Result<(), String> {
+    if !(rate.is_finite() && rate > 0.0) {
+        return Err(format!(
+            "witness.hemi_per_eth must be a positive number of HEMI per ETH (got {rate})"
+        ));
+    }
+    if !(HEMI_PER_ETH_MIN..=HEMI_PER_ETH_MAX).contains(&rate) {
+        return Err(format!(
+            "witness.hemi_per_eth = {rate} HEMI per ETH is outside the plausible 100 to \
+             100,000,000 (how many HEMI one ETH buys). A thousands separator is read as a decimal \
+             point (30.000 is thirty): write the number without one, e.g. 30000 or 30_000"
+        ));
+    }
+    Ok(())
+}
+
 /// Parses `hemi_per_eth_expires` (RFC 3339) to unix seconds.
 pub fn rate_expiry(s: &str) -> Result<i64, String> {
     chrono::DateTime::parse_from_rfc3339(s)
@@ -396,9 +420,10 @@ pub fn rate_expiry(s: &str) -> Result<i64, String> {
 
 /// The HEMI/ETH rate pair as the Keccak STARK ids price with it, whether witness serving is on or
 /// not, checked when the miner starts (`now_unix`): `(rate, expiry)`, `None` when neither key is
-/// set, and an error naming the key when only one is set, the rate is not a positive number, the
-/// expiry is not an RFC 3339 timestamp, or it is more than [`MAX_RATE_VALIDITY_SECS`] ahead. An
-/// expiry already passed is returned as it is: the claim gate holds hash claims on it.
+/// set, and an error naming the key when only one is set, the rate is not plausible
+/// ([`rate_plausible`]), the expiry is not an RFC 3339 timestamp, or it is more than
+/// [`MAX_RATE_VALIDITY_SECS`] ahead. An expiry already passed is returned as it is: the claim gate
+/// holds hash claims on it.
 pub fn rate_pair(w: &WitnessConfig, now_unix: i64) -> Result<Option<(f64, i64)>, String> {
     match (w.hemi_per_eth, w.hemi_per_eth_expires.as_deref()) {
         (None, None) => Ok(None),
@@ -411,11 +436,7 @@ pub fn rate_pair(w: &WitnessConfig, now_unix: i64) -> Result<Option<(f64, i64)>,
             Err("witness.hemi_per_eth_expires is set without witness.hemi_per_eth: set both".into())
         }
         (Some(rate), Some(exp)) => {
-            if !(rate.is_finite() && rate > 0.0) {
-                return Err(format!(
-                    "witness.hemi_per_eth must be a positive number of HEMI per ETH (got {rate})"
-                ));
-            }
+            rate_plausible(rate)?;
             let t = rate_expiry(exp).map_err(|_| {
                 format!(
                     "witness.hemi_per_eth_expires = {exp:?} is not an RFC 3339 timestamp (a date \
@@ -598,6 +619,42 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("RFC 3339"));
+    }
+
+    /// Thirty thousand written with a thousands separator, `30.000`, is the float 30.0 to TOML: a
+    /// rate 1,000x too low, which made every ETH cost of a hash or witness job look 1,000x
+    /// cheaper. A rate outside the plausible 100 to 100,000,000 is refused, saying why, for hash
+    /// jobs and for witness serving.
+    #[test]
+    fn a_rate_written_with_a_thousands_separator_is_refused() {
+        #[derive(serde::Deserialize)]
+        struct Rate {
+            hemi_per_eth: f64,
+        }
+        let typed: Rate = toml::from_str("hemi_per_eth = 30.000").unwrap();
+        assert_eq!(typed.hemi_per_eth, 30.0);
+        let exp = chrono::DateTime::from_timestamp(NOW + 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let at = |rate: f64| WitnessConfig {
+            hemi_per_eth: Some(rate),
+            hemi_per_eth_expires: Some(exp.clone()),
+            ..WitnessConfig::default()
+        };
+        let e = rate_pair(&at(typed.hemi_per_eth), NOW).unwrap_err();
+        assert!(
+            e.contains("outside the plausible 100 to 100,000,000") && e.contains("30000"),
+            "{e}"
+        );
+        assert!(rate_pair(&at(30_000.0), NOW).is_ok());
+        assert!(rate_pair(&at(HEMI_PER_ETH_MIN), NOW).is_ok());
+        assert!(rate_pair(&at(HEMI_PER_ETH_MAX), NOW).is_ok());
+        assert!(rate_pair(&at(HEMI_PER_ETH_MAX * 10.0), NOW).is_err());
+        // Witness serving refuses it too.
+        let (mut w, r, b) = enabled();
+        w.hemi_per_eth = Some(30.0);
+        let errs = validate(&w, Some(&r), Some(&b), NOW).unwrap_err();
+        assert!(errs.to_string().contains("outside the plausible"), "{errs}");
     }
 
     /// The pair the Keccak STARK ids price with is checked whether witness serving is on or not:
