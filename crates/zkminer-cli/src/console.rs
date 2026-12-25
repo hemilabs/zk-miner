@@ -182,7 +182,9 @@ impl ConsoleQueue {
         }
     }
 
-    /// Whether the line [`Self::push`] placed at `place` has been written out.
+    /// Whether the line [`Self::push`] placed at `place` has been written out (for the Windows
+    /// Ctrl+C ladder, which counts a message from when it was shown).
+    #[cfg(windows)]
     pub fn written(&self, place: u64) -> bool {
         *self
             .shared
@@ -258,6 +260,7 @@ pub fn out_line_placed(line: &str) -> Option<u64> {
 }
 
 /// Whether the line [`out_line_placed`] placed at `place` has been written out.
+#[cfg(windows)]
 pub fn written_through(place: u64) -> bool {
     place == 0 || QUEUE.get().is_some_and(|q| q.written(place))
 }
