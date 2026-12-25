@@ -647,23 +647,120 @@ fn keep_too_close(
     let horizon = keep_horizon();
     let past = zkminer_chain::client::chain_now_floor();
     let j = journal.lock().unwrap_or_else(|e| e.into_inner());
+    let raised = |id: B256| raised_from(id);
     j.iter()
         .filter(|e| {
-            if client.has_abandoned_nonce(e.job_id) {
-                return true;
-            }
-            if e.lock_deadline != 0 && e.lock_deadline <= past {
-                return false;
-            }
-            let cutoff = if e.lock_deadline != 0 {
-                e.lock_deadline
-            } else {
-                (e.claimed_at.max(0) as u64).saturating_add(MIN_JOB_WINDOW_SECS)
-            };
-            cutoff <= horizon
+            keep_is_too_close(
+                e,
+                raised(e.job_id),
+                client.has_abandoned_nonce(e.job_id),
+                past,
+                horizon,
+            )
         })
         .map(|e| e.job_id)
         .collect()
+}
+
+/// [`keep_too_close`] for one entry: `raised_from` is the deadline it had before this run raised
+/// it (`raise_recorded_deadline`), if it did. Judged on that earlier deadline: a raise rests on
+/// one read, and keeping a lock on a wrong-high one rides it to a slash; the release then re-reads
+/// pinned and keeps the lock after all if its live deadline leaves time.
+fn keep_is_too_close(
+    e: &crate::journal::JournalEntry,
+    raised_from: Option<u64>,
+    stashed_nonce: bool,
+    past: u64,
+    horizon: u64,
+) -> bool {
+    if stashed_nonce {
+        return true;
+    }
+    if let Some(earlier) = raised_from {
+        return earlier <= horizon;
+    }
+    if e.lock_deadline != 0 && e.lock_deadline <= past {
+        return false;
+    }
+    let cutoff = if e.lock_deadline != 0 {
+        e.lock_deadline
+    } else {
+        (e.claimed_at.max(0) as u64).saturating_add(MIN_JOB_WINDOW_SECS)
+    };
+    cutoff <= horizon
+}
+
+/// Each lock whose recorded deadline this run raised, with the deadline it had before (the
+/// earliest), for [`keep_too_close`].
+static RAISED_DEADLINES: Mutex<Option<HashMap<B256, u64>>> = Mutex::new(None);
+
+fn raised_from(job_id: B256) -> Option<u64> {
+    RAISED_DEADLINES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&job_id).copied())
+}
+
+/// Raise `job_id`'s recorded deadline after a read showed `read`, above it. An unknown (0)
+/// deadline takes the read. A known one rises only to what a view read pinned at our lock block
+/// shows, ours and Locked: an effective deadline only moves out, but a single answer from a lying,
+/// lagging or other-fork endpoint could be wrong-high, and a raised deadline is what a keep-locks
+/// stop and the exit verdict act on. No lock block, or no such read: not raised.
+async fn raise_recorded_deadline(
+    client: &ChainClient,
+    journal: &SharedJournal,
+    job_id: B256,
+    read: u64,
+) {
+    let recorded = {
+        let j = journal.lock().unwrap_or_else(|p| p.into_inner());
+        match j.entries.get(&job_id) {
+            Some(e) => e.lock_deadline,
+            None => return,
+        }
+    };
+    if read <= recorded {
+        return;
+    }
+    let to = if recorded == 0 {
+        read
+    } else {
+        match pinned_cutoff(client, journal, job_id).await {
+            Some(c) if c > recorded => c,
+            _ => return,
+        }
+    };
+    if recorded != 0 {
+        let mut g = RAISED_DEADLINES.lock().unwrap_or_else(|p| p.into_inner());
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= MEASURED_CYCLES_CAP {
+            m.clear();
+        }
+        m.entry(job_id).or_insert(recorded);
+    }
+    journal_update_entry(journal, job_id, |j| {
+        if let Some(e) = j.entries.get_mut(&job_id) {
+            e.lock_deadline = e.lock_deadline.max(to);
+        }
+    });
+}
+
+/// `job_id`'s effective deadline from a view read at or after our lock block that shows the lock
+/// ours and Locked; `None` with no lock block recorded or no such read.
+async fn pinned_cutoff(client: &ChainClient, journal: &SharedJournal, job_id: B256) -> Option<u64> {
+    let block = lock_block_of(journal, job_id);
+    if block == 0 {
+        return None;
+    }
+    match client.get_job_status_view_at(job_id, block).await {
+        Ok(v)
+            if v.prover == client.address && v.status == zkminer_chain::jobs::JOB_STATUS_LOCKED =>
+        {
+            Some(effective_cutoff(&v))
+        }
+        _ => None,
+    }
 }
 
 /// Exempt `ids` from a keep-locks stop (they are released, see [`keep_too_close`]).
@@ -24820,8 +24917,9 @@ async fn release_and_clean_with_nonce(
     // a stuck fulfil nonce of its own needs this release to displace it.
     if ladder_phase() == PHASE_KEEPING && keep_exempt(job_id) && !client.has_abandoned_nonce(job_id)
     {
-        if let Ok(v) = &view_read {
-            let cutoff = effective_cutoff(v);
+        // Only a read pinned at our lock block may keep it after all: one lagging, lying or
+        // other-fork answer with a later deadline would keep a lock the keep chose to release.
+        if let Some(cutoff) = pinned_cutoff(client, journal, job_id).await {
             if cutoff != 0 && cutoff > keep_horizon() {
                 if let Some(set) = KEEP_LOCKS_EXEMPT
                     .lock()
@@ -24914,13 +25012,8 @@ async fn release_and_clean_with_nonce(
         if let Ok(v) = &view_read {
             let d = effective_cutoff(v);
             if v.prover == client.address && d != 0 {
-                // Raised only: a credited deadline moves out, and a lower read is of an earlier
-                // lock or a lagging replica.
-                journal_update(journal, |j| {
-                    if let Some(e) = j.entries.get_mut(&job_id) {
-                        e.lock_deadline = e.lock_deadline.max(d);
-                    }
-                });
+                // Raised only, and only on a pinned read (`raise_recorded_deadline`).
+                raise_recorded_deadline(client, journal, job_id, d).await;
             }
         }
         note_pause_kept(job_id);
@@ -25213,12 +25306,11 @@ async fn release_and_clean_with_nonce(
         // and once the lifecycle is gone nothing else ever writes it. Every shutdown decision
         // keys off this field (the drain's stranded filter, the nearest-deadline cut, the
         // abandon ordering, the EX_TEMPFAIL gate), and all of them mis-handle 0.
+        // The journal takes a raise only from a read pinned at our lock block
+        // (`raise_recorded_deadline`); this decision uses the higher figure either way, as a
+        // release sent too early only reverts at estimation.
         if read_deadline > recorded {
-            journal_update(journal, |j| {
-                if let Some(e) = j.entries.get_mut(&job_id) {
-                    e.lock_deadline = e.lock_deadline.max(read_deadline);
-                }
-            });
+            raise_recorded_deadline(client, journal, job_id, read_deadline).await;
         }
         if lock_deadline != 0 && now >= lock_deadline {
             // It can be neither fulfilled nor released any more: once the slash opens, slash it
@@ -26829,6 +26921,8 @@ async fn recover_claimed_jobs(
     let before = job_ids.len();
     // Stashed fulfil nonces of dropped breadcrumbs, settled after the (synchronous) retain.
     let mut stash_drains: Vec<B256> = Vec::new();
+    // Deadlines this batch reads above the recorded ones, raised only on a pinned read.
+    let mut raise_later: Vec<(B256, u64)> = Vec::new();
     let mut open_intent = false;
     job_ids.retain(|jid| match views_map.get(jid) {
         // Ours AND still Locked → re-drive. Persist a breadcrumb NOW for anything
@@ -26849,11 +26943,16 @@ async fn recover_claimed_jobs(
                 // too: every shutdown decision keys off it. Field-level write, not `mark_claimed`:
                 // that would regress a Proving/Fulfilling entry's state back to Claimed. A claim
                 // never confirmed is confirmed now: this view proves the lock ours.
-                // Raised only (a lower read is an earlier lock's or a lagging replica's), and
-                // saved only when it changed: each held lock was rewritten several times a pass.
+                // Saved only when it changed: each held lock was rewritten several times a pass.
+                // An unknown (0) deadline takes this read; a raise of a known one waits for a
+                // read pinned at the lock block, after this (synchronous) retain.
                 journal_update_entry(journal, *jid, |j| {
                     if let Some(e) = j.entries.get_mut(jid) {
-                        e.lock_deadline = e.lock_deadline.max(d);
+                        if e.lock_deadline == 0 {
+                            e.lock_deadline = d;
+                        } else if d > e.lock_deadline {
+                            raise_later.push((*jid, d));
+                        }
                         if e.state == crate::journal::JournalState::Claiming {
                             e.state = crate::journal::JournalState::Claimed;
                         }
@@ -26941,6 +27040,9 @@ async fn recover_claimed_jobs(
     // Every id dropped above (`settled` holds no other yet): one journal save, and none when none of
     // them had an entry, which is the case for nearly every job the window's scan finds.
     recovery_scan::forget(journal, &settled);
+    for (jid, d) in raise_later {
+        raise_recorded_deadline(client, journal, jid, d).await;
+    }
     for jid in stash_drains {
         client.settle_abandoned_nonce(jid).await;
     }
@@ -29646,7 +29748,8 @@ async fn release_and_clean_with_nonce(",
         assert!(f[fields..cutoff]
             .contains(".get_job_status_view_at(job_id, lock_block_of(journal, job_id))"));
         assert!(f[fields..cutoff].contains("let lock_deadline = read_deadline.max(recorded);"));
-        assert!(f[fields..cutoff].contains("e.lock_deadline = e.lock_deadline.max(read_deadline);"));
+        assert!(f[fields..cutoff]
+            .contains("raise_recorded_deadline(client, journal, job_id, read_deadline).await;"));
         assert!(!f[fields..].contains("effective_cutoff(&view)"));
         assert!(f.contains(
             "let slash_opens = view.as_ref().map_or(0, |v| v.slashOpensAt.to::<u64>());"
@@ -29907,6 +30010,36 @@ async fn release_and_clean_with_nonce(",
             journal.lock().unwrap().entries[&jid].lock_deadline,
             2_000_000_100
         );
+    }
+
+    /// A keep-locks stop judges a lock whose deadline this run raised on its deadline from before
+    /// the raise (a raise rests on one read): released when that one is inside the horizon, even
+    /// if the raised one is not, or is past. Others as before.
+    #[test]
+    fn a_raised_deadline_does_not_keep_a_lock_in_a_keep_locks_stop() {
+        let mut j = JobJournal::default();
+        let jid = B256::repeat_byte(0x61);
+        j.mark_claimed(jid, None, 5_000);
+        let e = j.entries[&jid].clone();
+        let (past, horizon) = (1_000, 2_000);
+        // Recorded 5,000 (beyond the horizon): kept, unless it was raised from inside it.
+        assert!(!keep_is_too_close(&e, None, false, past, horizon));
+        assert!(keep_is_too_close(&e, Some(1_500), false, past, horizon));
+        assert!(!keep_is_too_close(&e, Some(3_000), false, past, horizon));
+        // A stashed fulfil nonce is always released.
+        assert!(keep_is_too_close(&e, None, true, past, horizon));
+        // Every write that raises a known deadline goes through the pinned raise.
+        let src = include_str!("run.rs");
+        let raise = body(src, "\nasync fn raise_recorded_deadline(");
+        assert!(raise.contains("pinned_cutoff(client, journal, job_id).await"));
+        // The raise itself, the save-on-change test's closure, and this needle.
+        assert_eq!(
+            src.matches("e.lock_deadline = e.lock_deadline.max(")
+                .count(),
+            3
+        );
+        let keep = body(src, "\nfn keep_too_close(");
+        assert!(keep.contains("raised_from(id)"));
     }
 
     /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
