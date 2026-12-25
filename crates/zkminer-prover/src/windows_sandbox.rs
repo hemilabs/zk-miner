@@ -1288,12 +1288,42 @@ fn same_label(have: &str, want: &str) -> bool {
     effective_label(have).is_some_and(|have| Some(have) == effective_label(want))
 }
 
+/// Whether a level in SDDL (`LW`, `S-1-16-0`) is Low or below: one a Low process may set.
+fn at_or_below_low(level: &str) -> bool {
+    level == "LW"
+        || level
+            .strip_prefix("S-1-16-")
+            .and_then(|rid| rid.parse::<u32>().ok())
+            .is_some_and(|rid| rid <= 0x1000)
+}
+
+/// Whether [`set_dir_label`] writes a Low-writable directory's label through everything below it
+/// rather than on the directory alone, given its label now (`have`, which differs from the one
+/// wanted) and whether this process walked it already (`walked`): only the first time, and only
+/// for one with no Low label, one that predates the Low tree, whose files may need the label. A Low
+/// process may change the label of a directory of the tree, but only to one at or below its own
+/// level (its flags, say), and what is inside was born Low or inherits the label: on the
+/// directory alone, never a walk through every file a guest left there; and whatever it does to the
+/// label, no directory is walked twice in one run of the miner.
+fn walks_low_tree(have: Option<&str>, walked: bool) -> bool {
+    !walked
+        && !have
+            .and_then(effective_label)
+            .is_some_and(|(_, _, level)| at_or_below_low(level))
+}
+
+/// The Low-writable directories this process labelled through everything below them
+/// ([`walks_low_tree`]).
+static LOW_TREES_WALKED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
 /// Label the directory `path` with `sddl`'s label, through a handle to `path` itself: a link there
 /// is refused, not followed, so a label meant for the Low tree never lands on what it points at.
 /// Whether it was written: a directory that has that label already is left as it is, as setting
 /// an inheritable label rewrites the label of everything below the directory (about 0.1 ms a
 /// file), and the Low directories are prepared before every Low worker with whatever workers left
-/// in them. What is made in the directory later inherits the label all the same.
+/// in them; and a Low-writable one whose label a Low process could have changed is labelled on the
+/// directory alone ([`walks_low_tree`]). What is made in the directory later inherits the label
+/// all the same.
 fn set_dir_label(path: &Path, sddl: &str) -> io::Result<bool> {
     const READ_CONTROL: u32 = 0x0002_0000;
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -1345,8 +1375,24 @@ fn set_dir_label(path: &Path, sddl: &str) -> io::Result<bool> {
             path.display()
         )));
     }
-    if label_of_handle(dir.as_raw_handle()).is_ok_and(|have| same_label(&have, sddl)) {
+    let have = label_of_handle(dir.as_raw_handle()).ok();
+    if have.as_deref().is_some_and(|have| same_label(have, sddl)) {
         return Ok(false);
+    }
+    let low_tree = sddl == LOW_WRITABLE_DIR;
+    if low_tree {
+        let walked = LOW_TREES_WALKED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(path);
+        if !walks_low_tree(have.as_deref(), walked) {
+            set_security(
+                dir.as_raw_handle(),
+                LABEL_SECURITY_INFORMATION,
+                descriptor.0,
+            )?;
+            return Ok(true);
+        }
     }
     // SAFETY: an open handle with WRITE_OWNER and a SACL inside a live descriptor. Setting a label
     // at or below this process's own level needs no privilege, only WRITE_OWNER.
@@ -1363,6 +1409,12 @@ fn set_dir_label(path: &Path, sddl: &str) -> io::Result<bool> {
     };
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    if low_tree {
+        LOW_TREES_WALKED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path.to_path_buf());
     }
     Ok(true)
 }
@@ -6039,7 +6091,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let low = dir.path().join("low");
         std::fs::create_dir(&low).unwrap();
+        // What was there before the tree's first label gets it too (walked, once).
+        std::fs::write(low.join("before"), b"x").unwrap();
         assert!(set_dir_label(&low, LOW_WRITABLE_DIR).unwrap(), "a new one");
+        assert!(
+            label_of(&low.join("before")).contains("NW;;;LW"),
+            "{}",
+            label_of(&low.join("before"))
+        );
         for i in 0..20 {
             std::fs::write(low.join(format!("left-{i}")), b"x").unwrap();
         }
@@ -6050,8 +6109,25 @@ mod tests {
             !set_dir_label(&child, LOW_WRITABLE_DIR).unwrap(),
             "inherited"
         );
-        set_label(&low, "S:(ML;;NW;;;LW)").unwrap();
+        // A Low process changes the directory's flags (it may: the label is Low): labelled again,
+        // on the directory alone. (Set from here with propagation, the change took the inherited
+        // label off what was inside; the repair walks nothing, so it stays off: no file is
+        // visited, however many a guest left there.)
+        set_label(&low, "S:(ML;CI;NW;;;LW)").unwrap();
+        let left = low.join("left-0");
+        assert!(!label_of(&left).contains("ML;"), "{}", label_of(&left));
         assert!(set_dir_label(&low, LOW_WRITABLE_DIR).unwrap(), "changed");
+        assert!(
+            !label_of(&left).contains("ML;"),
+            "walked: {}",
+            label_of(&left)
+        );
+        std::fs::write(low.join("made-after"), b"x").unwrap();
+        assert!(
+            label_of(&low.join("made-after")).contains("NW;;;LW"),
+            "{}",
+            label_of(&low.join("made-after"))
+        );
         let closed = dir.path().join("closed");
         make_no_read_up_dir(&closed).unwrap();
         assert!(!set_dir_label(&closed, NO_READ_UP_DIR).unwrap());
@@ -6116,6 +6192,31 @@ mod tests {
                 "{file}: {start} without secrets_closed_to_sandboxes before it"
             );
         }
+    }
+
+    /// A Low-writable directory is walked only the first time this process labels it, and only
+    /// when it carries no Low label (it predates the tree); a label a Low process could have set
+    /// (Low or below, whatever its flags) is put back on the directory alone.
+    #[test]
+    fn a_low_directory_is_walked_once_and_never_for_a_low_label() {
+        assert!(walks_low_tree(None, false), "no label: first time");
+        assert!(walks_low_tree(Some("S:(ML;OICI;NW;;;ME)"), false));
+        assert!(walks_low_tree(Some("S:(ML;;NWNRNX;;;S-1-16-8192)"), false));
+        assert!(!walks_low_tree(None, true), "walked already");
+        assert!(!walks_low_tree(Some("S:(ML;CI;NW;;;LW)"), false));
+        assert!(!walks_low_tree(Some("S:AI(ML;ID;NW;;;LW)"), false));
+        assert!(!walks_low_tree(Some("S:(ML;OICI;NWNR;;;S-1-16-0)"), false));
+        assert!(!walks_low_tree(Some("S:(ML;;NW;;;S-1-16-4096)"), false));
+        // Inherit-only labels are no label of the directory's own.
+        assert!(walks_low_tree(Some("S:(ML;OICIIO;NW;;;LW)"), false));
+    }
+
+    /// The label of `path`, as SDDL (empty: none).
+    fn label_of(path: &Path) -> String {
+        const READ_CONTROL: u32 = 0x0002_0000;
+        open_for(path, READ_CONTROL)
+            .and_then(|h| label_of_handle(h.as_raw_handle()))
+            .unwrap()
     }
 
     #[test]
