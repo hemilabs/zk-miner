@@ -221,6 +221,16 @@ fn unexaminable_secret_finding(file: &Path, why: &str) -> (Level, String) {
 /// probe). One this account can label fails only while a miner runs, whose workers can read it
 /// until it labels it again; with none running it is labelled at the next start, before any
 /// worker, so it is said (`zkminer init`, a config written by hand, an upgrade, come here).
+/// This account as an `icacls` argument names it, by SID, so the line works on a Windows in any
+/// language (`windows_sandbox::own_sid_arg`); `*<this account's SID>` elsewhere (tests).
+#[cfg(any(windows, test))]
+fn own_sid_arg() -> String {
+    #[cfg(windows)]
+    return zkminer_prover::windows_sandbox::own_sid_arg();
+    #[cfg(not(windows))]
+    "*<this account's SID>".to_string()
+}
+
 #[cfg(any(windows, test))]
 fn secret_label_findings(
     unlabelled: &[(PathBuf, Result<bool, String>)],
@@ -269,10 +279,12 @@ fn secret_label_findings(
                 format!(
                     "{} cannot be labelled unreadable to Low-integrity workers by this account (it \
                      is private to it without the right to change its owner), so the miner starts \
-                     no worker (PAGE: SECRETS-UNLABELLED). As an administrator, run `icacls \"{}\" \
-                     /grant <account>:(WO)`, or make the account its owner",
+                     no worker (PAGE: SECRETS-UNLABELLED). As an administrator, in cmd or \
+                     PowerShell, run `icacls \"{}\" /grant \"{}:(WO)\"`, or make the account its \
+                     owner",
                     file.display(),
-                    file.display()
+                    file.display(),
+                    own_sid_arg()
                 ),
             ),
             Err(why) => unexaminable_secret_finding(file, why),
@@ -346,9 +358,10 @@ fn broker_file_findings(
                 format!(
                     "{} is readable to Low-integrity workers, and this account cannot change its \
                      DACL, so the miner starts no worker (PAGE: SECRETS-UNLABELLED). As an \
-                     administrator, run `icacls \"{}\" /setowner <account>`",
+                     administrator, in cmd or PowerShell, run `icacls \"{}\" /setowner \"{}\"`",
                     file.display(),
-                    file.display()
+                    file.display(),
+                    own_sid_arg()
                 ),
             ),
             Err(why) => unexaminable_secret_finding(file, why),
@@ -2936,13 +2949,17 @@ mod tests {
         let found = secret_label_findings(&unlabelled, true);
         assert_eq!(found.len(), 3);
         assert_eq!(found[0].0, Level::Fail);
+        // The account by SID, quoted: a name fails on a Windows in another language.
         assert!(
-            found[0]
-                .1
-                .contains(r#"icacls "C:\keys\miner.key" /grant <account>:(WO)"#),
+            found[0].1.contains(&format!(
+                r#"icacls "C:\keys\miner.key" /grant "{}:(WO)""#,
+                own_sid_arg()
+            )),
             "{}",
             found[0].1
         );
+        #[cfg(windows)]
+        assert!(own_sid_arg().starts_with("*S-1-5-"), "{}", own_sid_arg());
         // Labellable but unlabelled: a failure too (a running miner's workers read it meanwhile).
         assert_eq!(found[1].0, Level::Fail);
         assert!(
@@ -3024,9 +3041,10 @@ mod tests {
         assert_eq!(found[2].0, Level::Fail);
         assert_eq!(found[0].0, Level::Fail);
         assert!(
-            found[0]
-                .1
-                .contains(r#"icacls "C:\broker\rpc.key" /setowner <account>"#),
+            found[0].1.contains(&format!(
+                r#"icacls "C:\broker\rpc.key" /setowner "{}""#,
+                own_sid_arg()
+            )),
             "{}",
             found[0].1
         );

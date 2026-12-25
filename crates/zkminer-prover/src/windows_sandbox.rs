@@ -1705,14 +1705,25 @@ fn label_secrets(
     Err(format!(
         "{} could not be labelled unreadable to Low-integrity processes, so a Low-integrity worker \
          could read {}: no worker is started until {} labelled. Setting the label needs the right \
-         to change the file's owner, which a file made private with `icacls /grant:r <account>:R` \
-         does not give the miner's account unless the account owns it: as an administrator, run \
-         `icacls \"<file>\" /grant <account>:(WO)` (or make the account its owner), then start \
-         the miner again",
+         to change the file's owner, which a file made private with icacls and read-only rights \
+         does not give the miner's account unless the account owns it: as an administrator, in \
+         cmd or PowerShell, run `icacls \"<file>\" /grant \"{}:(WO)\"` (or make the account its \
+         owner: `icacls \"<file>\" /setowner \"{}\"`), then start the miner again",
         failed.join(", "),
         if one { "it" } else { "them" },
         if one { "it is" } else { "they are" },
+        own_sid_arg(),
+        own_sid_arg(),
     ))
+}
+
+/// This account as an `icacls` argument names it, by SID (`*S-1-5-21-...`): a line naming an
+/// account by name fails on a Windows in another language (French calls SYSTEM `Système`: icacls
+/// exits 1332 and changes nothing). `*<this account's SID>` when it cannot be read.
+pub fn own_sid_arg() -> String {
+    zkminer_config::wallet::current_user_sid()
+        .map(|sid| format!("*{sid}"))
+        .unwrap_or_else(|_| "*<this account's SID>".to_string())
 }
 
 /// The label of `~/.zkminer` itself ([`label_state_dir`]): Medium, no write, read or execute up, on
@@ -2785,12 +2796,13 @@ pub fn protect_broker_files(files: &[PathBuf]) -> Result<(), String> {
          DACL keeps Low-integrity workers and every other AppContainer out, as the broker reads {} \
          at Low in its AppContainer): no Low worker and no broker is started until {} fixed. \
          Setting the DACL needs the right to change it, which this account has on its own files: \
-         as an administrator, make the account the owner (`icacls \"<file>\" /setowner \
-         <account>`), then start the miner again",
+         as an administrator, in cmd or PowerShell, make the account the owner (`icacls \
+         \"<file>\" /setowner \"{}\"`), then start the miner again",
         if one { "file" } else { "files" },
         failed.join(", "),
         if one { "it" } else { "them" },
         if one { "it is" } else { "they are" },
+        own_sid_arg(),
     ))
 }
 

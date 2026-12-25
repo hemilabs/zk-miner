@@ -1581,8 +1581,10 @@ Worth knowing:
   account (or Administrators) and its ACL grants no one but the account, SYSTEM and
   Administrators (read from the file's security descriptor itself), and, as it did not write
   it, only once you type `yes` at the terminal: another account may have put it there. For a key file made another way, `icacls "<file>"
-  /inheritance:r /grant:r "zkminer:(R,WO)" "SYSTEM:F"` leaves only the account and SYSTEM on it
-  (quoted as here, the line works in cmd and in PowerShell). Keep `WO`: the miner
+  /inheritance:r /grant:r "zkminer:(R,WO)" "*S-1-5-18:F"` leaves only the account and SYSTEM on it
+  (quoted as here, the line works in cmd and in PowerShell; SYSTEM is named by its SID, as it is
+  called otherwise on a Windows in another language, `Système` in French, where a name makes
+  icacls fail with error 1332 and change nothing). Keep `WO`: the miner
   labels the key file so that its Low-integrity workers cannot read it, which needs the right to
   change the file's owner (the account's own files have it). A key file it can neither label nor,
   as its owner, open to labelling is paged (`PAGE: SECRETS-UNLABELLED`) and no worker starts
@@ -1705,7 +1707,7 @@ Worth knowing:
      - **Keep the address.** As an administrator, copy
        `C:\Windows\System32\config\systemprofile\.zkminer\key` to `C:\Users\zkminer\.zkminer\key`
        and run `icacls "C:\Users\zkminer\.zkminer\key" /inheritance:r /grant:r "zkminer:(R,WO)"
-       "SYSTEM:F"`. For a key in `AppEnvironmentExtra`, run `zkminer init --import-env-key` as the
+       "*S-1-5-18:F"` (SYSTEM by its SID). For a key in `AppEnvironmentExtra`, run `zkminer init --import-env-key` as the
        account instead (it reads the service's environment). Copy `slash_latch.json`,
        `job_journal.json` (step 3 left it holding nothing) and `logs\pages.log` from the old
        `.zkminer` to the new one too: the slash latch is the home's, and a key that arrives with
