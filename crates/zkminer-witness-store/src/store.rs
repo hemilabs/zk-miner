@@ -20,7 +20,7 @@ use crate::error::{Defect, FullReason, Reject, StoreError, UnavailableKind};
 use crate::fsutil::{
     clear_nonblock, decode_hex, errc, errno, fstat_file, is_enoent, is_not_a_real_dir, is_uuid,
     read_capped, supported_fs_type, uuid_v4, write_file_atomic, Dir, Entry, Ino, Kind, ReadError,
-    Staged, Walk, DEFAULT_MAX_ENTRIES, MAX_WALK_DEPTH,
+    Staged, Walk, MAX_WALK_DEPTH,
 };
 use crate::layout::{
     addr_name, b256_name, parse_addr_name, parse_b256_name, parse_pin_name, parse_version_name,
@@ -43,16 +43,11 @@ pub(crate) const BUNDLE_MAX_INODES: u64 = 6;
 /// walks and listings share ([`Walk`]): [`MAX_WALK_DEPTH`] levels, and about three readings of a
 /// store at its inode quota (a scan reads every entry for the usage, then the pins and the bundle
 /// tree again), with room for what admission never refuses (pins, post-lock verdicts, a held
-/// lock's re-versions); never fewer than [`DEFAULT_MAX_ENTRIES`], what a store at the default quota
-/// needs, so that a quota lowered after the store filled up still leaves it readable. However its
-/// entries are spread, another writer cannot make a scan, which holds the store's lock, read more
-/// than a full store would.
+/// lock's re-versions). Sized from the store's own quota alone, so a small store has a small bound;
+/// with the name bound of each listing ([`crate::fsutil::MAX_NAME_LEN`]) another writer cannot
+/// make a scan, which holds the store's lock, read or hold more than a full store would.
 pub(crate) fn walk_of(opts: &StoreOptions) -> Walk {
-    let entries = opts
-        .quota_inodes
-        .saturating_mul(3)
-        .saturating_add(1 << 16)
-        .max(DEFAULT_MAX_ENTRIES);
+    let entries = opts.quota_inodes.saturating_mul(3).saturating_add(1 << 16);
     #[cfg(test)]
     let entries = SCAN_ENTRIES.with(|c| c.get()).unwrap_or(entries);
     Walk {
@@ -1447,7 +1442,7 @@ fn read_identity(
 /// interrupted `init` leaves (empty areas, any `tmp/`, `next_version`).
 fn initialisable(root: &Path, dir: &Dir) -> Result<(), StoreError> {
     let io = |e, p: &Path| StoreError::io(e, p);
-    for e in dir.entries().map_err(|e| io(e, root))? {
+    for e in dir.entries_any_name().map_err(|e| io(e, root))? {
         let empty_area = |a: &str| -> Result<bool, StoreError> {
             let d = dir.sub(a).map_err(|e| dir_error(e, &root.join(a)))?;
             Ok(a == TMP || d.entries().map_err(|e| io(e, d.path()))?.is_empty())

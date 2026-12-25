@@ -194,6 +194,65 @@ fn an_open_or_scan_reads_no_more_entries_in_all_than_its_bound() {
     assert_accounting(&s);
 }
 
+/// No name the store makes is longer than a pin's (175 characters): a longer one anywhere in the
+/// store (here 193 and 255 characters, under `verdicts/` and below a version) makes open and scan
+/// a bad layout before it is kept, so what a listing holds is bounded by its entry count; the
+/// longest the store accepts (192) still opens. The root's own listing at `init` takes any name.
+#[test]
+fn a_name_longer_than_the_store_makes_is_refused() {
+    let d = tmpdir();
+    let root = d.path();
+    let s = open(root);
+    let r = put_and_publish(&s, &Spec::new(job(0x5b)), &witness(1, 3000));
+    let pin = pin_rec(&s, &r);
+    s.pin(&pin).unwrap();
+    assert!(
+        fs::read_dir(root.join("pins"))
+            .unwrap()
+            .all(|e| e.unwrap().file_name().len() == 175),
+        "a pin's name is the longest the store makes"
+    );
+    drop(s);
+    let ok = root
+        .join("verdicts")
+        .join("x".repeat(crate::fsutil::MAX_NAME_LEN));
+    fs::write(&ok, b"").unwrap();
+    drop(open(root));
+    fs::remove_file(&ok).unwrap();
+    for long in [
+        root.join("verdicts").join("x".repeat(193)),
+        vdir(root, &r).join("y".repeat(255)),
+    ] {
+        fs::write(&long, b"").unwrap();
+        assert_eq!(
+            unavailable(open_err(root)),
+            UnavailableKind::BadLayout,
+            "{}",
+            long.display()
+        );
+        fs::remove_file(&long).unwrap();
+        let s = open(root);
+        fs::write(&long, b"").unwrap();
+        assert_eq!(
+            unavailable(s.scan().unwrap_err()),
+            UnavailableKind::BadLayout
+        );
+        fs::remove_file(&long).unwrap();
+        s.scan().unwrap();
+        s.verify(&r, &desc_hash, &image_id).unwrap();
+    }
+    let dir = Dir::open_path(root).unwrap();
+    let stray = root.join("z".repeat(200));
+    fs::write(&stray, b"").unwrap();
+    assert!(dir
+        .entries_any_name()
+        .unwrap()
+        .iter()
+        .any(|e| e.name.len() == 200));
+    assert!(matches!(dir.entries(), Err(e) if errno(&e) == Some(errc::ELOOP)));
+    fs::remove_file(&stray).unwrap();
+}
+
 fn bounds(entries: u64) -> Walk {
     Walk {
         depth: MAX_WALK_DEPTH,
@@ -258,7 +317,7 @@ fn walks_keep_to_their_bounds() {
 }
 
 /// A store's open or scan may read about three times its inode quota of entries, with room for
-/// what no quota refuses, never fewer than a store at the default quota needs.
+/// what no quota refuses: no more, however small the quota.
 #[test]
 fn a_stores_walk_bounds_follow_its_quota() {
     let with = |quota_inodes| {
@@ -267,8 +326,12 @@ fn a_stores_walk_bounds_follow_its_quota() {
             ..opts()
         })
     };
-    assert_eq!(with(1_000).entries, crate::fsutil::DEFAULT_MAX_ENTRIES);
-    assert_eq!(with(1_000_000).entries, crate::fsutil::DEFAULT_MAX_ENTRIES);
+    assert_eq!(
+        with(1_000).entries,
+        3_000 + (1 << 16),
+        "a small store, a small bound"
+    );
+    assert_eq!(with(1_000_000).entries, 3_000_000 + (1 << 16));
     assert_eq!(with(10_000_000).entries, 30_000_000 + (1 << 16));
     assert_eq!(with(u64::MAX).entries, u64::MAX);
     assert_eq!(with(1).depth, MAX_WALK_DEPTH);

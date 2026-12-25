@@ -1047,9 +1047,10 @@ impl Dir {
 
     /// Every entry except `.` and `..`, with its type from the listing (a reparse point is a
     /// `Symlink` when it is a name surrogate, `Other` otherwise), through a fresh handle so this
-    /// listing has its own position. A directory of more than `max` entries is refused
-    /// ([`refused_tree`]) once the listing passes `max`, so a huge one is never read whole.
-    pub(crate) fn entries_max(&self, max: u64) -> io::Result<Vec<Entry>> {
+    /// listing has its own position. A directory of more than `max` entries, or with a name longer
+    /// than `max_name` UTF-16 units, is refused ([`refused_tree`]) when the listing meets it, so
+    /// neither is ever read whole.
+    pub(super) fn list(&self, max: u64, max_name: usize) -> io::Result<Vec<Entry>> {
         faults::hit(Op::Open, || self.path.clone())?;
         let h = nt_open(
             self.raw(),
@@ -1106,7 +1107,7 @@ impl Dir {
                 };
                 let dot = u16::from(b'.');
                 if name != [dot] && name != [dot, dot] {
-                    if out.len() as u64 >= max {
+                    if out.len() as u64 >= max || name.len() > max_name {
                         return Err(refused_tree());
                     }
                     // With FILE_ATTRIBUTE_REPARSE_POINT set, EaSize holds the reparse tag.

@@ -42,9 +42,9 @@
 //! is ever read, changed or deleted.
 //!
 //! Nor is a tree walked beyond what the store makes: a walk that meets a directory nested more than
-//! eight deep (the store's own tree is five), or an open, scan or removal that would read more
-//! entries than about three times the inode quota (never fewer than a store at the default quota
-//! needs), stops with [`UnavailableKind::BadLayout`] before reading it. The walks keep a list of
+//! eight deep (the store's own tree is five), an entry name longer than any the store makes (192),
+//! or an open, scan or removal that would read more entries than about three times the inode
+//! quota, stops with [`UnavailableKind::BadLayout`] before reading it. The walks keep a list of
 //! the directories they are in, never recursion. Only another writer makes such a tree (a store
 //! whose root other accounts can write); walked whole, it could take the stack, the memory, or the
 //! store's lock for as long as it liked.

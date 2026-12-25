@@ -211,6 +211,19 @@ impl Dir {
         self.entries_max(DEFAULT_MAX_ENTRIES)
     }
 
+    /// Every entry except `.` and `..`, at most `max` of them, none with a name longer than
+    /// [`MAX_NAME_LEN`] (the store makes none, so a directory of the store holding one is a layout
+    /// it did not make): either is refused ([`refused_tree`]) as the listing meets it.
+    pub(crate) fn entries_max(&self, max: u64) -> io::Result<Vec<Entry>> {
+        self.list(max, MAX_NAME_LEN)
+    }
+
+    /// [`Dir::entries`] with names of any length: the store root's own listing at `init`, where
+    /// anything at all means the root is not empty.
+    pub(crate) fn entries_any_name(&self) -> io::Result<Vec<Entry>> {
+        self.list(DEFAULT_MAX_ENTRIES, usize::MAX)
+    }
+
     /// [`Dir::entries_max`] within what `walk` has left, which the listing then uses up: several
     /// listings and walks that share one [`Walk`] read no more entries in all than it allows.
     pub(crate) fn listed(&self, walk: &mut Walk) -> io::Result<Vec<Entry>> {
@@ -370,9 +383,13 @@ impl Walk {
 
 /// [`Walk::depth`]: three levels more than the store's own layout needs.
 pub(crate) const MAX_WALK_DEPTH: usize = 8;
-/// The most entries one listing reads where no store's bounds apply (`Dir::entries`), and the
-/// fewest a store's walks may read (`store::walk_of`): about three readings of a store at the
-/// default inode quota (1,000,000).
+/// The longest entry name a listing inside the store accepts, in bytes (Unix) or UTF-16 units
+/// (Windows): the longest the store makes is a pin's (`<jobId>.<descriptorHash>.<prover>.json`, 175
+/// ASCII characters). It bounds what one listed entry costs, so a walk's entry budget bounds its
+/// memory too.
+pub(crate) const MAX_NAME_LEN: usize = 192;
+/// The most entries one listing reads where no store's bounds apply (`Dir::entries`, `init`):
+/// about three readings of a store at the default inode quota (1,000,000).
 pub(crate) const DEFAULT_MAX_ENTRIES: u64 = 1 << 22;
 
 #[cfg(unix)]
@@ -573,9 +590,10 @@ impl Dir {
     }
 
     /// Every entry except `.` and `..`, with its type as `readdir` reports it (`fstatat` when the
-    /// filesystem does not say); a directory of more than `max` entries is refused
-    /// ([`refused_tree`]) once the listing passes `max`, so a huge one is never read whole.
-    pub(crate) fn entries_max(&self, max: u64) -> io::Result<Vec<Entry>> {
+    /// filesystem does not say); a directory of more than `max` entries, or with a name longer than
+    /// `max_name` bytes, is refused ([`refused_tree`]) when the listing meets it, so neither is
+    /// ever read whole.
+    fn list(&self, max: u64, max_name: usize) -> io::Result<Vec<Entry>> {
         faults::hit(Op::Open, || self.path.clone())?;
         // A fresh open file description, so this listing has its own offset.
         // SAFETY: a valid dirfd; `.` is a valid path.
@@ -622,7 +640,7 @@ impl Dir {
             if raw == b"." || raw == b".." {
                 continue;
             }
-            if out.len() as u64 >= max {
+            if out.len() as u64 >= max || raw.len() > max_name {
                 return Err(refused_tree());
             }
             let name = OsStr::from_bytes(raw).to_os_string();
