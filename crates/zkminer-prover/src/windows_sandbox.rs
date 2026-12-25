@@ -100,7 +100,7 @@ const LOW_WRITABLE_DIR: &str = "S:(ML;OICI;NW;;;LW)";
 const NO_READ_UP_FILE: &str = NO_UP_LABEL;
 
 #[repr(C)]
-struct SecurityAttributes {
+pub(crate) struct SecurityAttributes {
     length: u32,
     descriptor: *mut c_void,
     inherit_handle: i32,

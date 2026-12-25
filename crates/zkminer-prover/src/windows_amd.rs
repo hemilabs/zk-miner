@@ -335,8 +335,6 @@ mod tests {
         use std::os::windows::io::FromRawHandle;
         const PIPE_ACCESS_DUPLEX: u32 = 0x3;
         const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x8;
-        // The miner's own declaration takes its SECURITY_ATTRIBUTES type; this one takes none.
-        #[allow(clashing_extern_declarations)]
         #[link(name = "kernel32")]
         extern "system" {
             fn CreateNamedPipeW(
@@ -347,7 +345,8 @@ mod tests {
                 out_size: u32,
                 in_size: u32,
                 timeout: u32,
-                attributes: *const c_void,
+                // The miner's own declaration's type (`windows_sandbox`): one signature for both.
+                attributes: *const crate::windows_sandbox::SecurityAttributes,
             ) -> *mut c_void;
         }
         let wide: Vec<u16> = OsStr::new(name).encode_wide().chain([0]).collect();
