@@ -766,11 +766,11 @@ pub(crate) fn tui_up() -> bool {
     TUI_UP.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Print a line, ignoring a terminal that has gone away (`println!` panics on EIO, and a closed
-/// terminal must not take the shutdown down with it).
+/// Print a line, through the run's console queue (`console`): a terminal that has gone away
+/// (`println!` panics on EIO) or one that takes no output (a paused console window) must not take
+/// the shutdown down with it, nor hold it.
 pub(crate) fn say_out(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stdout(), "{line}");
+    crate::console::out_line(line);
 }
 
 /// `zkminer_tui::restore_terminal`, on a helper thread, given 3 s: writing to a terminal that
@@ -785,9 +785,8 @@ fn restore_terminal_bounded() {
 }
 
 /// [`say_out`] for stderr.
-fn writeln_err(line: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    writeln!(std::io::stderr(), "{line}")
+fn writeln_err(line: &str) {
+    crate::console::err_line(line);
 }
 
 /// If the dashboard ended during the stop (an error, a panic), carry on on the terminal: print
@@ -955,9 +954,9 @@ pub(crate) fn force_exit() -> ! {
     let held = crate::journal::JobJournal::report();
     let live = held.live(now);
     if let Some(caveat) = held.caveat() {
-        let _ = writeln_err(&format!("\n{caveat}"));
+        writeln_err(&format!("\n{caveat}"));
     }
-    let _ = writeln_err(&format!(
+    writeln_err(&format!(
         "\nForce exit — in-flight jobs left locked on-chain{}.",
         if live.is_empty() {
             String::new()
@@ -975,7 +974,7 @@ pub(crate) fn force_exit() -> ! {
     // A stake being sent or not yet confirmed: say what to check, and answer its request.
     if let Some(left) = zkminer_tui::stake::stake_in_flight() {
         if let Some(note) = zkminer_tui::stake::outstanding_note(&left) {
-            let _ = writeln_err(&note);
+            writeln_err(&note);
         }
         super::stake_request::answer_unfinished(&left);
     }
@@ -1000,11 +999,13 @@ pub(crate) fn force_exit() -> ! {
         .recv_timeout(std::time::Duration::from_secs(10))
         .is_err()
     {
-        let _ = writeln_err(
+        writeln_err(
             "worker reap did not finish in 10s — exiting anyway; check for an orphaned \
              sp1-gpu-server holding VRAM.",
         );
     }
+    // What it printed, written out (bounded), and the console's mode back.
+    crate::console::before_exit();
     std::process::exit(130);
 }
 
@@ -5648,6 +5649,10 @@ pub async fn run(
     headless: bool,
     watch: Option<WatchOnly>,
 ) -> Result<()> {
+    // Windows: a click in a classic console window must not hold the miner's console output
+    // (QuickEdit off until it exits; `console::before_exit` puts the mode back).
+    #[cfg(windows)]
+    crate::console::quick_edit_off_for_run();
     // With locks on record a refused config does not end the start: the run drives them, claiming
     // nothing, on the config clamped or on the last one that started (`start_config`). A
     // watch-only run holds nothing.
@@ -7237,7 +7242,7 @@ pub async fn run(
     if headless {
         // Watch-only takes no stop requests (it may share a home with the real miner, which
         // `zkminer stop` would stop).
-        println!(
+        say_out(&format!(
             "zkminer running in headless mode. Press Ctrl+C{} to stop (it finishes the jobs in \
              flight first). SIGTERM (`kill`, `docker stop`, a plain systemd stop) releases every \
              held job at once, at a 5-30% penalty each.",
@@ -7246,7 +7251,7 @@ pub async fn run(
             } else {
                 " (or run `zkminer stop`)"
             }
-        );
+        ));
         // Wait for the FIRST signal.
         #[cfg(any(unix, windows))]
         while *sig_rx.borrow() == 0 {
@@ -8604,6 +8609,7 @@ pub async fn run(
         if !was_up {
             // Already printed when it closed early (`check_dashboard`).
             if exit_code != 0 {
+                crate::console::before_exit();
                 std::process::exit(exit_code);
             }
             return Ok(());
@@ -8621,6 +8627,8 @@ pub async fn run(
     }
 
     if exit_code != 0 {
+        // What the shutdown printed, written out (bounded), and the console's mode back.
+        crate::console::before_exit();
         std::process::exit(exit_code);
     }
     Ok(())

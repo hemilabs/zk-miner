@@ -431,6 +431,7 @@ pub(super) async fn hold_and_release(
         }
         Some(code) => {
             tracing::warn!("{text}");
+            crate::console::before_exit();
             std::process::exit(code);
         }
         None => anyhow::bail!("{text}"),

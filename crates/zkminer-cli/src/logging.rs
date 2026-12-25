@@ -563,14 +563,16 @@ where
 }
 
 /// Logging for a headless `zkminer run` ([`headless_subscriber`] on stderr and the daily rolling
-/// file in `dir`). Returns the file writer's guard, to hold until exit.
+/// file in `dir`). Returns the file writer's guard, to hold until exit. Stderr is written through
+/// the run's console queue (`console::stderr_writer`): a console or pipe that stops taking output
+/// then costs console lines, never a thread of the miner's.
 pub fn init_headless_run(filter: &str, dir: &Path) -> tracing_appender::non_blocking::WorkerGuard {
     use tracing_subscriber::util::SubscriberInitExt;
     let (file, guard) = tracing_appender::non_blocking(rolling_file(dir));
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr());
     headless_subscriber(
         filter,
-        std::io::stderr,
+        crate::console::stderr_writer(),
         ansi,
         worker_output_to_stderr(),
         file,
@@ -773,6 +775,58 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A console that takes no output (a classic console window held by a click, the Pause key or
+    /// Ctrl+S) holds no thread that logs through the headless subscriber: every event still
+    /// reaches the file and its page `pages.log`, and the console gets the lines its queue held,
+    /// then the count of those it dropped.
+    #[test]
+    fn a_paused_console_holds_no_thread_that_logs() {
+        use crate::console::{tests::paused_queue, tests::text, QueueWriter, Stream};
+        let dir = temp_dir("paused-console");
+        let (queue, entered, go, _, console) = paused_queue(8, 1 << 20);
+        let file = Shared::default();
+        let subscriber = headless_subscriber(
+            "warn,zkminer=info",
+            QueueWriter::for_queue(queue, Stream::Err),
+            false,
+            false,
+            file.clone(),
+            PageSink::files_only(dir.clone()),
+        );
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tracing::subscriber::with_default(subscriber, || {
+                for n in 0..200 {
+                    tracing::warn!(target: "zkminer::run", "line {n}");
+                }
+                tracing::error!(target: "zkminer::run", "PAGE: LOCK-LATE — still paged");
+            });
+            let _ = done_tx.send(());
+        });
+        // The console is held at its first line; the thread that logs goes on.
+        entered
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        done.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a log line waited for the console");
+        let logged = file.text();
+        assert_eq!(logged.lines().count(), 201, "{logged}");
+        assert!(logged.contains("line 199") && logged.contains("PAGE: LOCK-LATE"));
+        assert_eq!(read_pages(&dir).len(), 1);
+        go.send(()).unwrap();
+        assert!(queue.flush(std::time::Duration::from_secs(30)));
+        // One being written when the console stopped, eight queued, the other 192 counted.
+        let shown = text(&console);
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines.len(), 10, "{shown}");
+        assert!(
+            lines[0].ends_with("line 0") && lines[8].ends_with("line 8"),
+            "{shown}"
+        );
+        assert!(lines[9].contains("192 line(s)"), "{shown}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The headless subscriber: a PAGE reaches stderr, the file and `pages.log`; worker output

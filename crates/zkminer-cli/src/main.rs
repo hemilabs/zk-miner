@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 mod commands;
+mod console;
 mod journal;
 mod logging;
 
@@ -746,7 +747,10 @@ fn rust_log_in_use(rust_log: Option<String>) -> Option<String> {
 /// every URL cut to its scheme and host: an RPC client's error embeds the request URL, and an
 /// operator's RPC URL carries its API key in the path, the query or the userinfo.
 fn main() -> std::process::ExitCode {
-    match run_cli() {
+    let result = run_cli();
+    // What a run queued for its terminal, written out first (bounded), and its console's mode back.
+    console::before_exit();
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Error: {}", main_error_text(&e));
