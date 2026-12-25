@@ -8585,6 +8585,12 @@ async fn publish_claim_hold(
     publish_claim_outlook(state, outlook, &[], &[], last_logged).await;
 }
 
+/// The memory stall figure the memory brake's messages give: `n/a` where there is none (PSI is
+/// Linux's; Windows and macOS brake on free memory and commit alone), not a stall of 0 nobody read.
+fn stall_text(stall_pct: Option<f64>) -> String {
+    stall_pct.map_or_else(|| "n/a".to_string(), |pct| format!("{pct:.1}%"))
+}
+
 /// `cpu_info` of the synthetic placeholder suite (`synthetic_conservative_benchmark`), which is how
 /// a suite read back from the shared state is told apart from a measured one.
 const SYNTHETIC_SUITE_CPU: &str = "(unbenchmarked placeholder)";
@@ -11087,7 +11093,7 @@ async fn miner_brain(
                     },
                     format!(
                         "Not claiming: host RAM {} ({:.1} GiB free, {:.1} GiB held by proofs in \
-                         flight, memory stall {:.1}%). In-flight proofs continue.",
+                         flight, memory stall {}). In-flight proofs continue.",
                         if matches!(pressure, zkminer_prover::memory::PressureState::Critical) {
                             "CRITICAL"
                         } else {
@@ -11095,7 +11101,7 @@ async fn miner_brain(
                         },
                         avail_gib,
                         reserved_gib,
-                        stall_pct.unwrap_or(0.0),
+                        stall_text(stall_pct),
                     ),
                 );
             } else {
@@ -11112,9 +11118,9 @@ async fn miner_brain(
                 // Stop ADMITTING; let what is running finish. Claiming here would be claiming work
                 // we are about to be unable to prove.
                 tracing::warn!(
-                    "host memory under pressure (PSI full avg10 {:.1}%, {:.1} GiB available) \
+                    "host memory under pressure (PSI full avg10 {}, {:.1} GiB available) \
                      — not claiming this tick; in-flight proofs continue",
-                    stall_pct.unwrap_or(0.0),
+                    stall_text(stall_pct),
                     avail_gib,
                 );
                 publish_claim_hold(
@@ -11132,13 +11138,13 @@ async fn miner_brain(
                 // forfeits collateral, so that call is the operator's, and the log has to say so
                 // plainly rather than imply the miner is shedding load on its own.
                 tracing::error!(
-                    "host memory CRITICAL (PSI full avg10 {:.1}%, {:.1} GiB available). Not \
+                    "host memory CRITICAL (PSI full avg10 {}, {:.1} GiB available). Not \
                      claiming. Nothing in flight is being cancelled — a release forfeits \
                      collateral, so that is your call. If this persists the box cannot sustain \
                      this concurrency: lower max_concurrent_proofs or add RAM. Proofs in flight \
                      may be OOM-killed, which is reported as a host OOM rather than a prover \
                      fault.",
-                    stall_pct.unwrap_or(0.0),
+                    stall_text(stall_pct),
                     avail_gib,
                 );
                 publish_claim_hold(
@@ -23189,6 +23195,20 @@ fn undo_commit_admission(jid: B256) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The memory brake names a stall figure only where one was read (PSI, on Linux); Windows and
+    /// macOS have none, and their messages say so instead of a stall of 0.
+    #[test]
+    fn the_brake_says_no_stall_figure_instead_of_zero() {
+        assert_eq!(stall_text(None), "n/a");
+        assert_eq!(stall_text(Some(0.0)), "0.0%");
+        assert_eq!(stall_text(Some(12.34)), "12.3%");
+        #[cfg(windows)]
+        assert_eq!(
+            stall_text(zkminer_prover::memory::memory_stall_percent()),
+            "n/a"
+        );
+    }
 
     /// The VRAM hold-back's INFO line is said once a minute per backend and card set, whatever
     /// order the job lists its cards in; other backends and card sets have their own minute.

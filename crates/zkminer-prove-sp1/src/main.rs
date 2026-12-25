@@ -2915,11 +2915,10 @@ fn sp1_usability() -> Result<(), String> {
     }
     let (gpu_available, _) = detect_gpu();
     if warmup::drives_cuda() && !gpu_available && !nvidia_gpu_in_proc() {
-        return Err(
-            "no NVIDIA GPU detected (neither nvidia-smi nor /proc/driver/nvidia/gpus \
-             reports one) and this SP1 worker is CUDA-only -- it has no CPU proving path"
-                .to_string(),
-        );
+        return Err(format!(
+            "no NVIDIA GPU detected ({NO_NVIDIA_GPU_SEEN}) and this SP1 worker is CUDA-only -- it \
+             has no CPU proving path"
+        ));
     }
 
     // If the server binary is already present it must actually EXECUTE. A prebuilt
@@ -3316,6 +3315,14 @@ fn nvidia_gpu_in_proc() -> bool {
 fn nvidia_gpu_in_proc() -> bool {
     started_for_a_card(std::env::var(CUDA_DEVICE_ID_ENV).ok().as_deref())
 }
+
+/// What a decline for "no NVIDIA GPU" rests on, as it says: nvidia-smi and the second witness
+/// [`nvidia_gpu_in_proc`] asks.
+#[cfg(not(windows))]
+const NO_NVIDIA_GPU_SEEN: &str = "neither nvidia-smi nor /proc/driver/nvidia/gpus reports one";
+#[cfg(windows)]
+const NO_NVIDIA_GPU_SEEN: &str =
+    "nvidia-smi named none, and the miner gave this worker no card its discovery found";
 
 /// Whether the miner gave this worker a CUDA device id (`value`, [`CUDA_DEVICE_ID_ENV`]).
 #[cfg(any(windows, test))]
