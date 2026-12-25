@@ -70,12 +70,18 @@ fn random_bytes() -> Result<[u8; TOKEN_BYTES], String> {
     Ok(bytes)
 }
 
+/// A new token of [`TOKEN_BYTES`] random bytes, for any name nobody may know in advance.
+#[cfg(windows)]
+pub(crate) fn random_token() -> Result<String, String> {
+    Ok(token_of(&random_bytes()?))
+}
+
 /// Before a server start: draws a new token and names it for the SDK's client and the server it
 /// starts (see the module docs). An error, and no name, if the system gives no random bytes: the
 /// caller then starts no server, rather than one at a name that could be known.
 #[cfg(windows)]
 pub(crate) fn name_the_next_server() -> Result<(), String> {
-    let token = token_of(&random_bytes()?);
+    let token = random_token()?;
     // SAFETY: on Windows the environment may be changed while other threads read it (std's
     // `set_var`), and nothing else in this worker writes this variable.
     unsafe { std::env::set_var(TOKEN_ENV, token) };

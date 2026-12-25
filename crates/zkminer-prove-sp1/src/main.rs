@@ -429,6 +429,9 @@ mod sp1_metal_coexist;
 /// The name of the server's pipe on Windows, new at every server start.
 #[cfg(any(windows, test))]
 mod server_pipe;
+/// Windows: the server's directory for its proofs' files, this worker's own.
+#[cfg(windows)]
+mod server_shm;
 /// The Macs the sizing figures were measured on (ZS12), shared with the host like the sizing
 /// table below.
 #[cfg(target_os = "macos")]
@@ -905,6 +908,17 @@ fn main() {
         }
     }
 
+    // Windows: a directory of this worker's own for its server's proofs' files, and the shared one
+    // for the final wrap's caches, named before any server starts (`server_shm`). Without them the
+    // server would use a `\dev\shm` folder at the current drive's root, which any local account
+    // may create.
+    #[cfg(windows)]
+    let server_dir = if sp1_measure_only() {
+        None
+    } else {
+        server_shm::name_the_server_dirs()
+    };
+
     // Direct benchmark mode: run benchmarks and print results to stderr (stdout is redirected).
     if std::env::args().any(|a| a == "--benchmark") {
         // Honour the assigned device here too. Without this, benchmarking card 1 by hand silently
@@ -917,6 +931,12 @@ fn main() {
     // while it is still exiting gets the answer "still running". The loop keeps it in `IPC_OUT`, a
     // static, which is never dropped.
     let result = run_worker_loop(ipc_stdout);
+    // Windows: the server's directory goes with this worker (what its ending server still holds
+    // is left to the next worker's sweep).
+    #[cfg(windows)]
+    if let Some(dir) = &server_dir {
+        server_shm::remove_own_dir(dir);
+    }
     // macOS (KS1D-WRK): the loop dropped the server (`kill_on_drop`'s SIGKILL), which leaves its
     // socket in /tmp; remove it when it is ours.
     #[cfg(target_os = "macos")]
