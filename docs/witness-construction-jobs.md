@@ -1152,7 +1152,7 @@ resumed.
 
 | Linux (§10.2, §10.3) | Windows |
 |---|---|
-| A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a CPU weight (2 for the runner and execute worker, on the job object's 1–9 scale where 5 is a normal process's), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing. The job object counts **private** commit only, so the miner also measures each process itself every 20 ms (its private commit plus the pagefile-backed sections it holds or has mapped, `PROCESS_MEMORY_COUNTERS_EX2`) and ends its job once the two together are past the cap, reported as the cap's own hit (see "The memory cap" below) |
+| A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a CPU weight for every process (2 for the runner, the execute worker and the broker, on the job object's 1–9 scale where 5 is a normal process's: the job keeps to it however many threads it runs, at whatever priority), its priority class fixed (the one a child of the miner gets anyway, so it cannot raise itself to high), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing. The job object counts **private** commit only, so the miner also measures each process itself every 20 ms (its private commit, the pagefile-backed sections it holds or has mapped, and the kernel pool charged to it, `PROCESS_MEMORY_COUNTERS_EX2`) and ends its job once their sum is past the cap, or once it runs more threads or holds more handles than its role may (threads: 16 for the runner, 24 for the execute worker, 64 for the broker, where `pids.max` is 4, 8 and 32 and an honest one ran at most 7, 7 and 11; handles: 1024, 1024 and 4096, where an honest one held at most 82, 86 and 126), reported as the cap's own hit (see "The memory cap" below) |
 | `cgroup.kill`; `PR_SET_PDEATHSIG`, the reaper | `TerminateJobObject`; the job is kill-on-close, so the process dies with the miner's handle however the miner ends |
 | User, mount, pid, network and ipc namespaces; a uid of its own; Landlock with no filesystem rights | An AppContainer **of its own for every process** (a profile `zkminer.<role>.<miner pid>.<n>.<random>`, made for it and deleted with it; a miner that ended without deleting them has them deleted at its next start), holding one capability, its role's (`zkminer.witness.runner`, `.worker`, `.broker`, derived from the name) and no other; its token is Low integrity and filtered of privileges. It reaches only objects whose ACL names its SID, its role's capability or ALL APPLICATION PACKAGES: not the user's profile, `~/.zkminer`, the key or the journal, nor any other job's process. The miner grants each role's capability read and execute on its own program file only; the broker's also reads its config and key files and reads and writes its own directory inside `spool_dir` (`<spool_dir>\zkminer-witness-broker`, which the miner makes anew at each broker start with an ACL of its account alone; nothing else in `spool_dir`) |
 | Empty network namespace; seccomp: no `socket`, `connect` | No network: an AppContainer with no capability has no outbound connection and no loopback (nothing exempts it). The broker may create a socket but `connect` fails (`WSAEACCES`); it fetches only on connections the miner's connector made, and it is handed **no socket**: the AppContainer's block covers the sockets the broker creates, and a socket the miner made could be disconnected and connected again to any address by whoever holds it (`DisconnectEx(TF_REUSE_SOCKET)`, then `ConnectEx`; measured). So the connector keeps every connection and relays its bytes over a pipe pair of its own, made like the other channels below, giving the broker only the pipe's client end (duplicated into its process). TLS stays in the broker; the miner copies ciphertext and sets the socket's options. The endpoint's bytes reach the broker in chunks of at most 8 KiB, each after its length, and the endpoint's end as an empty chunk (a pipe has no half-close); a pipe that ends without one is a connection that broke or was cut. A relayed connection ends when either side ends it, after everything sent before; a broker may have at most 2 × `max_concurrency` + 8 connections to an endpoint relayed at once and 1024 in all (further requests are answered `RateLimited`), one whose endpoint has ended is cut when the broker has not taken the end within the connector's answer bound, and every one ends with the broker's session |
@@ -1228,8 +1228,20 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   the kill of a process with 1 GiB written; pages are written at about 4 GiB/s a thread, so little
   of it becomes resident). Other processes' allocations can fail for that moment on a host
   whose page file cannot grow. The watch counts sections the process holds a handle to or has
-  mapped, each whole; it does not count file-backed views (no commit), kernel pool, or page
-  tables.
+  mapped, each whole, and the kernel pool charged to the process (paged and nonpaged: what its
+  objects hold where Windows charges it to their maker, such as data written into its pipes and
+  not read, packets queued on its completion ports, I/O it has pending; measured: 64 MiB of unread
+  pipe data and 114 MiB of packets on one port went to it under a 64 MiB cap that refused none of
+  it). Kernel memory charged to no quota is bounded by count instead: a process that runs more
+  threads than its role may (each holds a kernel stack nothing counts; under a 64 MiB cap alone
+  about 1,900 fit) or holds more handles (an object's name, up to 64 KiB, and a job object, about
+  4 KiB, are charged to no quota: measured) is ended the same way. The threads are counted at
+  every look among those the miner can open, and every second in the system's process list, which
+  also holds the ones a process made closed to the miner. What stays outside every count:
+  file-backed views (no commit), page tables, and within the bounds the part of what each handle
+  and thread holds that is charged to no quota, for as long as the process runs: at most 64 MiB of
+  object names for the runner's or the execute worker's 1024 handles and 256 MiB for the broker's
+  4096, and a few MiB of kernel stacks.
 - **Any Medium process of the user can end a sandboxed process or duplicate a handle into it**
   (the rights the miner needs, which the descriptor cannot give the miner alone).
 - **The GPU workers' segment directories** are writable by every Low worker (they share the
@@ -1285,10 +1297,13 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   naming the file and how to close it, no child process, a 512 MiB commit refused and the memory
   limit reported, a clean
   exit, a thread started after its lock-down that names no user or package SID, its default DACL
-  narrowed, an AppContainer of its own holding its role's capability, and no write to that
-  AppContainer's folder; then it runs once more under a 64 MiB cap, commits 128 MiB in sections,
-  and must be ended by the miner's watch with the memory limit reported: 16 checks in each of 3
-  roles, 48 in all, and one more for each secret file. Then the
+  narrowed, an AppContainer of its own holding its role's capability, no write to that
+  AppContainer's folder, a CPU weight on its job, and its priority
+  class held by its job (an attempt to raise it to high leaves it as it was); then it runs once
+  more under a 64 MiB cap, commits 128 MiB in sections, and must be ended by the miner's watch
+  with the memory limit reported; and a third time it starts 8 threads more than its role may
+  run, each closed to the miner, and must be ended for them (the system's process list counted
+  them): 19 checks in each of 3 roles, 57 in all, and one more for each secret file. Then the
   broker's self-test, as on Linux. It runs at
   startup and hourly, like §10.3's, and any failure keeps or switches serving off
   (`PAGE: WITNESS-DISABLED`). `zkminer witness self-test` runs both by hand, and `zkminer doctor`

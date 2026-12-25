@@ -15,19 +15,24 @@
 //!   spool) are granted to its role's capability by [`grant`].
 //! - **A job object** assigned at creation (`PROC_THREAD_ATTRIBUTE_JOB_LIST`): a memory cap counted
 //!   on committed memory, an active-process limit (1: no child, and the child-process policy below
-//!   refuses one besides), a weighted CPU share, kill-on-close (the process dies with the miner's
-//!   handle), crash-on-unhandled-exception (no error-reporting dialog or debugger), and UI
-//!   restrictions (no desktop, clipboard, atoms or other processes' windows). A completion port
-//!   reports a memory-limit hit ([`SandboxedChild::memory_limit_hit`]), as a cgroup's `oom_kill`
-//!   count does.
+//!   refuses one besides), a weighted CPU share for every process ([`Limits::cpu_weight`]: the job's
+//!   share holds however many threads it runs, at whatever priority), its priority class fixed (the
+//!   one a child of the miner gets anyway: it cannot raise itself to high), kill-on-close (the
+//!   process dies with the miner's handle), crash-on-unhandled-exception (no error-reporting dialog
+//!   or debugger), and UI restrictions (no desktop, clipboard, atoms or other processes' windows). A
+//!   completion port reports a memory-limit hit ([`SandboxedChild::memory_limit_hit`]), as a
+//!   cgroup's `oom_kill` count does.
 //! - **A watch on what the job's cap does not count.** The job object refuses *private* commit
 //!   past the cap; the commit of pagefile-backed sections (`CreateFileMappingW` on no file) is
-//!   charged to no job, and no job limit refuses it. So the miner measures every capped process
-//!   itself, from before its first instruction and every [`MEMORY_WATCH_EVERY`]: its private and
-//!   shared commit together ([`Committed`]), and ends its job once that is past the cap
-//!   ([`SandboxedChild::memory_over_cap`]), reported as the cap's own hit is. One call commits a
-//!   section of any size without touching a page, so the watch bounds how long a process holds
-//!   more than its cap (one interval, and its own ending), not how much it asks for meanwhile.
+//!   charged to no job, and no job limit refuses it; nor does one count the kernel memory a process
+//!   holds through its handles and threads. So the miner measures every capped process itself,
+//!   from before its first instruction and every [`MEMORY_WATCH_EVERY`]: its private and shared
+//!   commit and the kernel pool charged to it, together ([`Committed`]), how many handles it holds
+//!   and how many threads it runs ([`Role::max_handles`], [`Role::max_threads`]), and ends its job
+//!   once one is past its bound ([`SandboxedChild::ended_by_watch`]), reported as the cap's own hit
+//!   is. One call commits a section of any size without touching a page, so the watch bounds how
+//!   long a process holds more than its cap (one interval, and its own ending), not how much it
+//!   asks for meanwhile.
 //! - **Process mitigations**: no child processes, win32k system calls disabled, extension points
 //!   (AppInit DLLs, IMEs, hooks) disabled, non-system fonts refused, no image loads from a remote
 //!   share or with a Low label, strict handle checks, heap termination on corruption, mandatory
@@ -62,20 +67,19 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
     EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID,
     TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
-use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows_sys::Win32::Security::{
     FreeSid, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_CAPABILITIES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
@@ -92,16 +96,17 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED,
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
     JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
 };
 use windows_sys::Win32::System::SystemServices::{
     JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
-    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    GetPriorityClass, GetProcessHandleCount, InitializeProcThreadAttributeList, ResumeThread,
+    UpdateProcThreadAttribute, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
+    IDLE_PRIORITY_CLASS, LPPROC_THREAD_ATTRIBUTE_LIST, NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION,
     PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -114,7 +119,7 @@ pub mod pipe;
 mod selftest;
 pub use selftest::{
     integrity_rid, self_test, self_test_role, Check, Report, Secrets, PROBE_ALLOC,
-    PROBE_MEMORY_CAP, PROBE_SECTIONS, PROBE_SECTIONS_CAP,
+    PROBE_MEMORY_CAP, PROBE_SECTIONS, PROBE_SECTIONS_CAP, PROBE_THREADS_PAST_BOUND,
 };
 
 /// Why the sandbox could not be set up. A sandboxed process is never started without it.
@@ -164,6 +169,37 @@ impl Role {
             Role::BuilderRunner => "zkminer.witness.runner",
             Role::ExecuteWorker => "zkminer.witness.worker",
             Role::Broker => "zkminer.witness.broker",
+        }
+    }
+
+    /// The most threads a process of this role may run at once, its own and those Windows starts in
+    /// it (the loader's, the thread pool's); past it the miner's watch ends its job. A thread holds
+    /// kernel memory that no job limit or process quota counts (its kernel stack), so the memory cap
+    /// alone would leave the kernel holding most of a cap more for a process that started threads
+    /// until its cap refused one (about 30 KiB of commit each: measured). Linux bounds the same with
+    /// the cgroup's `pids.max`: 4 for the runner and the risc0 execute worker, 8 for the SP1 one,
+    /// 32 for the broker; these leave room for the threads Windows adds. An honest runner ran at
+    /// most 7, an execute worker 7 (SP1's), a broker 11 (measured on the real binaries).
+    pub const fn max_threads(self) -> u32 {
+        match self {
+            Role::BuilderRunner => 16,
+            Role::ExecuteWorker => 24,
+            Role::Broker => 64,
+        }
+    }
+
+    /// The most handles a process of this role may hold at once; past it the miner's watch ends its
+    /// job. What an object holds in the kernel is mostly charged to the pool quota of the process
+    /// that made it, which the watch counts against the memory cap ([`Committed::pool`]), but not
+    /// all of it: an object's name (up to 64 KiB) and a job object (about 4 KiB) are charged to no
+    /// quota (measured), so only their number bounds them. An honest runner held at most 82, an
+    /// execute worker 86, a broker 126 (measured); a broker holds one more for each connection it
+    /// has relayed (1024 at most) and each body it has spooled, so its bound leaves room for both.
+    pub const fn max_handles(self) -> u32 {
+        match self {
+            Role::BuilderRunner => 1024,
+            Role::ExecuteWorker => 1024,
+            Role::Broker => 4096,
         }
     }
 }
@@ -800,9 +836,17 @@ pub struct Limits {
     pub memory_bytes: Option<u64>,
     /// Processes in the job at once: 1 (the process itself).
     pub active_processes: u32,
-    /// The job's share of the CPU against others, 1–9 (5 is the default); `None` leaves it equal.
+    /// The job's share of the CPU against others, 1–9 (5 is a normal process's); `None`:
+    /// [`DEFAULT_CPU_WEIGHT`]. Every job gets one: a job without it gets a share for each busy
+    /// thread it runs (16 left a normal thread outside it 8% of the CPU they shared, and none once
+    /// they ran time-critical), while a weighted job keeps to its weight whatever its threads do
+    /// (measured: weight 2 left that thread two thirds or more).
     pub cpu_weight: Option<u32>,
 }
+
+/// The CPU weight of a sandboxed process whose caller names none: the builder runner's and the
+/// execute worker's (low, as their cgroups' `cpu.weight` 20 of 100 is on Linux).
+pub const DEFAULT_CPU_WEIGHT: u32 = 2;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -940,7 +984,8 @@ impl SandboxedChild {
     }
 
     /// Whether the job hit its memory cap, as a cgroup's `oom_kill`: an allocation was refused, or
-    /// the miner ended it for what it had committed ([`Self::memory_over_cap`]).
+    /// the miner's watch ended it for what it held ([`Self::ended_by_watch`]: memory past the cap,
+    /// or kernel memory past its role's bounds on threads and handles).
     pub fn memory_limit_hit(&self) -> bool {
         loop {
             let mut msg = 0u32;
@@ -964,13 +1009,34 @@ impl SandboxedChild {
                 self.memory_limit_hit.store(true, Ordering::Relaxed);
             }
         }
-        self.memory_limit_hit.load(Ordering::Relaxed) || self.memory_over_cap().is_some()
+        self.memory_limit_hit.load(Ordering::Relaxed) || self.ended_by_watch().is_some()
     }
 
-    /// What the process had committed when the miner ended its job for it: more than its cap,
-    /// sections included (the module docs' watch). `None` if that never happened.
+    /// Why the miner's watch ended the process's job (the module docs' watch). `None` if it did
+    /// not.
+    pub fn ended_by_watch(&self) -> Option<WatchEnd> {
+        self.watch.as_ref()?.state.ended.get().copied()
+    }
+
+    /// What the process held when the miner ended its job for it: more than its cap, sections and
+    /// kernel pool included. `None` if that never happened (nor if it was ended for its threads or
+    /// handles).
     pub fn memory_over_cap(&self) -> Option<Committed> {
-        self.watch.as_ref()?.state.over.get().copied()
+        match self.ended_by_watch()? {
+            WatchEnd::Memory { held, .. } => Some(held),
+            WatchEnd::Threads { .. } | WatchEnd::Handles { .. } => None,
+        }
+    }
+
+    /// The most threads the process ran at any look of its watch, and the most handles it held (0
+    /// without a cap): sampled, as [`Self::peak_shared_memory`] is.
+    pub fn peak_threads_and_handles(&self) -> (u32, u32) {
+        self.watch.as_ref().map_or((0, 0), |w| {
+            (
+                w.state.peak_threads.load(Ordering::Relaxed),
+                w.state.peak_handles.load(Ordering::Relaxed),
+            )
+        })
     }
 
     /// What the process has committed now.
@@ -1011,7 +1077,7 @@ impl SandboxedChild {
 /// The exit code a killed sandboxed process reports.
 pub const EXIT_KILLED: u32 = 0xDEAD;
 
-/// What a process has committed, as the system charges it.
+/// What a process holds, as the system charges it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Committed {
     /// Private commit (heaps, stacks, copy-on-write pages): what a job object's cap counts.
@@ -1019,11 +1085,20 @@ pub struct Committed {
     /// Shared commit: every pagefile-backed section the process holds a handle to or has a view
     /// of, each counted whole and once, whoever created it. Charged to no job.
     pub shared: u64,
+    /// Kernel pool charged to the process, paged and nonpaged (`QuotaPagedPoolUsage` +
+    /// `QuotaNonPagedPoolUsage`): what its objects hold in the kernel where Windows charges it to
+    /// the process, such as data written into its pipes and not read, packets queued on its
+    /// completion ports and I/O it has pending (measured: 64 MiB of unread pipe data and 114 MiB of
+    /// packets on one port were charged here, under a 64 MiB cap that refused none of it). Charged
+    /// to no job either.
+    pub pool: u64,
 }
 
 impl Committed {
     pub fn total(&self) -> u64 {
-        self.private.saturating_add(self.shared)
+        self.private
+            .saturating_add(self.shared)
+            .saturating_add(self.pool)
     }
 }
 
@@ -1031,11 +1106,42 @@ impl std::fmt::Display for Committed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} bytes committed ({} private, {} in shared sections)",
+            "{} bytes ({} committed private, {} in shared sections, {} of kernel pool)",
             self.total(),
             self.private,
-            self.shared
+            self.shared,
+            self.pool
         )
+    }
+}
+
+/// Why the miner's watch ended a sandboxed process's job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchEnd {
+    /// It held more than its memory cap (`cap` bytes): private and shared commit and kernel pool
+    /// together.
+    Memory { held: Committed, cap: u64 },
+    /// It ran more threads than its role may ([`Role::max_threads`]).
+    Threads { threads: u32, bound: u32 },
+    /// It held more handles than its role may ([`Role::max_handles`]).
+    Handles { handles: u32, bound: u32 },
+}
+
+impl std::fmt::Display for WatchEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WatchEnd::Memory { held, cap } => {
+                write!(f, "it held {held}, over its memory cap of {cap} bytes")
+            }
+            WatchEnd::Threads { threads, bound } => write!(
+                f,
+                "it ran {threads} threads, over the {bound} a process of its role may run"
+            ),
+            WatchEnd::Handles { handles, bound } => write!(
+                f,
+                "it held {handles} handles, over the {bound} a process of its role may hold"
+            ),
+        }
     }
 }
 
@@ -1091,10 +1197,12 @@ fn committed_of(process: HANDLE) -> io::Result<Committed> {
     Ok(Committed {
         private: counters.private_usage as u64,
         shared: counters.shared_commit_usage,
+        pool: (counters.quota_paged_pool_usage as u64)
+            .saturating_add(counters.quota_non_paged_pool_usage as u64),
     })
 }
 
-/// How often a capped process's committed memory is measured against its cap (see the module
+/// How often a capped process is measured against its cap and its role's bounds (see the module
 /// docs). The pause is a timed wait on the process, so it is as coarse as the system's timer: up
 /// to about 16 ms longer.
 pub const MEMORY_WATCH_EVERY: Duration = Duration::from_millis(20);
@@ -1102,6 +1210,59 @@ pub const MEMORY_WATCH_EVERY: Duration = Duration::from_millis(20);
 /// unmeasured (a second of them): a capped process is not left running unwatched. One that is
 /// exiting may fail a few on its way out.
 const MEMORY_WATCH_FAILURES: u32 = 50;
+/// How often the watch also counts a process's threads in the system's process list. At every
+/// look it counts the threads it can open ([`threads_of`]), which is cheap; but a process can make
+/// a thread whose access list keeps the miner out, and that count passes over it (measured). The
+/// list holds every thread, whatever its access list says, and reading it takes several
+/// milliseconds on a busy host (7.6 ms measured), so it is read at most this often, once for all
+/// the watches of the miner.
+pub const THREAD_CENSUS_EVERY: Duration = Duration::from_secs(1);
+/// Reads of the process list in a row that may fail before the job is ended unmeasured.
+const THREAD_CENSUS_FAILURES: u32 = 3;
+
+/// What the watch holds one process to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bounds {
+    /// Its memory cap, in bytes.
+    memory: u64,
+    /// [`Role::max_threads`].
+    threads: u32,
+    /// [`Role::max_handles`].
+    handles: u32,
+}
+
+impl Bounds {
+    fn of(role: Role, memory: u64) -> Self {
+        Self {
+            memory,
+            threads: role.max_threads(),
+            handles: role.max_handles(),
+        }
+    }
+
+    /// Why a process that holds `held`, runs `threads` threads and holds `handles` handles is past
+    /// these bounds, if it is.
+    fn judge(&self, held: Committed, threads: u32, handles: u32) -> Option<WatchEnd> {
+        if held.total() > self.memory {
+            Some(WatchEnd::Memory {
+                held,
+                cap: self.memory,
+            })
+        } else if threads > self.threads {
+            Some(WatchEnd::Threads {
+                threads,
+                bound: self.threads,
+            })
+        } else if handles > self.handles {
+            Some(WatchEnd::Handles {
+                handles,
+                bound: self.handles,
+            })
+        } else {
+            None
+        }
+    }
+}
 
 /// The watch on one capped process (the module docs).
 struct MemoryWatch {
@@ -1113,27 +1274,37 @@ struct MemoryWatch {
 struct WatchState {
     /// Set when the child is dropped: the watch ends at its next look.
     stop: AtomicBool,
-    /// What the process had committed when the watch ended its job for it.
-    over: OnceLock<Committed>,
+    /// Why the watch ended the process's job, if it did.
+    ended: OnceLock<WatchEnd>,
     /// The most it held in shared sections at any look.
     peak_shared: AtomicU64,
+    /// The most threads it ran, and handles it held, at any look.
+    peak_threads: AtomicU32,
+    peak_handles: AtomicU32,
 }
 
 impl MemoryWatch {
-    /// Starts the watch on `process` (in `job`, capped at `cap` bytes). Call it before the process
-    /// runs. It measures once first: where that fails (a Windows that does not report shared
-    /// commit), no capped process is started.
-    fn start(process: &OwnedHandle, job: &OwnedHandle, cap: u64) -> Result<Self, SandboxError> {
-        committed_of(process.as_raw_handle() as HANDLE).map_err(|e| SandboxError::Os {
-            what: "measuring the sandboxed process's committed memory",
-            source: e,
-        })?;
+    /// Starts the watch on `process` (process id `pid`, in `job`, held to `bounds`). Call it before
+    /// the process runs. It measures once first: where that fails (a Windows that does not report
+    /// shared commit, or whose process list cannot be read), no capped process is started.
+    fn start(
+        process: &OwnedHandle,
+        pid: u32,
+        job: &OwnedHandle,
+        bounds: Bounds,
+    ) -> Result<Self, SandboxError> {
+        let failed =
+            |what: &'static str| move |source: io::Error| SandboxError::Os { what, source };
+        let p = process.as_raw_handle() as HANDLE;
+        committed_of(p).map_err(failed("measuring the sandboxed process's committed memory"))?;
+        handle_count(p).map_err(failed("counting the sandboxed process's handles"))?;
+        threads_of(p, bounds.threads)
+            .map_err(failed("counting the sandboxed process's threads"))?;
+        census_threads(pid, None).map_err(failed("reading the system's process list"))?;
         // Handles of its own: the watch outlives no handle it uses, whatever the child's owner does.
         let own = |h: &OwnedHandle| {
-            h.try_clone().map_err(|e| SandboxError::Os {
-                what: "duplicating a handle for the memory watch",
-                source: e,
-            })
+            h.try_clone()
+                .map_err(failed("duplicating a handle for the memory watch"))
         };
         let (process, job) = (own(process)?, own(job)?);
         let state = Arc::new(WatchState::default());
@@ -1142,12 +1313,9 @@ impl MemoryWatch {
             .stack_size(64 << 10)
             .spawn({
                 let state = state.clone();
-                move || watch_memory(&process, &job, cap, &state)
+                move || watch(&process, pid, &job, bounds, &state)
             })
-            .map_err(|e| SandboxError::Os {
-                what: "starting the memory watch",
-                source: e,
-            })?;
+            .map_err(failed("starting the memory watch"))?;
         Ok(Self {
             state,
             thread: Some(thread),
@@ -1156,8 +1324,9 @@ impl MemoryWatch {
 }
 
 /// The watch's thread: until the process is gone (or its owner dropped it), measures it every
-/// [`MEMORY_WATCH_EVERY`] and ends its job once it has more than `cap` committed.
-fn watch_memory(process: &OwnedHandle, job: &OwnedHandle, cap: u64, state: &WatchState) {
+/// [`MEMORY_WATCH_EVERY`], counts its threads in the process list every [`THREAD_CENSUS_EVERY`],
+/// and ends its job once it is past one of `bounds`.
+fn watch(process: &OwnedHandle, pid: u32, job: &OwnedHandle, bounds: Bounds, state: &WatchState) {
     let (process, job) = (
         process.as_raw_handle() as HANDLE,
         job.as_raw_handle() as HANDLE,
@@ -1166,7 +1335,14 @@ fn watch_memory(process: &OwnedHandle, job: &OwnedHandle, cap: u64, state: &Watc
         // SAFETY: plain FFI on a job handle this thread owns.
         unsafe { TerminateJobObject(job, EXIT_KILLED) };
     };
-    let mut failures = 0u32;
+    // Recorded before the job ends: whoever sees it gone sees why.
+    let end_for = |why: WatchEnd| {
+        let _ = state.ended.set(why);
+        end();
+    };
+    let started = Instant::now();
+    let mut census_due = started + THREAD_CENSUS_EVERY;
+    let (mut failures, mut census_failures) = (0u32, 0u32);
     loop {
         // The pause between two measurements: it ends at once when the process does.
         // SAFETY: plain FFI on a process handle this thread owns.
@@ -1179,16 +1355,22 @@ fn watch_memory(process: &OwnedHandle, job: &OwnedHandle, cap: u64, state: &Watc
         if state.stop.load(Ordering::Relaxed) {
             return;
         }
-        let measured = committed_of(process);
-        if let Ok(c) = &measured {
-            state.peak_shared.fetch_max(c.shared, Ordering::Relaxed);
-        }
+        let measured = committed_of(process).and_then(|held| {
+            Ok((
+                held,
+                threads_of(process, bounds.threads)?,
+                handle_count(process)?,
+            ))
+        });
         match measured {
-            Ok(c) if c.total() <= cap => failures = 0,
-            Ok(c) => {
-                // Recorded before the job ends: whoever sees it gone sees why.
-                let _ = state.over.set(c);
-                return end();
+            Ok((held, threads, handles)) => {
+                failures = 0;
+                state.peak_shared.fetch_max(held.shared, Ordering::Relaxed);
+                state.peak_threads.fetch_max(threads, Ordering::Relaxed);
+                state.peak_handles.fetch_max(handles, Ordering::Relaxed);
+                if let Some(why) = bounds.judge(held, threads, handles) {
+                    return end_for(why);
+                }
             }
             Err(_) => {
                 failures += 1;
@@ -1197,6 +1379,200 @@ fn watch_memory(process: &OwnedHandle, job: &OwnedHandle, cap: u64, state: &Watc
                 }
             }
         }
+        if Instant::now() >= census_due {
+            census_due = Instant::now() + THREAD_CENSUS_EVERY;
+            match census_threads(pid, Some(started)) {
+                Ok(Some(threads)) => {
+                    census_failures = 0;
+                    state.peak_threads.fetch_max(threads, Ordering::Relaxed);
+                    if threads > bounds.threads {
+                        return end_for(WatchEnd::Threads {
+                            threads,
+                            bound: bounds.threads,
+                        });
+                    }
+                }
+                // Not in a list read after it started: it is exiting.
+                Ok(None) => census_failures = 0,
+                Err(_) => {
+                    census_failures += 1;
+                    if census_failures >= THREAD_CENSUS_FAILURES {
+                        return end();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How many handles `process` holds.
+fn handle_count(process: HANDLE) -> io::Result<u32> {
+    let mut handles = 0u32;
+    // SAFETY: plain FFI on a process handle the caller holds.
+    if unsafe { GetProcessHandleCount(process, &mut handles) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(handles)
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtGetNextThread(
+        process: HANDLE,
+        thread: HANDLE,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut HANDLE,
+    ) -> i32;
+    fn NtQuerySystemInformation(
+        class: u32,
+        info: *mut core::ffi::c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+/// How many threads of `process` (a handle with every right) this process may open, counted up to
+/// `limit` + 1: every thread of an honest sandboxed process, whose threads each grant their owner,
+/// the miner's user, `SYNCHRONIZE` (the descriptors in [`spawn`] and the threads' own lock). One a
+/// process made closed to the miner is passed over here; [`census_threads`] counts it.
+fn threads_of(process: HANDLE, limit: u32) -> io::Result<u32> {
+    const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001A_u32 as i32;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let mut threads = 0u32;
+    let mut current: HANDLE = std::ptr::null_mut();
+    loop {
+        let mut next: HANDLE = std::ptr::null_mut();
+        // SAFETY: plain FFI; `current` is null or a thread handle from the previous call, closed
+        // here once the call has used it.
+        let status = unsafe { NtGetNextThread(process, current, SYNCHRONIZE, 0, 0, &mut next) };
+        if !current.is_null() {
+            // SAFETY: a handle this function opened.
+            unsafe { CloseHandle(current) };
+        }
+        if status == STATUS_NO_MORE_ENTRIES {
+            return Ok(threads);
+        }
+        if status < 0 {
+            return Err(io::Error::other(format!(
+                "NtGetNextThread: status {status:#010x}"
+            )));
+        }
+        threads += 1;
+        if threads > limit {
+            // SAFETY: the handle the call above opened.
+            unsafe { CloseHandle(next) };
+            return Ok(threads);
+        }
+        current = next;
+    }
+}
+
+/// The system's process list as last read ([`census_threads`]): when, and each process's thread
+/// count by process id.
+type Census = (Instant, std::collections::HashMap<u32, u32>);
+static CENSUS: std::sync::Mutex<Option<Census>> = std::sync::Mutex::new(None);
+
+/// Process `pid`'s threads by the system's process list: the list read last, or read now if that
+/// was [`THREAD_CENSUS_EVERY`] ago or more, or before `fresh_from`. `Ok(None)`: `pid` is not in it.
+fn census_threads(pid: u32, fresh_from: Option<Instant>) -> io::Result<Option<u32>> {
+    let mut census = CENSUS.lock().unwrap_or_else(|p| p.into_inner());
+    let stale = census.as_ref().is_none_or(|(at, _)| {
+        at.elapsed() >= THREAD_CENSUS_EVERY || fresh_from.is_some_and(|from| *at < from)
+    });
+    if stale {
+        *census = Some((Instant::now(), read_census()?));
+    }
+    Ok(census
+        .as_ref()
+        .and_then(|(_, threads)| threads.get(&pid).copied()))
+}
+
+/// Each process's thread count by process id, from `NtQuerySystemInformation`'s
+/// `SystemProcessInformation` (winternl.h's `SYSTEM_PROCESS_INFORMATION`, 64-bit: the next entry's
+/// offset at 0, `NumberOfThreads` at 4, `UniqueProcessId` at 0x50). It needs no privilege, and it
+/// lists every process and counts every thread whatever their access lists say.
+fn read_census() -> io::Result<std::collections::HashMap<u32, u32>> {
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    // A list past this is not read (it takes about 1 MiB on a busy desktop).
+    const MAX_BYTES: usize = 256 << 20;
+    if cfg!(not(target_pointer_width = "64")) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the process list is read in its 64-bit layout",
+        ));
+    }
+    let mut buf: Vec<u64> = vec![0; (1 << 20) / 8];
+    loop {
+        let mut needed = 0u32;
+        // SAFETY: a buffer of the length passed.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &mut needed,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            // Room for what it needs now and for processes that start meanwhile.
+            let want = (needed as usize).max(buf.len() * 8).saturating_mul(2);
+            if want > MAX_BYTES {
+                return Err(io::Error::other("the process list is larger than 256 MiB"));
+            }
+            buf = vec![0; want.div_ceil(8)];
+            continue;
+        }
+        if status < 0 {
+            return Err(io::Error::other(format!(
+                "NtQuerySystemInformation: status {status:#010x}"
+            )));
+        }
+        break;
+    }
+    // SAFETY: the buffer's own bytes.
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), buf.len() * 8) };
+    let u32_at = |at: usize| -> Option<u32> {
+        Some(u32::from_ne_bytes(
+            bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
+    };
+    let u64_at = |at: usize| -> Option<u64> {
+        Some(u64::from_ne_bytes(
+            bytes.get(at..at.checked_add(8)?)?.try_into().ok()?,
+        ))
+    };
+    let unreadable = || io::Error::new(io::ErrorKind::InvalidData, "the process list is malformed");
+    let mut threads = std::collections::HashMap::new();
+    let mut at = 0usize;
+    // Each entry starts past the previous one, and every one is inside the buffer: bounded.
+    loop {
+        let (Some(next), Some(count), Some(pid)) = (u32_at(at), u32_at(at + 4), u64_at(at + 0x50))
+        else {
+            return Err(unreadable());
+        };
+        threads.insert(pid as u32, count);
+        if next == 0 {
+            return Ok(threads);
+        }
+        at = at.checked_add(next as usize).ok_or_else(unreadable)?;
+    }
+}
+
+/// The priority class a sandboxed process's job holds it to: the one Windows gives a child of this
+/// process anyway (normal, or this process's own when that is below normal or idle, which a child
+/// inherits), so an honest process runs as it would without the limit. Without it a process may
+/// raise its own class to high (no privilege needed), whose threads then run before every
+/// normal-priority thread of the miner and its workers (measured: a busy one outside the job got
+/// nothing of the CPU they shared, with no CPU weight). With it, raising the class is ignored.
+fn sandbox_priority_class() -> u32 {
+    // SAFETY: plain FFI on this process's pseudo-handle.
+    match unsafe { GetPriorityClass(GetCurrentProcess()) } {
+        IDLE_PRIORITY_CLASS => IDLE_PRIORITY_CLASS,
+        BELOW_NORMAL_PRIORITY_CLASS => BELOW_NORMAL_PRIORITY_CLASS,
+        _ => NORMAL_PRIORITY_CLASS,
     }
 }
 
@@ -1285,8 +1661,10 @@ pub fn spawn_with_stderr(
     let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
     ext.BasicLimitInformation.ActiveProcessLimit = limits.active_processes.max(1);
+    ext.BasicLimitInformation.PriorityClass = sandbox_priority_class();
     if let Some(m) = limits.memory_bytes {
         ext.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
         ext.JobMemoryLimit = m as usize;
@@ -1314,20 +1692,18 @@ pub fn spawn_with_stderr(
         {
             return Err(os("setting the job's UI restrictions"));
         }
-        if let Some(w) = limits.cpu_weight {
-            let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = std::mem::zeroed();
-            cpu.ControlFlags =
-                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
-            cpu.Anonymous.Weight = w.clamp(1, 9);
-            if SetInformationJobObject(
-                jh,
-                JobObjectCpuRateControlInformation,
-                &cpu as *const _ as *const _,
-                std::mem::size_of_val(&cpu) as u32,
-            ) == 0
-            {
-                return Err(os("setting the job's CPU weight"));
-            }
+        let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = std::mem::zeroed();
+        cpu.ControlFlags =
+            JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
+        cpu.Anonymous.Weight = limits.cpu_weight.unwrap_or(DEFAULT_CPU_WEIGHT).clamp(1, 9);
+        if SetInformationJobObject(
+            jh,
+            JobObjectCpuRateControlInformation,
+            &cpu as *const _ as *const _,
+            std::mem::size_of_val(&cpu) as u32,
+        ) == 0
+        {
+            return Err(os("setting the job's CPU weight"));
         }
     }
     // The completion port that reports a memory-limit hit.
@@ -1607,10 +1983,10 @@ pub fn spawn_with_stderr(
         let _ = child.kill();
         return Err(e);
     }
-    // Watched from before its first instruction: what the job's cap does not count (sections) is
-    // measured against it too.
+    // Watched from before its first instruction: what the job's cap does not count (sections, kernel
+    // pool) is measured against it too, and its threads and handles against its role's bounds.
     if let Some(cap) = limits.memory_bytes {
-        match MemoryWatch::start(&child.process, &child.job, cap) {
+        match MemoryWatch::start(&child.process, child.pid, &child.job, Bounds::of(role, cap)) {
             Ok(watch) => child.watch = Some(watch),
             Err(e) => {
                 let _ = child.kill();
@@ -2128,6 +2504,81 @@ mod job_tests {
     #[test]
     fn a_test_process_is_not_confined() {
         assert!(in_confining_job().is_err());
+    }
+
+    /// A process is ended for the first bound it is past, memory first; its kernel pool counts
+    /// with its commit.
+    #[test]
+    fn a_process_is_judged_by_each_bound() {
+        let b = Bounds {
+            memory: 100,
+            threads: 4,
+            handles: 10,
+        };
+        let held = |private, shared, pool| Committed {
+            private,
+            shared,
+            pool,
+        };
+        assert_eq!(b.judge(held(50, 30, 20), 4, 10), None);
+        assert_eq!(
+            b.judge(held(50, 30, 21), 4, 10),
+            Some(WatchEnd::Memory {
+                held: held(50, 30, 21),
+                cap: 100
+            })
+        );
+        assert_eq!(
+            b.judge(held(0, 0, 0), 5, 10),
+            Some(WatchEnd::Threads {
+                threads: 5,
+                bound: 4
+            })
+        );
+        assert_eq!(
+            b.judge(held(0, 0, 0), 4, 11),
+            Some(WatchEnd::Handles {
+                handles: 11,
+                bound: 10
+            })
+        );
+        assert!(matches!(
+            b.judge(held(101, 0, 0), 99, 99),
+            Some(WatchEnd::Memory { .. })
+        ));
+        assert_eq!(
+            Bounds::of(Role::Broker, 7),
+            Bounds {
+                memory: 7,
+                threads: Role::Broker.max_threads(),
+                handles: Role::Broker.max_handles(),
+            }
+        );
+        // Each role leaves room for the threads and handles an honest one was measured at.
+        for (role, threads, handles) in [
+            (Role::BuilderRunner, 7, 82),
+            (Role::ExecuteWorker, 7, 86),
+            (Role::Broker, 11, 126),
+        ] {
+            assert!(role.max_threads() >= 2 * threads, "{role:?}");
+            assert!(role.max_handles() >= 8 * handles, "{role:?}");
+        }
+    }
+
+    /// The watch's counts on this process: its threads by the walk (which stops past its limit) and
+    /// by the system's process list, and its handles.
+    #[test]
+    fn threads_and_handles_are_counted() {
+        // SAFETY: the pseudo-handle of this process, every right.
+        let me = unsafe { GetCurrentProcess() };
+        assert!(threads_of(me, 100_000).unwrap() >= 1);
+        assert_eq!(threads_of(me, 0).unwrap(), 1, "stops past its limit");
+        let listed = read_census().unwrap();
+        assert!(listed.get(&std::process::id()).is_some_and(|&n| n >= 1));
+        assert!(listed.len() > 1, "every process is listed");
+        let cached = census_threads(std::process::id(), None).unwrap();
+        assert!(cached.is_some_and(|n| n >= 1));
+        assert!(handle_count(me).unwrap() > 0);
     }
 }
 

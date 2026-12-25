@@ -67,6 +67,12 @@ use crate::spawner::Spawner;
 
 /// Threads the broker may run (its main thread, 4 runtime workers, ≤ 8 blocking threads) plus slack.
 pub const BROKER_PIDS_MAX: u32 = 32;
+/// The broker's CPU weight on Windows (a job object's 1–9 scale, 5 a normal process's): the builder
+/// runner's. An honest broker mostly waits on its endpoints; one taken over by what it parses gets
+/// this share of a busy CPU and no more, however many threads it runs at whatever priority. On
+/// Linux its cgroup keeps the default weight, and `pids.max` bounds what it can run.
+#[cfg(windows)]
+pub const BROKER_CPU_WEIGHT_WINDOWS: u32 = 2;
 /// Longest broker log line forwarded to the miner's log.
 const MAX_LOG_LINE: usize = 2_048;
 
@@ -777,19 +783,20 @@ impl BrokerProcess {
     }
 
     /// Whether the broker has exited (its exit code as the status's code). A broker the sandbox
-    /// ended for what it had committed (sections past its cap, which its job object does not
-    /// count) has exited as one that ran out of memory has: it is replaced as any that exited on
-    /// its own, and why is logged here, once.
+    /// ended for what it held (sections and kernel pool past its cap, which its job object does
+    /// not count, or threads and handles past its role's bounds) has exited as one that ran out of
+    /// memory has: it is replaced as any that exited on its own, and why is logged here, once.
     #[cfg(windows)]
     pub fn exited(&mut self) -> Option<std::process::ExitStatus> {
         use std::os::windows::process::ExitStatusExt;
         let status = self.child.try_wait().ok().flatten()?;
-        if let (Some(held), (cap, false)) = (self.child.memory_over_cap(), self.memory) {
+        if let (Some(why), (_, false)) = (self.child.ended_by_watch(), self.memory) {
             self.memory.1 = true;
-            tracing::error!(
-                "the witness broker was ended by the miner: {held}, over its memory cap of {cap} \
-                 bytes ([broker] memory_bytes)"
-            );
+            let setting = match why {
+                zkminer_witness_winsandbox::WatchEnd::Memory { .. } => " ([broker] memory_bytes)",
+                _ => "",
+            };
+            tracing::error!("the witness broker was ended by the miner: {why}{setting}");
         }
         Some(std::process::ExitStatus::from_raw(status))
     }
@@ -906,7 +913,7 @@ impl BrokerProcess {
             ws::Limits {
                 memory_bytes: Some(memory_bytes),
                 active_processes: 1,
-                cpu_weight: None,
+                cpu_weight: Some(BROKER_CPU_WEIGHT_WINDOWS),
             },
             &[
                 broker_end.as_raw_handle(),

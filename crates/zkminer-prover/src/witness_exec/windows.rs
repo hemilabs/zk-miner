@@ -305,14 +305,10 @@ fn run_in(
         started.elapsed().as_secs_f64(),
         child.peak_shared_memory(),
     );
-    // Ended by the sandbox's own measure of it (sections, which the job's cap does not count):
-    // judged below as the cap's hit is.
-    if let Some(held) = child.memory_over_cap() {
-        tracing::warn!(
-            "witness execute {}: ended by the miner: {held}, over its memory cap of {} bytes",
-            spec.name,
-            spec.memory_max
-        );
+    // Ended by the sandbox's own measure of it (sections and kernel pool, which the job's cap does
+    // not count; threads and handles past its role's bounds): judged below as the cap's hit is.
+    if let Some(why) = child.ended_by_watch() {
+        tracing::warn!("witness execute {}: ended by the miner: {why}", spec.name);
     }
     // The worker is gone: everything it wrote is in the pipes. End the reads once they are drained,
     // and a write it never read.

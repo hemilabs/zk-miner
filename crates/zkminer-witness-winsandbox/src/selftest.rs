@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use crate::pipe::{self, StopReads};
 use crate::{
     container_sid, grant_program, spawn, wait_or_kill, Limits, Role, SandboxError, SandboxedChild,
-    EXIT_KILLED,
+    WatchEnd, EXIT_KILLED,
 };
 
 /// The job memory cap the probe runs under, and what it then tries to commit.
@@ -66,8 +66,13 @@ const EXPECTED: &[(&str, &str)] = &[
     ("alloc_over_cap", "denied"),
     ("thread_locked", "yes"),
     ("container_folder_write", "denied"),
+    ("cpu_weight", "yes"),
+    ("priority_fixed", "yes"),
     ("default_dacl", "narrowed"),
 ];
+
+/// How many threads past its role's bound the probe's third run starts, each closed to the miner.
+pub const PROBE_THREADS_PAST_BOUND: u32 = 8;
 
 /// The miner's files that no sandboxed process may read, for [`self_test`]: in each role's
 /// sandbox the probe must be refused every one of its role's (as the Linux probe is refused the
@@ -279,7 +284,35 @@ pub fn self_test_role(role: Role, probe: &Path, secrets: &Secrets) -> Result<Rep
         });
     }
     checks.push(sections_over_cap(role, probe)?);
+    checks.push(hidden_threads_over_bound(role, probe)?);
     Ok(Report { role, checks })
+}
+
+/// The probe's third run in `role`'s sandbox: it starts [`PROBE_THREADS_PAST_BOUND`] threads more
+/// than its role may run ([`crate::Role::max_threads`]), each closed to the miner, so that only the
+/// system's process list counts them, and holds them for ten seconds. It passes when the miner's
+/// watch ended it for its threads meanwhile; a probe that ran to its own end fails it.
+fn hidden_threads_over_bound(role: Role, probe: &Path) -> Result<Check, SandboxError> {
+    let threads = role.max_threads() + PROBE_THREADS_PAST_BOUND;
+    let args = vec![
+        "--threads".into(),
+        threads.to_string().into(),
+        "--hidden".into(),
+    ];
+    let (child, exit, output) = run_probe(probe, role, PROBE_MEMORY_CAP, args)?;
+    let ended = child.ended_by_watch();
+    let ok = exit == Some(EXIT_KILLED)
+        && matches!(ended, Some(WatchEnd::Threads { .. }))
+        && child.memory_limit_hit();
+    let observed = match ended {
+        Some(why) => format!("ended: {why}"),
+        None => format!("not ended (exit {exit:?}): {}", output.trim()),
+    };
+    Ok(Check {
+        name: "hidden_threads_over_bound".into(),
+        observed,
+        ok,
+    })
 }
 
 /// The probe's second run in `role`'s sandbox, under [`PROBE_SECTIONS_CAP`]: it commits

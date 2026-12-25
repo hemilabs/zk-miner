@@ -5,11 +5,17 @@
 //! ```text
 //! zkminer-witness-winsandbox-probe --out H --loopback-port P --user-file F --user-dir D --alloc N
 //! zkminer-witness-winsandbox-probe --out H --sections N [--hold-ms T]
+//! zkminer-witness-winsandbox-probe --out H --threads N [--hidden] [--hold-ms T]
+//! zkminer-witness-winsandbox-probe --out H --handles N [--hold-ms T]
+//! zkminer-witness-winsandbox-probe --out H --port-packets N [--hold-ms T]
 //! ```
 //!
-//! The second form does one thing: it commits `N` bytes in pagefile-backed sections, which the job
-//! object's memory cap does not count, and holds them for `T` ms (10 s unless given). Under a cap
-//! below `N` the miner ends it meanwhile; `sections allowed …` is printed only if nothing did.
+//! The other forms do one thing each and hold it for `T` ms (10 s unless given): commit `N` bytes in
+//! pagefile-backed sections, which the job object's memory cap does not count; start `N` more
+//! threads (with `--hidden`, each makes itself closed to the miner first, as a compromised process
+//! could); open `N` handles (events); or queue `N` packets on a completion port of its own (kernel
+//! pool). Past its cap or its role's bounds the miner ends it meanwhile; `… allowed …` is printed
+//! only if nothing did.
 
 #[cfg(not(windows))]
 fn main() {}
@@ -52,15 +58,29 @@ fn main() {
         let _ = writeln!(out, "{line}");
     };
 
-    // The self-test's other run: sections past the job's memory cap, and nothing else.
-    if let Some(n) = get("--sections").and_then(|v| v.parse::<usize>().ok()) {
-        let hold = get("--hold-ms")
+    // The self-test's other runs: one thing past the job's memory cap or the role's bounds, and
+    // nothing else.
+    let hold = std::time::Duration::from_millis(
+        get("--hold-ms")
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(10_000);
-        say(format!(
-            "sections {}",
-            checks::sections(n, std::time::Duration::from_millis(hold))
-        ));
+            .unwrap_or(10_000),
+    );
+    let count = |flag: &str| get(flag).and_then(|v| v.parse::<usize>().ok());
+    if let Some(n) = count("--sections") {
+        say(format!("sections {}", checks::sections(n, hold)));
+        return;
+    }
+    if let Some(n) = count("--threads") {
+        let hidden = args.iter().any(|a| a == "--hidden");
+        say(format!("threads {}", checks::threads(n, hidden, hold)));
+        return;
+    }
+    if let Some(n) = count("--handles") {
+        say(format!("handles {}", checks::handles(n, hold)));
+        return;
+    }
+    if let Some(n) = count("--port-packets") {
+        say(format!("port_packets {}", checks::port_packets(n, hold)));
         return;
     }
 
@@ -112,6 +132,9 @@ fn main() {
         },
         _ => "container_folder_write not-in-app-container".into(),
     });
+    // Its job's CPU weight, and its priority class held by the job (raising it is ignored).
+    say(format!("cpu_weight {}", checks::cpu_weight()));
+    say(format!("priority_fixed {}", checks::priority_fixed()));
     // Its AppContainer SID and its capabilities ("container <package> <capability>").
     say(match zkminer_prover_protocol::logon::own_container() {
         Ok((Some(p), caps)) => format!("container {p} {}", caps.join(",")),
@@ -376,6 +399,191 @@ mod checks {
         }
         std::thread::sleep(hold);
         format!("allowed {held} bytes held for {} ms", hold.as_millis())
+    }
+
+    /// `yes weight=N` if this process's job has a weighted CPU share, else `no …`.
+    pub fn cpu_weight() -> String {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectCpuRateControlInformation, QueryInformationJobObject,
+            JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+            JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED,
+        };
+        // SAFETY: plain data, all zeros valid.
+        let mut info: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: plain FFI with a correctly sized buffer; a null job is this process's own.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                JobObjectCpuRateControlInformation,
+                &mut info as *mut _ as *mut _,
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: plain FFI.
+            return format!("unreadable err={}", unsafe { GetLastError() });
+        }
+        let weighted =
+            JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
+        // SAFETY: the union's weight, which the flags say is the member set.
+        let weight = unsafe { info.Anonymous.Weight };
+        if info.ControlFlags & weighted == weighted && (1..=9).contains(&weight) {
+            format!("yes weight={weight}")
+        } else {
+            format!("no flags={:#x} value={weight}", info.ControlFlags)
+        }
+    }
+
+    /// `yes class=…` if this process's job holds its priority class and an attempt to raise it to
+    /// high left it there, else `no …`.
+    pub fn priority_fixed() -> String {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetPriorityClass, SetPriorityClass, HIGH_PRIORITY_CLASS,
+        };
+        // SAFETY: plain data, all zeros valid.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: plain FFI with a correctly sized buffer; a null job is this process's own.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                &mut info as *mut _ as *mut _,
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: plain FFI.
+            return format!("unreadable err={}", unsafe { GetLastError() });
+        }
+        let basic = &info.BasicLimitInformation;
+        if basic.LimitFlags & JOB_OBJECT_LIMIT_PRIORITY_CLASS == 0 {
+            return format!("no limit flags={:#x}", basic.LimitFlags);
+        }
+        // SAFETY: plain FFI on this process's pseudo-handle; the job ignores it if it holds.
+        let set = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
+        // SAFETY: as above.
+        let now = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        if now == basic.PriorityClass && now != HIGH_PRIORITY_CLASS {
+            format!("yes class={now:#x}")
+        } else {
+            format!("no class={now:#x} set={set}")
+        }
+    }
+
+    /// Starts `n` more threads, each waiting out `hold` (and a second), and holds them: `allowed …`
+    /// if this process still runs then, `denied …` if one could not start. With `hidden`, each thread
+    /// first gives itself an access list that denies its owner (the miner's user) every right, as a
+    /// compromised process could: the miner cannot open it then, and must count it otherwise.
+    pub fn threads(n: usize, hidden: bool, hold: std::time::Duration) -> String {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows_sys::Win32::Security::{SetKernelObjectSecurity, DACL_SECURITY_INFORMATION};
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+        let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+        if hidden {
+            let sddl = wide("D:P(D;;GA;;;OW)(A;;GA;;;SY)");
+            // SAFETY: a NUL-terminated string; the descriptor lives as long as the process.
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                // SAFETY: plain FFI.
+                return format!("denied sddl err={}", unsafe { GetLastError() });
+            }
+        }
+        // A plain address, so the threads may share the descriptor.
+        let sd = sd as usize;
+        let (hid, failed) = (
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        for i in 0..n {
+            let (hid, failed) = (hid.clone(), failed.clone());
+            let started = std::thread::Builder::new()
+                .stack_size(64 << 10)
+                .spawn(move || {
+                    // After the loader's hook has locked this thread: the hook's access list would
+                    // let the miner count it.
+                    if sd != 0 {
+                        // SAFETY: this thread's own pseudo-handle and a valid descriptor.
+                        let ok = unsafe {
+                            SetKernelObjectSecurity(
+                                GetCurrentThread(),
+                                DACL_SECURITY_INFORMATION,
+                                sd as *mut core::ffi::c_void,
+                            )
+                        };
+                        let counter = if ok != 0 { &hid } else { &failed };
+                        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    std::thread::sleep(hold + std::time::Duration::from_secs(1));
+                });
+            if let Err(e) = started {
+                return format!("denied after {i} threads: {e}");
+            }
+        }
+        std::thread::sleep(hold);
+        format!(
+            "allowed {n} threads held for {} ms ({} hidden, {} could not hide)",
+            hold.as_millis(),
+            hid.load(std::sync::atomic::Ordering::Relaxed),
+            failed.load(std::sync::atomic::Ordering::Relaxed)
+        )
+    }
+
+    /// Opens `n` handles (unnamed events) and holds them: `allowed …` if this process still runs
+    /// after `hold`, `denied …` if one could not be opened.
+    pub fn handles(n: usize, hold: std::time::Duration) -> String {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let mut held = Vec::with_capacity(n);
+        for i in 0..n {
+            // SAFETY: plain FFI; the handles stay open until the process ends.
+            let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if h.is_null() {
+                // SAFETY: plain FFI.
+                return format!("denied err={} after {i} handles", unsafe { GetLastError() });
+            }
+            held.push(h as usize);
+        }
+        std::thread::sleep(hold);
+        format!(
+            "allowed {} handles held for {} ms",
+            held.len(),
+            hold.as_millis()
+        )
+    }
+
+    /// Queues `n` packets on a completion port of its own, which nobody takes off it (kernel pool,
+    /// charged to this process), and holds them: `allowed …` if this process still runs after
+    /// `hold`, `denied …` if one could not be queued.
+    pub fn port_packets(n: usize, hold: std::time::Duration) -> String {
+        use windows_sys::Win32::System::IO::{CreateIoCompletionPort, PostQueuedCompletionStatus};
+        // SAFETY: plain FFI; a new port, open until the process ends.
+        let port =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+        if port.is_null() {
+            // SAFETY: plain FFI.
+            return format!("denied port err={}", unsafe { GetLastError() });
+        }
+        for i in 0..n {
+            // SAFETY: plain FFI on the port above.
+            if unsafe { PostQueuedCompletionStatus(port, 0, 0, std::ptr::null()) } == 0 {
+                // SAFETY: plain FFI.
+                return format!("denied err={} after {i} packets", unsafe { GetLastError() });
+            }
+        }
+        std::thread::sleep(hold);
+        format!("allowed {n} packets held for {} ms", hold.as_millis())
     }
 }
 

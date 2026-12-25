@@ -1072,8 +1072,10 @@ reached one of them (passed over the runner's job socket) cannot be re-routed th
 
 **On Windows** there is no seccomp or Landlock. The broker, the builder runner and the execute
 worker each run in an AppContainer of their own (one per process) holding only its role's own
-capability (which grants no network: files only), in a job object (memory cap,
-one process, kill-on-close) and under process mitigations (no child processes, win32k off). The
+capability (which grants no network: files only), in a job object (memory cap, one process, a low
+CPU weight it keeps to whatever its threads do, its priority class fixed, kill-on-close; the miner
+also bounds its threads and handles, §10.5) and under process mitigations (no child processes,
+win32k off). The
 job object's cap refuses private memory only; memory in pagefile-backed sections, which Windows
 charges to no job, is measured by the miner every 20 ms, and a process whose two together are past
 its cap is ended (a moment after the fact, where a cgroup's `memory.max` refuses it: §10.5). An
@@ -1619,7 +1621,8 @@ no second one):
   re-checks everything it uses) and read and write its own directory inside `spool_dir`
   (nothing else there, or anywhere). It can fill the filesystem that directory is on: the spool
   quota is a count the broker keeps itself, and its cgroup (its job object on Windows) caps
-  memory and processes, not disk. Keep `spool_dir` on a filesystem of its own or under a quota,
+  memory and processes (on Windows also its share of the CPU, its threads and its handles), not
+  disk. Keep `spool_dir` on a filesystem of its own or under a quota,
   apart from the miner's logs, its journal, `[retention] dir` and `[retention] segment_dir`,
   which a full disk would stop. What it writes to its log reaches the miner's log files only up
   to 256 KiB a minute (the rest is dropped and counted in one line). It cannot reach any other host,
