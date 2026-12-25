@@ -3207,6 +3207,7 @@ fn probe_server_version(server: &std::path::Path, timeout: Duration) -> Outcome 
 ///
 /// The same fallback the host-side detector uses. Present even in a container granted
 /// compute capability but no CUDA user-space utilities.
+#[cfg(not(windows))]
 fn nvidia_gpu_in_proc() -> bool {
     match std::fs::read_dir("/proc/driver/nvidia/gpus") {
         Ok(mut d) => d.any(|e| e.is_ok()),
@@ -3223,6 +3224,38 @@ fn nvidia_gpu_in_proc() -> bool {
             );
             true
         }
+    }
+}
+
+/// Windows has no `/proc` (a path rooted at `/` there is relative to the current drive, whose
+/// root any local account may create folders in), so the second witness is the miner's own
+/// discovery: it gives a worker a CUDA device id ([`CUDA_DEVICE_ID_ENV`]) only for a card
+/// `nvidia-smi` listed. For such a worker an unanswered `nvidia-smi` here cannot tell that the card
+/// is gone, and like the unreadable `/proc` above that is not evidence of absence: `true`, no
+/// decline (a card really gone fails its first proof). A worker given none was started with no
+/// NVIDIA card seen: `false`, and it declines as it did.
+#[cfg(windows)]
+fn nvidia_gpu_in_proc() -> bool {
+    started_for_a_card(std::env::var(CUDA_DEVICE_ID_ENV).ok().as_deref())
+}
+
+/// Whether the miner gave this worker a CUDA device id (`value`, [`CUDA_DEVICE_ID_ENV`]).
+#[cfg(any(windows, test))]
+fn started_for_a_card(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().parse::<u32>().is_ok())
+}
+
+#[cfg(test)]
+mod second_witness_tests {
+    /// Windows' stand-in for `/proc/driver/nvidia/gpus`: a card id the miner gave this worker,
+    /// which it gives only for a card its discovery listed.
+    #[test]
+    fn only_a_card_id_from_the_miner_witnesses_a_card() {
+        assert!(super::started_for_a_card(Some("0")));
+        assert!(super::started_for_a_card(Some(" 3 ")));
+        assert!(!super::started_for_a_card(None));
+        assert!(!super::started_for_a_card(Some("")));
+        assert!(!super::started_for_a_card(Some("cpu")));
     }
 }
 
