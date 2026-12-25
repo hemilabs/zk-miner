@@ -166,7 +166,10 @@ too (CI's release does), since its execute runs in an AppContainer. Without one 
 checks, SP1 witness jobs are not served (risc0 ones are).
 
 See [docs/witness-construction-jobs.md](docs/witness-construction-jobs.md) §10.5 for the Windows
-sandbox and its self-test (`zkminer witness self-test`).
+sandbox and its self-test (`zkminer witness self-test`). The Windows sandbox needs Windows 10 22H2
+or Windows 11 22H2 with the September 2023 update, or later: it measures the memory each sandboxed
+process holds in shared sections against that process's cap, and an older Windows does not report
+it. There the self-test fails, naming this, and witness jobs are not served.
 
 GPU prover workers are separate binaries, built with the toolchain for their vendor:
 
