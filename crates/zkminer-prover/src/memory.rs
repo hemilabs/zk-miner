@@ -2849,6 +2849,44 @@ pub fn admissible_unmeasured_peak_for(backend: &str, host_total: u64) -> u64 {
     unmeasured_peak_for(backend).min(max_admissible_budget(host_total))
 }
 
+/// Why a proof can never be admitted on this host (`WorkerPool::host_never_holds`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostTooSmall {
+    /// RAM, or commit.
+    pub kind: zkminer_prover_protocol::types::HostMemoryKind,
+    /// What the proof takes of it at its peak, by its card's figure, in bytes.
+    pub need: u64,
+    /// The most of it this host has: its RAM, or what it can ever commit (`CommitFigures::total`).
+    pub total: u64,
+}
+
+/// Windows: whether a proof that takes `need` bytes of RAM at its peak is past what a host with
+/// `total` bytes of RAM can realistically admit (`max_admissible_budget`), where its charge would be
+/// cut. On Linux a ceiling stands behind a cut charge (the worker's cgroup ends a proof that takes
+/// more, and the attempt says so); on Windows nothing does: the proof takes its real figure and
+/// the PC pages, the proof's working set and the desktop's trimmed, rather than the proof failing.
+/// So there such a proof is not admitted at all.
+pub fn ram_never_admitted(need: u64, total: u64) -> bool {
+    need > max_admissible_budget(total)
+}
+
+/// Windows: whether a proof that commits `need` bytes at its peak can never be admitted on a host
+/// that can commit `total` bytes at most (`CommitFigures::total`: RAM and the page files at their
+/// largest, within their disks' free space), with the reserve kept for Windows. However long it
+/// waited, it would fail at the commit limit.
+pub fn commit_never_admitted(need: u64, total: u64) -> bool {
+    need.saturating_add(DEFAULT_HOST_RESERVE_BYTES) > total
+}
+
+/// The page file, in bytes, that a host with `ram` bytes of RAM needs for a proof that commits
+/// `need` beside the `others` bytes its other programs commit, with the reserve kept for Windows:
+/// 0 when RAM alone holds it.
+pub fn page_file_to_hold(need: u64, others: u64, ram: u64) -> u64 {
+    need.saturating_add(others)
+        .saturating_add(DEFAULT_HOST_RESERVE_BYTES)
+        .saturating_sub(ram)
+}
+
 /// Turn a raw measurement into a budget.
 ///
 /// Three rules, each guarding a specific way of getting the budget wrong:
@@ -3236,6 +3274,8 @@ struct Samples {
     committed_start: Option<u64>,
     ours_start: Option<CommitHeld>,
     lowest: std::sync::atomic::AtomicU64,
+    /// The least physical memory seen free (Windows `ullAvailPhys`).
+    ram_lowest: std::sync::atomic::AtomicU64,
     tree_peak: std::sync::atomic::AtomicU64,
     tree_ram_peak: std::sync::atomic::AtomicU64,
     /// A reading of the worker's processes missed one of them, or had no job to go by.
@@ -3256,6 +3296,8 @@ impl Samples {
             use std::sync::atomic::Ordering;
             if let Some(status) = win32::memory_status() {
                 self.lowest.fetch_min(status.commit_free, Ordering::AcqRel);
+                self.ram_lowest
+                    .fetch_min(status.avail_phys, Ordering::AcqRel);
                 if status.commit_free <= HOST_SHORT_LOW_WATER_BYTES {
                     let foreign = self
                         .committed_start
@@ -3274,8 +3316,6 @@ impl Samples {
                         }
                         None => self.foreign_unknown.store(true, Ordering::Release),
                     }
-    /// The least physical memory seen free (Windows `ullAvailPhys`).
-    ram_lowest: std::sync::atomic::AtomicU64,
                 }
             }
             if let Some((pid, started)) = self.tree {
@@ -3296,8 +3336,6 @@ impl Samples {
             }
         }
         #[cfg(not(windows))]
-                self.ram_lowest
-                    .fetch_min(status.avail_phys, Ordering::AcqRel);
         let _ = (self.tree, self.committed_start, self.ours_start);
     }
 }
@@ -3328,6 +3366,7 @@ impl LowWater {
                 committed_start,
                 ours_start,
                 lowest: AtomicU64::new(u64::MAX),
+                ram_lowest: AtomicU64::new(u64::MAX),
                 tree_peak: AtomicU64::new(0),
                 tree_ram_peak: AtomicU64::new(0),
                 tree_incomplete: AtomicBool::new(false),
@@ -3366,7 +3405,6 @@ impl LowWater {
             self.samples
                 .tree_peak
                 .load(std::sync::atomic::Ordering::Acquire),
-                ram_lowest: AtomicU64::new(u64::MAX),
         )
         .filter(|v| *v != 0)
     }
@@ -3404,6 +3442,18 @@ impl LowWater {
             && self.samples.foreign.load(Ordering::Acquire) >= HOST_SHORT_FALL_BYTES
     }
 
+    /// Whether free physical memory stayed above [`ram_trim_margin`] of `total` at every sample,
+    /// so Windows had no cause to trim working sets: only then is `tree_ram_peak` what the proof
+    /// needs, rather than what was left of it in RAM (trimmed or compressed pages are not in a
+    /// working set). `false` when nothing was read.
+    pub fn ram_stayed_clear(&self, total: u64) -> bool {
+        let lowest = self
+            .samples
+            .ram_lowest
+            .load(std::sync::atomic::Ordering::Acquire);
+        lowest != u64::MAX && lowest > ram_trim_margin(total)
+    }
+
     /// Free commit when it started, or `None` if it was not read.
     pub fn started_at(&self) -> Option<u64> {
         self.start
@@ -3426,6 +3476,14 @@ impl Drop for LowWater {
     }
 }
 
+/// Free RAM below which a proof's working set may have been trimmed (`LowWater::ram_stayed_clear`):
+/// an eighth of RAM, at least 4 GiB. Windows' own trimming thresholds are not documented; this is a
+/// margin chosen well above where it is believed to start, so a reading taken while RAM was short
+/// teaches nothing rather than lowering a card's figure.
+pub fn ram_trim_margin(total: u64) -> u64 {
+    (total / 8).max(4 * 1024 * 1024 * 1024)
+}
+
 /// A proof that failed while no more than this much commit was free (`LowWater`) may have failed
 /// for want of it, by `windows_failure_is_host_shortage`: the pinned margin. Above it, a page file
 /// that can grow covers what is asked (only pinned memory does not wait for it), and Windows grows
@@ -3442,18 +3500,6 @@ pub const HOST_SHORT_FALL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// prover? Then it is not the card's fault, and a retry should neither avoid the card nor shrink
 /// what it proves at.
 ///
-    /// Whether free physical memory stayed above [`ram_trim_margin`] of `total` at every sample,
-    /// so Windows had no cause to trim working sets: only then is `tree_ram_peak` what the proof
-    /// needs, rather than what was left of it in RAM (trimmed or compressed pages are not in a
-    /// working set). `false` when nothing was read.
-    pub fn ram_stayed_clear(&self, total: u64) -> bool {
-        let lowest = self
-            .samples
-            .ram_lowest
-            .load(std::sync::atomic::Ordering::Acquire);
-        lowest != u64::MAX && lowest > ram_trim_margin(total)
-    }
-
 /// Linux reads its OOM-kill counter for this (`WorkerHandle::died_of_host_oom`). Windows kills
 /// nothing: an allocation past the commit limit fails, and the process that asked dies of it or
 /// reports it. A CUDA host allocation that fails says `cudaErrorMemoryAllocation: out of memory`,
@@ -3476,14 +3522,6 @@ pub const HOST_SHORT_FALL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// aborts share. Those read as the worker's failure. The other error, a card out of memory while another proof
 /// drained commit, costs the attempt and goes back to the same card at the same size (for SP1,
 /// lowered on the next out-of-memory there); a host shortage read as the card's excludes a healthy
-/// Free RAM below which a proof's working set may have been trimmed (`LowWater::ram_stayed_clear`):
-/// an eighth of RAM, at least 4 GiB. Windows' own trimming thresholds are not documented; this is a
-/// margin chosen well above where it is believed to start, so a reading taken while RAM was short
-/// teaches nothing rather than lowering a card's figure.
-pub fn ram_trim_margin(total: u64) -> u64 {
-    (total / 8).max(4 * 1024 * 1024 * 1024)
-}
-
 /// card from the job and, for SP1, lowers what the card proves at for good.
 pub fn windows_failure_is_host_shortage(
     exit_code: Option<i32>,
@@ -3522,6 +3560,29 @@ pub fn measure_death_is_the_hosts(
     };
     peak <= held.commit().saturating_add(charge)
         && windows_failure_is_host_shortage(exit_code, start, lowest)
+}
+
+/// Windows: did a measurement whose worker ANSWERED that the host refused it a resource (a thread
+/// at the commit limit) fail for the host's state? Only if free commit was at the low-water mark
+/// while it ran (`lowest`, `HOST_SHORT_LOW_WATER_BYTES`: at the limit a thread is refused while
+/// small allocations still succeed, so no fall need precede it) and its job, read whole, never held
+/// more than at the start (`held_at_start`) plus its `charge`: as
+/// [`measure_death_is_the_hosts`], the miner's reading decides, not the worker's word.
+pub fn measure_answer_is_the_hosts(
+    lowest: Option<u64>,
+    held_at_start: Option<CommitHeld>,
+    job_peak: Option<u64>,
+    job_complete: bool,
+    charge: u64,
+) -> bool {
+    let Some(held) = held_at_start.filter(|h| h.complete) else {
+        return false;
+    };
+    let Some(peak) = job_peak.filter(|_| job_complete) else {
+        return false;
+    };
+    peak <= held.commit().saturating_add(charge)
+        && lowest.is_some_and(|l| l <= HOST_SHORT_LOW_WATER_BYTES)
 }
 
 /// [`windows_failure_is_host_shortage`] for a proof that had `still_to_take` bytes of its commit
@@ -3587,29 +3648,6 @@ mod tests {
             );
             l
         };
-/// Windows: did a measurement whose worker ANSWERED that the host refused it a resource (a thread
-/// at the commit limit) fail for the host's state? Only if free commit was at the low-water mark
-/// while it ran (`lowest`, `HOST_SHORT_LOW_WATER_BYTES`: at the limit a thread is refused while
-/// small allocations still succeed, so no fall need precede it) and its job, read whole, never held
-/// more than at the start (`held_at_start`) plus its `charge`: as
-/// [`measure_death_is_the_hosts`], the miner's reading decides, not the worker's word.
-pub fn measure_answer_is_the_hosts(
-    lowest: Option<u64>,
-    held_at_start: Option<CommitHeld>,
-    job_peak: Option<u64>,
-    job_complete: bool,
-    charge: u64,
-) -> bool {
-    let Some(held) = held_at_start.filter(|h| h.complete) else {
-        return false;
-    };
-    let Some(peak) = job_peak.filter(|_| job_complete) else {
-        return false;
-    };
-    peak <= held.commit().saturating_add(charge)
-        && lowest.is_some_and(|l| l <= HOST_SHORT_LOW_WATER_BYTES)
-}
-
         let names: [&[u8]; 5] = [
             b"zkminer-prove",
             b"\xff",
@@ -5518,6 +5556,91 @@ mod windows_commit_tests {
     /// stayed within what it held at the start plus its charge; one that took more caused the
     /// shortage (the guest that runs the host short gets its own failure), and a reading that is
     /// not whole proves nothing.
+    /// A RAM figure past what the host can admit for one proof, or a commit figure past what it can
+    /// ever commit with the reserve, is never admitted; the page file named holds the proof beside
+    /// what else is committed.
+    #[test]
+    fn a_proof_too_large_for_the_host_is_never_admitted() {
+        let reserve = DEFAULT_HOST_RESERVE_BYTES;
+        // SP1's 40 GiB on 32, 48 and 64 GiB of RAM.
+        assert!(ram_never_admitted(40 * GIB, 32 * GIB));
+        assert!(ram_never_admitted(40 * GIB, 48 * GIB));
+        assert!(!ram_never_admitted(40 * GIB, 64 * GIB));
+        // Exactly what the host can admit is admitted.
+        assert!(!ram_never_admitted(
+            max_admissible_budget(48 * GIB),
+            48 * GIB
+        ));
+        // Commit: 64 GiB on a PC that can commit 63.5 (no page file on 64 GiB) or 80.
+        assert!(commit_never_admitted(64 * GIB, 63 * GIB + GIB / 2));
+        assert!(!commit_never_admitted(64 * GIB, 80 * GIB));
+        assert!(!commit_never_admitted(64 * GIB, 64 * GIB + reserve));
+        assert!(commit_never_admitted(64 * GIB, 64 * GIB + reserve - 1));
+        // 64 GiB beside 10 committed, with the reserve, on 64 GiB of RAM: 13 GiB of page file.
+        assert_eq!(
+            page_file_to_hold(64 * GIB, 10 * GIB, 64 * GIB),
+            10 * GIB + reserve
+        );
+        assert_eq!(page_file_to_hold(8 * GIB, GIB, 64 * GIB), 0);
+    }
+
+    /// An answered failure is the host's only with free commit at the low-water mark and the job
+    /// within its charge, read whole.
+    #[test]
+    fn an_answered_refusal_is_the_hosts_only_by_the_miners_reading() {
+        let whole = Some(CommitHeld {
+            private: 2 * GIB,
+            shared: 0,
+            ram: 0,
+            complete: true,
+        });
+        let low = Some(GIB);
+        assert!(measure_answer_is_the_hosts(
+            low,
+            whole,
+            Some(3 * GIB),
+            true,
+            16 * GIB
+        ));
+        // Plenty free: the worker's word alone.
+        assert!(!measure_answer_is_the_hosts(
+            Some(20 * GIB),
+            whole,
+            Some(3 * GIB),
+            true,
+            16 * GIB
+        ));
+        assert!(!measure_answer_is_the_hosts(
+            None,
+            whole,
+            Some(3 * GIB),
+            true,
+            16 * GIB
+        ));
+        // Past its charge, or not read whole.
+        assert!(!measure_answer_is_the_hosts(
+            low,
+            whole,
+            Some(19 * GIB),
+            true,
+            16 * GIB
+        ));
+        assert!(!measure_answer_is_the_hosts(
+            low,
+            whole,
+            Some(3 * GIB),
+            false,
+            16 * GIB
+        ));
+        assert!(!measure_answer_is_the_hosts(
+            low,
+            None,
+            Some(3 * GIB),
+            true,
+            16 * GIB
+        ));
+    }
+
     #[test]
     fn a_measurement_that_ran_the_host_short_is_its_own_failure() {
         let whole = |commit: u64| CommitHeld {

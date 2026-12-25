@@ -515,6 +515,133 @@ fn note_host_commit_short(key: &str, lowest: Option<u64>) {
     }
 }
 
+/// How often at most the miner says that a backend's proofs can never be admitted on this host
+/// ([`note_host_too_small`]).
+const HOST_TOO_SMALL_PAGE_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Windows: no card of `backend` here can ever be admitted for its proofs (`short`,
+/// `WorkerPool::host_never_holds`): its jobs are not claimed, and one already held waits for the
+/// host to change. Paged at most every [`HOST_TOO_SMALL_PAGE_EVERY`] per backend and kind, with
+/// what would change it; logged at debug between pages (a claim check asks for every job).
+fn note_host_too_small(backend: &str, short: &crate::memory::HostTooSmall) {
+    use zkminer_prover_protocol::types::HostMemoryKind;
+    static LAST_PAGE: Mutex<Vec<(String, HostMemoryKind, Instant)>> = Mutex::new(Vec::new());
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let now = Instant::now();
+    let mut pages = LAST_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let last = pages
+        .iter()
+        .find(|(b, k, _)| b == backend && *k == short.kind)
+        .map(|(_, _, at)| *at);
+    if !page_due(last, now, HOST_TOO_SMALL_PAGE_EVERY) {
+        tracing::debug!(
+            "{backend}: its proofs take {:.1} GiB of {}, more than this host can admit ({:.1} GiB)",
+            gib(short.need),
+            short.kind.name(),
+            gib(short.total)
+        );
+        return;
+    }
+    pages.retain(|(b, k, _)| !(b == backend && *k == short.kind));
+    pages.push((backend.to_string(), short.kind, now));
+    drop(pages);
+    let held = "its jobs are not claimed here, and one already held waits, not counted against \
+                its attempts, until its release point";
+    match short.kind {
+        HostMemoryKind::Commit => {
+            // What the PC's other programs commit now, for the page file that would hold a proof
+            // beside them.
+            #[cfg(windows)]
+            let others = crate::memory::commit_figures().map_or(0, |c| {
+                c.limit
+                    .saturating_sub(c.free_now)
+                    .saturating_sub(crate::memory::ours_now().commit())
+            });
+            #[cfg(not(windows))]
+            let others = 0;
+            let page_file = crate::memory::page_file_to_hold(
+                short.need,
+                others,
+                crate::memory::mem_total_bytes().unwrap_or(0),
+            );
+            tracing::error!(
+                "PAGE: HOST-COMMIT-TOO-SMALL — a {backend} proof commits about {:.0} GiB at once \
+                 here (RAM plus page file; Windows counts a card's memory in it), more than this PC \
+                 can ever commit ({:.0} GiB, keeping {:.0} GiB for Windows): {held}. A page file of \
+                 at least {:.0} GB lets it run beside what this PC commits now (System Properties, \
+                 Advanced, Performance, Virtual memory: system managed on a disk with that much \
+                 free, or a custom size). (Paged at most once an hour.)",
+                gib(short.need),
+                gib(short.total),
+                gib(crate::memory::DEFAULT_HOST_RESERVE_BYTES),
+                (page_file as f64 / 1e9).ceil(),
+            );
+        }
+        HostMemoryKind::Ram => tracing::error!(
+            "PAGE: HOST-RAM-TOO-SMALL — a {backend} proof takes about {:.0} GiB of RAM at once \
+             here, more than this {:.0} GiB PC can give one proof beside Windows and its programs \
+             ({:.0} GiB): on Windows such a proof would page the whole PC rather than fail, so \
+             {held}. Mine another zkVM here, or add RAM. (Paged at most once an hour.)",
+            gib(short.need),
+            gib(short.total),
+            gib(crate::memory::max_admissible_budget(short.total)),
+        ),
+    }
+}
+
+/// Windows: a measurement of `backend` is charged `need` bytes of commit
+/// (`memory::measure_commit_charge`), more than this host can ever commit (`total`): no job of the
+/// backend is measured here, so none is claimed. Paged at most every [`HOST_TOO_SMALL_PAGE_EVERY`]
+/// per backend, with the page file that would let it run.
+fn note_measurement_too_large(backend: &str, need: u64, total: u64) {
+    static LAST_PAGE: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+    let now = Instant::now();
+    {
+        let mut pages = LAST_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+        let last = pages.iter().find(|(b, _)| b == backend).map(|(_, at)| *at);
+        if !page_due(last, now, HOST_TOO_SMALL_PAGE_EVERY) {
+            return;
+        }
+        pages.retain(|(b, _)| b != backend);
+        pages.push((backend.to_string(), now));
+    }
+    #[cfg(windows)]
+    let others = crate::memory::commit_figures().map_or(0, |c| {
+        c.limit
+            .saturating_sub(c.free_now)
+            .saturating_sub(crate::memory::ours_now().commit())
+    });
+    #[cfg(not(windows))]
+    let others = 0;
+    let page_file = crate::memory::page_file_to_hold(
+        need,
+        others,
+        crate::memory::mem_total_bytes().unwrap_or(0),
+    );
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    tracing::error!(
+        "PAGE: HOST-COMMIT-TOO-SMALL — a {backend} measurement may commit up to {:.0} GiB (what \
+         its worker's limit lets a guest take), more than this PC can ever commit ({:.0} GiB, \
+         keeping {:.0} GiB for Windows): no {backend} job is measured here, so none is claimed. A \
+         page file of at least {:.0} GB lets it run beside what this PC commits now (System \
+         Properties, Advanced, Performance, Virtual memory). (Paged at most once an hour.)",
+        gib(need),
+        gib(total),
+        gib(crate::memory::DEFAULT_HOST_RESERVE_BYTES),
+        (page_file as f64 / 1e9).ceil(),
+    );
+}
+
+/// How far the page files may be grown at once (`memory::grow_commit`): their growth left, less
+/// the pinned margin, so that ordinary allocations made while the growth takes commit to the limit
+/// can still grow it rather than fail.
+fn growth_left_to_ask(figures: &crate::memory::CommitFigures) -> u64 {
+    figures
+        .available
+        .saturating_sub(figures.free_now)
+        .saturating_sub(crate::memory::pinned_commit_margin(figures.limit))
+}
+
 /// Whether a page is due at `now` when the last one went out at `last` (`None`: never).
 fn page_due(last: Option<Instant>, now: Instant, every: Duration) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= every)
@@ -11878,7 +12005,45 @@ impl WorkerPool {
                     keccak_cycles,
                 })
             }
-            WorkerResponse::Error { message, .. } => {
+            WorkerResponse::Error { kind, message, .. } => {
+                // Windows: a worker that says the host refused it a resource (its memory guard's
+                // thread, at the commit limit) is the host's only by the miner's own reading: free
+                // commit at the low-water mark while the measurement ran, its job never past what
+                // it held at the start plus its charge (`memory::measure_answer_is_the_hosts`).
+                // Then it is struck with the verdict that ends, as such a death is; the worker's
+                // word alone changes nothing.
+                #[cfg(windows)]
+                if let Some((held_at_start, low_water)) = &low_water {
+                    low_water.sample();
+                    if matches!(
+                        kind,
+                        zkminer_prover_protocol::types::ErrorKind::ResourceExhausted
+                    ) && crate::memory::measure_answer_is_the_hosts(
+                        low_water.lowest(),
+                        *held_at_start,
+                        low_water.tree_peak(),
+                        low_water.tree_complete(),
+                        measure_commit,
+                    ) {
+                        tracing::warn!(
+                            "measure worker {key} could not run its measurement while the host was \
+                             out of commit (least free {} MiB): the host's shortage, not the job's",
+                            low_water.lowest().unwrap_or(0) >> 20
+                        );
+                        return Err(anyhow::Error::new(
+                            zkminer_prover_protocol::types::HostMemoryShortage {
+                                kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
+                                attempted: true,
+                                slot_key: key.to_string(),
+                                needed: measure_commit,
+                                reserved: self.reserved_host_memory(),
+                                available: crate::memory::mem_available_bytes().unwrap_or(0),
+                            },
+                        ));
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = kind;
                 anyhow::bail!("cycle measurement failed: {message}")
             }
             other => anyhow::bail!("unexpected response to Execute: {}", other.describe()),
@@ -12113,45 +12278,7 @@ impl WorkerPool {
             } => Err(anyhow::Error::new(
                 zkminer_prover_protocol::types::ProgramIdRefused { message },
             )),
-            WorkerResponse::Error { kind, message, .. } => {
-                // Windows: a worker that says the host refused it a resource (its memory guard's
-                // thread, at the commit limit) is the host's only by the miner's own reading: free
-                // commit at the low-water mark while the measurement ran, its job never past what
-                // it held at the start plus its charge (`memory::measure_answer_is_the_hosts`).
-                // Then it is struck with the verdict that ends, as such a death is; the worker's
-                // word alone changes nothing.
-                #[cfg(windows)]
-                if let Some((held_at_start, low_water)) = &low_water {
-                    low_water.sample();
-                    if matches!(
-                        kind,
-                        zkminer_prover_protocol::types::ErrorKind::ResourceExhausted
-                    ) && crate::memory::measure_answer_is_the_hosts(
-                        low_water.lowest(),
-                        *held_at_start,
-                        low_water.tree_peak(),
-                        low_water.tree_complete(),
-                        measure_commit,
-                    ) {
-                        tracing::warn!(
-                            "measure worker {key} could not run its measurement while the host was \
-                             out of commit (least free {} MiB): the host's shortage, not the job's",
-                            low_water.lowest().unwrap_or(0) >> 20
-                        );
-                        return Err(anyhow::Error::new(
-                            zkminer_prover_protocol::types::HostMemoryShortage {
-                                kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
-                                attempted: true,
-                                slot_key: key.to_string(),
-                                needed: measure_commit,
-                                reserved: self.reserved_host_memory(),
-                                available: crate::memory::mem_available_bytes().unwrap_or(0),
-                            },
-                        ));
-                    }
-                }
-                #[cfg(not(windows))]
-                let _ = kind;
+            WorkerResponse::Error { message, .. } => {
                 anyhow::bail!("program id derivation failed: {message}")
             }
             other => anyhow::bail!("unexpected response to ProgramId: {}", other.describe()),
@@ -12862,7 +12989,7 @@ impl WorkerPool {
             (
                 c.available.saturating_sub(pending).saturating_sub(reserve),
                 returns(&|k| self.current_commit_bytes_for_slot(k)),
-                self.slot_commit_peak_in(key, po2, c.total)
+                self.slot_commit_peak(key, po2)
                     .saturating_sub(self.current_commit_bytes_for_slot(key).unwrap_or(0)),
             )
         });
@@ -12928,8 +13055,8 @@ impl WorkerPool {
         let now = Instant::now();
         let peak = self.host_want(key, po2, execute_peak_bytes);
         let ram = peak.saturating_sub(self.current_host_bytes_for_slot(key).unwrap_or(0));
-        let commit_peak = crate::memory::commit_figures()
-            .map_or(0, |c| self.slot_commit_peak_in(key, po2, c.total));
+        let commit_peak =
+            crate::memory::commit_figures().map_or(0, |_| self.slot_commit_peak(key, po2));
         let commit =
             commit_peak.saturating_sub(self.current_commit_bytes_for_slot(key).unwrap_or(0));
         let order = abort_at.map(|a| {
@@ -13144,7 +13271,10 @@ impl WorkerPool {
             let po2 = job_po2
                 .and_then(|size_of| size_of(key).first().copied())
                 .or(po2);
-            self.note_memory_waiter(key, po2, abort_at, execute_peak_bytes);
+            // Not a proof this card can never be admitted for: it would hold up jobs that can run.
+            if self.host_never_holds(key, po2).is_none() {
+                self.note_memory_waiter(key, po2, abort_at, execute_peak_bytes);
+            }
         }
         result
     }
@@ -13951,7 +14081,19 @@ impl WorkerPool {
                 // operator; "two at a time on this box" is the thing they can act on, and it is the
                 // number the rest of the configuration has to agree with.
                 let concurrency = ceiling.checked_div(budget).unwrap_or(u64::MAX);
-                if budget >= ceiling {
+                if budget >= ceiling && cfg!(windows) {
+                    // Nothing on Windows stands behind a cut figure: the proof would take its real
+                    // one and page the PC (`host_never_holds`).
+                    tracing::warn!(
+                        "{backend} proofs take {:.1} GiB of host RAM or more ({source}), at or past \
+                         what this {:.1} GiB PC can give one proof beside Windows and its programs: \
+                         on Windows such a proof would page the whole PC rather than fail, so they \
+                         are not admitted here unless a card's own proofs here took less \
+                         (PAGE: HOST-RAM-TOO-SMALL names the backend when a job of it comes).",
+                        budget as f64 / GIB,
+                        total as f64 / GIB,
+                    );
+                } else if budget >= ceiling {
                     tracing::warn!(
                         "{backend} host-memory budget {:.1} GiB ({source}) is at the ceiling this \
                          {:.1} GiB box can admit, so only ONE {backend} proof will ever run at a \
@@ -14158,12 +14300,7 @@ impl WorkerPool {
 
     /// `backend_commit_peak_in` for the job each card proves (`backend_host_peak_as_proved`).
     fn backend_commit_peak_as_proved(&self, backend: &str, total: u64) -> u64 {
-        self.workers
-            .keys()
-            .filter(|key| key.split(':').next() == Some(backend))
-            .map(|key| self.slot_commit_peak_in(key, self.card_po2(key), total))
-            .max()
-            .unwrap_or_else(|| crate::memory::unmeasured_commit_for(backend))
+        self.most_held_commit(backend, total, |key| self.card_po2(key))
     }
 
     /// Whether a proof on `key` at `po2` stayed, at its peak (`low_water`), within what was reserved
@@ -14188,36 +14325,123 @@ impl WorkerPool {
 
     /// What a proof at `po2` on the slot `key` is charged in COMMIT (Windows): what that card's real
     /// proofs at this po2 or above committed (`memory::learned_host_peak`), else the unmeasured
-    /// default (`memory::unmeasured_commit_for`) at `po2`, within what the host can ever commit.
+    /// default (`memory::unmeasured_commit_for`) at `po2`. Never cut to what the host can commit, as
+    /// a RAM figure is cut to what it can admit: a proof charged less than it commits fails at the
+    /// commit limit. One that can never fit is not admitted at all (`host_never_holds`); one that
+    /// can waits for the whole of its figure.
     fn slot_commit_peak(&self, key: &str, po2: Option<u8>) -> u64 {
-        let total = crate::memory::commit_figures().map_or(u64::MAX, |c| c.total);
-        self.slot_commit_peak_in(key, po2, total)
-    }
-
-    /// `slot_commit_peak` against a commit `total` already read.
-    fn slot_commit_peak_in(&self, key: &str, po2: Option<u8>, total: u64) -> u64 {
         let backend = key.split(':').next().unwrap_or(key);
         let learned = self
             .learned_commit
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&self.learn_key(key))
-            .and_then(|learned| crate::memory::learned_host_peak(learned, po2, total));
+            .and_then(|learned| crate::memory::learned_host_peak(learned, po2, u64::MAX));
         learned.unwrap_or_else(|| {
             let base = crate::memory::unmeasured_commit_for(backend);
             po2.map_or(base, |p| crate::memory::peak_for_po2(base, p))
-                .min(crate::memory::max_admissible_budget(total))
         })
     }
 
-    /// The most a proof at `po2` is charged in commit on any of `backend`'s cards, against a
-    /// commit `total` already read.
+    /// What a proof at `po2` on `key` takes of host RAM at its peak, by its card's figure before any
+    /// cut to what the host can admit (`slot_host_peak` is after it): what its proofs here reached,
+    /// else at least the backend's default (a measured figure is never below it,
+    /// `memory::budget_from_measurement`).
+    fn slot_host_need(&self, key: &str, po2: Option<u8>) -> u64 {
+        let backend = key.split(':').next().unwrap_or(key);
+        let learned = self
+            .learned_peaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.learn_key(key))
+            .and_then(|learned| crate::memory::learned_host_peak(learned, po2, u64::MAX));
+        learned.unwrap_or_else(|| {
+            let base = crate::memory::unmeasured_peak_for(backend);
+            let default = po2.map_or(base, |p| crate::memory::peak_for_po2(base, p));
+            self.published_card_host_peak_at_po2(key, po2).max(default)
+        })
+    }
+
+    /// Windows: why a proof at `po2` on `key` can never be admitted on this host, if it cannot: its
+    /// RAM figure is past what this PC can admit (`memory::ram_never_admitted`: it would page the PC
+    /// rather than fail), or its commit figure with the reserve is past what the host can ever
+    /// commit (`memory::commit_never_admitted`: it would fail at the commit limit). By the card's
+    /// own figures, learned from its proofs here where it has them. `None` elsewhere, where a
+    /// ceiling stands behind a cut RAM charge and commit is not admitted, and where nothing can
+    /// be read.
+    fn host_never_holds(&self, key: &str, po2: Option<u8>) -> Option<crate::memory::HostTooSmall> {
+        if !cfg!(windows) {
+            return None;
+        }
+        if let Some(total) = crate::memory::mem_total_bytes() {
+            let need = self.slot_host_need(key, po2);
+            if crate::memory::ram_never_admitted(need, total) {
+                return Some(crate::memory::HostTooSmall {
+                    kind: zkminer_prover_protocol::types::HostMemoryKind::Ram,
+                    need,
+                    total,
+                });
+            }
+        }
+        let total = crate::memory::commit_figures()?.total;
+        let need = self.slot_commit_peak(key, po2);
+        crate::memory::commit_never_admitted(need, total).then_some(crate::memory::HostTooSmall {
+            kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
+            need,
+            total,
+        })
+    }
+
+    /// Windows: why no card of `backend` here can ever be admitted for its proofs (at the size each
+    /// card proves at, `card_po2`), if none can (`host_never_holds`); `None` when one can, or the
+    /// backend has no card. A job of it already held waits, not counted against its attempts, for
+    /// the host to change (a larger page file, more RAM), until its release point.
+    pub fn backend_never_held(&self, backend: &str) -> Option<crate::memory::HostTooSmall> {
+        self.no_card_holds(backend, |key| self.card_po2(key))
+    }
+
+    /// `backend_never_held`, at the po2 `po2_of` names for each card.
+    fn no_card_holds(
+        &self,
+        backend: &str,
+        po2_of: impl Fn(&str) -> Option<u8>,
+    ) -> Option<crate::memory::HostTooSmall> {
+        let mut first = None;
+        for key in self.keys_for_prefix(backend) {
+            let short = self.host_never_holds(&key, po2_of(&key))?;
+            first.get_or_insert(short);
+        }
+        first
+    }
+
+    /// The most a proof at `po2` is charged in commit on any of `backend`'s cards that can hold
+    /// one here (a commit `total` already read), or on any of them when none can.
     fn backend_commit_peak_in(&self, backend: &str, po2: Option<u8>, total: u64) -> u64 {
-        self.workers
+        self.most_held_commit(backend, total, |_| po2)
+    }
+
+    /// The most a proof at the po2 `po2_of` names is charged in commit on any card of `backend`
+    /// whose figure fits a host that can commit `total` (`memory::commit_never_admitted`), else on
+    /// any of its cards, else the default: a card that can never hold such a proof never runs one,
+    /// so it does not set what the others are charged.
+    fn most_held_commit(
+        &self,
+        backend: &str,
+        total: u64,
+        po2_of: impl Fn(&str) -> Option<u8>,
+    ) -> u64 {
+        let figures: Vec<u64> = self
+            .workers
             .keys()
             .filter(|key| key.split(':').next() == Some(backend))
-            .map(|key| self.slot_commit_peak_in(key, po2, total))
+            .map(|key| self.slot_commit_peak(key, po2_of(key)))
+            .collect();
+        figures
+            .iter()
+            .copied()
+            .filter(|need| !crate::memory::commit_never_admitted(*need, total))
             .max()
+            .or_else(|| figures.iter().copied().max())
             .unwrap_or_else(|| crate::memory::unmeasured_commit_for(backend))
     }
 
@@ -14427,9 +14651,14 @@ impl WorkerPool {
             let figures = match crate::memory::host_commit_start(&figures, host_need()) {
                 crate::memory::HostCommitStart::Now => figures,
                 crate::memory::HostCommitStart::AfterGrowing(short) => {
-                    crate::memory::grow_commit(
-                        short.min(figures.available.saturating_sub(figures.free_now)),
-                    );
+                    // Never the page files' last growth: growing takes commit to the limit for a
+                    // moment, and with no growth left after it any allocation then fails (another
+                    // card's pinned memory, the miner's own). A proof that needs that much is not
+                    // admitted (below).
+                    let ask = short.min(growth_left_to_ask(&figures));
+                    if ask > 0 {
+                        crate::memory::grow_commit(ask);
+                    }
                     let now = crate::memory::commit_figures()?;
                     if now.free_now < host_need() {
                         return None;
@@ -14457,9 +14686,11 @@ impl WorkerPool {
                 .commit_ledger
                 .pending_growth(|slot| self.current_commit_bytes_for_slot(slot))
                 .saturating_add(crate::memory::pinned_commit_margin(figures.limit));
-            if figures.free_now < need && figures.available > figures.free_now {
-                // Never past what the page files can grow to.
-                let short = (need - figures.free_now).min(figures.available - figures.free_now);
+            // Never past what the page files can grow to, less their last growth.
+            let short = need
+                .saturating_sub(figures.free_now)
+                .min(growth_left_to_ask(&figures));
+            if short > 0 {
                 let grown = crate::memory::grow_commit(short);
                 tracing::debug!(
                     "{key}: grew the page file ahead of the proof by {:.1} GiB: {grown}",
@@ -15769,6 +16000,14 @@ impl WorkerPool {
         if commit_want == 0 {
             return Ok((ram, 0));
         }
+        // One that can never fit here is said once an hour: no job of the backend is measured, so
+        // none is claimed, and nothing else would tell why.
+        if let Some(total) = crate::memory::commit_figures()
+            .map(|c| c.total)
+            .filter(|t| crate::memory::commit_never_admitted(commit_want, *t))
+        {
+            note_measurement_too_large(backend, commit_want, total);
+        }
         match self
             .reserve_preemptible_commit(key, commit_want)
             .ok()
@@ -16217,7 +16456,7 @@ impl WorkerPool {
         let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
         // The card it starts on, when known (`risc0_claim_charge`), else the most any card takes.
         let want = match on_slot {
-            Some(slot) => self.slot_commit_peak_in(slot, po2, figures.total),
+            Some(slot) => self.slot_commit_peak(slot, po2),
             None => self.backend_commit_peak_in(backend, po2, figures.total),
         };
         let other_peak = self
@@ -16397,12 +16636,19 @@ impl WorkerPool {
             self.gpu_lock_for(slot)
                 .is_some_and(|lock| lock.try_lock().is_err())
         };
-        let free: Vec<&(String, u8)> = cards.iter().filter(|(s, _)| !proving(s)).collect();
-        let from: Vec<&(String, u8)> = if free.is_empty() {
+        // Not a card that can never be admitted for the job here (`host_never_holds`): it never
+        // runs one, so the job starts on another.
+        let able: Vec<&(String, u8)> = cards
+            .iter()
+            .filter(|(s, p)| self.host_never_holds(s, Some(*p)).is_none())
+            .collect();
+        let cards: Vec<&(String, u8)> = if able.is_empty() {
             cards.iter().collect()
         } else {
-            free
+            able
         };
+        let free: Vec<&(String, u8)> = cards.iter().copied().filter(|(s, _)| !proving(s)).collect();
+        let from: Vec<&(String, u8)> = if free.is_empty() { cards } else { free };
         from.into_iter()
             .map(|(slot, po2)| (self.slot_host_peak(slot, Some(*po2)), slot.clone(), *po2))
             .max_by_key(|(bytes, _, _)| *bytes)
@@ -16461,6 +16707,12 @@ impl WorkerPool {
             // Fail OPEN, matching `reserve_host_memory`. See the note there.
             return true;
         };
+        // Windows: never a job no card of its backend can ever be admitted for here
+        // (`host_never_holds`): its proof would fail at the commit limit, or page the PC.
+        if let Some(short) = self.no_card_holds(backend, |_| po2) {
+            note_host_too_small(backend, &short);
+            return false;
+        }
         // SP1 Metal port ZS11: less what an SP1 server start under way will still take (macOS).
         let available = self.available_beside_sp1_starts(backend, available);
         let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;
@@ -18826,6 +19078,24 @@ impl WorkerPool {
         // executor shares its memory through memfds, host RAM charged here, so `/dev/shm` takes no
         // reservation.
         let committed = abort_at.is_some();
+        // Windows: never a proof this card can never be admitted for here (`host_never_holds`): it
+        // would fail at the commit limit, or page the PC. Refused as nothing having run, out of
+        // the memory line (it must not hold up a job that can run): the caller tries another card,
+        // and with none (`backend_never_held`) holds the job, not counted, until its release point.
+        if let Some(short) = self.host_never_holds(key, po2) {
+            note_host_too_small(key.split(':').next().unwrap_or(key), &short);
+            self.leave_memory_line();
+            return Err(anyhow::Error::new(
+                zkminer_prover_protocol::types::HostMemoryShortage {
+                    kind: short.kind,
+                    attempted: false,
+                    slot_key: key.to_string(),
+                    needed: short.need,
+                    reserved: self.reserved_host_memory(),
+                    available: short.total,
+                },
+            ));
+        }
         // Not memory a job waiting longer for it is due (`memory_held_for_waiter`).
         if let Some(kept) = self.memory_held_for_waiter(key, want, po2, abort_at) {
             return Err(kept);
@@ -30181,16 +30451,64 @@ mod learned_host_peak_tests {
     }
 
     /// Commit is charged per card too: its own proofs' figure once it has one, else the backend's
-    /// default at the proof's po2, within what the host can ever commit; a figure for no card in
-    /// particular is the most any card is charged.
+    /// default at the proof's po2, never cut to what the host can commit; a figure for no card in
+    /// particular is the most any card that can hold a proof here is charged.
+    /// A card whose commit figure this host can never commit is not given the job, and a backend
+    /// none of whose cards can is not claimed: the claim gate refuses it, and a proof of it is
+    /// refused before anything is reserved (nor does it join the memory line).
+    #[cfg(windows)]
+    #[test]
+    fn a_backend_no_card_can_hold_here_is_not_claimed() {
+        let pool = pool(&["risc0:cuda:0", "risc0:cuda:1"]);
+        let Some(total) = crate::memory::commit_figures().map(|c| c.total) else {
+            return;
+        };
+        let learn = |card: &str| {
+            crate::memory::note_learned_peak(
+                pool.learned_commit
+                    .lock()
+                    .unwrap()
+                    .entry(card.to_string())
+                    .or_default(),
+                None,
+                total,
+            );
+        };
+        // This host holds the default: nothing refused.
+        assert_eq!(pool.backend_never_held("risc0"), None);
+        // One card past what it can commit: the other still takes the job.
+        learn("risc0:cuda:1");
+        assert!(pool.host_never_holds("risc0:cuda:1", None).is_some());
+        assert_eq!(pool.backend_never_held("risc0"), None);
+        assert!(pool.backend_commit_peak_in("risc0", None, total) < total);
+        // Both: the backend is not claimed.
+        learn("risc0:cuda:0");
+        let short = pool.backend_never_held("risc0").expect("no card holds it");
+        assert_eq!(
+            short.kind,
+            zkminer_prover_protocol::types::HostMemoryKind::Commit
+        );
+        assert_eq!(short.total, total);
+        assert!(!pool.backend_fits_for_claim_at_po2(GIB, "risc0", 0, 0, 1, None, None));
+        // The prove path asks first, and keeps such a proof out of the memory line.
+        let src = include_str!("dispatcher.rs");
+        let prove = &src[src.find("    fn prove_on_slot(").unwrap()..];
+        let asked = prove
+            .find("if let Some(short) = self.host_never_holds(key, po2) {")
+            .unwrap();
+        let line = prove
+            .find("self.memory_held_for_waiter(key, want, po2, abort_at)")
+            .unwrap();
+        assert!(asked < line);
+        assert!(src.contains("if self.host_never_holds(key, po2).is_none() {\n                self.note_memory_waiter("));
+    }
+
     #[test]
     fn each_card_is_charged_its_own_commit() {
         let pool = pool(&["risc0:cuda:0", "risc0:cuda:1"]);
-        let total = crate::memory::commit_figures().map_or(u64::MAX, |c| c.total);
         let default = |po2: Option<u8>| {
             let base = crate::memory::unmeasured_commit_for("risc0");
             po2.map_or(base, |p| crate::memory::peak_for_po2(base, p))
-                .min(crate::memory::max_admissible_budget(total))
         };
         assert_eq!(
             pool.slot_commit_peak("risc0:cuda:0", Some(20)),
@@ -30209,11 +30527,24 @@ mod learned_host_peak_tests {
             Some(19),
             16 * GIB,
         );
-        let learned = (18 * GIB).min(crate::memory::max_admissible_budget(total));
+        let learned = 18 * GIB;
         assert_eq!(pool.slot_commit_peak("risc0:cuda:1", Some(19)), learned);
         // Card 0 has none: the backend's figure is the larger.
         assert_eq!(
-            pool.backend_commit_peak_in("risc0", Some(19), total),
+            pool.backend_commit_peak_in("risc0", Some(19), u64::MAX),
+            learned.max(default(Some(19)))
+        );
+        // On a host that can commit too little for card 0's figure but enough for card 1's, the
+        // backend's figure is card 1's: card 0 never runs a proof there. When neither fits, the
+        // larger stands (and the job is refused).
+        let between = learned + crate::memory::DEFAULT_HOST_RESERVE_BYTES + GIB;
+        assert!(default(Some(19)) + crate::memory::DEFAULT_HOST_RESERVE_BYTES > between);
+        assert_eq!(
+            pool.backend_commit_peak_in("risc0", Some(19), between),
+            learned
+        );
+        assert_eq!(
+            pool.backend_commit_peak_in("risc0", Some(19), GIB),
             learned.max(default(Some(19)))
         );
         // A proof that ran the host short raises the card's charge, never lowers it: an eighth above
@@ -30222,12 +30553,9 @@ mod learned_host_peak_tests {
         pool.raise_learned_after_shortage("risc0:cuda:1", Some(19));
         let after = pool.slot_commit_peak("risc0:cuda:1", Some(19));
         assert!(after >= default(Some(19)), "{after} < the published figure");
-        assert!(
-            after > before || before == crate::memory::max_admissible_budget(total),
-            "{after} did not rise from {before}"
-        );
+        assert!(after > before, "{after} did not rise from {before}");
         pool.raise_learned_after_shortage("risc0:cuda:1", Some(19));
-        assert!(pool.slot_commit_peak("risc0:cuda:1", Some(19)) >= after);
+        assert!(pool.slot_commit_peak("risc0:cuda:1", Some(19)) > after);
         // A card whose only figure is at a larger po2 is charged that figure at a smaller one; a
         // shortage there raises from it, not from nothing (which hid it behind the published one).
         crate::memory::note_learned_peak(
@@ -30243,7 +30571,7 @@ mod learned_host_peak_tests {
         pool.raise_learned_after_shortage("risc0:cuda:0", Some(20));
         let after = pool.slot_commit_peak("risc0:cuda:0", Some(20));
         assert!(
-            after > before || before == crate::memory::max_admissible_budget(total),
+            after > before,
             "a shortage at po2 20 lowered the charge from {before} to {after}"
         );
     }

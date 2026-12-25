@@ -1679,12 +1679,20 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
     #[cfg(windows)]
     if let Some(figures) = zkminer_prover::memory::commit_figures() {
         let learned = zkminer_prover::host_peaks::load(&zkminer_prover::host_peaks::default_path());
-        commit_check(report, figures, |backend| {
+        let ram = zkminer_prover::memory::mem_total_bytes().unwrap_or(0);
+        commit_check(report, figures, ram, |backend| {
             learned
                 .values()
                 .filter(|c| c.card.split('@').next() == Some(backend))
                 .flat_map(|c| c.commit.values().copied())
                 .max()
+        });
+        ram_check(report, ram, |backend| {
+            learned
+                .values()
+                .filter(|c| c.card.split('@').next() == Some(backend))
+                .flat_map(|c| c.ram.values().copied())
+                .min()
         });
     }
     sp1_shard_caps_check(report, zkminer_prover::sp1_shard_caps::default_path());
@@ -2319,13 +2327,15 @@ fn unit_verdict(unit: &str, props: &str) -> (Level, String) {
 
 /// Windows: whether this host can commit what a proof of each zkVM commits (`memory::CommitFigures`):
 /// the most its proofs here took (`learned`, raw, with an eighth added as the miner charges it), else
-/// the default. A host that cannot is never given that zkVM's jobs, and says nothing about it
-/// unless asked: on a ~100 GB commit limit an SP1 proof (63 GB at once on a 5090) fits only with most
-/// of it free, so the page file decides.
+/// the default. `run` claims none of that zkVM's jobs on a host that cannot (`PAGE:
+/// HOST-COMMIT-TOO-SMALL`); this says so before it starts, with the page file that would do, sized
+/// beside what the PC commits now and its `ram`: on a ~100 GB commit limit an SP1 proof (63 GB at
+/// once on a 5090) fits only with most of it free, so the page file decides.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn commit_check(
     report: &mut Report,
     figures: zkminer_prover::memory::CommitFigures,
+    ram: u64,
     learned: impl Fn(&str) -> Option<u64>,
 ) {
     const GIB: f64 = (1u64 << 30) as f64;
@@ -2345,27 +2355,28 @@ fn commit_check(
         let need = learned(backend)
             .map(|peak| peak / 8 * 9)
             .unwrap_or_else(|| zkminer_prover::memory::unmeasured_commit_for(backend));
-        // What the miner charges a proof is capped to what this host can admit at all
-        // (`memory::max_admissible_budget`): past it, the job is still claimed, charged the cap.
-        let charged = need.min(zkminer_prover::memory::max_admissible_budget(figures.total));
-        if need.saturating_add(reserve) > figures.total {
+        if zkminer_prover::memory::commit_never_admitted(need, figures.total) {
+            let page_file = zkminer_prover::memory::page_file_to_hold(
+                need,
+                figures.limit.saturating_sub(figures.free_now),
+                ram,
+            );
             report.say(
                 Level::Warn,
                 "commit",
                 format!(
                     "a {name} proof commits about {:.0} GiB, more than this host can ever \
-                     commit ({:.0} GiB with {:.0} GiB kept for Windows): its jobs are claimed, \
-                     charged {:.0} GiB, and their proofs can fail for want of commit. A larger \
-                     page file fixes it (System Properties -> Advanced -> Performance -> Virtual \
-                     memory): {:.0} GB more at least",
+                     commit ({:.0} GiB with {:.0} GiB kept for Windows): `zkminer run` claims none \
+                     of its jobs here. A page file of at least {:.0} GB lets it run beside what \
+                     this PC commits now (System Properties -> Advanced -> Performance -> Virtual \
+                     memory)",
                     gib(need),
                     gib(figures.total),
                     gib(reserve),
-                    gib(charged),
-                    (gib(need.saturating_add(reserve) - figures.total) + 1.0).ceil(),
+                    (page_file as f64 / 1e9).ceil(),
                 ),
             );
-        } else if charged.saturating_add(reserve) > figures.available {
+        } else if need.saturating_add(reserve) > figures.available {
             report.say(
                 Level::Info,
                 "commit",
@@ -2374,6 +2385,35 @@ fn commit_check(
                      with page-file growth): its jobs wait until programs give memory back",
                     gib(need),
                     gib(figures.available),
+                ),
+            );
+        }
+    }
+}
+
+/// Windows: whether this PC can give one proof of each zkVM the RAM it takes (`learned`: the least
+/// any card's proofs here took, raw, else the default): `run` claims none of a zkVM's jobs whose
+/// proofs take more than three quarters of RAM less 3 GiB (`memory::ram_never_admitted`), as on
+/// Windows nothing would stop such a proof and the PC would page instead.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ram_check(report: &mut Report, ram: u64, learned: impl Fn(&str) -> Option<u64>) {
+    const GIB: f64 = (1u64 << 30) as f64;
+    let gib = |b: u64| b as f64 / GIB;
+    for (backend, name) in [("sp1", "SP1"), ("risc0", "RISC Zero")] {
+        let need = learned(backend)
+            .map(|peak| peak / 8 * 9)
+            .unwrap_or_else(|| zkminer_prover::memory::unmeasured_peak_for(backend));
+        if ram > 0 && zkminer_prover::memory::ram_never_admitted(need, ram) {
+            report.say(
+                Level::Warn,
+                "RAM",
+                format!(
+                    "a {name} proof takes about {:.0} GiB of RAM, more than this {:.0} GiB PC can \
+                     give one proof beside Windows ({:.0} GiB): it would page the whole PC, so \
+                     `zkminer run` claims none of its jobs here. Mine another zkVM, or add RAM",
+                    gib(need),
+                    gib(ram),
+                    gib(zkminer_prover::memory::max_admissible_budget(ram)),
                 ),
             );
         }
@@ -3630,7 +3670,9 @@ mod tests {
         };
         // A learned SP1 peak of 96 GiB is charged 108: past the 100 GiB limit.
         let mut report = Report::default();
-        commit_check(&mut report, figures, |b| (b == "sp1").then_some(96 * G));
+        commit_check(&mut report, figures, 64 * G, |b| {
+            (b == "sp1").then_some(96 * G)
+        });
         let warned: Vec<&String> = report
             .lines
             .iter()
@@ -3639,10 +3681,40 @@ mod tests {
             .collect();
         assert_eq!(warned.len(), 1);
         assert!(warned[0].contains("SP1 proof commits about 108 GiB"));
-        assert!(warned[0].contains("claimed, charged 72 GiB"));
-        assert!(warned[0].contains("12 GB more at least"));
+        assert!(warned[0].contains("claims none of its jobs here"));
+        // 108 GiB beside the 40 GiB committed now, with the 3 GiB reserve, past 64 GiB of RAM.
+        assert!(warned[0].contains("at least 94 GB"), "{}", warned[0]);
         // RISC Zero's 30 GiB default fits.
         assert!(!report.lines.iter().any(|(_, _, d)| d.contains("RISC Zero")));
+    }
+
+    /// A PC that cannot give one proof the RAM it takes is told so; one that can is not.
+    #[test]
+    fn doctor_says_when_a_proof_cannot_have_its_ram() {
+        const G: u64 = 1 << 30;
+        let warned = |ram: u64, learned: Option<u64>| {
+            let mut report = Report::default();
+            ram_check(
+                &mut report,
+                ram,
+                |b| if b == "sp1" { learned } else { None },
+            );
+            report
+                .lines
+                .iter()
+                .filter(|(l, w, _)| *l == Level::Warn && w == "RAM")
+                .map(|(_, _, d)| d.clone())
+                .collect::<Vec<_>>()
+        };
+        let need = zkminer_prover::memory::unmeasured_peak_for("sp1");
+        // Below the RAM SP1's figure needs: told, for SP1 alone.
+        let small = warned(need, None);
+        assert_eq!(small.len(), 1, "{small:?}");
+        assert!(small[0].contains("a SP1 proof") && small[0].contains("claims none"));
+        // Plenty of RAM: nothing.
+        assert!(warned(4 * need, None).is_empty());
+        // A card that learned less than the RAM can give: nothing.
+        assert!(warned(need, Some(need / 4)).is_empty());
     }
 
     /// What doctor says of GPU memory under Windows: the measured behaviour, not a driver setting

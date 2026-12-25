@@ -20261,6 +20261,10 @@ async fn process_job_lifecycle(
         // declined, or none registered): it waits for one, not counted, and a budget that runs out
         // meanwhile is the host's (see the waits below).
         let mut waiting_for_backend = false;
+        // Whether the last attempt found that no card of its backend can ever be admitted for its
+        // proof on this host (`WorkerPool::backend_never_held`): it waits for the host to change,
+        // not counted, and a budget that runs out meanwhile is the host's (see the wait below).
+        let mut waiting_for_host = false;
         // The job clock as this pass read it: held, and the credit still coming (a hold's grace,
         // a running grace's tail), for the GPU-memory wait's bound as for the loop's own.
         let mut clock_held = false;
@@ -20345,13 +20349,14 @@ async fn process_job_lifecycle(
                         // Not when it never ran because no card could take it, or because another
                         // program held the card's memory: that says nothing about the guest.
                         // Nor when it waited for GPU memory: its proof (if any) started late on the
-                        // host's account.
+                        // host's account. Nor when this host can never hold its proof.
                         if rode_measurement
                             && !waiting_for_card
                             && !waited_for_gpu_memory
                             && !waiting_for_backend
                             && !disk_short
                             && !warned_page_file_disk
+                            && !waiting_for_host
                         {
                             note_post_claim_divergence(
                                 program_id,
@@ -20367,6 +20372,8 @@ async fn process_job_lifecycle(
                             page_host_release(HostCause::NoCard, job_id);
                         } else if waiting_for_backend {
                             page_host_release(HostCause::Declined, job_id);
+                        } else if waiting_for_host {
+                            page_host_release(HostCause::HostMemory, job_id);
                         } else if waited_for_gpu_memory {
                             page_host_release(HostCause::GpuMemory, job_id);
                         }
@@ -20906,6 +20913,8 @@ async fn process_job_lifecycle(
                 Err(e) => {
                     // Set again below only by a wait for the backend.
                     waiting_for_backend = false;
+                    // Set again below only by a wait for a host that can never hold the proof.
+                    waiting_for_host = false;
                     let msg = format!("{e:#}");
                     // For the log lines of this attempt: `msg` embeds the worker's own text (a
                     // guest's too, megabytes of it at most), so they get it without control
@@ -21269,8 +21278,17 @@ async fn process_job_lifecycle(
                         // fit, so what is short is held by something else on the host. It waits one
                         // short spell for that, then gives up, rather than holding collateral and a
                         // claim slot through MAX_PROVE_ATTEMPTS full waits for a release at the end.
+                        // No card of its backend can ever be admitted for it here: its proof would
+                        // fail at the commit limit, or page the PC (`backend_never_held`, which the
+                        // dispatcher pages). The lock is held for the host to change (a larger page
+                        // file) without counting the attempts, and released at its release point by
+                        // the budget check above as the host's: nothing of it ran.
+                        let host_too_small =
+                            !shortage.attempted && pool.backend_never_held(backend).is_some();
+                        waiting_for_host = host_too_small;
                         let hopeless = !shortage.attempted
                             && !behind_ours
+                            && !host_too_small
                             && !pool.fits_when_ours_finish(backend, shortage.needed, shortage.kind);
                         // How long: as for GPU memory another program holds, while the window still
                         // covers the proof (a game or a VM closes at any moment, and the release
@@ -21307,7 +21325,7 @@ async fn process_job_lifecycle(
                         if host_memory_wait_is_free(
                             shortage.attempted,
                             waited,
-                            behind_ours,
+                            behind_ours || host_too_small,
                             hopeless_next == Some(GpuMemoryWait::Wait),
                         ) {
                             memory_waits += 1;
@@ -21328,7 +21346,13 @@ async fn process_job_lifecycle(
                             state.write().await.set_job_note(
                                 job_id,
                                 zkminer_tui::state::JobNoteKind::Wait,
-                                if kept_for_another {
+                                if host_too_small {
+                                    format!(
+                                        "waiting: this PC can never hold its proof's {} (see the \
+                                         log); held until its release point",
+                                        shortage.kind.name()
+                                    )
+                                } else if kept_for_another {
                                     format!(
                                         "waiting for {}: a job that has waited longer for it goes \
                                          first",
@@ -30415,10 +30439,19 @@ mod tests {",
             "if host_memory_wait_is_free(\n",
             "                            shortage.attempted,\n",
             "                            waited,\n",
-            "                            behind_ours,\n",
+            "                            behind_ours || host_too_small,\n",
             "                            hopeless_next == Some(GpuMemoryWait::Wait),\n",
         )));
         assert!(code.contains("if rode_measurement && shortage.attempted {"));
+        // A lock no card of its backend can ever be admitted for here waits, free, for the host to
+        // change, never given up as hopeless, and a budget that runs out meanwhile marks nobody.
+        assert!(code.contains(
+            "let host_too_small =\n                            !shortage.attempted && pool.backend_never_held(backend).is_some();"
+        ));
+        assert!(code.contains(
+            "&& !host_too_small\n                            && !pool.fits_when_ours_finish("
+        ));
+        assert!(code.contains("&& !waiting_for_host\n                        {"));
     }
 
     /// The same property for the host-memory class, where a forgery buys the opposite prize:
