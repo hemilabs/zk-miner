@@ -413,7 +413,19 @@ fn stake_report(
         lines.push(format!("Available:      {} HEMI", fmt_hemi(available)));
     }
     if let Some(before) = before {
-        let delta = total.saturating_sub(before);
+        // The total before was read before the prompt; the stake can fall meanwhile (a lock kept
+        // across the stop slashed at its deadline). Then the change is not this stake's alone, and
+        // "moved nothing" would invite staking a second time.
+        if total < before {
+            lines.push(format!(
+                "Change:         unknown: the total fell by {} HEMI since it was read before the \
+                 prompt (a lock slashed, or another stake change): check `zkminer status`, and do \
+                 NOT stake again on the strength of this line",
+                fmt_hemi(before - total)
+            ));
+            return lines;
+        }
+        let delta = total - before;
         lines.push(format!("Change:         +{} HEMI staked", fmt_hemi(delta)));
         // Catch the units mistake this command exists to prevent: a stake that lands but moves
         // nothing measurable means the amount was mis-scaled somewhere.
@@ -431,6 +443,19 @@ fn stake_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A total that fell between the read before the prompt and the stake's own block (a kept lock
+    /// slashed meanwhile) is not "moved nothing": the change is said to be unknown.
+    #[test]
+    fn a_total_that_fell_before_the_stake_is_not_moved_nothing() {
+        let hemi = |n: u128| n * WEI_PER_HEMI;
+        let lines = stake_report(Some(hemi(500)), Some(hemi(450)), None).join("\n");
+        assert!(!lines.contains("moved nothing"), "{lines}");
+        assert!(
+            lines.contains("fell by 50") && lines.contains("do NOT stake again"),
+            "{lines}"
+        );
+    }
 
     /// A stake confirmed in a block the endpoint's next read has not reached: the old total it
     /// answers with is neither the stake's result nor a reason to stake again.
