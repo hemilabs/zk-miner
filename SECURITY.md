@@ -919,7 +919,10 @@ such a worker can make the miner believe, on every platform:
   worker. A proof's progress reports are passed on only as fast as they are of use (every start
   and change of stage; counts within a stage at most twenty a second), and a request that carries
   more than 4,096 starts and changes of stage, or about a million reports in all, fails the same
-  way. No worker the miner ships comes near these.
+  way. No worker the miner ships comes near these. An error message is kept to 4 KiB, its start
+  and its end, however long a worker sends it (a guest can put text of its own in one: risc0
+  quotes a syscall name the guest chose); the workers send no more, and a risc0 worker counts a
+  message too long to send whole as the guest's failure, never as the card running out of memory.
 - **A benchmark is asked of a worker that has run no guest, and its figures are checked.** A
   benchmark's rows are saved (`benchmarks.json`) and price every later job on the card. Before a
   benchmark or a calibration, a worker that has proven or measured a job is replaced by a fresh
@@ -1203,7 +1206,12 @@ escape its executor:
   that card grew while the proof ran, or they held 1 GiB or more of it when it started; otherwise
   the proof's own memory did not fit, and the attempt counts as failed. A worker chooses its exit
   code and how much memory it asks for, so neither is taken as its word that the fault lies
-  elsewhere.
+  elsewhere. A measurement whose worker dies while the host is out of commit, its job never
+  holding more than at the start plus what the measurement was charged and no limit refusing it,
+  is struck as any death is, but three such set its input aside for half an hour, as timeouts do,
+  not for good: a guest that runs the host short beside it (with commit its job's limit does not
+  cover) can delay another job's measurement that long, and no more. One that took more than its
+  charge failed by its own doing.
 - **What an escaped guest in a Low worker can still do.** Use the network: a Low process has it,
   and no firewall rule is installed. Read what the user's files grant Everyone or Users and the
   user's files without a label or the DACL above (the operator's documents, any other file in the
