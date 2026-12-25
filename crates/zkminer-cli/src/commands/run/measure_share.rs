@@ -179,10 +179,17 @@ pub(crate) fn admit_known(
             // Past their share, while a submitter this miner was paid by asks, the others wait.
             let unknown_capped =
                 asking.iter().any(|s| paid(*s)) && unknown_held >= unknown_share(budget);
+            // An overdue set-up is not held to that share: it has waited for a worker long enough,
+            // and a new requester's program would otherwise wait behind paid traffic for good.
+            let overdue: Vec<Address> = pending
+                .iter()
+                .filter(|i| asks[**i].reach == Reach::SetsUpOverdue)
+                .map(|i| asks[*i].submitter)
+                .collect();
             let Some(next) = asking
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| !unknown_capped || paid(**s))
+                .filter(|(_, s)| !unknown_capped || paid(**s) || overdue.contains(*s))
                 .min_by_key(|(order, s)| {
                     (held.get(*s).copied().unwrap_or(0), used_secs(**s), *order)
                 })
@@ -681,6 +688,19 @@ mod tests {
         assert_eq!([1, 2, 4, 8].map(unknown_share), [1, 1, 1, 2]);
         note_paid(who(0xEE));
         assert!(was_paid(who(0xEE)) && !was_paid(who(0xEF)));
+        // A new requester's overdue set-up is not held to the share: with fresh addresses at their
+        // share and the paid submitter asking, the set-up still gets the free worker.
+        let mut sp1_asks: Vec<Ask> = (1..=3).map(|s| ask(s, SP1, 1, 2)).collect();
+        sp1_asks.push(ask(paid_one, SP1, 1, 2));
+        sp1_asks.push(Ask {
+            reach: Reach::SetsUpOverdue,
+            ..set_up(77, 2)
+        });
+        let sp1_in_flight = [(SP1, who(7), 1)];
+        assert_eq!(
+            admit_known(&sp1_asks, &sp1_in_flight, &used, &paid),
+            vec![(4, 1)]
+        );
     }
 
     /// A measurement is charged the replacement of every measure worker its requests used up, and

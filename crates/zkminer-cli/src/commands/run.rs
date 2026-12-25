@@ -14810,9 +14810,11 @@ async fn miner_brain(
                 // budget <= pool, counted in executes (see `measure_admits`): a job starts the
                 // executes there are free workers for, and its other sizes are measured on a later
                 // tick. A descriptor with no free worker simply waits.
-                let measure_budget = match zkminer_prover::engine::worker_pool()
-                    .and_then(|p| p.measure_worker_count(backend))
-                {
+                // Less the measure workers being replaced: busy, though no measurement runs.
+                let measure_budget = match zkminer_prover::engine::worker_pool().and_then(|p| {
+                    p.measure_worker_count(backend)
+                        .map(|n| n.saturating_sub(p.measure_workers_rebuilding(backend)))
+                }) {
                     Some(pool) => pool.min(MAX_INFLIGHT_MEASUREMENTS),
                     None => max_concurrent
                         .saturating_sub(in_flight.len())

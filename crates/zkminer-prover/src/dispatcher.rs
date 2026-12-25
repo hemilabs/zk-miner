@@ -11655,6 +11655,19 @@ impl WorkerPool {
         }
     }
 
+    /// How many of `backend`'s measure workers are being replaced (started and set up again) in
+    /// the background now: busy, though no measurement runs on them. The brain gives out only the
+    /// rest, so a set-up it starts finds a worker.
+    pub fn measure_workers_rebuilding(&self, backend: &str) -> usize {
+        let prefix = format!("{backend}:measure:");
+        self.measure_replacing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|k| k.starts_with(&prefix))
+            .count()
+    }
+
     /// Whether the next worker of measure slot `key` is being started in the background
     /// ([`Self::end_used_measure_worker`]).
     fn measure_replacing(&self, key: &str) -> bool {
@@ -24407,6 +24420,21 @@ mod tests {
         // Where no start time is recorded, the pid is all there is, as before.
         assert!(set_up_mark_is(Some(&(7, None)), 7, None));
         assert!(!set_up_mark_is(Some(&(7, None)), 7, Some(1)));
+    }
+
+    /// A measure worker being replaced in the background is busy, for the brain's count.
+    #[test]
+    fn a_measure_worker_being_replaced_counts_as_busy() {
+        let pool = pool_with_keys(&[]);
+        assert_eq!(pool.measure_workers_rebuilding("sp1"), 0);
+        pool.measure_replacing
+            .lock()
+            .unwrap()
+            .extend(["sp1:measure:0".to_string(), "risc0:measure:1".to_string()]);
+        assert_eq!(pool.measure_workers_rebuilding("sp1"), 1);
+        assert_eq!(pool.measure_workers_rebuilding("risc0"), 1);
+        pool.measure_replacement_over("sp1:measure:0");
+        assert_eq!(pool.measure_workers_rebuilding("sp1"), 0);
     }
 
     /// What one used-up measure worker costs to replace: what this host last took, else a
