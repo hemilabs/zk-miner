@@ -3,12 +3,55 @@
 
 use std::path::Path;
 
-use zkminer_witness_winsandbox::{self_test, Role};
+use zkminer_witness_winsandbox::{self_test, self_test_role, Role, Secrets};
+
+/// A fresh directory of this test's in the user's temp directory, removed when dropped.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "zkminer-winsandbox-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Files of this user's in a fresh directory, as the miner's own are: no sandbox may read them.
+fn secrets(dir: &Path) -> Secrets {
+    let file = |name: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, b"not for the sandbox").unwrap();
+        p
+    };
+    Secrets {
+        miner: vec![file("config.toml"), file("prover.key")],
+        broker: vec![file("broker.toml")],
+    }
+}
 
 #[test]
 fn every_role_passes_the_self_test() {
     let probe = Path::new(env!("CARGO_BIN_EXE_zkminer-witness-winsandbox-probe"));
-    let reports = self_test(probe).expect("the self-test ran");
+    let dir = TempDir::new("selftest");
+    let secrets = secrets(dir.path());
+    let reports = self_test(probe, &secrets).expect("the self-test ran");
     let mut failed = Vec::new();
     for r in &reports {
         for c in &r.checks {
@@ -26,6 +69,52 @@ fn every_role_passes_the_self_test() {
     }
     assert_eq!(reports.len(), Role::ALL.len());
     assert!(failed.is_empty(), "{failed:#?}");
+    // Each role was refused each of its secrets: the broker the miner's only (it reads its own).
+    for r in &reports {
+        let refused = r
+            .checks
+            .iter()
+            .filter(|c| c.name == "secret_unreadable")
+            .count();
+        let want = if r.role == Role::Broker { 2 } else { 3 };
+        assert_eq!(refused, want, "{:?}", r.role);
+    }
+}
+
+/// A secret whose access list grants every AppContainer read (as a file under `C:\Program Files`
+/// inherits) is read from the sandbox, whatever its label: the self-test fails, naming the file.
+#[test]
+fn a_secret_every_appcontainer_may_read_fails_the_self_test() {
+    let probe = Path::new(env!("CARGO_BIN_EXE_zkminer-witness-winsandbox-probe"));
+    let dir = TempDir::new("readable-secret");
+    // ALL APPLICATION PACKAGES (S-1-15-2-1), read, inherited by what the directory holds.
+    let granted = std::process::Command::new("icacls")
+        .arg(dir.path())
+        .args(["/grant", "*S-1-15-2-1:(OI)(CI)(R)"])
+        .output()
+        .unwrap();
+    assert!(granted.status.success(), "{granted:?}");
+    let secrets = secrets(dir.path());
+    let report = self_test_role(Role::BuilderRunner, probe, &secrets).expect("the self-test ran");
+    let read: Vec<_> = report
+        .failures()
+        .into_iter()
+        .filter(|c| c.name == "secret_unreadable")
+        .collect();
+    assert_eq!(read.len(), 3, "{:#?}", report.checks);
+    for c in &read {
+        assert!(
+            c.observed.contains("a sandboxed process can read it"),
+            "{}",
+            c.observed
+        );
+    }
+    assert!(
+        read[0].observed.contains("config.toml"),
+        "{}",
+        read[0].observed
+    );
+    assert!(!report.passed());
 }
 
 /// A sandboxed process and its thread are created with a descriptor no Low-integrity process can

@@ -659,15 +659,17 @@ impl SimHost {
                 bail!("the sandbox self-test failed: {}", failed.join("; "));
             }
         }
-        // Windows: the probe in every role's AppContainer and job object (its own test file stands
-        // in for the miner's secret).
+        // Windows: the probe in every role's AppContainer and job object, refused the miner's
+        // files and (but in the broker's) the broker's.
         #[cfg(windows)]
         {
-            let _ = secret;
             let probe = existing(paths::binary(None, paths::PROBE_BINARY)?)?;
+            let secrets = zkminer_witness_host::sandbox_check::secrets_of(config, Some(secret));
             tokio::time::timeout(
                 SETUP_BOUND,
-                spawner.run_async(move || zkminer_witness_host::sandbox_check::self_test(&probe)),
+                spawner.run_async(move || {
+                    zkminer_witness_host::sandbox_check::self_test(&probe, &secrets)
+                }),
             )
             .await
             .context("the sandbox self-test did not finish")??

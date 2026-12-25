@@ -1278,12 +1278,18 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
 - **The self-test passes:** `zkminer-witness-winsandbox-probe` runs in each role's sandbox (memory
   cap 256 MiB) and reports from inside: an AppContainer token, Low integrity, no internet, no
   loopback (and nothing reached the test's loopback listener), no read of a user file, no write to a
-  user directory, no child process, a 512 MiB commit refused and the memory limit reported, a clean
+  user directory, no read of the miner's own secret files where they are (its configuration file,
+  its key file and `.env`; outside the broker's role also the broker's configuration and key
+  files): each must be refused for want of access, and one a sandbox can read (a file under
+  `C:\Program Files` inherits read for every AppContainer, whatever its label) fails the test,
+  naming the file and how to close it, no child process, a 512 MiB commit refused and the memory
+  limit reported, a clean
   exit, a thread started after its lock-down that names no user or package SID, its default DACL
   narrowed, an AppContainer of its own holding its role's capability, and no write to that
   AppContainer's folder; then it runs once more under a 64 MiB cap, commits 128 MiB in sections,
-  and must be ended by the miner's watch with the memory limit reported: 16 checks in 3 roles, 48
-  in all. Then the broker's self-test, as on Linux. It runs at
+  and must be ended by the miner's watch with the memory limit reported: 16 checks in each of 3
+  roles, 48 in all, and one more for each secret file. Then the
+  broker's self-test, as on Linux. It runs at
   startup and hourly, like §10.3's, and any failure keeps or switches serving off
   (`PAGE: WITNESS-DISABLED`). `zkminer witness self-test` runs both by hand, and `zkminer doctor`
   runs the sandbox part (its "witness sandbox" line fails only when `[witness] enabled` is set).

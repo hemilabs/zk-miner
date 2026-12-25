@@ -50,7 +50,8 @@
 //!
 //! [`self_test`] runs `zkminer-witness-winsandbox-probe` inside each profile and checks the
 //! resulting properties from inside, not just that the calls succeeded: no internet, no loopback, no
-//! user file, no child process, the memory cap, an AppContainer token at Low integrity.
+//! user file and none of the miner's own secret files where they are ([`Secrets`]), no child
+//! process, the memory cap, an AppContainer token at Low integrity.
 //!
 //! Compared with Linux, Windows has no system-call filter like seccomp: the kernel surface is
 //! narrowed (win32k off, no new processes, AppContainer) but not to a list of calls.
@@ -112,8 +113,8 @@ use windows_sys::Win32::System::IO::{
 pub mod pipe;
 mod selftest;
 pub use selftest::{
-    integrity_rid, self_test, self_test_role, Check, Report, PROBE_ALLOC, PROBE_MEMORY_CAP,
-    PROBE_SECTIONS, PROBE_SECTIONS_CAP,
+    integrity_rid, self_test, self_test_role, Check, Report, Secrets, PROBE_ALLOC,
+    PROBE_MEMORY_CAP, PROBE_SECTIONS, PROBE_SECTIONS_CAP,
 };
 
 /// Why the sandbox could not be set up. A sandboxed process is never started without it.

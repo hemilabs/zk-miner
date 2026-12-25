@@ -199,8 +199,11 @@ pub async fn self_test(config_path: Option<&Path>, probe: Option<PathBuf>) -> Re
     }
     let spawner = Spawner::new()?;
     let p = probe.clone();
+    // No sandbox may read the miner's config, key file or `.env`, nor (but the broker's) the
+    // broker's config and key files.
+    let secrets = zkminer_witness_host::sandbox_check::secrets_of(&config, config_path);
     let reports = spawner
-        .run_async(move || zkminer_witness_winsandbox::self_test(&p))
+        .run_async(move || zkminer_witness_winsandbox::self_test(&p, &secrets))
         .await?
         .map_err(|e| anyhow::anyhow!("the sandbox self-test could not run: {e}"))?;
     let mut failed = reports.is_empty();

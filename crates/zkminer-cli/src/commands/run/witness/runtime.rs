@@ -1659,19 +1659,32 @@ impl WitnessRuntime {
     }
 
     /// Windows: the sandbox self-test (`zkminer_witness_host::sandbox_check::self_test`: the probe in
-    /// every role's AppContainer and job object), on a thread of its own as on Linux, with the same
-    /// one-at-a-time rule.
+    /// every role's AppContainer and job object, refused the miner's config, key file and `.env`
+    /// and, but in the broker's, the broker's config and key files), on a thread of its own as on
+    /// Linux, with the same one-at-a-time rule.
     #[cfg(windows)]
     async fn sandbox_self_test(&self, probe: &Path) -> Result<(), String> {
         if self.sandbox_test_running.swap(true, Ordering::SeqCst) {
             return Err("the previous sandbox self-test has not finished".into());
         }
         let (probe, running) = (probe.to_path_buf(), self.sandbox_test_running.clone());
+        let (config, config_path) = (lock(&self.serve).clone(), self.secret_path.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let spawned = std::thread::Builder::new()
             .name("witness-sandbox-self-test".into())
             .spawn(move || {
-                let report = zkminer_witness_host::sandbox_check::self_test(&probe);
+                use zkminer_witness_host::sandbox_check::{secrets_of, Secrets};
+                let secrets = match &config {
+                    Some(config) => secrets_of(config, Some(&config_path)),
+                    None => Secrets {
+                        miner: vec![config_path]
+                            .into_iter()
+                            .filter(|p| p.is_file())
+                            .collect(),
+                        broker: Vec::new(),
+                    },
+                };
+                let report = zkminer_witness_host::sandbox_check::self_test(&probe, &secrets);
                 running.store(false, Ordering::SeqCst);
                 let _ = tx.send(report);
             });

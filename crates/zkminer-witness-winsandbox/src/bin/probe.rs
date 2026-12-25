@@ -14,6 +14,11 @@
 #[cfg(not(windows))]
 fn main() {}
 
+/// The access list `zkminer_prover_protocol::threads` gives every thread
+/// (`D:P(A;;GA;;;SY)(A;;0x100800;;;OW)`), as Windows reads it back from a thread.
+#[cfg(windows)]
+const THREAD_DACL_READ_BACK: &str = "D:P(A;;0x1fffff;;;SY)(A;;0x100800;;;OW)";
+
 #[cfg(windows)]
 fn main() {
     // First: libraries loaded by name come from beside this binary or System32 only, never from
@@ -79,6 +84,14 @@ fn main() {
     if let Some(f) = get("--user-file") {
         say(format!("user_file_read {}", checks::open_read(&f)));
     }
+    // The miner's own files its role may not read (each `--secret`): `secret <result> path=<path>`.
+    for f in args
+        .windows(2)
+        .filter(|w| w[0] == "--secret")
+        .map(|w| w[1].clone())
+    {
+        say(format!("secret {} path={f}", checks::open_read(&f)));
+    }
     if let Some(d) = get("--user-dir") {
         say(format!(
             "user_dir_write {}",
@@ -128,12 +141,11 @@ fn main() {
             let sddl = zkminer_witness_winsandbox::security_sddl(t.as_raw_handle());
             drop(tx);
             let _ = t.join();
+            // Exactly the lock's access list, read back (SYSTEM every right, the owner only to see
+            // and wait): any other entry, one for a well-known group or alias such as `WD` or `AC`
+            // included, fails the check.
             match sddl {
-                Ok(s)
-                    if s.contains("D:P")
-                        && s.contains("(A;;0x100800;;;OW)")
-                        && !s.contains(";;;S-1-") =>
-                {
+                Ok(s) if s.split("S:").next() == Some(THREAD_DACL_READ_BACK) => {
                     "thread_locked yes".into()
                 }
                 Ok(s) => format!("thread_locked no {s}"),

@@ -361,7 +361,15 @@ fn spin_module() -> Vec<u8> {
 #[test]
 fn the_sandbox_self_test_passes_with_the_probe() {
     let probe = binary(zkminer_witness_host::paths::PROBE_BINARY);
-    let passed = zkminer_witness_host::sandbox_check::self_test(&probe)
+    // A file of this user's (a stand-in for the miner's config) no sandbox may read.
+    let dir = tempfile::tempdir().unwrap();
+    let secret = dir.path().join("config.toml");
+    std::fs::write(&secret, b"[chain]\n").unwrap();
+    let secrets = zkminer_witness_host::sandbox_check::Secrets {
+        miner: vec![secret],
+        broker: Vec::new(),
+    };
+    let passed = zkminer_witness_host::sandbox_check::self_test(&probe, &secrets)
         .unwrap_or_else(|e| panic!("sandbox self-test: {e}"));
     assert_eq!(passed.roles, 3);
     assert!(passed.checks >= 3 * 10, "{passed:?}");

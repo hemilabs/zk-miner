@@ -1191,7 +1191,7 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
         }
         // Witness jobs: no cgroups to delegate on Windows; the sandbox the miner requires before it
         // serves them is the AppContainer one, checked as the miner checks it.
-        let (level, detail) = witness_sandbox_verdict(config.witness.enabled);
+        let (level, detail) = witness_sandbox_verdict(config);
         report.say(level, "witness sandbox", detail);
         use zkminer_prover_protocol::windows_program as program;
         let findings = windows_paths_findings(
@@ -1490,12 +1490,13 @@ fn root_verdict(run: super::run::privilege::RootRun) -> (Level, String) {
 }
 
 /// Windows: the witness sandbox self-test (`zkminer_witness_host::sandbox_check`: the probe in the
-/// builder runner's, the execute worker's and the broker's AppContainer and job object), which the
-/// miner requires before it serves witness jobs, in place of Linux's cgroup delegation. A failure
-/// fails only when `[witness] enabled` asks for serving.
+/// builder runner's, the execute worker's and the broker's AppContainer and job object, refused
+/// `config`'s secret files), which the miner requires before it serves witness jobs, in place of
+/// Linux's cgroup delegation. A failure fails only when `[witness] enabled` asks for serving.
 #[cfg(windows)]
-fn witness_sandbox_verdict(enabled: bool) -> (Level, String) {
+fn witness_sandbox_verdict(config: &ZkMinerConfig) -> (Level, String) {
     use zkminer_witness_host::{paths, sandbox_check};
+    let enabled = config.witness.enabled;
     let failed = if enabled { Level::Fail } else { Level::Warn };
     // Nothing to test: only a problem when witness jobs are to be served.
     let absent = if enabled { Level::Fail } else { Level::Info };
@@ -1512,12 +1513,12 @@ fn witness_sandbox_verdict(enabled: bool) -> (Level, String) {
         }
         Err(e) => return (absent, format!("locating the probe: {e}")),
     };
-    match sandbox_check::self_test(&probe) {
+    match sandbox_check::self_test(&probe, &sandbox_check::secrets_of(config, None)) {
         Ok(p) => (
             Level::Pass,
             format!(
-                "AppContainer self-test passed ({} checks in {} roles: no network, no user file, no \
-                 child process, the memory cap){}",
+                "AppContainer self-test passed ({} checks in {} roles: no network, no user file nor \
+                 secret of the miner's, no child process, the memory cap){}",
                 p.checks,
                 p.roles,
                 if enabled { "" } else { "; [witness] enabled is off" }

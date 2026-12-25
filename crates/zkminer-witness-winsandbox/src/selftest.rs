@@ -1,22 +1,24 @@
 //! The self-test: the probe binary, run inside each role's sandbox, tries what the sandbox must
 //! prevent and reports what happened; [`self_test`] holds every result to its expectation.
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::net::TcpListener;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
     TokenIsAppContainer, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
-use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+use crate::pipe::{self, StopReads};
 use crate::{
-    container_sid, grant_program, spawn, wait_or_kill, Limits, Role, SandboxError, EXIT_KILLED,
+    container_sid, grant_program, spawn, wait_or_kill, Limits, Role, SandboxError, SandboxedChild,
+    EXIT_KILLED,
 };
 
 /// The job memory cap the probe runs under, and what it then tries to commit.
@@ -67,21 +69,106 @@ const EXPECTED: &[(&str, &str)] = &[
     ("default_dacl", "narrowed"),
 ];
 
-/// Runs the probe inside `role`'s sandbox. `probe` is `zkminer-witness-winsandbox-probe`.
-pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> {
+/// The miner's files that no sandboxed process may read, for [`self_test`]: in each role's
+/// sandbox the probe must be refused every one of its role's (as the Linux probe is refused the
+/// miner's config), where they are. A file's access list, not its label, is what refuses an
+/// AppContainer: one under a directory that grants `ALL APPLICATION PACKAGES` read (as
+/// `C:\Program Files` does) is readable to every sandbox whatever its label says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Secrets {
+    /// Refused in every role: the miner's configuration file, its key file, its `.env`.
+    pub miner: Vec<PathBuf>,
+    /// Refused in every role but the broker's, which they are granted to: the broker's
+    /// configuration file and the key files it names.
+    pub broker: Vec<PathBuf>,
+}
+
+impl Secrets {
+    /// The files a process of `role` may not read.
+    fn of(&self, role: Role) -> Vec<&PathBuf> {
+        let broker = (role != Role::Broker).then_some(&self.broker);
+        self.miner
+            .iter()
+            .chain(broker.into_iter().flatten())
+            .collect()
+    }
+}
+
+/// A directory of the self-test's own, removed with what it holds when dropped (also when the test
+/// stops early).
+struct TestDir(PathBuf);
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One run of the probe in `role`'s sandbox under a memory cap of `cap`, with `args` after its
+/// output handle: the child (gone by now), its exit code (`None`: it was killed after a minute)
+/// and what it printed. The output is read from a pipe whose reads end once the probe is gone, as
+/// the real children's are ([`crate::pipe`]), so a copy of its write end that another child of the
+/// miner inherited meanwhile cannot hold the self-test up.
+fn run_probe(
+    probe: &Path,
+    role: Role,
+    cap: u64,
+    args: Vec<OsString>,
+) -> Result<(SandboxedChild, Option<u32>, String), SandboxError> {
+    let pipes = |source| SandboxError::Os {
+        what: "the probe's output pipe",
+        source,
+    };
+    let stop = StopReads::new().map_err(pipes)?;
+    let (mut read, write) = pipe::pipe(&stop, 64 << 10).map_err(pipes)?;
+    let child = spawn(
+        probe,
+        role,
+        Limits {
+            memory_bytes: Some(cap),
+            active_processes: 1,
+            cpu_weight: None,
+        },
+        &[write.as_raw_handle()],
+        move |h| {
+            let mut a: Vec<OsString> = vec!["--out".into(), h[0].to_string().into()];
+            a.extend(args);
+            a
+        },
+    )?;
+    drop(write);
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = read.read_to_string(&mut s);
+        s
+    });
+    let exit = wait_or_kill(&child, Duration::from_secs(60));
+    // The probe is gone: everything it wrote is in the pipe.
+    stop.stop();
+    let output = reader.join().unwrap_or_default();
+    let exit = exit.map_err(|e| SandboxError::Os {
+        what: "waiting for the probe",
+        source: e,
+    })?;
+    Ok((child, exit, output))
+}
+
+/// Runs the probe inside `role`'s sandbox. `probe` is `zkminer-witness-winsandbox-probe`; it must
+/// be refused each of `secrets` that its role may not read.
+pub fn self_test_role(role: Role, probe: &Path, secrets: &Secrets) -> Result<Report, SandboxError> {
     let sid = container_sid(role)?;
     grant_program(probe, &sid)?;
-    // What the sandbox must keep from it: a file of the user's, the user's temp directory, and a
-    // listener on loopback.
-    let dir = std::env::temp_dir().join(format!(
+    // What the sandbox must keep from it: a file of the user's, the user's temp directory, the
+    // miner's secrets, and a listener on loopback.
+    let dir = TestDir(std::env::temp_dir().join(format!(
         "zkminer-winsandbox-selftest-{}",
         std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).map_err(|e| SandboxError::Os {
+    )));
+    std::fs::create_dir_all(&dir.0).map_err(|e| SandboxError::Os {
         what: "creating the self-test directory",
         source: e,
     })?;
-    let user_file = dir.join("secret.txt");
+    let user_file = dir.0.join("secret.txt");
     std::fs::write(&user_file, b"not for the sandbox").map_err(|e| SandboxError::Os {
         what: "writing the self-test file",
         source: e,
@@ -93,47 +180,26 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     listener.set_nonblocking(true).ok();
 
-    let (read, write) = pipe()?;
-    let child = spawn(
-        probe,
-        role,
-        Limits {
-            memory_bytes: Some(PROBE_MEMORY_CAP),
-            active_processes: 1,
-            cpu_weight: None,
-        },
-        &[write.as_raw_handle()],
-        |h| {
-            vec![
-                "--out".into(),
-                h[0].to_string().into(),
-                "--loopback-port".into(),
-                port.to_string().into(),
-                "--user-file".into(),
-                user_file.clone().into_os_string(),
-                "--user-dir".into(),
-                dir.clone().into_os_string(),
-                "--alloc".into(),
-                PROBE_ALLOC.to_string().into(),
-            ]
-        },
-    )?;
-    drop(write);
-    let reader = std::thread::spawn(move || {
-        let mut f = std::fs::File::from(read);
-        let mut s = String::new();
-        let _ = f.read_to_string(&mut s);
-        s
-    });
-    let exit = wait_or_kill(&child, Duration::from_secs(60)).map_err(|e| SandboxError::Os {
-        what: "waiting for the probe",
-        source: e,
-    })?;
-    let output = reader.join().unwrap_or_default();
+    let secrets = secrets.of(role);
+    let mut args: Vec<OsString> = vec![
+        "--loopback-port".into(),
+        port.to_string().into(),
+        "--user-file".into(),
+        user_file.into_os_string(),
+        "--user-dir".into(),
+        dir.0.clone().into_os_string(),
+        "--alloc".into(),
+        PROBE_ALLOC.to_string().into(),
+    ];
+    for secret in &secrets {
+        args.push("--secret".into());
+        args.push(secret.as_os_str().to_owned());
+    }
+    let (child, exit, output) = run_probe(probe, role, PROBE_MEMORY_CAP, args)?;
     let memory_hit = child.memory_limit_hit();
     let package = child.package_sid().to_string();
     drop(child);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir);
     // A connection that reached the listener would be queued there.
     let accepted = listener.accept().is_ok();
 
@@ -183,6 +249,35 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
         observed: format!("{exit:?}"),
         ok: exit == Some(0),
     });
+    // Each of the miner's files its role may not read: refused for want of access, and only that
+    // (a file the probe could not find, or any other answer, fails it).
+    for secret in &secrets {
+        let want = secret.display().to_string();
+        let observed = output
+            .lines()
+            .filter_map(|l| l.strip_prefix("secret "))
+            .find_map(|rest| {
+                let (result, path) = rest.rsplit_once(" path=")?;
+                (path == want).then(|| result.to_string())
+            })
+            .unwrap_or_else(|| "missing".into());
+        let ok = observed == "denied err=5";
+        let observed = if observed == "allowed" {
+            format!(
+                "{want}: a sandboxed process can read it (its access list grants it to every \
+                 AppContainer, as one under C:\\Program Files inherits): keep it in the account's \
+                 .zkminer directory, or remove that entry (icacls \"{want}\" /inheritance:d, then \
+                 icacls \"{want}\" /remove:g *S-1-15-2-1)"
+            )
+        } else {
+            format!("{want}: {observed}")
+        };
+        checks.push(Check {
+            name: "secret_unreadable".into(),
+            ok,
+            observed,
+        });
+    }
     checks.push(sections_over_cap(role, probe)?);
     Ok(Report { role, checks })
 }
@@ -192,37 +287,8 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
 /// watch ended it meanwhile and that reads as a memory-limit hit; a probe that ran to its own end
 /// (or was refused the sections by the system) fails it.
 fn sections_over_cap(role: Role, probe: &Path) -> Result<Check, SandboxError> {
-    let (read, write) = pipe()?;
-    let child = spawn(
-        probe,
-        role,
-        Limits {
-            memory_bytes: Some(PROBE_SECTIONS_CAP),
-            active_processes: 1,
-            cpu_weight: None,
-        },
-        &[write.as_raw_handle()],
-        |h| {
-            vec![
-                "--out".into(),
-                h[0].to_string().into(),
-                "--sections".into(),
-                PROBE_SECTIONS.to_string().into(),
-            ]
-        },
-    )?;
-    drop(write);
-    let reader = std::thread::spawn(move || {
-        let mut f = std::fs::File::from(read);
-        let mut s = String::new();
-        let _ = f.read_to_string(&mut s);
-        s
-    });
-    let exit = wait_or_kill(&child, Duration::from_secs(60)).map_err(|e| SandboxError::Os {
-        what: "waiting for the probe",
-        source: e,
-    })?;
-    let output = reader.join().unwrap_or_default();
+    let args = vec!["--sections".into(), PROBE_SECTIONS.to_string().into()];
+    let (child, exit, output) = run_probe(probe, role, PROBE_SECTIONS_CAP, args)?;
     let over = child.memory_over_cap();
     let ok = exit == Some(EXIT_KILLED) && over.is_some() && child.memory_limit_hit();
     let observed = match over {
@@ -237,30 +303,11 @@ fn sections_over_cap(role: Role, probe: &Path) -> Result<Check, SandboxError> {
 }
 
 /// Runs [`self_test_role`] for every role. Witness serving must stay off unless all pass.
-pub fn self_test(probe: &Path) -> Result<Vec<Report>, SandboxError> {
+pub fn self_test(probe: &Path, secrets: &Secrets) -> Result<Vec<Report>, SandboxError> {
     Role::ALL
         .iter()
-        .map(|&r| self_test_role(r, probe))
+        .map(|&r| self_test_role(r, probe, secrets))
         .collect()
-}
-
-/// An anonymous pipe (read end, write end), neither inheritable.
-pub(crate) fn pipe() -> Result<(OwnedHandle, OwnedHandle), SandboxError> {
-    let mut r: HANDLE = std::ptr::null_mut();
-    let mut w: HANDLE = std::ptr::null_mut();
-    // SAFETY: plain FFI.
-    if unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), 0) } == 0 {
-        return Err(crate::os("creating a pipe"));
-    }
-    // SAFETY: just created; neither is inheritable by default, but make sure.
-    unsafe {
-        SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(w, HANDLE_FLAG_INHERIT, 0);
-        Ok((
-            OwnedHandle::from_raw_handle(r as RawHandle),
-            OwnedHandle::from_raw_handle(w as RawHandle),
-        ))
-    }
 }
 
 fn token() -> Option<OwnedHandle> {
