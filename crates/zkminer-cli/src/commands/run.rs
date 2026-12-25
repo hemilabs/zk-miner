@@ -27484,6 +27484,8 @@ async fn recover_claimed_jobs(
         // PROVEN the collateral is ours and locked.
         Some(v) if v.prover == client.address && v.status == JOB_STATUS_LOCKED => {
             let d = effective_cutoff(v);
+            // Locked by this address now: not the previous owner's, whatever the journal held.
+            crate::journal::note_lock_ours(*jid);
             if !journal_has(journal, *jid) {
                 if let Some(why) = unrecorded_lock_refusal(
                     since_start.contains(jid),
@@ -27749,6 +27751,8 @@ async fn recover_claimed_jobs(
             continue;
         }
         let lock_deadline = effective_cutoff(&view);
+        // Locked by this address now (proven above): not the previous owner's.
+        crate::journal::note_lock_ours(jid);
         // What it locked, should this pass release it (`recovered_lock_collateral`).
         note_recovered_settled_price(jid, view.settledPrice.to::<u128>());
         // Ownership is PROVEN by the read above. An id that reached the loop via the `None => true`

@@ -518,6 +518,18 @@ pub fn taken_over(job_id: B256) -> bool {
         .is_some_and(|t| t.contains(&job_id))
 }
 
+/// A read showed `job_id` locked by this address: whatever the journal held for it before a key
+/// change, it is this prover's lock now ([`taken_over`] no longer says otherwise).
+pub fn note_lock_ours(job_id: B256) {
+    if let Some(t) = TAKEN_OVER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_mut()
+    {
+        t.remove(&job_id);
+    }
+}
+
 /// A job released as a crash loop ([`JobJournal::crash_looped`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrashLoopMark {
