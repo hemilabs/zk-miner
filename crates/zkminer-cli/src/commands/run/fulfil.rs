@@ -4,8 +4,10 @@
 //! A worker ran the requester's guest, so what it returns as a proof is its word and no more. Before
 //! anything is built on it (the Keccak STARK stage, the fulfil) the miner checks it here, in its own
 //! process: a RISC Zero Groth16 proof is verified for the job's `programId` and the proof's journal
-//! under the linked risc0's verifier parameters, which is what the chain's verifier will decide. An
-//! SP1 seal is held to its size and its circuit's prefix only: this build links no SP1 verifier.
+//! under the linked risc0's verifier parameters, which is what the chain's verifier will decide, and
+//! a Keccak STARK proof's succinct receipt (which the CPU unit re-proves) must be one of the job's
+//! claim that verifies. An SP1 seal is held to its size and its circuit's prefix only: this build
+//! links no SP1 verifier.
 
 use alloy::primitives::B256;
 use zkminer_chain::auction::ProofSystem;
@@ -25,8 +27,9 @@ pub(super) enum WorkerSeal {
     Risc0Groth16,
     /// An SP1 circuit v6.1.0 Groth16 seal: its size and prefix.
     Sp1Groth16,
-    /// Nothing here: a single-leg Keccak STARK proof carries no Groth16 seal (its receipt is
-    /// re-proven by the CPU unit, and that one is checked: `pq::host_check`).
+    /// Nothing here: a single-leg Keccak STARK proof carries no Groth16 seal (its succinct receipt
+    /// is checked instead, `check_worker_proof`'s `wants_succinct`, and what the CPU unit makes of
+    /// it again: `pq::host_check`).
     Unchecked,
 }
 
@@ -58,6 +61,9 @@ pub(super) enum SealDefect {
     Unverified,
     /// The check did not finish (it panicked on what it was given).
     CheckDied,
+    /// (A Keccak STARK output) the succinct receipt the Keccak stage re-proves is missing, or is
+    /// not one of this job's claim that verifies (`pq::check_succinct`): what is wrong with it.
+    Receipt(String),
 }
 
 impl std::fmt::Display for SealDefect {
@@ -76,6 +82,7 @@ impl std::fmt::Display for SealDefect {
                 "it does not verify here for the job's programId and the journal it came with",
             ),
             SealDefect::CheckDied => f.write_str("the check of it did not finish"),
+            SealDefect::Receipt(why) => f.write_str(why),
         }
     }
 }
@@ -166,18 +173,29 @@ pub(super) fn worker_seal_defect(
 }
 
 /// [`worker_seal_defect`] for the proof an attempt returned, which comes back when nothing is
-/// wrong with it. Run off the async threads: the check is a moment's CPU work, and one that panics
-/// on what a worker sent ends its own thread and reads as a defect, not as the lifecycle's end.
+/// wrong with it, and (`wants_succinct`: a Keccak STARK output) its succinct receipt, which must be
+/// one of the job's claim that verifies ([`receipt_defect`]). Run off the async threads: the check
+/// is a moment's CPU work, and one that panics on what a worker sent ends its own thread and reads
+/// as a defect, not as the lifecycle's end.
 pub(super) async fn check_worker_proof(
     kind: WorkerSeal,
     program_id: B256,
+    wants_succinct: bool,
     proof: ProofOutput,
 ) -> Result<ProofOutput, SealDefect> {
-    if kind == WorkerSeal::Unchecked {
+    if kind == WorkerSeal::Unchecked && !wants_succinct {
         return Ok(proof);
     }
     let checked = tokio::task::spawn_blocking(move || {
-        let defect = worker_seal_defect(kind, program_id, &proof.journal, &proof.seal);
+        let defect = match kind {
+            WorkerSeal::Unchecked => None,
+            _ => worker_seal_defect(kind, program_id, &proof.journal, &proof.seal),
+        }
+        .or_else(|| {
+            wants_succinct
+                .then(|| receipt_defect(program_id, &proof))
+                .flatten()
+        });
         (proof, defect)
     })
     .await;
@@ -186,6 +204,19 @@ pub(super) async fn check_worker_proof(
         Ok((_, Some(defect))) => Err(defect),
         Err(_) => Err(SealDefect::CheckDied),
     }
+}
+
+/// What is wrong with the succinct receipt a Keccak STARK proof came with, if anything: none at
+/// all, or one that is not of the job's claim or does not verify (`pq::check_succinct`).
+pub(super) fn receipt_defect(program_id: B256, proof: &ProofOutput) -> Option<SealDefect> {
+    let Some(receipt) = proof.succinct.as_deref() else {
+        return Some(SealDefect::Receipt(
+            "it came without the succinct receipt a Keccak STARK proof needs".into(),
+        ));
+    };
+    super::pq::check_succinct(receipt, program_id, &proof.journal)
+        .err()
+        .map(SealDefect::Receipt)
 }
 
 /// A RISC Zero Groth16 seal in its on-chain form (`selector ++ proof`), held to what the chain
@@ -432,6 +463,69 @@ mod tests {
         assert_eq!(of("openvm", B256::ZERO), WorkerSeal::Unchecked);
     }
 
+    /// A succinct receipt for `claim` (pruned to its digest) with a seal of garbage, as bincode: what
+    /// a worker that a guest took over can return beside a Keccak STARK proof.
+    fn forged_succinct(claim: B256) -> Vec<u8> {
+        let digest =
+            |b: [u8; 32]| serde_json::to_value(risc0_zkvm::sha::Digest::from_bytes(b)).unwrap();
+        let r: risc0_zkvm::SuccinctReceipt<risc0_zkvm::ReceiptClaim> =
+            serde_json::from_value(serde_json::json!({
+                "seal": vec![7u32; 64],
+                "control_id": digest([1; 32]),
+                "claim": {"Pruned": digest(claim.0)},
+                "hashfn": "poseidon2",
+                "verifier_parameters": digest([2; 32]),
+                "control_inclusion_proof": {"index": 0, "digests": []},
+            }))
+            .unwrap();
+        bincode::serialize(&r).unwrap()
+    }
+
+    /// A Keccak STARK proof's succinct receipt is checked before the Keccak stage is given it: none,
+    /// garbage, another claim's (a real receipt of another run), or one of this job's claim that
+    /// does not verify is refused like a seal that does not verify (the card's failed attempt, its
+    /// worker recycled, the next attempt elsewhere), never handed to the CPU unit, which refused it
+    /// only after the lock and had it released on the caller's account.
+    #[tokio::test]
+    async fn a_keccak_proofs_succinct_receipt_is_checked_before_the_stage() {
+        let image = B256::repeat_byte(0x1d);
+        let journal = b"a journal".to_vec();
+        let with = |succinct: Option<Vec<u8>>| ProofOutput {
+            journal: journal.clone(),
+            seal: Vec::new(),
+            duration: std::time::Duration::from_secs(1),
+            cycles: 1,
+            succinct,
+        };
+        let refused = |r: Result<ProofOutput, SealDefect>| match r {
+            Err(SealDefect::Receipt(why)) => why,
+            Err(other) => panic!("refused otherwise: {other}"),
+            Ok(_) => panic!("taken"),
+        };
+        let keccak = |p| check_worker_proof(WorkerSeal::Unchecked, image, true, p);
+        let why = refused(keccak(with(None)).await);
+        assert!(why.contains("without the succinct receipt"), "{why}");
+        let why = refused(keccak(with(Some(vec![0xde, 0xad, 0xbe, 0xef]))).await);
+        assert!(why.contains("does not decode"), "{why}");
+        let why = refused(keccak(with(Some(vec![0; (4 << 20) + 1]))).await);
+        assert!(why.contains("over"), "{why}");
+        let other = forged_succinct(B256::repeat_byte(0x99));
+        let why = refused(keccak(with(Some(other))).await);
+        assert!(why.contains("proves claim"), "{why}");
+        let ours = forged_succinct(super::super::pq::claim_digest(image, &journal));
+        let why = refused(keccak(with(Some(ours))).await);
+        assert!(
+            why.contains("does not verify") || why.contains("did not finish"),
+            "{why}"
+        );
+        // A proof whose output wants none is not held to one.
+        assert!(
+            check_worker_proof(WorkerSeal::Unchecked, image, false, with(None))
+                .await
+                .is_ok()
+        );
+    }
+
     /// The attempt's proof comes back untouched when it verifies, and a refusal carries nothing of
     /// the worker's text: it must not read as the worker's own "invalid proof" or "out of memory"
     /// (those are retried on the same card, or on a larger one), but as a failure of the card.
@@ -439,12 +533,18 @@ mod tests {
     async fn a_refused_proof_is_the_cards_failure() {
         let (image, journal, proof) = real();
         let kind = WorkerSeal::Risc0Groth16;
-        let ok = check_worker_proof(kind, image, risc0_proof(journal.clone(), proof.clone()))
-            .await
-            .expect("the real proof");
+        let ok = check_worker_proof(
+            kind,
+            image,
+            false,
+            risc0_proof(journal.clone(), proof.clone()),
+        )
+        .await
+        .expect("the real proof");
         assert_eq!((ok.journal, ok.seal), (journal.clone(), proof));
 
-        let zeros = check_worker_proof(kind, image, risc0_proof(journal, vec![0u8; 256])).await;
+        let zeros =
+            check_worker_proof(kind, image, false, risc0_proof(journal, vec![0u8; 256])).await;
         assert_eq!(zeros.err(), Some(SealDefect::Unverified));
 
         for defect in [
@@ -455,6 +555,7 @@ mod tests {
             },
             SealDefect::Unverified,
             SealDefect::CheckDied,
+            SealDefect::Receipt("its succinct receipt does not decode".into()),
         ] {
             let e = anyhow::Error::new(SealRejected {
                 slot: Some("risc0:cuda:0".to_string()),
@@ -681,8 +782,8 @@ mod tests {
             .expect("process_job_lifecycle moved; move this with it")
             .1;
         let check = job
-            .find("fulfil::check_worker_proof(seal_kind, descriptor.programId, p).await")
-            .expect("the check of the attempt's proof");
+            .find("match fulfil::check_worker_proof(\n                        seal_kind,\n                        descriptor.programId,\n                        pq::output_kind(descriptor.proofSystemId).wants_succinct(),")
+            .expect("the check of the attempt's proof, its succinct receipt with it");
         let rejected = job
             .find("Err(anyhow::Error::new(fulfil::SealRejected {")
             .expect("a refusal is the attempt's error");

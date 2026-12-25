@@ -19450,7 +19450,14 @@ async fn process_job_lifecycle(
             // never fulfilled, and what would have been the fulfil's revert costs no gas.
             let proof_result = match proof_result {
                 Ok(p) => {
-                    match fulfil::check_worker_proof(seal_kind, descriptor.programId, p).await {
+                    match fulfil::check_worker_proof(
+                        seal_kind,
+                        descriptor.programId,
+                        pq::output_kind(descriptor.proofSystemId).wants_succinct(),
+                        p,
+                    )
+                    .await
+                    {
                         Ok(p) => Ok(p),
                         Err(defect) => {
                             // The worker that returned it is not given another proof: it is ended

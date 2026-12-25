@@ -297,6 +297,43 @@ pub(super) fn host_check(stark_receipt: &[u8], claim: B256) -> Result<HostChecke
     })
 }
 
+/// The largest succinct receipt taken from a risc0 worker (the CPU unit's `Rewrap` takes no more):
+/// a Poseidon2 succinct receipt is about 220 KB serialized.
+const MAX_WORKER_SUCCINCT_BYTES: usize = 4 << 20;
+
+/// The succinct receipt a risc0 worker returned with a Keccak STARK job's proof, checked in the
+/// miner before the Keccak stage is given it: at most [`MAX_WORKER_SUCCINCT_BYTES`], decoding, for
+/// this job's claim (`ReceiptClaim::ok(image_id, sha256(journal))`), and verifying (its seal, under
+/// the linked risc0's verifier parameters). A worker a guest took over can return anything there,
+/// another claim's receipt included; the CPU unit then refused it after the lock, and the lock was
+/// released on it with the caller and the card blamed, by every Keccak job sent to that worker
+/// until its recycle. `Err` says what is wrong, in the miner's words.
+pub(super) fn check_succinct(receipt: &[u8], image_id: B256, journal: &[u8]) -> Result<(), String> {
+    if receipt.len() > MAX_WORKER_SUCCINCT_BYTES {
+        return Err(format!(
+            "its succinct receipt is {} bytes, over {MAX_WORKER_SUCCINCT_BYTES}",
+            receipt.len()
+        ));
+    }
+    let r: risc0_zkvm::SuccinctReceipt<risc0_zkvm::ReceiptClaim> = bincode::deserialize(receipt)
+        .map_err(|_| "its succinct receipt does not decode".to_string())?;
+    let want = claim_digest(image_id, journal);
+    let got = B256::from_slice(r.claim.digest().as_bytes());
+    if got != want {
+        return Err(format!(
+            "its succinct receipt proves claim {got}, not this job's {want}"
+        ));
+    }
+    // Run on what a worker sent: a verifier that panics on it is a refusal, not the miner's end.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.verify_integrity_with_context(&risc0_zkvm::VerifierContext::default())
+    })) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err("its succinct receipt does not verify".into()),
+        Err(_) => Err("the check of its succinct receipt did not finish".into()),
+    }
+}
+
 /// A seal encoded for the Facts registry and checked locally.
 pub(super) struct Encoded {
     pub fixed: Vec<u8>,

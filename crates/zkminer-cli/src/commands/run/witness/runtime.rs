@@ -6057,6 +6057,7 @@ impl WitnessRuntime {
                 .iter()
                 .find(|r| r.exit == GuestExit::Halted(0))
                 .ok_or_else(|| anyhow!("the bundle has no provable po2"))?;
+            let expect_journal = first.journal_sha256.0;
             let wp = WitnessProve {
                 input_path: input_path.to_string_lossy().into_owned(),
                 prefix: l
@@ -6159,6 +6160,7 @@ impl WitnessRuntime {
                             segment_need(l.record.po2_results.iter().map(|r| r.segment_bytes)),
                         ))
             });
+            let ran_before = ran;
             ran |= res.as_ref().map_or_else(
                 |e| !refused_before_start(e) && !dispatched_nowhere(e, used.as_ref()) && !outside,
                 |_| true,
@@ -6186,6 +6188,52 @@ impl WitnessRuntime {
                     continue;
                 }
                 Ok(WitnessProveOutcome::Proved(p)) => {
+                    // The worker's word for its proof is checked before anything is built on it:
+                    // the journal it proved must be the bundle's (the one it was told to prove),
+                    // and a Keccak STARK output's succinct receipt one of this job's claim that
+                    // verifies. A worker a guest took over (another requester's, perhaps: it
+                    // serves up to 20 proofs) answers otherwise: it is ended, and the lock is
+                    // proven again elsewhere, never on the caller's account.
+                    let p = match worker_proof_defect(
+                        &p,
+                        expect_journal,
+                        l.descriptor.programId,
+                        output,
+                    )
+                    .await
+                    {
+                        None => p,
+                        Some(why) => {
+                            tracing::warn!(
+                                "witness lock {}: the proof from {} is refused ({why}); ending that worker",
+                                short(jid),
+                                used.as_deref().unwrap_or("its worker")
+                            );
+                            if let Some(k) = used.clone() {
+                                let pool = pool.clone();
+                                let slot = k.clone();
+                                tokio::task::spawn_blocking(move || pool.recycle_slot(&slot));
+                                if !excluded.contains(&k) {
+                                    excluded.push(k);
+                                }
+                            }
+                            // Not a run of the guest that failed.
+                            ran = ran_before;
+                            let refused = LockFailure::outside(
+                                used.clone(),
+                                PostLockFailureClass::ProverCrash,
+                            );
+                            if attempt < run::MAX_PROVE_ATTEMPTS {
+                                continue;
+                            }
+                            l.failure = Some(guest_failure.take().unwrap_or(refused));
+                            bail!(
+                                "proving witness lock {} failed after {attempt} attempt(s): the miner refused \
+                                 what its worker returned ({why})",
+                                short(jid)
+                            );
+                        }
+                    };
                     let on_quarantined = used.as_ref().is_some_and(|s| quarantined.contains(s));
                     return Ok(Proved {
                         proof: p,
@@ -8361,6 +8409,34 @@ fn refused_before_start(e: &anyhow::Error) -> bool {
             .is_some_and(|d| d.before_start)
 }
 
+/// What is wrong with the proof a witness lock's worker returned, in the miner's words, if
+/// anything: its journal is not the bundle's (`expect_journal`, the hash the worker was told its
+/// execution must reach), or (an `output` that wants one) its succinct receipt is missing, not of
+/// the job's claim, or does not verify (`run::fulfil::receipt_defect`). A worker answered with
+/// the proof of another run as this job's: published, its journal was held to none of the limits
+/// the claim was judged on.
+async fn worker_proof_defect(
+    p: &ProofOutput,
+    expect_journal: [u8; 32],
+    program_id: B256,
+    output: zkminer_prover_protocol::OutputKind,
+) -> Option<String> {
+    if <[u8; 32]>::from(Sha256::digest(&p.journal)) != expect_journal {
+        return Some(format!(
+            "its {}-byte journal is not the bundle's",
+            p.journal.len()
+        ));
+    }
+    if !output.wants_succinct() {
+        return None;
+    }
+    let proof = p.clone();
+    blocking(move || run::fulfil::receipt_defect(program_id, &proof))
+        .await
+        .unwrap_or(Some(run::fulfil::SealDefect::CheckDied))
+        .map(|d| d.to_string())
+}
+
 /// A lock kept through a pause after its lifecycle failed (`run::is_pause_kept`): the brain drives
 /// it again after the lift. Driven by the store pass meanwhile, it ran the proof that had failed
 /// again every five minutes, while the fulfil could not land until the lift anyway.
@@ -9714,6 +9790,53 @@ mod tests {
         rt.shutdown();
         assert!(!rt.drive_recovered(B256::repeat_byte(0x61)));
         assert!(rt.owned_jobs().is_empty());
+    }
+
+    /// What a witness lock's worker returns is held to the bundle before anything is built on it:
+    /// the journal it proved must be the bundle's (another run's was published, held to none of the
+    /// limits the claim was judged on), and a Keccak STARK output's succinct receipt must be there
+    /// and the job's (its checks: `fulfil::a_keccak_proofs_succinct_receipt_is_checked...`). A
+    /// refusal ends that worker and proves the lock again elsewhere, never on the caller's account.
+    #[tokio::test]
+    async fn a_proof_of_another_run_from_the_worker_is_refused() {
+        use zkminer_prover_protocol::OutputKind;
+        let journal = b"the bundle's journal".to_vec();
+        let expect: [u8; 32] = Sha256::digest(&journal).into();
+        let proof = |journal: &[u8], succinct: Option<Vec<u8>>| ProofOutput {
+            journal: journal.to_vec(),
+            seal: Vec::new(),
+            duration: Duration::from_secs(1),
+            cycles: 1,
+            succinct,
+        };
+        let groth16 = OutputKind::Groth16;
+        assert_eq!(
+            worker_proof_defect(&proof(&journal, None), expect, B256::ZERO, groth16).await,
+            None
+        );
+        let other =
+            worker_proof_defect(&proof(b"another run's", None), expect, B256::ZERO, groth16).await;
+        assert!(other.is_some_and(|w| w.contains("not the bundle's")));
+        let keccak = OutputKind::KeccakStark;
+        let missing = worker_proof_defect(&proof(&journal, None), expect, B256::ZERO, keccak).await;
+        assert!(missing.is_some_and(|w| w.contains("succinct receipt")));
+        let garbage = worker_proof_defect(
+            &proof(&journal, Some(vec![1, 2, 3])),
+            expect,
+            B256::ZERO,
+            keccak,
+        )
+        .await;
+        assert!(garbage.is_some_and(|w| w.contains("does not decode")));
+        // In the loop: checked before the proof is returned; a refusal recycles the worker and is
+        // this host's (counted apart), not the caller's.
+        let src = include_str!("runtime.rs");
+        let arm = &src[src.find("Ok(WitnessProveOutcome::Proved(p)) => {").unwrap()..];
+        let ok = arm.find("return Ok(Proved {").unwrap();
+        let check = arm.find("worker_proof_defect(").unwrap();
+        assert!(check < ok);
+        assert!(arm[..ok].contains("pool.recycle_slot(&slot)"));
+        assert!(arm[..ok].contains("LockFailure::outside("));
     }
 
     /// A failure this host's by the dispatcher's account (memory another program took, a proof
