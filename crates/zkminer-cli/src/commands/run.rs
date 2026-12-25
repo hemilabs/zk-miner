@@ -2293,8 +2293,9 @@ fn enforce_per_key_cap<K: std::hash::Hash + Eq + Copy>(
     if counts.values().all(|&c| c <= per_key) {
         return;
     }
-    let mut by_key: HashMap<K, Vec<((u128, bool), usize, alloy::primitives::B256)>> =
-        HashMap::new();
+    // (key, place in `v`, job) of each over-cap key's jobs.
+    type Ranked = ((u128, bool), usize, alloy::primitives::B256);
+    let mut by_key: HashMap<K, Vec<Ranked>> = HashMap::new();
     for (i, j) in v.iter().enumerate() {
         if counts[&key(j)] > per_key {
             by_key
