@@ -4309,9 +4309,11 @@ impl WitnessRuntime {
             };
             if let Some(t) = &keccak {
                 let window = rec.fulfillment_timeout.saturating_sub(run::DEADLINE_FULFILL_MARGIN_SECS);
+                // The sessions ahead are this host's own queued Keccak locks, which drain: a
+                // deferral, not a judgement of the job (`DeadlineMargin` is final for 8 days).
                 if window < t.capacity_secs {
                     return Err((
-                        SkipReason::DeadlineMargin,
+                        SkipReason::NotAdmitted,
                         format!(
                             "its {window} s window cannot hold the Keccak STARK sessions ahead of it ({} s)",
                             t.capacity_secs
@@ -4357,9 +4359,12 @@ impl WitnessRuntime {
                     format!("about {prove_secs} s to prove, at or over the {timeout} s per-attempt proving timeout"),
                 ));
             }
+            // On the cards enabled now, at their rates and the margin set now: this host's limit as
+            // the watchdog's is (a card switched back on, a benchmark row or a margin changes it), not
+            // a deadline that gets closer (an Open job's window starts at its lock).
             if !deadline_fits(rec.fulfillment_timeout, prove_secs.saturating_add(after_proof), run::DEADLINE_FULFILL_MARGIN_SECS, run::MIN_ATTEMPT_BUDGET_SECS) {
                 return Err((
-                    SkipReason::DeadlineMargin,
+                    SkipReason::LimitsAboveHostMaxima,
                     if after_proof == 0 {
                         format!("about {prove_secs} s to prove in a {} s window", rec.fulfillment_timeout)
                     } else {
@@ -4598,9 +4603,10 @@ impl WitnessRuntime {
             let window = gate
                 .window
                 .saturating_sub(run::DEADLINE_FULFILL_MARGIN_SECS);
+            // As at the claim gate: the sessions ahead drain, and a wait for the card ends.
             if window < terms.capacity_secs {
                 return Err((
-                    SkipReason::DeadlineMargin,
+                    SkipReason::NotAdmitted,
                     format!(
                         "its {window} s window cannot hold the Keccak STARK sessions ahead of it ({} s)",
                         terms.capacity_secs
@@ -4614,7 +4620,7 @@ impl WitnessRuntime {
                 run::MIN_ATTEMPT_BUDGET_SECS,
             ) {
                 return Err((
-                    SkipReason::DeadlineMargin,
+                    SkipReason::NotAdmitted,
                     format!(
                         "about {before_stage} s to its proof's end (with any wait for its card) and {} s for the Keccak STARK stage and upload in a {} s window",
                         terms.window_secs, gate.window
@@ -9603,6 +9609,25 @@ mod tests {
         rt.shutdown();
         assert!(!rt.drive_recovered(B256::repeat_byte(0x61)));
         assert!(rt.owned_jobs().is_empty());
+    }
+
+    /// The deadline checks before a claim judge this host as it is now (the cards enabled, their
+    /// rates, the margin, its own queued Keccak STARK sessions), not the job, whose window starts at
+    /// its lock: their refusals are looked at again, never final. `DeadlineMargin` was final at once,
+    /// for 8 days: a card switched off for a minute declined every witness job judged meanwhile.
+    #[test]
+    fn the_deadline_checks_before_a_claim_are_not_final() {
+        for reason in [SkipReason::LimitsAboveHostMaxima, SkipReason::NotAdmitted] {
+            for prior in 0..20 {
+                assert!(
+                    !verdict_plan(reason, prior, 0.0).final_verdict,
+                    "{reason:?}"
+                );
+            }
+        }
+        let src = include_str!("runtime.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests {").unwrap()];
+        assert!(!code.contains("SkipReason::DeadlineMargin"));
     }
 
     /// A lock counts once against its caller however often it is driven again after its failure
