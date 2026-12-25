@@ -565,6 +565,44 @@ impl RefreshAge {
     }
 }
 
+/// How long ago the last state refresh landed, counted on awake time from when this watch first saw
+/// it: the wall age the watch judges ([`RefreshAge`] for an idle miner) is never below it. Its
+/// wall-clock stamp alone misleads twice: one stamped ahead of a clock stepped back read as age 0
+/// until the clock caught up (no CHAIN-UNREACHABLE, no LOCK-AT-RISK, a false "reachable again"),
+/// and after the PC slept the first tick read the sleep as an outage before any refresh could land
+/// (workers stopped, a recycle recorded that held back a real one).
+struct SeenAge {
+    seen: Option<chrono::DateTime<chrono::Utc>>,
+    /// Its wall-clock age when first seen (never below zero).
+    base: Duration,
+    mark: zkminer_prover::slept::AwakeMark,
+}
+
+impl SeenAge {
+    fn new() -> Self {
+        Self {
+            seen: None,
+            base: Duration::ZERO,
+            mark: zkminer_prover::slept::AwakeMark::now(),
+        }
+    }
+
+    /// The age of the refresh stamped `last`, read at `wall_now`.
+    fn age(
+        &mut self,
+        last: Option<chrono::DateTime<chrono::Utc>>,
+        wall_now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<Duration> {
+        let last = last?;
+        if self.seen != Some(last) {
+            self.seen = Some(last);
+            self.base = (wall_now - last).to_std().unwrap_or(Duration::ZERO);
+            self.mark = zkminer_prover::slept::AwakeMark::now();
+        }
+        Some(self.base.saturating_add(self.mark.elapsed()))
+    }
+}
+
 /// Run the watch until aborted: every few seconds, the age of the last refresh and the journal's
 /// locks, and the pages (and, on Windows, the worker recycle) they call for.
 pub(crate) fn spawn(
@@ -580,14 +618,19 @@ pub(crate) fn spawn(
         let mut unread_noted: Option<Instant> = None;
         let awake = zkminer_prover::slept::AwakeMark::now();
         let mut refresh_age = RefreshAge::default();
+        let mut seen_age = SeenAge::new();
         let mut tick = tokio::time::interval(TICK);
         // One look after a stall (a sleep of the PC), then every TICK from it.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             let last = state.read().await.last_refresh;
-            let wall_age =
-                last.map(|t| (chrono::Utc::now() - t).to_std().unwrap_or(Duration::ZERO));
+            // The wall age, never below the age on awake time since the refresh was first seen: a
+            // refresh stamped ahead of a clock stepped back still ages ([`SeenAge`]).
+            let seen = seen_age.age(last, chrono::Utc::now());
+            let wall_age = last
+                .map(|t| (chrono::Utc::now() - t).to_std().unwrap_or(Duration::ZERO))
+                .map(|w| seen.map_or(w, |s| w.max(s)));
             let idle_age = refresh_age.idle_age(last, wall_age, awake.elapsed());
             let held: Vec<HeldLock> = {
                 let j = journal.lock().unwrap_or_else(|p| p.into_inner());
@@ -721,6 +764,26 @@ mod tests {
     use super::*;
 
     const MARGIN: u64 = 600;
+
+    /// A refresh stamped ahead of the clock (stepped back) ages from when it is seen, not from
+    /// when the clock catches up; one seen again keeps its age; a new one starts from its own.
+    #[test]
+    fn a_refresh_stamped_ahead_of_the_clock_still_ages() {
+        let now = chrono::Utc::now();
+        let mut a = SeenAge::new();
+        assert_eq!(a.age(None, now), None);
+        let ahead = now + chrono::Duration::hours(1);
+        let first = a.age(Some(ahead), now).unwrap();
+        assert!(first < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(a.age(Some(ahead), now).unwrap() >= Duration::from_millis(30));
+        let old = now - chrono::Duration::seconds(90);
+        let aged = a.age(Some(old), now).unwrap();
+        assert!(aged >= Duration::from_secs(90) && aged < Duration::from_secs(91));
+        let src = include_str!("chain_watch.rs");
+        assert!(src.contains("let seen = seen_age.age(last, chrono::Utc::now());"));
+        assert!(src.contains(".map(|w| seen.map_or(w, |s| w.max(s)));"));
+    }
 
     fn lock(b: u8, cutoff: u64) -> HeldLock {
         HeldLock {
