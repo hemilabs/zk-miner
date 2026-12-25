@@ -21518,8 +21518,10 @@ async fn process_job_lifecycle(
                 if refresh_lock_deadline(client, state, journal, job_id, &mut lock_deadline).await {
                     continue;
                 }
-                if clock_stopped_or_unknown(client, fulfill_proof_system, b).await {
-                    tokio::time::sleep(FULFIL_RETRY_WAIT).await;
+                if let Some(wait) =
+                    fulfil_tail_wait(read_clock_stopped(client, fulfill_proof_system).await, b)
+                {
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
                 // Nothing of the fulfil was sent (the endpoint failed this round) and a whole
@@ -21706,6 +21708,33 @@ fn effective_cutoff(view: &zkminer_contracts::bindings::JobStatusView) -> u64 {
     }
 }
 
+/// Whether the fulfil loop's last round waits before it releases, and how long, given the job's
+/// clock (`stopped`: `None` when unreadable) and the `budget` left to the release point: the usual
+/// wait while the clock is stopped (its budget is not shrinking); with an unreadable clock and some
+/// budget left, at most that budget, as the budget may be shrinking and a full wait started the
+/// release late, out of the slack its ladder keeps for slow RPC; else none (release now).
+fn fulfil_tail_wait(stopped: Option<bool>, budget: Duration) -> Option<Duration> {
+    match stopped {
+        Some(true) => Some(FULFIL_RETRY_WAIT),
+        Some(false) => None,
+        None if budget.is_zero() => None,
+        None => Some(FULFIL_RETRY_WAIT.min(budget)),
+    }
+}
+
+/// Whether the job's clock is stopped (a hold, a resume grace): `None` when it cannot be read
+/// (two tries).
+async fn read_clock_stopped(client: &ChainClient, proof_system_id: B256) -> Option<bool> {
+    for i in 0..2 {
+        match client.job_clock_state(proof_system_id).await {
+            Ok(c) => return Some(c.hold.is_some() || c.tail > 0),
+            Err(_) if i == 0 => tokio::time::sleep(Duration::from_secs(2)).await,
+            Err(_) => {}
+        }
+    }
+    None
+}
+
 /// For the fulfil loop's "window closing" exits: true while the job's clock is stopped (a hold, a
 /// resume grace) — or while its state is UNREADABLE and some budget is still left. An exit throws the
 /// finished proof away (release_and_clean would just KEEP the lock during a pause), so one failed read
@@ -21715,14 +21744,9 @@ async fn clock_stopped_or_unknown(
     proof_system_id: B256,
     budget: Duration,
 ) -> bool {
-    for i in 0..2 {
-        match client.job_clock_state(proof_system_id).await {
-            Ok(c) => return c.hold.is_some() || c.tail > 0,
-            Err(_) if i == 0 => tokio::time::sleep(Duration::from_secs(2)).await,
-            Err(_) => {}
-        }
-    }
-    !budget.is_zero()
+    read_clock_stopped(client, proof_system_id)
+        .await
+        .unwrap_or(!budget.is_zero())
 }
 
 /// Re-read a lock's EFFECTIVE cutoff and, if it moved out (pause credit, a Disabled window, a
@@ -29437,6 +29461,21 @@ async fn release_and_clean_with_nonce(",
             1,
             "only a journal entry gone"
         );
+    }
+
+    /// The fulfil loop's last wait never sleeps past the release point on an unreadable clock;
+    /// a stopped clock keeps the usual wait; a running one releases now.
+    #[test]
+    fn the_fulfil_tail_never_sleeps_past_the_release_point_on_an_unreadable_clock() {
+        let five = Duration::from_secs(5);
+        assert_eq!(fulfil_tail_wait(None, five), Some(five));
+        assert_eq!(fulfil_tail_wait(None, Duration::ZERO), None);
+        assert_eq!(
+            fulfil_tail_wait(None, Duration::from_secs(80)),
+            Some(FULFIL_RETRY_WAIT)
+        );
+        assert_eq!(fulfil_tail_wait(Some(true), five), Some(FULFIL_RETRY_WAIT));
+        assert_eq!(fulfil_tail_wait(Some(false), five), None);
     }
 
     /// A panic on the proving thread is raised again in the lifecycle (whose catch applies the
