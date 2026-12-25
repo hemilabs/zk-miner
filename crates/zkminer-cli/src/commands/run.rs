@@ -7889,8 +7889,15 @@ fn next_learned_rate(
     }
     let sample = cycles as f64 / net;
     let Some(bench) = bench else {
-        let prev = prev.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(sample);
-        return Some(prev + OBSERVED_THROUGHPUT_WEIGHT * (sample - prev));
+        // No benchmark to hold it to, and the proof's cycles and seconds are its worker's word:
+        // the rate is held to a fixed range (`held_unbenchmarked_rate`).
+        let held = zkminer_prover::benchmark::held_unbenchmarked_rate;
+        let sample = held(sample)?;
+        let prev = prev
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .and_then(held)
+            .unwrap_or(sample);
+        return held(prev + OBSERVED_THROUGHPUT_WEIGHT * (sample - prev));
     };
     let held = |r: f64| r.clamp(LEARNED_RATE_FLOOR * bench, LEARNED_RATE_CEILING * bench);
     let prev = held(prev.filter(|p| p.is_finite()).unwrap_or(bench));
@@ -8593,7 +8600,12 @@ async fn slot_estimates_for(
                 }
                 let secs = card_estimate_secs(backend, cycles, execute, rate, row)?;
                 used_observed |= rate.is_some_and(|r| r.is_finite() && r > 0.0);
-                Some((key, Duration::from_secs_f64(secs)))
+                // Seconds that are no time (negative, not a number, past what a `Duration`
+                // holds) are a slot the job is not started on, not a slot nothing is known of:
+                // the conversion used to panic, which left the job with no estimates at all.
+                let longest = zkminer_prover::dispatcher::MAX_SLOT_ESTIMATE;
+                let takes = Duration::try_from_secs_f64(secs).map_or(longest, |d| d.min(longest));
+                Some((key, takes))
             })
             .collect();
         (estimates, used_observed)

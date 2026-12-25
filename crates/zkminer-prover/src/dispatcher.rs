@@ -5771,6 +5771,14 @@ impl WorkerPool {
     }
 }
 
+/// The longest estimate the card line takes for a job on a slot (`with_slot_estimates`), and the
+/// furthest ahead a proof's stage reports put its end (`eta_from_progress`): thirty days, which no
+/// deadline admits. A longer one is held to it, so that adding estimates to the clock
+/// (`finishes_in_time`, `better_card_soon_by`, a card's expected free time) stays far from what an
+/// `Instant` holds on every platform, whatever figure an estimate was made from: an estimate
+/// past it panicked the dispatch of every proof it was made for.
+pub const MAX_SLOT_ESTIMATE: Duration = Duration::from_secs(30 * 24 * 3600);
+
 thread_local! {
     /// How long the job being dispatched on this thread would take on each slot (by slot key), for
     /// `prove_min_vram`: set by `with_slot_estimates` around the call.
@@ -5781,7 +5789,14 @@ thread_local! {
 /// Run `f` (a `prove_min_vram` call) with `estimates`, how long the job would take on each slot by
 /// slot key: it is then started only on a slot where it can finish before its `abort_at`, and waits
 /// in the card line by its latest possible start. Without them every slot counts as fast enough.
-pub fn with_slot_estimates<R>(estimates: HashMap<String, Duration>, f: impl FnOnce() -> R) -> R {
+pub fn with_slot_estimates<R>(
+    mut estimates: HashMap<String, Duration>,
+    f: impl FnOnce() -> R,
+) -> R {
+    // Held to a time the clock can carry (`MAX_SLOT_ESTIMATE`).
+    for takes in estimates.values_mut() {
+        *takes = (*takes).min(MAX_SLOT_ESTIMATE);
+    }
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
@@ -6001,7 +6016,10 @@ fn slot_estimate(key: &str) -> Option<Duration> {
 /// either is unknown.
 fn finishes_in_time(key: &str, abort_at: Option<Instant>) -> bool {
     match (abort_at, slot_estimate(key)) {
-        (Some(abort), Some(takes)) => Instant::now() + takes <= abort,
+        // An end the clock cannot carry is after every deadline.
+        (Some(abort), Some(takes)) => Instant::now()
+            .checked_add(takes)
+            .is_some_and(|end| end <= abort),
         _ => true,
     }
 }
@@ -6044,7 +6062,10 @@ impl CardWaiter {
 fn affords_first(takes: Option<Duration>, latest_start: Option<Instant>, now: Instant) -> bool {
     match (takes, latest_start) {
         (_, None) => true,
-        (Some(takes), Some(latest)) => now + WORKER_SWITCH_COST + takes <= latest,
+        (Some(takes), Some(latest)) => now
+            .checked_add(WORKER_SWITCH_COST)
+            .and_then(|at| at.checked_add(takes))
+            .is_some_and(|end| end <= latest),
         (None, Some(_)) => false,
     }
 }
@@ -6189,16 +6210,23 @@ fn eta_from_progress(
             let counted = report.done.checked_sub(first).filter(|n| *n > 0)?;
             let spent = now.saturating_duration_since(began);
             let per_unit = spent.as_secs_f64() / f64::from(counted);
-            track.stark_secs = Some(Duration::from_secs_f64(per_unit * f64::from(report.done)));
+            // The counts are the worker's: what they extrapolate to is held to a time the clock
+            // can carry (`MAX_SLOT_ESTIMATE`).
+            let held = |secs: f64| {
+                Duration::try_from_secs_f64(secs)
+                    .map_or(MAX_SLOT_ESTIMATE, |d| d.min(MAX_SLOT_ESTIMATE))
+            };
+            track.stark_secs = Some(held(per_unit * f64::from(report.done)));
             if !report.total_final || report.total < report.done {
                 return None;
             }
-            let left = Duration::from_secs_f64(per_unit * f64::from(report.total - report.done));
-            Some(now + left + tail(track.stark_secs))
+            let left = held(per_unit * f64::from(report.total - report.done));
+            now.checked_add(left)?
+                .checked_add(tail(track.stark_secs).min(MAX_SLOT_ESTIMATE))
         }
         ProveStage::Finish => {
             let began = *track.finish_began.get_or_insert(now);
-            Some(began + tail(track.stark_secs))
+            began.checked_add(tail(track.stark_secs).min(MAX_SLOT_ESTIMATE))
         }
         _ => None,
     }
@@ -8591,6 +8619,7 @@ impl WorkerPool {
         // W7-M10: a calibration measures the Mac at its idle tier, like a benchmark.
         Self::metal_idle_tier_for_benchmark(&mut slot, entry, key);
         self.ensure_alive(&mut slot, entry)?;
+        self.fresh_worker_for_figures(key, &mut slot, entry, "calibration")?;
         if let Some(h) = slot.handle.as_ref() {
             entry.publish_pid(h.pid());
         }
@@ -8694,20 +8723,29 @@ impl WorkerPool {
             }
         }
         match resp {
+            // The size is the one asked for, whatever the answer names; its cycles and seconds
+            // are held to what a proof measures (`benchmark::calibration_problem`), as a
+            // benchmark row's are: the sample is saved and sizes every later risc0 job.
             Ok(WorkerResponse::CalibrationResult {
-                po2,
                 segment_count,
                 total_cycles,
                 prove_duration_secs,
                 ..
             }) => {
+                if let Some(why) =
+                    crate::benchmark::calibration_problem(total_cycles, prove_duration_secs)
+                {
+                    return Err(anyhow::anyhow!(
+                        "{key}: its calibration result at po2 {po2} is not one a proof gives: {why}"
+                    ));
+                }
                 slot.consecutive_failures = 0;
                 Ok(crate::benchmark::Po2Sample {
                     po2,
                     total_cycles,
                     segment_count,
                     duration_secs: prove_duration_secs,
-                    throughput: total_cycles as f64 / prove_duration_secs.max(1e-9),
+                    throughput: total_cycles as f64 / prove_duration_secs,
                     vram_peak_bytes: (peak > 0).then_some(peak),
                     vram_available_bytes: available_at_start,
                     steady: false,
@@ -9279,18 +9317,83 @@ impl WorkerPool {
         }
     }
 
+    /// Replaces the slot's worker with a fresh one before a `what` (a benchmark or a calibration)
+    /// when it has been sent a requester's guest.
+    ///
+    /// What the worker answers here is saved and prices every later job on its card, of every
+    /// submitter, past this run. A guest may take over the worker that runs it, so those figures
+    /// are asked of a worker that has run none. One that has only answered the miner's own
+    /// commands is kept: a benchmark after a start, or after another, pays for no extra start.
+    fn fresh_worker_for_figures(
+        &self,
+        key: &str,
+        slot: &mut WorkerSlot,
+        entry: &WorkerEntry,
+        what: &str,
+    ) -> Result<()> {
+        if !slot.handle.as_ref().is_some_and(|h| h.was_sent_a_guest()) {
+            return Ok(());
+        }
+        tracing::info!(
+            "{key}: starting a fresh worker for the {what}: its figures price every later job, \
+             and this worker has run requesters' guests"
+        );
+        // Read with the worker alive and credited: what must be back before the next one starts.
+        let before = self.read_card(key).map(|c| c.available_to(key));
+        // PID first: the kill reaps, after which the number may be reused.
+        entry.clear_pid();
+        if let Some(h) = slot.handle.as_mut() {
+            h.retire();
+        }
+        Self::mark_slot_dead(slot, entry);
+        self.await_own_vram_release(key, before, None);
+        self.ensure_alive(slot, entry)?;
+        Ok(())
+    }
+
     /// Sends one `Benchmark` request, proving at `po2` (risc0), and waits for its answer: `Err`
     /// when the worker stopped answering, `Ok(Err)` with its message when it answered with an
-    /// error.
+    /// error, or with rows that are not ones a benchmark of `programs` gives
+    /// (`benchmark::checked_benchmark_rows`: the rows returned are the checked ones).
+    ///
+    /// `on_progress(row, index, total)` is called once for each program asked for, with its
+    /// checked row and its place in the request, when the worker reports it done: a row for a
+    /// program not asked for, a second one for the same program or one that fails the check is
+    /// passed over, and more rows than programs fail the read (`WorkerHandle::recv_benchmark`).
     fn benchmark_request(
         handle: &mut WorkerHandle,
         programs: Vec<zkminer_prover_protocol::BenchmarkProgramSpec>,
         po2: Option<u8>,
         on_progress: &dyn Fn(&BenchmarkEntry, u32, u32),
     ) -> Result<std::result::Result<Vec<BenchmarkEntry>, (ErrorKind, String)>> {
+        let backend = handle.backend.clone();
+        let asked = programs.clone();
         handle.send(&WorkerCommand::Benchmark { programs, po2 })?;
-        Ok(match handle.recv_benchmark(on_progress)? {
-            WorkerResponse::BenchmarkResult { results } => Ok(results),
+        let reported = std::cell::RefCell::new(Vec::<usize>::new());
+        let total = asked.len() as u32;
+        let answer = handle.recv_benchmark(asked.len(), &|row, _, _| {
+            let Some(at) = asked.iter().position(|s| s.name == row.program_name) else {
+                return;
+            };
+            if reported.borrow().contains(&at) {
+                return;
+            }
+            if let Ok(row) = crate::benchmark::checked_benchmark_row(&backend, &asked[at], row) {
+                reported.borrow_mut().push(at);
+                on_progress(&row, at as u32 + 1, total);
+            }
+        })?;
+        Ok(match answer {
+            WorkerResponse::BenchmarkResult { results } => {
+                crate::benchmark::checked_benchmark_rows(&backend, &asked, &results).map_err(
+                    |why| {
+                        (
+                            ErrorKind::ProtocolError,
+                            format!("its answer is not one a benchmark gives ({why})"),
+                        )
+                    },
+                )
+            }
             WorkerResponse::Error { kind, message, .. } => Err((kind, message)),
             other => Err((
                 ErrorKind::ProtocolError,
@@ -9427,6 +9530,7 @@ impl WorkerPool {
         self.sp1_benchmark_clean_level(key, &mut slot, entry);
         Self::metal_idle_tier_for_benchmark(&mut slot, entry, key);
         self.ensure_alive(&mut slot, entry)?;
+        self.fresh_worker_for_figures(key, &mut slot, entry, "benchmark")?;
 
         // Update external PID after ensure_alive (may have respawned)
         if let Some(h) = slot.handle.as_ref() {
@@ -9905,6 +10009,7 @@ impl WorkerPool {
         self.sp1_benchmark_clean_level(key, &mut slot, entry);
         Self::metal_idle_tier_for_benchmark(&mut slot, entry, key);
         self.ensure_alive(&mut slot, entry)?;
+        self.fresh_worker_for_figures(key, &mut slot, entry, "benchmark")?;
 
         // Update external PID after ensure_alive (may have respawned)
         if let Some(h) = slot.handle.as_ref() {
@@ -11433,9 +11538,9 @@ impl WorkerPool {
     fn note_card_eta(&self, key: &str) -> CardEtaGuard<'_> {
         let card = Self::card_of(key);
         let mut etas = self.card_eta.lock().unwrap_or_else(|e| e.into_inner());
-        match slot_estimate(key) {
-            Some(takes) => {
-                etas.insert(card.clone(), Instant::now() + takes);
+        match slot_estimate(key).and_then(|takes| Instant::now().checked_add(takes)) {
+            Some(free_at) => {
+                etas.insert(card.clone(), free_at);
             }
             None => {
                 etas.remove(&card);
@@ -29598,5 +29703,65 @@ mod sp1_proof_charge_tests {
                 }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_bound_tests {
+    use super::*;
+
+    /// An estimate made from a figure no benchmark measures (a wrap of 8.5e18 s in a saved file)
+    /// was added to the clock as it was, and the addition panicked in every proof's dispatch. It
+    /// is held where it enters, and then fits no deadline.
+    #[test]
+    fn an_estimate_the_clock_cannot_carry_is_held_and_fits_no_deadline() {
+        let estimates = HashMap::from([
+            ("risc0:cuda:0".to_string(), Duration::MAX),
+            ("risc0:cuda:1".to_string(), Duration::from_secs(60)),
+        ]);
+        with_slot_estimates(estimates, || {
+            assert_eq!(slot_estimate("risc0:cuda:0"), Some(MAX_SLOT_ESTIMATE));
+            assert_eq!(slot_estimate("risc0:cuda:1"), Some(Duration::from_secs(60)));
+            let in_an_hour = Instant::now() + Duration::from_secs(3600);
+            assert!(!finishes_in_time("risc0:cuda:0", Some(in_an_hour)));
+            assert!(finishes_in_time("risc0:cuda:1", Some(in_an_hour)));
+        });
+        let now = Instant::now();
+        let in_an_hour = Some(now + Duration::from_secs(3600));
+        assert!(!affords_first(Some(Duration::MAX), in_an_hour, now));
+        assert!(affords_first(
+            Some(Duration::from_secs(60)),
+            in_an_hour,
+            now
+        ));
+    }
+
+    /// A worker's stage counts are its own word: whatever they extrapolate to, the card's
+    /// expected free time stays a time the clock can carry.
+    #[test]
+    fn stage_counts_never_put_a_proofs_end_past_the_clock() {
+        use zkminer_prover_protocol::types::{ProveStage, StageReport};
+        let report = |stage, done, total| StageReport {
+            stage,
+            done,
+            total,
+            total_final: true,
+        };
+        let t0 = Instant::now();
+        let mut track = EtaTrack::default();
+        let first = report(ProveStage::Prove, 0, u32::MAX);
+        assert_eq!(
+            eta_from_progress(&mut track, first, t0, |_| Duration::MAX),
+            None
+        );
+        let later = t0 + Duration::from_secs(3600);
+        let second = report(ProveStage::Prove, 1, u32::MAX);
+        let eta =
+            eta_from_progress(&mut track, second, later, |_| Duration::MAX).expect("an estimate");
+        assert_eq!(eta, later + MAX_SLOT_ESTIMATE * 2);
+        let finish = report(ProveStage::Finish, 0, 0);
+        let eta =
+            eta_from_progress(&mut track, finish, later, |_| Duration::MAX).expect("an estimate");
+        assert_eq!(eta, later + MAX_SLOT_ESTIMATE);
     }
 }

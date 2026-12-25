@@ -2060,12 +2060,18 @@ impl WorkerHandle {
     /// Receive benchmark responses, forwarding BenchmarkProgress updates via callback.
     /// Returns the final BenchmarkResult response. A frame that is neither is logged by its kind
     /// and size, and the read fails at the sixteenth, as [`Self::recv_proof`]'s does.
+    ///
+    /// `max_progress`: the programs the request asked for. A worker sends one progress row for
+    /// each program it proved, so one more than that fails the read too: each row may re-arm the
+    /// benchmark's watchdog, which rows without end would keep from ever firing.
     pub fn recv_benchmark(
         &mut self,
+        max_progress: usize,
         on_progress: &dyn Fn(&zkminer_prover_protocol::BenchmarkEntry, u32, u32),
     ) -> Result<WorkerResponse> {
         const MAX_UNEXPECTED: u32 = 16;
         let mut unexpected: u32 = 0;
+        let mut progress: usize = 0;
         loop {
             let resp = self.recv()?;
             match &resp {
@@ -2074,6 +2080,14 @@ impl WorkerHandle {
                     program_index,
                     total_programs,
                 } => {
+                    progress += 1;
+                    if progress > max_progress {
+                        bail!(
+                            "Worker {} protocol desync: more progress rows than the \
+                             {max_progress} program(s) its benchmark request asked for",
+                            self.backend,
+                        );
+                    }
                     on_progress(entry, *program_index, *total_programs);
                 }
                 WorkerResponse::BenchmarkResult { .. } | WorkerResponse::Error { .. } => {

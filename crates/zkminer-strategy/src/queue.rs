@@ -75,8 +75,8 @@ pub fn place(slots: &[DeviceSlot], cycles: u64, unknown: Duration) -> Option<(St
     slots
         .iter()
         .map(|slot| {
-            let run = if cycles > 0 && slot.throughput > 0.0 {
-                Duration::from_secs_f64(cycles as f64 / slot.throughput)
+            let run = if cycles > 0 && crate::timing::usable_rate(slot.throughput) {
+                crate::timing::secs_or_infeasible(cycles as f64 / slot.throughput)
             } else {
                 unknown
             };
@@ -121,7 +121,7 @@ pub fn plan_admission(
         } else {
             fallback_throughput
         };
-        if tput <= 0.0 || estimated_cycles == 0 {
+        if !crate::timing::usable_rate(tput) || estimated_cycles == 0 {
             continue; // cannot estimate on this device; do not gamble the collateral
         }
         saw_usable_device = true;
@@ -134,8 +134,10 @@ pub fn plan_admission(
         }
         had_room = true;
 
-        let est = Duration::from_secs_f64(estimated_cycles as f64 / tput);
-        let safe_est = Duration::from_secs_f64(est.as_secs_f64() * safety_margin);
+        // Seconds that are no time (a rate of 1e-12, a margin that is not a number) are an
+        // estimate that fits no deadline (`secs_or_infeasible`), where they used to panic.
+        let est = crate::timing::secs_or_infeasible(estimated_cycles as f64 / tput);
+        let safe_est = crate::timing::secs_or_infeasible(est.as_secs_f64() * safety_margin);
         // Starts when the device frees; must FINISH inside the deadline from there.
         let finish = slot.backlog.saturating_add(safe_est);
         if finish >= time_remaining {
@@ -587,22 +589,52 @@ mod fallback_tests {
                 "fallback {bad} must refuse, not admit"
             );
         }
-        // And the pathological one: if INFINITY ever reached here it would admit with a
-        // zero-length estimate. Document the consequence so the caller-side guard is not
-        // quietly removed.
-        let admitted = plan_admission(
-            &unbenchmarked,
-            Duration::from_secs(300),
-            100_000_000_000,
-            Duration::from_secs(9999),
-            1.0,
-            f64::INFINITY,
-        );
-        assert_eq!(
-            admitted.map(|a| a.finishes_in),
-            Ok(Duration::ZERO),
-            "THIS is why the caller must collapse a non-finite min-fold to 0.0 before calling"
-        );
+        // And the pathological ones, refused here too: an infinite fallback used to admit with a
+        // zero-length estimate, and one that is not a number panicked the conversion. The
+        // caller's own guard is no longer the only one.
+        for bad in [f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                plan_admission(
+                    &unbenchmarked,
+                    Duration::from_secs(300),
+                    100_000_000_000,
+                    Duration::from_secs(9999),
+                    1.0,
+                    bad
+                ),
+                Err(Rejection::NoUsableDevice),
+                "fallback {bad} must refuse, not admit"
+            );
+        }
+    }
+
+    /// A rate too small to be one (1e-12 cycles a second, as a saved benchmark or a proof's own
+    /// figures may carry) is an estimate that fits no deadline, in the planner and in `place`.
+    /// Both used to panic on it, in the task that decides every claim.
+    #[test]
+    fn a_rate_too_small_to_be_one_panics_nothing() {
+        let slow = [DeviceSlot {
+            device_id: "gpu0".into(),
+            backlog: Duration::ZERO,
+            throughput: 1e-12,
+        }];
+        for margin in [1.2, f64::NAN, -1.0] {
+            assert_eq!(
+                plan_admission(
+                    &slow,
+                    Duration::from_secs(300),
+                    50_000_000,
+                    Duration::from_secs(9999),
+                    margin,
+                    0.0
+                ),
+                Err(Rejection::DeadlineInfeasible),
+                "margin {margin}"
+            );
+        }
+        let (device, finish) = place(&slow, 50_000_000, Duration::from_secs(60)).unwrap();
+        assert_eq!(device, "gpu0");
+        assert!(finish > Duration::from_secs(9999));
     }
 
     /// The fallback must be PESSIMISTIC — the slowest known card, not an average that includes

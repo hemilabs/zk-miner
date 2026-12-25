@@ -12,6 +12,193 @@ use std::time::{Duration, Instant};
 /// sent. See `zkminer_prover_protocol::suite`.
 pub use zkminer_prover_protocol::{BenchmarkProgram, BENCHMARK_PROGRAMS};
 
+/// The fastest rate the miner takes from a benchmark, a calibration or its saved file, in cycles
+/// per second: a thousand million, some two hundred times what the fastest card measured proves at
+/// (5.1 M on an RTX 5090). No measurement is near it. A figure above it is a fault of whatever
+/// reported it, and jobs priced with it would be claimed for a card that cannot finish them.
+pub const MAX_MEASURED_RATE: f64 = 1e9;
+
+/// The longest the miner takes one measured proof, or its wrap, to have run, in seconds: a day.
+pub const MAX_MEASURED_SECS: f64 = 86_400.0;
+
+/// Why `secs` is not how long a measured proof (or its wrap) took: not a number, negative, or more
+/// than [`MAX_MEASURED_SECS`]. `None` when it may be.
+fn secs_problem(secs: f64) -> Option<String> {
+    if !secs.is_finite() {
+        return Some("is not a number".to_string());
+    }
+    if secs < 0.0 {
+        return Some(format!("is negative ({secs:e} s)"));
+    }
+    (secs > MAX_MEASURED_SECS).then(|| format!("is {secs:e} s, more than a day"))
+}
+
+/// Why `rate` (cycles per second) is not one a card was measured at: not a number, negative, or
+/// more than [`MAX_MEASURED_RATE`]. `None` when it may be.
+fn rate_problem(rate: f64) -> Option<String> {
+    if !rate.is_finite() {
+        return Some("is not a number".to_string());
+    }
+    if rate < 0.0 {
+        return Some(format!("is negative ({rate:e} cycles/s)"));
+    }
+    (rate > MAX_MEASURED_RATE).then(|| format!("is {rate:e} cycles/s, more than any card proves"))
+}
+
+/// One row of a worker's answer to a `Benchmark` request, as the miner takes it for `spec`, the
+/// program of the request it answers, on a `backend` slot.
+///
+/// A benchmark's rows are saved and price every later job on the card, so only what the worker
+/// measured is its word: the cycles and the seconds, which must be ones a proof can take. The
+/// name, the weight and the precompile flag are the request's; the rate is `cycles / seconds`,
+/// divided here; the wrap time is taken only where the request asked for one; and the row is
+/// filed under the slot's backend (`simulated` alone is kept, which marks rows that are no
+/// measurement and are discarded: `dispatcher::simulated_benchmark_reason`).
+pub fn checked_benchmark_row(
+    backend: &str,
+    spec: &zkminer_prover_protocol::BenchmarkProgramSpec,
+    row: &zkminer_prover_protocol::BenchmarkEntry,
+) -> Result<zkminer_prover_protocol::BenchmarkEntry, String> {
+    let name = &spec.name;
+    if row.cycles == 0 {
+        return Err(format!("{name}: it reports no cycles"));
+    }
+    if let Some(why) = secs_problem(row.duration_secs) {
+        return Err(format!("{name}: its proving time {why}"));
+    }
+    if row.duration_secs <= 0.0 {
+        return Err(format!("{name}: its proving time is zero"));
+    }
+    let throughput = row.cycles as f64 / row.duration_secs;
+    if let Some(why) = rate_problem(throughput) {
+        return Err(format!("{name}: its rate {why}"));
+    }
+    let wrap_secs = row.wrap_secs.filter(|_| spec.measure_wrap);
+    if let Some(why) = wrap_secs.and_then(secs_problem) {
+        return Err(format!("{name}: its wrap time {why}"));
+    }
+    Ok(zkminer_prover_protocol::BenchmarkEntry {
+        program_name: spec.name.clone(),
+        prover_backend: if row.prover_backend == "simulated" {
+            "simulated".to_string()
+        } else {
+            backend.to_string()
+        },
+        cycles: row.cycles,
+        duration_secs: row.duration_secs,
+        throughput,
+        weight: spec.weight,
+        precompile: spec.precompile,
+        wrap_secs,
+        power_state: row.power_state,
+    })
+}
+
+/// A worker's answer to a `Benchmark` request for `asked`, as the miner takes it
+/// ([`checked_benchmark_row`]): each row is one of the programs asked for, and none comes twice.
+/// A program may be missing (a worker leaves out one that failed to prove; the suite is then
+/// incomplete, which its caller reports). `Err` says which row is not one a benchmark gives; it
+/// quotes nothing of the worker's but its figures.
+pub fn checked_benchmark_rows(
+    backend: &str,
+    asked: &[zkminer_prover_protocol::BenchmarkProgramSpec],
+    rows: &[zkminer_prover_protocol::BenchmarkEntry],
+) -> Result<Vec<zkminer_prover_protocol::BenchmarkEntry>, String> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut checked = Vec::with_capacity(rows.len().min(asked.len()));
+    for row in rows {
+        let Some(spec) = asked.iter().find(|s| s.name == row.program_name) else {
+            return Err("a row for a program that was not asked for".to_string());
+        };
+        if seen.contains(&spec.name.as_str()) {
+            return Err(format!("{}: answered twice", spec.name));
+        }
+        seen.push(&spec.name);
+        checked.push(checked_benchmark_row(backend, spec, row)?);
+    }
+    Ok(checked)
+}
+
+/// Why a calibration proof's result (`total_cycles` in `secs`) is not one a proof measures, if it
+/// is not: the same bounds as a benchmark row's.
+pub fn calibration_problem(total_cycles: u64, secs: f64) -> Option<String> {
+    if total_cycles == 0 {
+        return Some("it reports no cycles".to_string());
+    }
+    if let Some(why) = secs_problem(secs) {
+        return Some(format!("its proving time {why}"));
+    }
+    if secs <= 0.0 {
+        return Some("its proving time is zero".to_string());
+    }
+    rate_problem(total_cycles as f64 / secs).map(|why| format!("its rate {why}"))
+}
+
+/// The range a card's rate learned from its own proofs is held to while the card has no benchmark
+/// row to hold it to ([`held_unbenchmarked_rate`]), in cycles per second: from below any GPU
+/// (1 K) to ten times the fastest card measured (50 M).
+pub const UNBENCHMARKED_RATE_FLOOR: f64 = 1_000.0;
+/// See [`UNBENCHMARKED_RATE_FLOOR`].
+pub const UNBENCHMARKED_RATE_CEILING: f64 = 50_000_000.0;
+
+/// `rate` (cycles per second, learned from a card's own proofs) for a card with no benchmark row,
+/// held to [`UNBENCHMARKED_RATE_FLOOR`]..=[`UNBENCHMARKED_RATE_CEILING`]; `None` when it is not a
+/// number. A proof's cycles and seconds are its worker's word, and with a benchmark the learned
+/// rate stays within a factor of it. Without one nothing held it: one answer of a worker that a
+/// guest had taken over set the card's rate to anything, and every later job was priced with it.
+pub fn held_unbenchmarked_rate(rate: f64) -> Option<f64> {
+    rate.is_finite()
+        .then(|| rate.clamp(UNBENCHMARKED_RATE_FLOOR, UNBENCHMARKED_RATE_CEILING))
+}
+
+/// Why a saved suite holds a figure no benchmark measures, if it does: a rate or a time that is
+/// not a number, negative, or past [`MAX_MEASURED_RATE`] / [`MAX_MEASURED_SECS`]. Zero stays what
+/// it was, "not measured". Checked when the saved file is loaded, whoever wrote it.
+fn implausible_figure(suite: &BenchmarkSuite) -> Option<String> {
+    // Names in the file are the file's: shown short, without control characters.
+    let short = |s: &str| -> String { s.chars().filter(|c| !c.is_control()).take(40).collect() };
+    for r in &suite.results {
+        if let Some(why) = rate_problem(r.throughput) {
+            return Some(format!("a program result's rate {why}"));
+        }
+    }
+    for d in &suite.device_benchmarks {
+        let row = format!("{} / {}", short(&d.device_id), short(&d.prover_backend));
+        if let Some(why) = rate_problem(d.throughput) {
+            return Some(format!("{row}: its rate {why}"));
+        }
+        if let Some(why) = d
+            .program_throughputs
+            .values()
+            .find_map(|r| rate_problem(*r))
+        {
+            return Some(format!("{row}: a program's rate {why}"));
+        }
+        for p in &d.program_stages {
+            if let Some(why) = secs_problem(p.stark_secs) {
+                return Some(format!("{row}: a program's proving time {why}"));
+            }
+            if p.stark_secs > 0.0 {
+                if let Some(why) = rate_problem(p.cycles as f64 / p.stark_secs) {
+                    return Some(format!("{row}: a program's rate {why}"));
+                }
+            }
+            if let Some(why) = p.wrap_secs.and_then(secs_problem) {
+                return Some(format!("{row}: a program's wrap time {why}"));
+            }
+        }
+        for sample in &d.po2_samples {
+            if let Some(why) = secs_problem(sample.duration_secs) {
+                return Some(format!("{row}: a calibration sample's time {why}"));
+            }
+            if let Some(why) = rate_problem(sample.throughput) {
+                return Some(format!("{row}: a calibration sample's rate {why}"));
+            }
+        }
+    }
+    None
+}
+
 /// Single benchmark result (per-program).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BenchmarkResult {
@@ -668,7 +855,7 @@ impl DeviceBenchmark {
             .program_stages
             .iter()
             .filter_map(|p| p.wrap_secs)
-            .filter(|w| w.is_finite())
+            .filter(|w| secs_problem(*w).is_none())
             .collect();
         if measured.is_empty() {
             return None;
@@ -3920,6 +4107,16 @@ fn load_cached_benchmark_for_gpus(
     if suite.is_simulated() {
         tracing::warn!(
             "The cached benchmark at {} is simulated, not measured; ignoring it (re-benchmark)",
+            path.display()
+        );
+        return None;
+    }
+    // Every later job is priced with these figures, and a file is no better than whatever wrote
+    // it: one holding a rate or a time no benchmark measures is not used.
+    if let Some(why) = implausible_figure(&suite) {
+        tracing::warn!(
+            "The cached benchmark at {} holds a figure no benchmark measures ({why}); ignoring \
+             it. Run the benchmark again (`zkminer benchmark`, or [b] on the Benchmark screen)",
             path.display()
         );
         return None;
@@ -7270,5 +7467,221 @@ mod failure_cache_tests {
         assert!(!suite.failed());
         assert_eq!(suite.zkops, 0.0);
         assert!(suite.not_cacheable().is_some());
+    }
+}
+
+#[cfg(test)]
+mod measured_figure_tests {
+    use super::*;
+    use zkminer_prover_protocol::{BenchmarkEntry, BenchmarkProgramSpec};
+
+    fn spec(name: &str, measure_wrap: bool) -> BenchmarkProgramSpec {
+        BenchmarkProgramSpec {
+            name: name.to_string(),
+            input: Vec::new(),
+            weight: 0.25,
+            precompile: true,
+            measure_wrap,
+        }
+    }
+
+    fn row(name: &str) -> BenchmarkEntry {
+        BenchmarkEntry {
+            program_name: name.to_string(),
+            prover_backend: "risc0".to_string(),
+            cycles: 2_000_000,
+            duration_secs: 4.0,
+            throughput: 500_000.0,
+            weight: 0.25,
+            precompile: true,
+            wrap_secs: Some(2.0),
+            power_state: None,
+        }
+    }
+
+    /// Only the cycles and the seconds are the worker's word: the rate is divided here, and the
+    /// name, weight, precompile flag and backend are the request's and the slot's.
+    #[test]
+    fn a_row_is_taken_with_the_requests_labels_and_the_miners_rate() {
+        let asked = [spec("sha256-chain", true), spec("chacha-mix", false)];
+        let mut lied = row("sha256-chain");
+        lied.throughput = 1e30;
+        lied.weight = 9.0;
+        lied.precompile = false;
+        lied.prover_backend = "sp1".to_string();
+        let mut unasked_wrap = row("chacha-mix");
+        unasked_wrap.wrap_secs = Some(f64::NAN);
+        let rows = checked_benchmark_rows("risc0", &asked, &[lied, unasked_wrap]).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].throughput, 500_000.0);
+        assert_eq!((rows[0].weight, rows[0].precompile), (0.25, true));
+        assert_eq!(rows[0].prover_backend, "risc0");
+        assert_eq!(rows[0].wrap_secs, Some(2.0));
+        // A wrap time nobody asked for is not taken, whatever it says.
+        assert_eq!(rows[1].wrap_secs, None);
+        // A program left out is not this check's failure, and an honest row passes as it is.
+        let one = checked_benchmark_rows("risc0", &asked, &[row("chacha-mix")]).unwrap();
+        assert_eq!((one.len(), one[0].throughput), (1, 500_000.0));
+        // `simulated` rows stay marked, so they are discarded and never priced from.
+        let mut simulated = row("chacha-mix");
+        simulated.prover_backend = "simulated".to_string();
+        let kept = checked_benchmark_rows("risc0", &asked, &[simulated]).unwrap();
+        assert_eq!(kept[0].prover_backend, "simulated");
+    }
+
+    #[test]
+    fn an_answer_no_benchmark_gives_is_refused() {
+        let asked = [spec("sha256-chain", true), spec("chacha-mix", true)];
+        let refused = |rows: &[BenchmarkEntry]| {
+            checked_benchmark_rows("risc0", &asked, rows).expect_err("refused")
+        };
+        let with = |change: &dyn Fn(&mut BenchmarkEntry)| {
+            let mut r = row("sha256-chain");
+            change(&mut r);
+            r
+        };
+        for secs in [f64::NAN, f64::INFINITY, -1.0, 0.0, 1e-300, 86_401.0, 8.5e18] {
+            let e = refused(&[with(&|r| r.duration_secs = secs)]);
+            assert!(e.starts_with("sha256-chain: its "), "{secs}: {e}");
+        }
+        for wrap in [f64::NAN, f64::NEG_INFINITY, -0.5, 86_401.0, 8.5e18] {
+            let e = refused(&[with(&|r| r.wrap_secs = Some(wrap))]);
+            assert!(e.contains("wrap time"), "{wrap}: {e}");
+        }
+        assert!(refused(&[with(&|r| r.cycles = 0)]).contains("no cycles"));
+        // More cycles a second than any card proves.
+        let e = refused(&[with(&|r| r.cycles = u64::MAX)]);
+        assert!(e.contains("its rate"), "{e}");
+        let twice = refused(&[row("chacha-mix"), row("sha256-chain"), row("chacha-mix")]);
+        assert_eq!(twice, "chacha-mix: answered twice");
+        // A megabyte of a name nobody asked for is not quoted back.
+        let unasked = refused(&[row(&"x".repeat(1 << 20))]);
+        assert_eq!(unasked, "a row for a program that was not asked for");
+        // A wrap of zero seconds is a wrap.
+        assert!(
+            checked_benchmark_rows("risc0", &asked, &[with(&|r| r.wrap_secs = Some(0.0))]).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_calibration_result_is_held_to_the_same_bounds() {
+        assert_eq!(calibration_problem(1_048_576, 2.5), None);
+        for (cycles, secs) in [
+            (0, 2.5),
+            (1_048_576, 0.0),
+            (1_048_576, -1.0),
+            (1_048_576, f64::NAN),
+            (1_048_576, 1e9),
+            (u64::MAX, 1.0),
+        ] {
+            assert!(
+                calibration_problem(cycles, secs).is_some(),
+                "{cycles} {secs}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rate_learned_without_a_benchmark_is_held_to_a_fixed_range() {
+        assert_eq!(held_unbenchmarked_rate(2.5e6), Some(2.5e6));
+        assert_eq!(
+            held_unbenchmarked_rate(3e20),
+            Some(UNBENCHMARKED_RATE_CEILING)
+        );
+        assert_eq!(
+            held_unbenchmarked_rate(2.7e-12),
+            Some(UNBENCHMARKED_RATE_FLOOR)
+        );
+        assert_eq!(
+            held_unbenchmarked_rate(-4.0),
+            Some(UNBENCHMARKED_RATE_FLOOR)
+        );
+        assert_eq!(held_unbenchmarked_rate(f64::NAN), None);
+        assert_eq!(held_unbenchmarked_rate(f64::INFINITY), None);
+    }
+
+    /// A saved file as a benchmark writes it, with one device row whose fields are `row`.
+    fn saved_file(name: &str, row: serde_json::Value) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("zkbench-figures-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("benchmarks.json");
+        let mut device = serde_json::json!({
+            "device_id": "gpu0", "device_label": "GPU0", "prover_backend": "risc0",
+            "throughput": 1000000.0, "power_watts": 300.0, "optimal_po2": 21,
+            "memory_usage_bytes": 0, "max_feasible_po2": 21,
+            "program_throughputs": {"sha256-chain": 1200000.0}, "pci_bus_id": "",
+            "po2_samples": [],
+            "program_stages": [
+                {"program_name": "sha256-chain", "cycles": 2000000, "stark_secs": 2.0,
+                 "wrap_secs": 2.5}
+            ]
+        });
+        for (k, v) in row.as_object().unwrap() {
+            device[k] = v.clone();
+        }
+        let json = serde_json::json!({
+            "suite_version": "v-test",
+            "hardware_fingerprint": "fp-test",
+            "suite": {
+                "results": [],
+                "device_benchmarks": [device],
+                "cpu_info": "test", "timestamp": "now", "zkops": 0.0,
+                "precompile_score": 0.0, "compute_score": 0.0,
+                "cpu_power_watts": null, "gpu_power_watts": 300.0
+            }
+        });
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+        path
+    }
+
+    /// The saved file is read with the same eye as a worker's rows: one rate or time in it that
+    /// no benchmark measures and the file is not used (the miner benchmarks again). A wrap of
+    /// 8.5e18 s made every proof's estimate overflow the clock; a rate of 1e30 passed every
+    /// deadline gate.
+    #[test]
+    fn a_saved_file_with_a_figure_no_benchmark_measures_is_not_used() {
+        let load = |name: &str, row: serde_json::Value| {
+            let path = saved_file(name, row);
+            let loaded = load_cached_benchmark_for_gpus(&path, "v-test", "fp-test", &[]);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            loaded
+        };
+        let stage = |stark: f64, wrap: f64, cycles: u64| {
+            serde_json::json!({"program_stages": [{
+                "program_name": "sha256-chain", "cycles": cycles, "stark_secs": stark,
+                "wrap_secs": wrap
+            }]})
+        };
+        let honest = load("honest", serde_json::json!({})).expect("an honest file loads");
+        assert_eq!(honest.device_benchmarks[0].wrap_secs(), Some(2.5));
+        // A row whose rate is zero is "not measured", as before, and a calibration sample as a
+        // calibration writes it loads.
+        assert!(load("zero", serde_json::json!({"throughput": 0.0})).is_some());
+        let sample = |rate: f64| {
+            serde_json::json!({"po2_samples": [{
+                "po2": 20, "total_cycles": 1048576, "segment_count": 1,
+                "duration_secs": 1.0, "throughput": rate
+            }]})
+        };
+        assert!(load("honest-sample", sample(1048576.0)).is_some());
+        for (name, row) in [
+            ("rate", serde_json::json!({"throughput": 1e30})),
+            (
+                "negative-rate",
+                serde_json::json!({"throughput": -1000000.0}),
+            ),
+            (
+                "program-rate",
+                serde_json::json!({"program_throughputs": {"sha256-chain": 1e30}}),
+            ),
+            ("wrap", stage(2.0, 8.5e18, 2_000_000)),
+            ("negative-wrap", stage(2.0, -5.0, 2_000_000)),
+            ("stark", stage(-2.0, 2.5, 2_000_000)),
+            ("stage-rate", stage(2.0, 2.5, u64::MAX)),
+            ("sample", sample(1e30)),
+        ] {
+            assert!(load(name, row).is_none(), "{name}: the file was used");
+        }
     }
 }

@@ -819,6 +819,19 @@ such a worker can make the miner believe, on every platform:
   and change of stage; counts within a stage at most twenty a second), and a request that carries
   more than 4,096 starts and changes of stage, or about a million reports in all, fails the same
   way. No worker the miner ships comes near these.
+- **A benchmark is asked of a worker that has run no guest, and its figures are checked.** A
+  benchmark's rows are saved (`benchmarks.json`) and price every later job on the card. Before a
+  benchmark or a calibration, a worker that has proven or measured a job is replaced by a fresh
+  one; a worker that has only answered the miner's own commands is kept, so a benchmark right
+  after a start costs nothing extra. Of the answer, only the cycles and the seconds are the
+  worker's word: the rate is divided by the miner, the name, weight and backend are the request's,
+  each program is taken once, and each program's progress re-arms the benchmark's watchdog once.
+  An answer with a figure no proof measures (a time that is not a number, negative or over a day,
+  a rate over 1e9 cycles a second), a program twice or a program nobody asked for fails the
+  benchmark. The saved file is read with the same eye every time it is loaded: one figure outside
+  those bounds and the whole file is ignored, with a warning that says which, and the miner
+  benchmarks again. While a card has no benchmark row, the rate the miner learns from its own
+  proofs is held between 1,000 and 50 million cycles a second.
 
 ## Windows workers: Low integrity
 

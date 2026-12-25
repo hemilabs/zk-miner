@@ -2214,15 +2214,16 @@ fn an_exit_as_declined_under_a_proof_is_a_death_like_any_other() {
     let err = prove(&pool).expect_err("it died under its second");
     assert!(err.downcast_ref::<WorkerDeclined>().is_none(), "{err:#}");
     assert!(pool.test_decline("mock:generic").is_none());
-    // And a benchmark such a worker dies in is its failure too: it ran a guest before.
+    // A benchmark after a proof is not asked of the worker that ran the guest: it runs on a fresh
+    // one, and a fresh worker's exit as declined, with no guest sent to it, is its own word.
     pool.test_set_spawn_env("mock:generic", exits_declined_on("benchmark", 0));
     pool.test_reset_failures("mock:generic");
     prove(&pool).expect("a proof before the benchmark");
     assert!(pool.benchmark("mock").unwrap().is_empty());
     assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
     assert!(
-        pool.test_decline("mock:generic").is_none(),
-        "a worker that ran a guest is not believed when it exits as declined"
+        pool.test_decline("mock:generic").is_some(),
+        "the benchmark's worker had run no guest: its decline is believed"
     );
 }
 
@@ -2601,6 +2602,98 @@ fn a_flood_of_stage_reports_is_thinned_or_cut_off() {
     let err = proof_answer(&mut erratic, &None).expect_err("cut off");
     erratic.kill();
     assert!(format!("{err:#}").contains("protocol desync"), "{err:#}");
+}
+
+// ---- What a benchmark is asked of, and what is taken from its answer ----
+
+/// A pool of one mock worker that answers a benchmark with rows (`MOCK_BENCH_ROWS`), and `extra`.
+fn benchmarking_pool(extra: &[(&str, &str)], timeout: Duration) -> WorkerPool {
+    let mut env = mock_env("", "");
+    env.insert("MOCK_BENCH_ROWS".to_string(), "all".to_string());
+    for (k, v) in extra {
+        env.insert(k.to_string(), v.to_string());
+    }
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), Some(timeout));
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+    pool
+}
+
+/// A benchmark's rows are saved and price every later job on the card, of every submitter. They
+/// are asked of a worker that has run no requester's guest: one that has is replaced first. A
+/// worker that has only answered the miner's own commands is kept, so a benchmark after a start,
+/// or after another benchmark, pays for no extra start.
+#[test]
+fn a_benchmark_is_asked_of_a_worker_that_ran_no_guest() {
+    let pool = benchmarking_pool(&[], Duration::from_secs(30));
+    let first = pool.test_pid("mock:generic").unwrap();
+    assert!(!pool.benchmark("mock").unwrap().is_empty());
+    assert!(!pool.benchmark("mock").unwrap().is_empty());
+    assert_eq!(
+        pool.test_pid("mock:generic"),
+        Some(first),
+        "a worker that ran no guest was replaced for a benchmark"
+    );
+
+    pool.prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+        .expect("a proof");
+    assert_eq!(pool.test_pid("mock:generic"), Some(first));
+    assert!(!pool.benchmark("mock").unwrap().is_empty());
+    let fresh = pool.test_pid("mock:generic").unwrap();
+    assert_ne!(
+        fresh, first,
+        "the benchmark was asked of the worker that had run a guest"
+    );
+    assert!(!process_exists(first));
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(0));
+}
+
+/// What is taken from a benchmark's answer: the cycles and seconds of each program that was asked
+/// for, once. The rate is the miner's own division and the row is filed under the slot's backend,
+/// whatever the worker wrote there; an answer with a figure no proof measures, a program twice
+/// or a program nobody asked for gives no rows at all.
+#[test]
+fn a_benchmarks_rows_are_checked_against_what_was_asked() {
+    for lie in ["rate", "backend"] {
+        let pool = benchmarking_pool(&[("MOCK_BENCH_LIE", lie)], Duration::from_secs(30));
+        let rows = pool.benchmark("mock").unwrap();
+        assert!(rows.len() >= 5, "{lie}: {} rows", rows.len());
+        for row in &rows {
+            assert_eq!(
+                row.throughput,
+                row.cycles as f64 / row.duration_secs,
+                "{lie}: {}",
+                row.program_name
+            );
+            assert_eq!(row.prover_backend, "mock", "{lie}");
+        }
+    }
+    for lie in ["wrap", "twice", "extra"] {
+        let pool = benchmarking_pool(&[("MOCK_BENCH_LIE", lie)], Duration::from_secs(30));
+        let rows = pool.benchmark("mock").unwrap();
+        assert!(rows.is_empty(), "{lie}: {} rows were taken", rows.len());
+    }
+}
+
+/// Each program's progress row re-arms the benchmark's watchdog, which bounds one step. A worker
+/// that kept sending rows kept its watchdog from ever firing, and with it the card, the slot and
+/// (while a benchmark runs) every claim. A request now takes one progress row per program asked
+/// for, each program's once: here the same program's row comes again and again, and the sixth row
+/// of a five-program request fails the read.
+#[test]
+fn progress_rows_do_not_keep_a_benchmark_going() {
+    // The suite's first row every 300 ms for 12 s, under a 2 s watchdog, then silence.
+    let pool = benchmarking_pool(&[("MOCK_BENCH_DRIP", "40:300")], Duration::from_secs(2));
+    let pid = pool.test_pid("mock:generic").unwrap();
+    let started = Instant::now();
+    assert!(pool.benchmark("mock").unwrap().is_empty());
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(9),
+        "{took:?}: progress rows kept the benchmark's watchdog from its worker"
+    );
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    assert!(!process_exists(pid), "the worker outlived its benchmark");
 }
 
 // ---- A worker cannot keep the miner waiting ----

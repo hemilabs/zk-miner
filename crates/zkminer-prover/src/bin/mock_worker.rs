@@ -31,6 +31,13 @@
 //!   program (1M cycles in 1 s), as a worker on which everything proved; unset = no rows (W10-BENCH).
 //!   `MOCK_BENCH_DROP`: comma-separated program names left out of those rows, as a real worker leaves
 //!   out a program that failed to prove and verify (`zkop-mix` drops the score).
+//! - `MOCK_BENCH_LIE`: what the rows of `MOCK_BENCH_ROWS` say that is not so, as a worker that a
+//!   guest took over may: `rate` (a throughput of 1e30 beside honest cycles and seconds), `wrap` (a
+//!   wrap of 8.5e18 s), `backend` (rows filed under `sp1`), `twice` (the first program's row a
+//!   second time) or `extra` (a row for a program nobody asked for).
+//! - `MOCK_BENCH_DRIP`: `<count>:<ms>`: answer a Benchmark of more than one program (the suite,
+//!   whose progress the miner follows) with this many `BenchmarkProgress` frames for its first
+//!   program, one every so many milliseconds, and then nothing.
 //! - `MOCK_CRASH_CODE`: the exit code for `MOCK_CRASH_ON`. Default: 1.
 //! - `MOCK_CRASH_AFTER`: how many commands of the `MOCK_CRASH_ON` kind are answered before the
 //!   crash. Default: 0 (the first one crashes).
@@ -372,6 +379,30 @@ fn main() {
                     }
                 }
                 std::thread::sleep(benchmark_delay);
+                if let Some(drip) = std::env::var("MOCK_BENCH_DRIP")
+                    .ok()
+                    .filter(|_| programs.len() > 1)
+                {
+                    let (count, ms) = drip.split_once(':').expect("MOCK_BENCH_DRIP");
+                    let count: u32 = count.parse().expect("MOCK_BENCH_DRIP");
+                    let ms: u64 = ms.parse().expect("MOCK_BENCH_DRIP");
+                    let row = mock_benchmark_row(&backend, &programs[0], "");
+                    for _ in 0..count {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        let frame = WorkerResponse::BenchmarkProgress {
+                            entry: row.clone(),
+                            program_index: 1,
+                            total_programs: programs.len() as u32,
+                        };
+                        // The miner may stop reading and end this worker: no panic then.
+                        if write_message(&mut stdout, &frame).is_err() {
+                            std::process::exit(0);
+                        }
+                    }
+                    loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    }
+                }
                 let resp = if fail_on == "benchmark" {
                     WorkerResponse::Error {
                         request_id: 0,
@@ -813,7 +844,29 @@ fn hex_env(name: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The rows `MOCK_BENCH_ROWS` / `MOCK_BENCH_DROP` ask for (see the module docs).
+/// One made-up row for `p`: 1M cycles in 1 s, but for what `lie` (`MOCK_BENCH_LIE`) says of it.
+fn mock_benchmark_row(
+    backend: &str,
+    p: &zkminer_prover_protocol::BenchmarkProgramSpec,
+    lie: &str,
+) -> zkminer_prover_protocol::BenchmarkEntry {
+    zkminer_prover_protocol::BenchmarkEntry {
+        program_name: p.name.clone(),
+        prover_backend: if lie == "backend" { "sp1" } else { backend }.to_string(),
+        cycles: 1_000_000,
+        duration_secs: 1.0,
+        throughput: if lie == "rate" { 1e30 } else { 1_000_000.0 },
+        weight: p.weight,
+        precompile: p.precompile,
+        wrap_secs: p
+            .measure_wrap
+            .then_some(if lie == "wrap" { 8.5e18 } else { 0.5 }),
+        power_state: None,
+    }
+}
+
+/// The rows `MOCK_BENCH_ROWS` / `MOCK_BENCH_DROP` ask for (see the module docs), as
+/// `MOCK_BENCH_LIE` has them.
 fn mock_benchmark_rows(
     backend: &str,
     programs: &[zkminer_prover_protocol::BenchmarkProgramSpec],
@@ -823,19 +876,21 @@ fn mock_benchmark_rows(
     }
     let drop = std::env::var("MOCK_BENCH_DROP").unwrap_or_default();
     let dropped: Vec<&str> = drop.split(',').map(str::trim).collect();
-    programs
+    let lie = std::env::var("MOCK_BENCH_LIE").unwrap_or_default();
+    let mut rows: Vec<_> = programs
         .iter()
         .filter(|p| !dropped.contains(&p.name.as_str()))
-        .map(|p| zkminer_prover_protocol::BenchmarkEntry {
-            program_name: p.name.clone(),
-            prover_backend: backend.to_string(),
-            cycles: 1_000_000,
-            duration_secs: 1.0,
-            throughput: 1_000_000.0,
-            weight: p.weight,
-            precompile: p.precompile,
-            wrap_secs: p.measure_wrap.then_some(0.5),
-            power_state: None,
-        })
-        .collect()
+        .map(|p| mock_benchmark_row(backend, p, &lie))
+        .collect();
+    if let Some(mut again) = rows.first().cloned() {
+        match lie.as_str() {
+            "twice" => rows.push(again),
+            "extra" => {
+                again.program_name = "not-asked-for".to_string();
+                rows.push(again);
+            }
+            _ => {}
+        }
+    }
+    rows
 }
