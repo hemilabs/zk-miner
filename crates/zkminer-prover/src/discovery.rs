@@ -1066,21 +1066,38 @@ fn intel_worker_found(
 /// [`intel_worker_found`]), else an info line, since no worker was going to run there (an operator
 /// who mines on another vendor's cards and keeps an Arc for the display has nothing to fix, and a
 /// page at every start would teach them to ignore pages). `None` when no card is left out.
-fn unpinned_intel_report(left_out: &[String], worker_found: bool) -> Option<(bool, String)> {
+fn unpinned_intel_report(
+    left_out: &[String],
+    worker_found: bool,
+    probe_found: bool,
+) -> Option<(bool, String)> {
     if left_out.is_empty() {
         return None;
     }
+    let probe = worker_binary_name(BACKEND_RISC0, "intel");
+    // What to do, by the workers there are: the risc0 Intel worker numbers the cards, so where
+    // only another Intel worker (SP1's) is installed, it is the one to add.
+    let fix = if probe_found {
+        format!(
+            "Check that the risc0 Intel worker beside the miner lists the cards (`{probe} \
+             --list-ze-devices` prints one `ze|` line per device with its PCI address) and that \
+             the Intel graphics driver is current, then restart the miner"
+        )
+    } else {
+        format!(
+            "Install {probe} beside the miner, even to prove only SP1 on these cards: it lists \
+             them as Level Zero numbers them, which the workers are pinned by. Then restart the \
+             miner"
+        )
+    };
     Some(if worker_found {
         (
             true,
             format!(
                 "{} Intel GPU(s) get no worker, as none could be pinned to its own device: {}. \
-                 Check that the risc0 Intel worker beside the miner lists the cards (`{} \
-                 --list-ze-devices` prints one `ze|` line per device with its PCI address) and \
-                 that the Intel graphics driver is current, then restart the miner",
+                 {fix}",
                 left_out.len(),
                 left_out.join("; "),
-                worker_binary_name(BACKEND_RISC0, "intel"),
             ),
         )
     } else {
@@ -1123,7 +1140,8 @@ fn number_intel_gpus_by_level_zero(
         }
     }
     let worker_found = !left_out.is_empty() && intel_worker_found(explicit_binaries, search_dirs);
-    match unpinned_intel_report(&left_out, worker_found) {
+    let probe_found = listing.as_ref().map_or_else(|e| e.probe_found, |_| true);
+    match unpinned_intel_report(&left_out, worker_found, probe_found) {
         Some((true, message)) => {
             static PAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !PAGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -4121,15 +4139,24 @@ mod tests {
     /// install; it gets an info line. A configured Intel build is such a worker.
     #[test]
     fn left_out_intel_cards_are_paged_only_where_a_worker_would_start() {
-        assert_eq!(unpinned_intel_report(&[], true), None);
+        assert_eq!(unpinned_intel_report(&[], true, true), None);
         let left_out = vec!["Arc B580 at 0000:03:00.0: Level Zero does not list it".to_string()];
-        let (page, message) = unpinned_intel_report(&left_out, true).unwrap();
+        let (page, message) = unpinned_intel_report(&left_out, true, true).unwrap();
         assert!(page);
         assert!(
             message.contains("0000:03:00.0") && message.contains("--list-ze-devices"),
             "{message}"
         );
-        let (page, message) = unpinned_intel_report(&left_out, false).unwrap();
+        // Only SP1's Intel worker installed: the page says to add the worker that lists the
+        // cards, not to check one that is not there.
+        let (page, message) = unpinned_intel_report(&left_out, true, false).unwrap();
+        assert!(page);
+        assert!(
+            message.contains("Install zkminer-prove-risc0-intel")
+                && !message.contains("Check that"),
+            "{message}"
+        );
+        let (page, message) = unpinned_intel_report(&left_out, false, false).unwrap();
         assert!(!page);
         assert!(
             message.contains("no Intel worker is installed") && message.contains("0000:03:00.0"),
