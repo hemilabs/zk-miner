@@ -1905,7 +1905,8 @@ Worth knowing:
   goes to the Application event log, source `zkminer`, at most once per code every 5 minutes,
   with a fixed event id per code (`SLASHED` 100, `LOCK-LATE` 101, `JOB-CRASH-LOOP` 106,
   `SECRETS-UNLABELLED` 110, `PRIVILEGED-ACCOUNT` 111, `PASSWORD-EXPIRES` 117, `STAKE-DROP` 140,
-  `SLEPT-WHILE-HOLDING` 141, `STAKE-REQUEST` 142, `SETUP-FAILING` 156, others 199; see
+  `SLEPT-WHILE-HOLDING` 141, `STAKE-REQUEST` 142, `SETUP-FAILING` 156, `CARD-HUNG` 190, others
+  199; see
   `crates/zkminer-cli/src/logging.rs`): a Task Scheduler task "On an event" (log Application,
   source zkminer) or a monitoring agent can alert on them. `zkminer status` prints the last ten
   pages and exits 2 while one is unacknowledged or locks are held with no miner running to drive
@@ -2130,7 +2131,13 @@ Worth knowing:
   checks, and starts nothing. A zkVM with no prove worker up here (every card refused, its
   worker declined, or each of its workers set aside for 5 minutes after 3 failures in a row) gets
   none of its jobs claimed, though its measure workers may still be up ("no worker here proves
-  it" on the job's row). When that is true of every zkVM the miner serves it claims nothing and
+  it" on the job's row). A failure here is a worker that does not start, or one that dies, or
+  stops answering and is killed by its watchdog, in a proof before it completes one (a card
+  whose driver hangs: from the second such proof in a row it pages `CARD-HUNG`; restart the
+  display driver, Win+Ctrl+Shift+B on Windows, or the PC, and keep Windows' GPU hang recovery,
+  TDR, on). After the 5 minutes the miner starts a fresh worker on the card by itself, within
+  about 30 seconds, and the card takes new jobs again only once that worker has started; a
+  benchmark run does not bring a card set aside back early. When that is true of every zkVM the miner serves it claims nothing and
   pages `nothing on this host can prove a job this miner claims`, at start and again each time
   it happens while it runs; locks it already holds are still driven to a fulfil or a release.
 - **11 GB NVIDIA cards prove SP1 too** (measured on an RTX 2080 Ti): at the smaller shard size,

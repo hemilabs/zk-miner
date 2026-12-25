@@ -144,6 +144,8 @@ pub fn event_id(code: &str) -> u32 {
         "SEGMENT-DISK-UNREADABLE" => 157,
         "PAGES-UNWRITABLE" => 158,
         "LOG-FILE-UNWRITABLE" => 159,
+        // Cards.
+        "CARD-HUNG" => 190,
         // Key copies.
         "KEY-FILE-READABLE" => 160,
         "SECRETS-IN-SNAPSHOT" => 161,
@@ -1000,6 +1002,7 @@ mod tests {
         ] {
             assert_eq!(event_id(code), id, "{code}");
         }
+        assert_eq!(event_id("CARD-HUNG"), 190);
         assert_eq!(event_id("PAGE"), 199);
         assert_eq!(event_id("SOMETHING-NEW"), 199);
     }

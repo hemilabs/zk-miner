@@ -461,6 +461,45 @@ fn prove_timeout_kills_and_cleans_up() {
     );
 }
 
+/// A card whose worker stops answering in proof after proof is set aside like one whose worker
+/// dies in each: every watchdog kill at the wedge budget counts against it, and after three in a
+/// row it is no longer offered work (until its cooldown passes), where it used to get every job.
+#[test]
+fn a_card_that_hangs_in_three_proofs_in_a_row_is_set_aside() {
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker(
+        "mock:generic",
+        "mock",
+        mock_worker_path(),
+        mock_env("prove", ""),
+    )
+    .expect("failed to spawn mock worker");
+    for n in 1..=2 {
+        let result = pool.prove("mock", &[], &[], None, Some(Duration::from_secs(2)), None);
+        assert!(result.is_err(), "hang {n} must fail");
+        assert!(
+            pool.is_backend_healthy("mock"),
+            "not yet set aside after {n}"
+        );
+    }
+    let result = pool.prove("mock", &[], &[], None, Some(Duration::from_secs(2)), None);
+    assert!(result.is_err());
+    assert!(
+        !pool.is_backend_healthy("mock"),
+        "three hangs in a row set the card aside"
+    );
+    // After the cooldown the card counts for new jobs again only once a worker has started there.
+    pool.test_pass_retire_cooldown("mock:generic");
+    assert!(
+        !pool.is_backend_healthy("mock"),
+        "the clock alone does not bring it back"
+    );
+    assert_eq!(pool.retry_cooled_retirements(), 1);
+    assert!(pool.is_backend_healthy("mock"), "a worker started there");
+    assert!(pool.test_pid("mock:generic").unwrap() > 0);
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(0));
+}
+
 #[test]
 fn prove_timeout_then_ensure_alive_respawns() {
     let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);

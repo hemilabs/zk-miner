@@ -1308,6 +1308,11 @@ struct WorkerSlot {
     /// worker starts fine and dies in every proof never reached `MAX_RESPAWN_FAILURES`, and was
     /// sent job after job.
     deaths_without_proof: u32,
+    /// Proofs in a row on this slot that its worker never finished nor answered, ended by the
+    /// watchdog at the time such a proof can take (not at the job's deadline), since its last
+    /// completed proof. Each also counts in `deaths_without_proof`, so a card that hangs is set
+    /// aside as one whose worker dies; this count only says when to page (`note_hang`).
+    hangs_without_proof: u32,
     /// When this slot's last exchange with its worker (a proof, benchmark, warm-up or
     /// measurement) ended: M9's growth net tells a settled idle footprint by it.
     last_use: Option<LastUse>,
@@ -2122,6 +2127,9 @@ impl WatchdogClock {
 /// Drop cancels the watchdog thread.
 struct ProvingWatchdog {
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when this watchdog ran out and ended the worker (not a cancel, a spill stop or a
+    /// recycle, which set `intentional_kill` too).
+    fired: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -2225,6 +2233,8 @@ impl ProvingWatchdog {
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_clone = cancel.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = fired.clone();
         let original_pid = pid_ref.load(Ordering::Acquire);
         // Don't spawn a watchdog thread if there's no process to watch.
         // pid == 0 means no live worker; libc::kill(0, SIGKILL) would kill
@@ -2261,6 +2271,7 @@ impl ProvingWatchdog {
                             );
                         }
                         intentional_kill.store(true, Ordering::Release);
+                        fired_clone.store(true, Ordering::Release);
                         // Ended by what the miner holds of it (`crate::stop::end`), never by what
                         // the system says of the pid now, which a worker that a guest took over
                         // can make lie: first its pipes, so the request waiting on it returns
@@ -2290,7 +2301,16 @@ impl ProvingWatchdog {
                 })
                 .ok()
         };
-        Self { cancel, thread }
+        Self {
+            cancel,
+            fired,
+            thread,
+        }
+    }
+
+    /// Whether this watchdog ran out and ended the worker.
+    fn fired(&self) -> bool {
+        self.fired.load(Ordering::Acquire)
     }
 }
 
@@ -7876,6 +7896,7 @@ impl WorkerPool {
                                 decline_retry: DeclineRetry::default(),
                                 proofs_since_spawn: 0,
                                 deaths_without_proof: 0,
+                                hangs_without_proof: 0,
                                 last_use: None,
                             }),
                             vram_bytes: gpu_vram_bytes(
@@ -7933,6 +7954,7 @@ impl WorkerPool {
                         last_spawn_error: Some(msg),
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
                         last_use: None,
                     };
                     if let Some(reason) = declined {
@@ -8046,6 +8068,7 @@ impl WorkerPool {
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -8169,6 +8192,7 @@ impl WorkerPool {
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -8687,10 +8711,13 @@ impl WorkerPool {
                 match entry.slot.try_lock() {
                     Ok(mut slot) => {
                         let alive = slot.handle.as_mut().map(|h| h.is_alive()).unwrap_or(false);
-                        // A dead-but-eligible slot is still "healthy": it will respawn
-                        // on the next dispatch. Without this, once a slot is retired the
-                        // brain stops claiming even after the cooldown clears it.
-                        if alive || Self::slot_eligible(&slot) {
+                        // A dead slot that is not retired is still "healthy": it will respawn on
+                        // the next dispatch. A retired one counts again only once a fresh worker
+                        // has started on it (`retry_cooled_retirements`), not on the clock alone:
+                        // a worker that can no longer start (its binary removed, another SDK's
+                        // build) would otherwise have a claimed job tested on it, and released at
+                        // the penalty, every cooldown.
+                        if alive || Self::slot_counts_healthy(&slot) {
                             return true;
                         }
                     }
@@ -10264,6 +10291,17 @@ impl WorkerPool {
                     if slot.handle.is_some() || self.closing.load(Ordering::SeqCst) {
                         continue;
                     }
+                    // A slot set aside (three failed starts, or three proofs its worker died or
+                    // hung in) stays set aside: a benchmark is not evidence the card works again,
+                    // and clearing its count would hand it the next jobs at once. Its cooldown's
+                    // retry brings it back (`retry_cooled_retirements`).
+                    if slot.consecutive_failures >= MAX_RESPAWN_FAILURES {
+                        tracing::info!(
+                            "Not respawning GPU worker {key} after benchmarks: it is set aside \
+                             until its cooldown's retry"
+                        );
+                        continue;
+                    }
                     tracing::info!("Respawning GPU worker {key} after benchmarks");
                     slot.consecutive_failures = 0;
                     slot.last_failure = None;
@@ -10775,6 +10813,17 @@ impl WorkerPool {
                     // A proof may have respawned it meanwhile, and replacing a live handle would put
                     // a second worker on the card; and nothing is spawned once the miner is closing.
                     if slot.handle.is_some() || self.closing.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    // A slot set aside (three failed starts, or three proofs its worker died or
+                    // hung in) stays set aside: a benchmark is not evidence the card works again,
+                    // and clearing its count would hand it the next jobs at once. Its cooldown's
+                    // retry brings it back (`retry_cooled_retirements`).
+                    if slot.consecutive_failures >= MAX_RESPAWN_FAILURES {
+                        tracing::info!(
+                            "Not respawning GPU worker {key} after benchmarks: it is set aside \
+                             until its cooldown's retry"
+                        );
                         continue;
                     }
                     tracing::info!("Respawning GPU worker {key} after benchmarks");
@@ -18427,6 +18476,9 @@ impl WorkerPool {
         // absolute, so a long wait here shrinks the budget instead of being ignored.
         // If the instant already passed, don't start at all — return so the caller
         // releases the job while its releaseJob can still land.
+        // Whether the watchdog below runs out at the wedge budget (the time a proof of this size can
+        // take) rather than at the job's deadline: only then does a kill say the card hung.
+        let mut wedge_bounded = timeout.is_some();
         let watchdog_timeout = match abort_at {
             None => timeout,
             Some(abort) => {
@@ -18447,6 +18499,7 @@ impl WorkerPool {
                     ));
                 }
                 // Kill on whichever fires first: the wedge budget or the deadline.
+                wedge_bounded = timeout.is_some_and(|t| t < remaining);
                 Some(timeout.map_or(remaining, |t| t.min(remaining)))
             }
         };
@@ -18716,10 +18769,27 @@ impl WorkerPool {
             // The proof stayed within its reservation while the host ran short (`stayed_within_charge`).
             let mut outside = false;
             if entry.intentional_kill.load(Ordering::Acquire) {
-                tracing::info!(
-                    "Worker {key} killed intentionally (timeout/cancel), not counting as failure"
-                );
+                // The watchdog ended a proof that ran past what its size can take and well before
+                // the job's deadline: the worker stopped answering (a driver hang, most often). Not
+                // a respawn failure (no back-off), but counted against the card like a death, so a
+                // card that hangs in proof after proof is set aside as one whose worker dies is.
+                let hung = wedge_bounded
+                    && _watchdog.as_ref().is_some_and(ProvingWatchdog::fired)
+                    && abort_at.is_none_or(|abort| sleep_mark.now_counting_sleep() < abort);
+                if hung {
+                    tracing::warn!(
+                        "Worker {key} stopped answering mid-proof and was killed by its watchdog; \
+                         counted against the card"
+                    );
+                } else {
+                    tracing::info!(
+                        "Worker {key} killed intentionally (timeout/cancel), not counting as failure"
+                    );
+                }
                 Self::mark_slot_dead(&mut slot, entry);
+                if hung {
+                    Self::note_hang(&mut slot, key);
+                }
             } else if host_oom {
                 outside = self.stayed_within_charge(key, po2, want, &low_water);
                 if cfg!(windows) {
@@ -18866,6 +18936,7 @@ impl WorkerPool {
         // How long its stage after the STARK took, for the next proof's expected end here.
         if let Ok(WorkerResponse::ProofResult { .. }) = &proof_response {
             slot.deaths_without_proof = 0;
+            slot.hangs_without_proof = 0;
             let began = eta_track
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -19241,6 +19312,26 @@ impl WorkerPool {
         slot.last_failure = Some(Instant::now());
     }
 
+    /// Records a proof on `slot` whose worker the watchdog ended for not finishing in the time a
+    /// proof of its size can take (`prove_on_slot`): counted as a death mid-proof
+    /// (`note_death_mid_proof`: three in a row set the card aside for `RETIRE_COOLDOWN`), and paged
+    /// from the second in a row, since each such proof held the card for its whole wedge budget
+    /// and a card that keeps hanging needs the operator (a driver restart or a reboot).
+    fn note_hang(slot: &mut WorkerSlot, key: &str) {
+        slot.hangs_without_proof = slot.hangs_without_proof.saturating_add(1);
+        let hangs = slot.hangs_without_proof;
+        if hangs >= 2 {
+            tracing::error!(
+                "PAGE: CARD-HUNG {key} — its worker stopped answering in {hangs} proofs in a row \
+                 and was killed each time; after {MAX_RESPAWN_FAILURES} the card is set aside for \
+                 {} min and then tried again. If it goes on, restart the display driver \
+                 (Win+Ctrl+Shift+B on Windows) or the PC, and keep the driver's hang recovery on.",
+                RETIRE_COOLDOWN.as_secs() / 60
+            );
+        }
+        Self::note_death_mid_proof(slot, key);
+    }
+
     /// Whether the slot's worker, which just stopped answering a command of the miner's own,
     /// exited declined (`WorkerHandle::exited_declined`: never one that was sent a guest). Waits a
     /// moment for its exit to show, as the pipe closes first.
@@ -19522,6 +19613,7 @@ impl WorkerPool {
                     return;
                 }
                 self.retry_due_declines();
+                self.retry_cooled_retirements();
                 self.regrow_sp1_slots();
             });
         if let Err(e) = spawned {
@@ -19546,6 +19638,82 @@ impl WorkerPool {
             || slot
                 .last_failure
                 .is_some_and(|t| t.elapsed() >= RETIRE_COOLDOWN)
+    }
+
+    /// Whether a slot with no live worker counts toward its backend's health, which is what new
+    /// claims are made on (`is_backend_healthy`): not declined and not retired. A retired slot whose
+    /// cooldown has passed is still `slot_eligible` (a job already held may try it, as before), but
+    /// it counts for new claims only after a fresh worker has passed its handshake there
+    /// (`retry_cooled_retirements`, or a dispatch), which clears the retirement.
+    fn slot_counts_healthy(slot: &WorkerSlot) -> bool {
+        slot.declined.is_none() && slot.consecutive_failures < MAX_RESPAWN_FAILURES
+    }
+
+    /// Whether a retired slot is due for a fresh worker to be tried on it: no live worker, not
+    /// declined (that has its own retry), retired, and its cooldown over.
+    fn retirement_retry_due(slot: &WorkerSlot) -> bool {
+        slot.handle.is_none()
+            && slot.declined.is_none()
+            && slot.consecutive_failures >= MAX_RESPAWN_FAILURES
+            && slot
+                .last_failure
+                .is_none_or(|t| t.elapsed() >= RETIRE_COOLDOWN)
+    }
+
+    /// Tries a fresh worker on every prove slot whose retirement's cooldown is over
+    /// (`retirement_retry_due`), so that a retired card counts for new claims again only once a
+    /// worker really starts there (`slot_counts_healthy`). One that starts clears the retirement and
+    /// stays up for the next proof; one that cannot start keeps the slot retired for another
+    /// cooldown (and is recorded as declined if it says it cannot run here). The number of slots
+    /// tried.
+    pub fn retry_cooled_retirements(&self) -> usize {
+        let mut tried = 0;
+        for (key, entry) in &self.workers {
+            if self.closing.load(Ordering::SeqCst) {
+                break;
+            }
+            // A busy slot is proving, or a job is starting its worker.
+            let Ok(mut slot) = entry.slot.try_lock() else {
+                continue;
+            };
+            if !Self::retirement_retry_due(&slot) {
+                continue;
+            }
+            tried += 1;
+            match WorkerHandle::spawn(&slot.backend, &slot.path, &slot.spawn_env) {
+                Ok(handle) => {
+                    if self.closing.load(Ordering::SeqCst) {
+                        // Dropped, which ends it: nothing starts once the miner is closing.
+                        break;
+                    }
+                    entry.publish_pid(handle.pid());
+                    entry.note_build(&handle);
+                    slot.handle = Some(handle);
+                    slot.consecutive_failures = 0;
+                    slot.last_failure = None;
+                    slot.last_spawn_error = None;
+                    slot.proofs_since_spawn = 0;
+                    tracing::warn!(
+                        "Worker {key} started again after its cooldown: its card is offered for \
+                         new jobs again"
+                    );
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains(zkminer_prover_protocol::types::WORKER_DECLINED) {
+                        Self::note_decline(&mut slot, key, msg.clone());
+                    }
+                    tracing::warn!(
+                        "Worker {key} still cannot start after its cooldown ({msg}): its card stays \
+                         set aside for another {} min",
+                        RETIRE_COOLDOWN.as_secs() / 60
+                    );
+                    slot.last_spawn_error = Some(msg);
+                    slot.last_failure = Some(Instant::now());
+                }
+            }
+        }
+        tried
     }
 
     /// True if this DEAD slot is still inside the respawn backoff window that its own
@@ -20130,6 +20298,7 @@ impl WorkerPool {
                     decline_retry: DeclineRetry::default(),
                     proofs_since_spawn: 0,
                     deaths_without_proof: 0,
+                    hangs_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -20174,6 +20343,7 @@ impl WorkerPool {
                     last_spawn_error: None,
                     proofs_since_spawn: 0,
                     deaths_without_proof: 0,
+                    hangs_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -20246,6 +20416,7 @@ impl WorkerPool {
                 decline_retry: DeclineRetry::default(),
                 proofs_since_spawn: 0,
                 deaths_without_proof: 0,
+                hangs_without_proof: 0,
                 last_use: None,
             }),
             vram_bytes: None,
@@ -20443,6 +20614,20 @@ impl WorkerPool {
         let mut slot = entry.slot.lock().unwrap_or_else(|e| e.into_inner());
         slot.consecutive_failures = 0;
         slot.last_failure = None;
+    }
+
+    /// Moves `key`'s last failure one retirement cooldown into the past, as if the cooldown had
+    /// passed.
+    ///
+    /// # Panics
+    /// Panics if `key` is not registered in the pool (likely a test bug).
+    pub fn test_pass_retire_cooldown(&self, key: &str) {
+        let entry = self
+            .workers
+            .get(key)
+            .unwrap_or_else(|| panic!("test_pass_retire_cooldown: key '{key}' not found in pool"));
+        let mut slot = entry.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.last_failure = Some(Instant::now() - RETIRE_COOLDOWN - Duration::from_secs(1));
     }
 
     /// Have `read_card` return `readings` for `key`, in order, instead of reading its card: the last
@@ -21665,6 +21850,7 @@ mod tests {
             declined: None,
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
             last_spawn_error: None,
             last_use: None,
         };
@@ -22113,6 +22299,7 @@ mod tests {
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
                         last_use: None,
                     }),
                     vram_bytes: None,
@@ -25793,6 +25980,7 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
             last_use: None,
         }
     }
@@ -25830,6 +26018,30 @@ mod tests {
             "if let Ok(WorkerResponse::ProofResult { .. }) = &proof_response {\n",
             "            slot.deaths_without_proof = 0;"
         )));
+    }
+
+    /// A benchmark run (`[b]` while mining) respawns the GPU workers it shut down, clearing their
+    /// failure counts to skip the respawn back-off. A slot set aside before it (three failed
+    /// starts, or three proofs its worker died or hung in) is left set aside: both respawn loops
+    /// skip it before the counts are cleared.
+    #[test]
+    fn a_benchmark_run_leaves_a_slot_set_aside_set_aside() {
+        let src = include_str!("dispatcher.rs");
+        let skip = "if slot.consecutive_failures >= MAX_RESPAWN_FAILURES {\n\
+                    tracing::info!(\n\
+                    \"Not respawning GPU worker {key} after benchmarks: it is set aside \\\n";
+        let flat = |t: &str| t.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+        let src = flat(src);
+        let skip = flat(skip);
+        let respawns: Vec<_> = src
+            .match_indices("tracing::info!(\"Respawning GPU worker {key} after benchmarks\");")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(respawns.len(), 2);
+        for at in respawns {
+            let skipped = src[..at].rfind(&skip).expect("the skip is there");
+            assert!(at - skipped < 400, "right before the respawn");
+        }
     }
 
     /// A dead slot inside its own respawn backoff window must not be considered dispatchable:
@@ -25978,6 +26190,7 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
             last_use: None,
         };
         let result = WorkerPool::respawn(&mut slot);
@@ -26007,6 +26220,7 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
             last_use: None,
         };
         // With consecutive_failures=1, backoff is RESPAWN_BACKOFF[1] = 5s.
@@ -26035,6 +26249,7 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
             last_use: None,
         };
         let result = WorkerPool::respawn(&mut slot);
@@ -26127,6 +26342,7 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
             last_use: None,
         };
         let result = pool.ensure_alive(&mut slot, &pid);
@@ -26160,6 +26376,7 @@ mod tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
             last_use: None,
         };
         let result = pool.ensure_alive(&mut slot, &pid);
@@ -26416,6 +26633,7 @@ mod declined_backend_tests {
             decline_retry: DeclineRetry::default(),
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
             last_use: None,
         }
     }
@@ -26974,9 +27192,11 @@ mod declined_backend_tests {
     }
 
     /// Every prove slot of the only backend retired (three failed starts or deaths): for the
-    /// cooldown it is unavailable, not simulated; once a slot may start again it is a prover again.
+    /// cooldown it is unavailable, not simulated. After the cooldown it is a prover again only once
+    /// a fresh worker has started on a slot (`retry_cooled_retirements`), not on the clock alone: a
+    /// worker that cannot start keeps it unavailable for another cooldown.
     #[test]
-    fn a_backend_whose_prove_slots_are_all_retired_is_unavailable_until_one_may_start_again() {
+    fn a_backend_whose_prove_slots_are_all_retired_is_unavailable_until_one_starts_again() {
         let retired = pool_with(vec![
             ("sp1:cuda:0", slot(None, MAX_RESPAWN_FAILURES)),
             ("sp1:cuda:1", slot(None, MAX_RESPAWN_FAILURES)),
@@ -26988,7 +27208,9 @@ mod declined_backend_tests {
             Vec::new(),
             "retired for the moment is unavailable, not a demo"
         );
+        assert_eq!(retired.retry_cooled_retirements(), 0, "not cooled down yet");
 
+        // Cooled down, but its worker (here a path that does not exist) cannot start.
         let mut cooled = slot(None, MAX_RESPAWN_FAILURES);
         cooled.last_failure = Some(Instant::now() - (RETIRE_COOLDOWN + Duration::from_secs(1)));
         let back = pool_with(vec![
@@ -26997,7 +27219,30 @@ mod declined_backend_tests {
         ]);
         assert_eq!(
             crate::engine::backend_sources_for(Some(&back), false),
-            vec![("sp1", crate::engine::BackendSource::Subprocess)]
+            Vec::new(),
+            "the clock alone does not make it a prover again"
+        );
+        {
+            let sl = back.workers["sp1:cuda:0"].slot.lock().unwrap();
+            assert!(
+                WorkerPool::slot_eligible(&sl),
+                "a job already held may still try it, as before"
+            );
+        }
+        assert_eq!(back.retry_cooled_retirements(), 1);
+        assert_eq!(
+            crate::engine::backend_sources_for(Some(&back), false),
+            Vec::new(),
+            "a worker that could not start keeps it unavailable"
+        );
+        let sl = back.workers["sp1:cuda:0"].slot.lock().unwrap();
+        assert!(!WorkerPool::slot_eligible(&sl), "for another cooldown");
+        assert!(sl.last_spawn_error.is_some());
+        drop(sl);
+        assert_eq!(
+            back.retry_cooled_retirements(),
+            0,
+            "not tried again at once"
         );
     }
 
@@ -27044,6 +27289,7 @@ impl WorkerSlot {
             decline_retry: self.decline_retry,
             proofs_since_spawn: self.proofs_since_spawn,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
             last_use: self.last_use,
         }
     }
@@ -27067,6 +27313,7 @@ impl WorkerSlot {
             last_spawn_error: None,
             proofs_since_spawn: 0,
             deaths_without_proof: 0,
+            hangs_without_proof: 0,
             last_use: None,
         }
     }
@@ -27106,6 +27353,7 @@ mod bus_id_locking_tests {
                     decline_retry: DeclineRetry::default(),
                     proofs_since_spawn: 0,
                     deaths_without_proof: 0,
+                    hangs_without_proof: 0,
                     last_use: None,
                 }),
                 vram_bytes: None,
@@ -27850,6 +28098,7 @@ mod spill_and_cap_tests {
                         declined: None,
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
                         last_spawn_error: None,
                         last_use: None,
                     }),
@@ -28760,6 +29009,7 @@ mod learned_host_peak_tests {
                 declined: None,
                 proofs_since_spawn: 0,
                 deaths_without_proof: 0,
+                hangs_without_proof: 0,
                 last_spawn_error: None,
                 last_use: None,
             }),
@@ -29639,6 +29889,7 @@ mod recycle_tests {
                         decline_retry: DeclineRetry::default(),
                         proofs_since_spawn: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
                         last_spawn_error: None,
                         last_use: None,
                     }),
@@ -29951,6 +30202,7 @@ mod sp1_metal_coexist_tests {
                         spawn_env: HashMap::new(),
                         consecutive_failures: 0,
                         deaths_without_proof: 0,
+                        hangs_without_proof: 0,
                         last_failure: None,
                         declined: None,
                         last_spawn_error: None,
