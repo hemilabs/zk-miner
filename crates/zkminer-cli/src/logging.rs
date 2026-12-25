@@ -123,6 +123,8 @@ pub fn event_id(code: &str) -> u32 {
         "WORKERS-RECYCLED" => 151,
         "DISK-LOW" => 152,
         "MINER-CRASHED" => 153,
+        "HOST-RELEASE" => 154,
+        "BACKEND-UNAVAILABLE" => 155,
         // Key copies.
         "KEY-FILE-READABLE" => 160,
         "SECRETS-IN-SNAPSHOT" => 161,

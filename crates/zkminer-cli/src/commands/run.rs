@@ -17271,6 +17271,10 @@ async fn process_job_lifecycle(
         // Whether a proof of it was refused for GPU memory another program held (see the wait
         // below): with no proof started, a budget that ran out is the host's.
         let mut waited_for_gpu_memory = false;
+        // Whether the last attempt found no worker of its backend that can run here (every one
+        // declined, or none registered): it waits for one, not counted, and a budget that runs out
+        // meanwhile is the host's (see the waits below).
+        let mut waiting_for_backend = false;
         // The job clock as this pass read it: held, and the credit still coming (a hold's grace,
         // a running grace's tail), for the GPU-memory wait's bound as for the loop's own.
         let mut clock_held = false;
@@ -17356,7 +17360,11 @@ async fn process_job_lifecycle(
                         // program held the card's memory: that says nothing about the guest.
                         // Nor when it waited for GPU memory: its proof (if any) started late on the
                         // host's account.
-                        if rode_measurement && !waiting_for_card && !waited_for_gpu_memory {
+                        if rode_measurement
+                            && !waiting_for_card
+                            && !waited_for_gpu_memory
+                            && !waiting_for_backend
+                        {
                             note_post_claim_divergence(
                                 program_id,
                                 backend,
@@ -17367,6 +17375,8 @@ async fn process_job_lifecycle(
                         // Released for this host's state, not the job's: said where it is seen.
                         if waiting_for_card {
                             page_host_release(HostCause::NoCard, job_id);
+                        } else if waiting_for_backend {
+                            page_host_release(HostCause::Declined, job_id);
                         } else if waited_for_gpu_memory {
                             page_host_release(HostCause::GpuMemory, job_id);
                         }
@@ -17782,6 +17792,8 @@ async fn process_job_lifecycle(
                     break p;
                 }
                 Err(e) => {
+                    // Set again below only by a wait for the backend.
+                    waiting_for_backend = false;
                     let msg = format!("{e:#}");
                     // For the log lines of this attempt: `msg` embeds the worker's own text (a
                     // guest's too, megabytes of it at most), so they get it without control
@@ -17993,8 +18005,8 @@ async fn process_job_lifecycle(
                     // here at all (the dispatcher no longer uses it). Not the job's fault, so it
                     // must not count toward marking the program or submitter below; another card
                     // may still prove it. Typed, as every arm here: a guest cannot produce it.
-                    if e.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
-                        .is_some()
+                    if let Some(declined) =
+                        e.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
                     {
                         env_declined = true;
                         if let Some(k) = used_slot.clone() {
@@ -18007,6 +18019,38 @@ async fn process_job_lifecycle(
                             short_id(job_id),
                             used_slot.as_deref().unwrap_or("a card")
                         );
+                        // No card of the backend can take it now (every worker of it declined, by
+                        // the dispatcher's own record): the attempt does not count, and the lock is
+                        // held for one to come back (a declined card is tried again after ten
+                        // minutes), or released at its release point by the budget check above.
+                        // Nothing of the job ran, so a guest cannot get itself waits this way.
+                        if !pool.is_backend_healthy(backend) {
+                            if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                                return Err(HandBack(format!(
+                                    "no {backend} worker can run here now ({declined})"
+                                ))
+                                .into());
+                            }
+                            attempt = attempt.saturating_sub(1);
+                            waiting_for_backend = true;
+                            page_backend_unavailable(
+                                backend,
+                                job_id,
+                                &declined.to_string(),
+                                lock_deadline,
+                            );
+                            state.write().await.set_job_note(
+                                job_id,
+                                zkminer_tui::state::JobNoteKind::Wait,
+                                format!(
+                                    "waiting: no {backend} worker can run here now (declined); held \
+                                     until one starts again, released before its deadline otherwise"
+                                ),
+                            );
+                            wait_note_up = true;
+                            tokio::time::sleep(BACKEND_BACK_WAIT).await;
+                            continue;
+                        }
                         if attempt < MAX_PROVE_ATTEMPTS {
                             continue;
                         }
@@ -18245,6 +18289,36 @@ async fn process_job_lifecycle(
                                 .to_string(),
                         );
                         wait_note_up = true;
+                        continue;
+                    }
+                    // No worker of the backend at all (the dispatcher refused before any worker
+                    // had the proof): as for a declined backend above, not counted, and the lock
+                    // held for one, or released at its release point by the budget check.
+                    if !pool.has_slots(backend) {
+                        if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err(HandBack(format!(
+                                "no {backend} worker is registered on this host"
+                            ))
+                            .into());
+                        }
+                        attempt = attempt.saturating_sub(1);
+                        waiting_for_backend = true;
+                        page_backend_unavailable(
+                            backend,
+                            job_id,
+                            "no worker of it is registered on this host",
+                            lock_deadline,
+                        );
+                        state.write().await.set_job_note(
+                            job_id,
+                            zkminer_tui::state::JobNoteKind::Wait,
+                            format!(
+                                "waiting: no {backend} worker here; released before its deadline \
+                                 unless one starts"
+                            ),
+                        );
+                        wait_note_up = true;
+                        tokio::time::sleep(BACKEND_BACK_WAIT).await;
                         continue;
                     }
                     let worker_err =
@@ -22618,24 +22692,71 @@ impl HostCause {
     }
 }
 
-/// How long a host-caused release is not paged again for the same cause (it is still logged).
+/// How long a host-caused release is not paged again for the same cause (it is still logged), nor
+/// a backend that cannot run here for the same backend.
 const HOST_RELEASE_PAGE_EVERY: Duration = Duration::from_secs(3600);
 
-/// Whether a host-caused release for `cause` is paged at `now`: not when one for the same cause was
-/// within [`HOST_RELEASE_PAGE_EVERY`] (`paged`: when each was last).
-fn host_release_paged(
-    paged: &mut HashMap<HostCause, std::time::Instant>,
-    cause: HostCause,
+/// Whether a page for `key` (a cause, a backend) is raised at `now`: not when one for the same key
+/// was within [`HOST_RELEASE_PAGE_EVERY`] (`paged`: when each was last).
+fn host_release_paged<K: std::hash::Hash + Eq>(
+    paged: &mut HashMap<K, std::time::Instant>,
+    key: K,
     now: std::time::Instant,
 ) -> bool {
     if paged
-        .get(&cause)
+        .get(&key)
         .is_some_and(|at| now.saturating_duration_since(*at) < HOST_RELEASE_PAGE_EVERY)
     {
         return false;
     }
-    paged.insert(cause, now);
+    paged.insert(key, now);
     true
+}
+
+/// How often a lock whose backend cannot run here (every worker declined, or none registered) is
+/// tried again: the dispatcher looks at its declined cards as often.
+const BACKEND_BACK_WAIT: Duration = Duration::from_secs(30);
+
+/// The `PAGE: BACKEND-UNAVAILABLE` line: no `backend` worker can run here now (`why`), and `job_id`
+/// is held for one until its release point (from its cutoff `lock_deadline`, 0 unknown).
+fn backend_unavailable_page(backend: &str, job_id: B256, why: &str, lock_deadline: u64) -> String {
+    let until = if lock_deadline == 0 {
+        "its release point".to_string()
+    } else {
+        format!(
+            "its release point at {}",
+            zkminer_chain::exit::fmt_unix(
+                lock_deadline.saturating_sub(DEADLINE_RELEASE_MARGIN_SECS)
+            )
+        )
+    };
+    format!(
+        "PAGE: BACKEND-UNAVAILABLE — no {backend} worker can run on this host now ({}): job {} is \
+         held, not proven and not counted against its attempts, until one starts again (a declined \
+         card is tried again after 10 minutes, then less often) or {until}, when it is released at \
+         the release penalty. See the worker's log and `zkminer doctor`; a worker from another build \
+         than this miner declines (replace it, then restart the miner)",
+        zkminer_chain::programs::sanitize_log(why),
+        short_id(job_id)
+    )
+}
+
+/// Raises [`backend_unavailable_page`], at most once an hour per backend.
+fn page_backend_unavailable(backend: &str, job_id: B256, why: &str, lock_deadline: u64) {
+    static PAGED: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
+    let paged = {
+        let mut g = PAGED.lock().unwrap_or_else(|p| p.into_inner());
+        host_release_paged(
+            g.get_or_insert_with(Default::default),
+            backend.to_string(),
+            std::time::Instant::now(),
+        )
+    };
+    if paged {
+        let page = backend_unavailable_page(backend, job_id, why, lock_deadline);
+        tracing::error!("{page}");
+        note_page(page);
+    }
 }
 
 /// The `PAGE: HOST-RELEASE` line for `job_id`, released for `cause`.
@@ -22665,6 +22786,98 @@ fn page_host_release(cause: HostCause, job_id: B256) {
         let page = host_release_page(cause, job_id);
         tracing::error!("{page}");
         note_page(page);
+    }
+}
+
+#[cfg(test)]
+mod host_release_tests {
+    use super::*;
+
+    /// A release the host caused is paged once an hour per cause (and a backend that cannot run
+    /// here once an hour per backend); another cause, or the hour over, pages again.
+    #[test]
+    fn a_host_caused_release_is_paged_once_an_hour_per_cause() {
+        let t0 = std::time::Instant::now();
+        let mut paged = HashMap::new();
+        assert!(host_release_paged(&mut paged, HostCause::GpuMemory, t0));
+        assert!(!host_release_paged(
+            &mut paged,
+            HostCause::GpuMemory,
+            t0 + Duration::from_secs(3_599)
+        ));
+        assert!(host_release_paged(&mut paged, HostCause::Declined, t0));
+        assert!(host_release_paged(
+            &mut paged,
+            HostCause::GpuMemory,
+            t0 + HOST_RELEASE_PAGE_EVERY
+        ));
+        for cause in [
+            HostCause::GpuMemory,
+            HostCause::HostMemory,
+            HostCause::NoCard,
+            HostCause::Declined,
+            HostCause::SegmentDisk,
+        ] {
+            let page = host_release_page(cause, B256::repeat_byte(7));
+            assert!(page.starts_with("PAGE: HOST-RELEASE — job "), "{page}");
+            assert!(page.contains(cause.what().1), "{page}");
+        }
+        assert_eq!(crate::logging::event_id("HOST-RELEASE"), 154);
+        let page = backend_unavailable_page(
+            "sp1",
+            B256::repeat_byte(7),
+            "worker sp1:cuda:0 found it cannot run its backend here",
+            1_900_000_000,
+        );
+        assert!(
+            page.starts_with("PAGE: BACKEND-UNAVAILABLE — no sp1 worker"),
+            "{page}"
+        );
+        assert!(page.contains(&zkminer_chain::exit::fmt_unix(
+            1_900_000_000 - DEADLINE_RELEASE_MARGIN_SECS
+        )));
+        assert_eq!(crate::logging::event_id("BACKEND-UNAVAILABLE"), 155);
+    }
+
+    /// Where the prove loop pages a release the host caused, and where it holds a lock whose backend
+    /// cannot run here instead of spending its attempts: a declined backend (by the dispatcher's own
+    /// record) and one with no worker at all wait, not counted, and their budget running out is the
+    /// host's (no divergence mark, the host's page).
+    #[test]
+    fn the_prove_loop_pages_host_releases_and_holds_for_a_declined_backend() {
+        let src = include_str!("run.rs");
+        let job = &src[src.find("\nasync fn process_job_lifecycle(").unwrap()..];
+        let job = &job[..job.find("\n}\n").unwrap()];
+        for cause in [
+            "page_host_release(HostCause::NoCard, job_id);",
+            "page_host_release(HostCause::GpuMemory, job_id);",
+            "page_host_release(HostCause::HostMemory, job_id);",
+            "page_host_release(HostCause::SegmentDisk, job_id);",
+            "page_host_release(HostCause::Declined, job_id);",
+        ] {
+            assert!(job.contains(cause), "{cause}");
+        }
+        let declined = job
+            .find("e.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()")
+            .unwrap();
+        let held = job[declined..]
+            .find("if !pool.is_backend_healthy(backend) {")
+            .expect("a declined backend is waited for")
+            + declined;
+        let counted = job[declined..]
+            .find("if attempt < MAX_PROVE_ATTEMPTS {")
+            .unwrap()
+            + declined;
+        assert!(held < counted);
+        let wait = &job[held..counted];
+        assert!(wait.contains("attempt = attempt.saturating_sub(1);"));
+        assert!(wait.contains("waiting_for_backend = true;"));
+        assert!(wait.contains("continue;"));
+        let absent = job
+            .find("if !pool.has_slots(backend) {")
+            .expect("no worker at all is waited for");
+        assert!(absent < job.find("let worker_err =").unwrap());
+        assert!(job.contains("&& !waiting_for_backend"));
     }
 }
 
