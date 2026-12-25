@@ -50,7 +50,7 @@ mod runner;
 pub mod winpipe;
 
 pub use cli::{
-    main_with_fds, parse_args, split_handles, Args, OwnedIo, RunnerFds, HANDLES_FLAG,
+    answer_build, main_with_fds, parse_args, split_handles, Args, OwnedIo, RunnerFds, HANDLES_FLAG,
     MAX_CONTEXT_BYTES,
 };
 pub use host::{FUEL_PER_BYTE, FUEL_PER_FETCH, FUEL_PER_HOST_CALL};

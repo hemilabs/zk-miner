@@ -390,15 +390,23 @@ fn own_verdict(o: &BuilderOutcome) -> SkipReason {
         };
     }
     match o.exit {
+        // The pre-pass and the compile judge the module's own bytes before it starts (and a compile
+        // can run past the deadline): the module's, wherever they come.
         Some(exit::INVALID_MODULE) => BuilderInvalidModule,
         Some(exit::UNKNOWN_IMPORT) => BuilderUnknownImport,
+        Some(exit::WALL_CLOCK) => BuilderWallClock,
+        // Before the module started, no builder code ran: any other end there is the runner's.
+        _ if !o.module_started => RunnerInternal,
         Some(exit::FUEL) => BuilderFuelExhausted,
         Some(exit::MEMORY) => BuilderMemoryExhausted,
         Some(exit::NONZERO_RETURN) => BuilderNonZeroReturn,
         Some(exit::WITNESS_TOO_LARGE) => BuilderWitnessTooLarge,
-        Some(exit::WALL_CLOCK) => BuilderWallClock,
-        // Includes INTERNAL once the module started.
-        _ => BuilderTrap,
+        // A trap; the runner's INTERNAL once the module started (the module's doing); a panic of
+        // the runner while it ran the module.
+        Some(exit::TRAP | exit::INTERNAL | exit::PANIC) => BuilderTrap,
+        // A code no runner of this protocol exits with (`ipc::RUNNER_PROTOCOL_VERSION`; one of
+        // another is not run here): the host's, never the requester's.
+        _ => RunnerInternal,
     }
 }
 
@@ -653,8 +661,13 @@ mod tests {
             builder_verdict(&o(Some(exit::TRAP), false, false, false, false)),
             Some(BuilderTrap)
         );
+        // A code no runner of this protocol exits with: the host's, never a trap.
         assert_eq!(
             builder_verdict(&o(Some(-5), false, false, false, false)),
+            Some(RunnerInternal)
+        );
+        assert_eq!(
+            builder_verdict(&o(Some(exit::PANIC), false, false, false, false)),
             Some(BuilderTrap)
         );
         assert_eq!(
@@ -760,7 +773,7 @@ mod tests {
             ..base
         };
         assert_eq!(builder_verdict(&lagging), Some(BuilderSourceLagging));
-        for trap in [exit::TRAP, exit::INTERNAL, -5] {
+        for trap in [exit::TRAP, exit::INTERNAL, exit::PANIC] {
             assert_eq!(
                 builder_verdict(&BuilderOutcome {
                     exit: Some(trap),
@@ -853,6 +866,72 @@ mod tests {
         for (o, want) in cases {
             assert_eq!(builder_verdict(&o), Some(want), "{o:?}");
             assert!(want.verdict().blames_caller, "{want:?}");
+        }
+    }
+
+    /// Before the module started no builder code ran: only the pre-pass and the compile (an
+    /// invalid module, an unknown import, a compile past the deadline) end a run on the module's
+    /// account there; every other code, a trap or a panic among them, is the runner's and blames no
+    /// one.
+    #[test]
+    fn an_exit_before_the_module_started_is_the_runners_but_for_the_pre_pass() {
+        let before = |code| BuilderOutcome {
+            exit: Some(code),
+            ..Default::default()
+        };
+        for (code, want) in [
+            (exit::INVALID_MODULE, BuilderInvalidModule),
+            (exit::UNKNOWN_IMPORT, BuilderUnknownImport),
+            (exit::WALL_CLOCK, BuilderWallClock),
+        ] {
+            assert_eq!(builder_verdict(&before(code)), Some(want), "{code}");
+        }
+        for code in [
+            exit::TRAP,
+            exit::FUEL,
+            exit::MEMORY,
+            exit::NONZERO_RETURN,
+            exit::WITNESS_TOO_LARGE,
+            exit::INTERNAL,
+            exit::PANIC,
+            1,
+            99,
+            -5,
+        ] {
+            let v = builder_verdict(&before(code)).unwrap();
+            assert_eq!(v, RunnerInternal, "{code}");
+            assert!(!v.verdict().blames_caller);
+        }
+    }
+
+    /// Once the module started, a code no runner of this protocol exits with (a later runner's, a
+    /// process another program ended) is the host's, never the requester's; this protocol's own
+    /// codes keep their verdicts.
+    #[test]
+    fn an_exit_code_this_protocol_never_gives_is_the_hosts() {
+        let after = |code| BuilderOutcome {
+            exit: Some(code),
+            module_started: true,
+            ..Default::default()
+        };
+        for code in [1, 2, 3, 18, 19, 21, 99, 255, -5] {
+            let v = builder_verdict(&after(code)).unwrap();
+            assert_eq!(v, RunnerInternal, "{code}");
+            assert!(!v.verdict().blames_caller, "{code}");
+        }
+        for (code, want) in [
+            (exit::TRAP, BuilderTrap),
+            (exit::INTERNAL, BuilderTrap),
+            (exit::PANIC, BuilderTrap),
+            (exit::FUEL, BuilderFuelExhausted),
+            (exit::MEMORY, BuilderMemoryExhausted),
+            (exit::NONZERO_RETURN, BuilderNonZeroReturn),
+            (exit::WITNESS_TOO_LARGE, BuilderWitnessTooLarge),
+            (exit::WALL_CLOCK, BuilderWallClock),
+            (exit::INVALID_MODULE, BuilderInvalidModule),
+            (exit::UNKNOWN_IMPORT, BuilderUnknownImport),
+        ] {
+            assert_eq!(builder_verdict(&after(code)), Some(want), "{code}");
         }
     }
 

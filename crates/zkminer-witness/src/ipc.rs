@@ -174,7 +174,9 @@ pub fn decode_fetch_result(payload: &[u8]) -> Result<(FetchStatus, &[u8]), Frame
     Ok((FetchStatus::from_u8(s).ok_or(FrameError::Malformed)?, body))
 }
 
-/// Builder runner exit codes (the runner's process exit status).
+/// Builder runner exit codes (the runner's process exit status). Part of the runner's protocol
+/// ([`RUNNER_PROTOCOL_VERSION`]): a code is never given another meaning, and one this list lacks is
+/// read as the host's, never the module's (`crate::verdict::builder_verdict`).
 pub mod exit {
     pub const OK: i32 = 0;
     pub const INVALID_MODULE: i32 = 10;
@@ -186,6 +188,58 @@ pub mod exit {
     pub const WITNESS_TOO_LARGE: i32 = 16;
     pub const WALL_CLOCK: i32 = 17;
     pub const INTERNAL: i32 = 20;
+    /// Not the runner's own: Rust's exit status for a panic nothing caught (the runner sets no other
+    /// handler).
+    pub const PANIC: i32 = 101;
+}
+
+/// The builder runner's protocol with the miner: its argv and fd contract, its exit codes
+/// ([`exit`]) and its summary ([`BuilderSummary`]). Bumped whenever any of them changes. The miner
+/// serves witness jobs only with a runner that answers [`RUNNER_BUILD_ARG`] with this number and the
+/// miner's own version: a runner of another release would end runs with codes this miner reads by
+/// other rules, and every requester would be judged by them.
+///
+/// Fixed for good, so that any later miner can tell this release's runner apart: the answer's first
+/// word, and its `runner-protocol=` field.
+pub const RUNNER_PROTOCOL_VERSION: u32 = 1;
+/// Alone on argv: the runner writes [`runner_build_answer`] on stdout and exits [`exit::OK`]. It
+/// reads nothing else and runs no builder, before anything else it does.
+pub const RUNNER_BUILD_ARG: &str = "--build";
+const RUNNER_BUILD_MAGIC: &str = "zkminer-witness-builder";
+
+/// The runner's answer to [`RUNNER_BUILD_ARG`]: one line,
+/// `zkminer-witness-builder runner-protocol=N version=V`, `V` its crate's version.
+pub fn runner_build_answer(version: &str) -> String {
+    format!("{RUNNER_BUILD_MAGIC} runner-protocol={RUNNER_PROTOCOL_VERSION} version={version}\n")
+}
+
+/// What a builder runner said it is ([`runner_build_answer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerBuild {
+    pub protocol: u32,
+    pub version: String,
+}
+
+/// A runner's answer to [`RUNNER_BUILD_ARG`] read back; `None` for anything else (another program,
+/// or a runner from before the handshake, which takes the flag for a run's and fails). Fields it
+/// does not know are skipped: a later runner may add some, and its protocol number says what counts.
+pub fn parse_runner_build(answer: &str) -> Option<RunnerBuild> {
+    let mut words = answer.lines().next()?.split_whitespace();
+    if words.next()? != RUNNER_BUILD_MAGIC {
+        return None;
+    }
+    let (mut protocol, mut version) = (None, None);
+    for word in words {
+        if let Some(v) = word.strip_prefix("runner-protocol=") {
+            protocol = v.parse().ok();
+        } else if let Some(v) = word.strip_prefix("version=") {
+            version = Some(v.to_string());
+        }
+    }
+    Some(RunnerBuild {
+        protocol: protocol?,
+        version: version?,
+    })
 }
 
 /// The fixed-layout summary a builder runner writes to its summary fd before exiting.
@@ -567,6 +621,41 @@ pub fn decode_control<T: for<'de> Deserialize<'de>>(payload: &[u8]) -> Result<T,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runner's build answer reads back as what it says, fields a later runner adds are
+    /// skipped, and nothing else passes for one (another program, a runner that took the flag for a
+    /// run's and failed with no answer, a line with no protocol number).
+    #[test]
+    fn a_runner_build_answer_reads_back_and_nothing_else_does() {
+        let answer = runner_build_answer("0.1.0");
+        assert_eq!(
+            parse_runner_build(&answer),
+            Some(RunnerBuild {
+                protocol: RUNNER_PROTOCOL_VERSION,
+                version: "0.1.0".into()
+            })
+        );
+        assert_eq!(
+            parse_runner_build(
+                "zkminer-witness-builder engine=wasmtime runner-protocol=7 version=0.2.0\nmore"
+            ),
+            Some(RunnerBuild {
+                protocol: 7,
+                version: "0.2.0".into()
+            })
+        );
+        for other in [
+            "",
+            "\n",
+            "zkminer-prove-risc0 runner-protocol=1 version=0.1.0",
+            "zkminer-witness-builder version=0.1.0",
+            "zkminer-witness-builder runner-protocol=one version=0.1.0",
+            "zkminer-witness-builder runner-protocol=1",
+            "[runner] unknown flag --build",
+        ] {
+            assert_eq!(parse_runner_build(other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn frames_round_trip_and_cap_before_allocating() {

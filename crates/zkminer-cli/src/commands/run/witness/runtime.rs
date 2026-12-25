@@ -166,6 +166,19 @@ const MAX_ARTIFACT_BYTES: u64 = zkminer_witness_host::pipeline::DEFAULT_MAX_ARTI
 const EXECUTE_TIMEOUT: Duration = zkminer_witness_host::pipeline::DEFAULT_EXECUTE_TIMEOUT;
 /// Wall clock of the execute worker's build handshake (it loads its binary and answers).
 const EXECUTE_BUILD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound on the builder runner's build handshake (a first launch may wait on a scanner).
+const RUNNER_BUILD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The builder runner `bin`'s build, checked against this miner's
+/// (`zkminer_witness_host::builder_run::check_runner_build`), off the async threads.
+async fn runner_build(bin: &Path) -> Result<zkminer_witness::ipc::RunnerBuild, String> {
+    let bin = bin.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        zkminer_witness_host::builder_run::check_runner_build(&bin, RUNNER_BUILD_TIMEOUT)
+    })
+    .await
+    .map_err(|e| format!("the builder runner's build handshake: {e}"))?
+}
 /// How often the sandbox and broker self-tests run again (and a serving start that failed is tried
 /// again).
 const SELF_TEST_EVERY: Duration = Duration::from_secs(3600);
@@ -1541,6 +1554,16 @@ impl WitnessRuntime {
             }
             Err(e) => return self.disable(format!("the execute worker's build handshake: {e}")),
         }
+        // The builder runner's, before any requester's builder runs in it: a runner of another
+        // release would end runs with exit codes this miner reads by other rules.
+        match runner_build(&builder_binary).await {
+            Ok(b) => tracing::info!(
+                "witness: the builder runner is version {} (runner protocol {})",
+                b.version,
+                b.protocol
+            ),
+            Err(e) => return self.disable(e),
+        }
         let sp1_execute_binary = self.sp1_execute_worker(&root).await;
         // Windows: the broker's configuration (its endpoints, provider keys, egress and DNS
         // settings) and the key files it names, held to the rule the miner's own configuration is
@@ -1915,6 +1938,11 @@ impl WitnessRuntime {
                     Err(e) => Err(format!("the execute worker's build handshake: {e}")),
                 }
             }
+            Err(why) => Err(why),
+        };
+        // The builder runner's too (one replaced in place may be another release's).
+        let result = match result {
+            Ok(()) => runner_build(&s.builder_binary).await.map(|_| ()),
             Err(why) => Err(why),
         };
         // The SP1 execute worker's too: one that fails now serves no SP1 job until it passes again

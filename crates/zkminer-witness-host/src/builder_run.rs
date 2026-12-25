@@ -601,6 +601,92 @@ fn run_blocking<S: WitnessSink>(
     (raw, sink)
 }
 
+/// What the miner tells an operator whose builder runner is not the one it came with.
+const RUNNER_INSTALL: &str = "Install the zkminer-witness-builder that came with this zkminer \
+     (beside it, or where [witness] builder_binary points) and restart the miner";
+
+/// Why a runner that answered `build` is not this miner's: its runner protocol or version differs.
+pub fn runner_build_mismatch(
+    binary: &Path,
+    build: &zkminer_witness::ipc::RunnerBuild,
+) -> Option<String> {
+    use zkminer_witness::ipc::RUNNER_PROTOCOL_VERSION;
+    let ours = env!("CARGO_PKG_VERSION");
+    (build.protocol != RUNNER_PROTOCOL_VERSION || build.version != ours).then(|| {
+        format!(
+            "the builder runner {} is not from this miner's build (runner protocol {}, version {}; \
+             the miner's {RUNNER_PROTOCOL_VERSION}, {ours}): it would end runs with exit codes \
+             this miner reads by other rules, and requesters would be judged by them. \
+             {RUNNER_INSTALL}",
+            binary.display(),
+            build.protocol,
+            build.version
+        )
+    })
+}
+
+/// Asks the builder runner `binary` its build (`zkminer_witness::ipc::RUNNER_BUILD_ARG`, outside the
+/// sandbox: it reads nothing and runs no builder) and requires this miner's runner protocol and
+/// version ([`runner_build_mismatch`]). One from before the handshake answers none. Called before
+/// serving starts and in every self-test round (a binary replaced in place).
+pub fn check_runner_build(
+    binary: &Path,
+    timeout: Duration,
+) -> Result<zkminer_witness::ipc::RunnerBuild, String> {
+    use zkminer_prover_protocol::proc::{output_with_timeout_capturing_stdout, Outcome};
+    let shown = binary.display();
+    let mut cmd = std::process::Command::new(binary);
+    cmd.arg(zkminer_witness::ipc::RUNNER_BUILD_ARG);
+    let (outcome, stdout) = output_with_timeout_capturing_stdout(&mut cmd, timeout, 16 << 10);
+    let first = |t: &str| {
+        t.lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(200)
+            .collect::<String>()
+    };
+    match outcome {
+        Outcome::Ran { success: true, .. } => {}
+        Outcome::Ran {
+            success: false,
+            stderr,
+            ..
+        } => {
+            return Err(format!(
+                "the builder runner {shown} did not answer its build handshake ({}): it is not \
+                 from this miner's build, or cannot run here. {RUNNER_INSTALL}",
+                first(&stderr)
+            ))
+        }
+        Outcome::TimedOut { .. } => {
+            return Err(format!(
+                "the builder runner {shown} did not answer its build handshake within {} s",
+                timeout.as_secs()
+            ))
+        }
+        Outcome::SpawnFailed { err, .. } => {
+            return Err(format!(
+                "the builder runner {shown} could not be started: {err}"
+            ))
+        }
+        Outcome::Unsettled(e) => {
+            return Err(format!("the builder runner {shown}'s build handshake: {e}"))
+        }
+    }
+    let build = zkminer_witness::ipc::parse_runner_build(&stdout).ok_or_else(|| {
+        format!(
+            "the builder runner {shown} answered its build handshake with no runner build \
+             ({:?}): it is not from this miner's build. {RUNNER_INSTALL}",
+            first(&stdout)
+        )
+    })?;
+    match runner_build_mismatch(binary, &build) {
+        Some(why) => Err(why),
+        None => Ok(build),
+    }
+}
+
 /// Why the waiter killed the runner, if it did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Killed {
@@ -761,6 +847,37 @@ pub async fn run_builder_abortable<S: WitnessSink>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A runner is this miner's only with its runner protocol and its version: either differing
+    /// names both, and the install text.
+    #[test]
+    fn a_runner_of_another_build_is_refused_by_name() {
+        use zkminer_witness::ipc::{RunnerBuild, RUNNER_PROTOCOL_VERSION};
+        let bin = Path::new("zkminer-witness-builder");
+        let ours = RunnerBuild {
+            protocol: RUNNER_PROTOCOL_VERSION,
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        assert_eq!(runner_build_mismatch(bin, &ours), None);
+        for other in [
+            RunnerBuild {
+                protocol: RUNNER_PROTOCOL_VERSION + 1,
+                ..ours.clone()
+            },
+            RunnerBuild {
+                version: "0.0.1-other".into(),
+                ..ours.clone()
+            },
+        ] {
+            let why = runner_build_mismatch(bin, &other).expect("refused");
+            assert!(
+                why.contains(&other.version) && why.contains("Install the zkminer-witness-builder"),
+                "{why}"
+            );
+        }
+    }
+
     /// Both platforms' runs report whether they slept with the builder's time not all spent awake,
     /// the outcome decides what the sleep accounts for (fetches anywhere, the clock on Windows), and
     /// a Windows run reads the host's commit while it lasts.

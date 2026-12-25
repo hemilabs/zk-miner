@@ -15,10 +15,16 @@ fn main() {
     use zkminer_witness_builder::{main_with_fds, RunnerFds};
     use zkminer_witness_sandbox::{restrict_self, Profile};
 
+    // The build handshake before anything else: it reads nothing and runs no builder, so none of
+    // the lock-down below is needed for it (the miner asks it outside the sandbox).
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = zkminer_witness_builder::answer_build(&argv, &mut std::io::stdout()) {
+        std::process::exit(code);
+    }
     // The wall clock starts here: compilation counts against it.
     let process_start = Instant::now();
     // First, while the process still has one thread and has read nothing untrusted. There is no way
-    // to skip this.
+    // to skip this for a run (only the build handshake above comes before it).
     if let Err(e) = restrict_self(&Profile::BuilderRunner) {
         // SAFETY: fds 2 and 4 were placed by the miner; ManuallyDrop leaves them open for exit.
         let (mut log, mut summary) = unsafe {
@@ -68,6 +74,12 @@ fn main() {
     use zkminer_witness::ipc::{exit, BuilderSummary};
     use zkminer_witness_builder::{main_with_fds, split_handles, RunnerFds};
 
+    // The build handshake before anything else: it reads nothing and runs no builder, so none of
+    // the lock-down below is needed for it (the miner asks it outside the sandbox).
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = zkminer_witness_builder::answer_build(&argv, &mut std::io::stdout()) {
+        std::process::exit(code);
+    }
     let process_start = Instant::now();
     // Its threads, those running and those to come, closed to every other process of the user: a
     // GPU worker at Low, or another job's sandboxed process (each has an AppContainer of its own)
