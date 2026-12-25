@@ -565,6 +565,28 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
             config.source.as_deref(),
         );
         let running = miner_running() == Some(true);
+        // A config this account cannot label but whose DACL closes it to every other account and
+        // every AppContainer stops no worker (it holds no signing key): said, as the miner pages it.
+        let (closed_configs, unlabelled): (Vec<_>, Vec<_>) =
+            unlabelled.into_iter().partition(|(path, labellable)| {
+                *labellable == Ok(false)
+                    && (config.source.as_deref() == Some(path.as_path())
+                        || *path == ZkMinerConfig::default_path())
+                    && zkminer_prover::windows_sandbox::config_closed_by_dacl(path)
+            });
+        for (path, _) in &closed_configs {
+            report.say(
+                Level::Warn,
+                "config",
+                format!(
+                    "{} (PAGE: CONFIG-UNLABELLED)",
+                    zkminer_prover::windows_sandbox::config_unlabelled_text(
+                        path,
+                        "this account may not change its label"
+                    )
+                ),
+            );
+        }
         for (level, finding) in secret_label_findings(&unlabelled, running) {
             report.say(level, "key", finding);
         }

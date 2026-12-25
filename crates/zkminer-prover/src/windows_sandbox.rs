@@ -1609,8 +1609,13 @@ pub(crate) fn label_closes_file_to_low(sddl: &str) -> bool {
 }
 
 /// Label `path` closed to Low processes, as this user's own file or as its owner, and check
-/// that the label holds; what went wrong, otherwise.
+/// that the label holds; what went wrong, otherwise. A file whose label closes it already is left
+/// as it is: one an administrator labelled, which this account may not label itself (a config in
+/// `C:\Program Files`), is not refused for a write it does not need.
 fn label_secret(path: &Path) -> Result<(), String> {
+    if has_no_read_up_label(path).unwrap_or(false) {
+        return Ok(());
+    }
     let labelled = label_no_read_up(path).or_else(|e| {
         label_no_read_up_as_owner(path).map_err(|as_owner| format!("{e}; as its owner: {as_owner}"))
     });
@@ -1682,6 +1687,7 @@ fn label_secrets(
         }
     }
     let defaults = state_dir.as_deref().map(default_secrets);
+    let default_config = state_dir.as_deref().map(|s| s.join("config.toml"));
     failed.extend(
         key_file
             .into_iter()
@@ -1689,10 +1695,14 @@ fn label_secrets(
             .chain([journal])
             .chain(config)
             .filter_map(|path| {
-                secret_present(path)
+                let e = secret_present(path)
                     .and_then(|present| if present { label_secret(path) } else { Ok(()) })
-                    .err()
-                    .map(|e| format!("{} ({e})", path.display()))
+                    .err()?;
+                // A config holds no signing key: one closed by its DACL is said, not refused.
+                if config == Some(path) || default_config.as_deref() == Some(path) {
+                    return unlabelled_config(path, &e);
+                }
+                Some(format!("{} ({e})", path.display()))
             }),
     );
     if let Some(state) = state {
@@ -1724,6 +1734,66 @@ pub fn own_sid_arg() -> String {
     zkminer_config::wallet::current_user_sid()
         .map(|sid| format!("*{sid}"))
         .unwrap_or_else(|_| "*<this account's SID>".to_string())
+}
+
+/// What a config file (`path`: the miner's, or `~/.zkminer\config.toml`) that could not be
+/// labelled (`why`) means for the Low workers. None, when its DACL keeps every other account and
+/// every AppContainer out (`wallet::secret_file_exposure`: only this account, SYSTEM and
+/// Administrators): it holds no signing key, and an administrator's file below `C:\Program Files`,
+/// which this account may read but not label, is the service layout earlier READMEs gave, so
+/// refusing would leave every lock kept across the upgrade unproven. This account's Low workers
+/// can still read it (the DACL grants this account, and so them): paged once in this process
+/// (`CONFIG-UNLABELLED`), with the command that lets the miner label it. Otherwise, the refusal,
+/// with the commands that make it this account's (which may then label it) and its alone.
+fn unlabelled_config(path: &Path, why: &str) -> Option<String> {
+    static PAGED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    match zkminer_config::wallet::secret_file_exposure(path) {
+        Ok(None) => {
+            if PAGED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(path.to_path_buf())
+            {
+                tracing::error!(
+                    "PAGE: CONFIG-UNLABELLED — {}",
+                    config_unlabelled_text(path, why)
+                );
+            }
+            None
+        }
+        Ok(Some(exposure)) => Some(format!(
+            "{} ({why}), which other accounts or AppContainers can open too ({}): as its owner or \
+             an administrator, in cmd or PowerShell, run `{}` (this account then owns it, and the \
+             miner labels it at its next start), or keep the config in this account's own \
+             .zkminer",
+            path.display(),
+            exposure.why,
+            exposure.fix
+        )),
+        Err(e) => Some(format!("{} ({why}; {e})", path.display())),
+    }
+}
+
+/// The text of `CONFIG-UNLABELLED` for the config `path` that could not be labelled (`why`) but
+/// whose DACL is private ([`unlabelled_config`]); `zkminer doctor` says the same.
+pub fn config_unlabelled_text(path: &Path, why: &str) -> String {
+    format!(
+        "the miner's config {} could not be labelled ({why}): its DACL keeps other accounts and \
+         AppContainers out, but not this account's Low-integrity workers, which could read its RPC \
+         URLs and any provider key in them. It holds no signing key, so the workers start. To \
+         close it to them: as an administrator, in cmd or PowerShell, run `icacls \"{}\" /grant \
+         \"{}:(WO)\"` (the miner labels it at its next start), or keep the config in this \
+         account's own .zkminer",
+        path.display(),
+        path.display(),
+        own_sid_arg()
+    )
+}
+
+/// For `zkminer doctor`: whether the config `path` that this account cannot label is closed by
+/// its DACL instead, so that the miner starts its workers beside it ([`unlabelled_config`]).
+pub fn config_closed_by_dacl(path: &Path) -> bool {
+    zkminer_config::wallet::secret_file_exposure(path) == Ok(None)
 }
 
 /// The label of `~/.zkminer` itself ([`label_state_dir`]): Medium, no write, read or execute up, on
@@ -2136,14 +2206,20 @@ fn both(a: Result<(), String>, b: Result<(), String>) -> Result<(), String> {
 /// What a refusal of Low workers means for the locks already held, said with it: a held lock waits
 /// in line for a worker until it must be released, and is then released before its deadline at the
 /// job's release penalty, as any lock the miner cannot prove. A start after an upgrade with locks
-/// kept comes here when the new checks find a copy of the key an older build left open.
+/// kept comes here when the new checks find a copy of the key an older build left open. The wait
+/// is the hold the dispatcher gives a declined backend: [`spawn_worker`] raises the refusal as a
+/// decline (`WORKER_DECLINED`), so the backend is not offered for new jobs, its slots are tried
+/// again on the decline's back-off, and a held lock is not spent on attempts that cannot start a
+/// worker. (A dispatcher without that hold spends a held lock's attempts on the declined backend
+/// and releases it at once.)
 pub(crate) const HELD_LOCKS_WAIT: &str =
-    "Until it is fixed no Low-integrity worker starts: a lock \
-     already held (one kept through a restart too) waits for a worker until it must be released, \
-     then is released before its deadline at the job's release penalty. Fix it first (`zkminer \
-     doctor` names it): a label or a registry copy is looked at again before each worker and \
-     every 2 minutes, a restore point at the next start (`zkminer stop --keep-locks`, then start \
-     the miner again)";
+    "Until it is fixed no Low-integrity worker starts: the backend \
+     is declined, so no new job is claimed for it, and a lock already held (one kept through a \
+     restart too) waits for a worker until it must be released, then is released before its \
+     deadline at the job's release penalty. Fix it first (`zkminer doctor` names it): a label or \
+     a registry copy is looked at again before each worker and every 2 minutes, a restore point \
+     at the next start; the declined workers are tried again 10 minutes on, then less often (up \
+     to every hour), and at once by `zkminer stop --keep-locks` and a new start";
 
 /// What [`protect_secrets`] found: `None` until it ran, then whether every secret is labelled (as
 /// [`recheck_secrets`] last found it).
@@ -2267,11 +2343,16 @@ fn recheck(
         .chain(protected.config.iter())
         .chain(histories.iter())
     {
+        let is_config = protected.config.as_ref() == Some(path)
+            || state
+                .as_ref()
+                .is_some_and(|s| s.join("config.toml") == *path);
         match secret_present(path) {
             Ok(false) => continue,
             Ok(true) if has_no_read_up_label(path).unwrap_or(false) => continue,
             Ok(true) => match label_secret(path) {
                 Ok(()) => reopened.push(path.clone()),
+                Err(e) if is_config => failed.extend(unlabelled_config(path, &e)),
                 Err(e) => failed.push(format!("{} ({e})", path.display())),
             },
             Err(e) => failed.push(format!("{} ({e})", path.display())),
@@ -3406,7 +3487,13 @@ pub(crate) fn spawn_worker(
         if test_root.is_none() && !cfg!(test) {
             secrets_labelled().map_err(|why| {
                 low_il_worker_failed(backend, program, &why);
-                io::Error::other(why)
+                // A decline of this host, not a failed start: the backend is not offered for new
+                // jobs while it lasts, its slots are tried again on the decline's back-off, and a
+                // held lock waits for them as for any declined backend ([`HELD_LOCKS_WAIT`]).
+                io::Error::other(format!(
+                    "{}: {why}",
+                    zkminer_prover_protocol::types::WORKER_DECLINED
+                ))
             })?;
         }
         let home = match &test_root {
