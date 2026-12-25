@@ -710,10 +710,20 @@ pub(crate) fn parse_meminfo_kb(text: &str, key: &str) -> Option<u64> {
 ///
 /// `None` when PSI is unavailable (`CONFIG_PSI` off, or an old kernel), in which case callers must
 /// fall back to a free-memory floor rather than treating the absence as "no pressure".
+#[cfg(not(windows))]
 pub fn memory_stall_percent() -> Option<f64> {
     parse_pressure_full_avg10(&std::fs::read_to_string("/proc/pressure/memory").ok()?)
 }
 
+/// Windows has no PSI: unavailable, so the callers use the free-memory floor. Not read: there a
+/// path rooted at `/` is relative to the current drive, and any local account may create
+/// `\proc\pressure\memory` at its root, whose line would then hold every claim back.
+#[cfg(windows)]
+pub fn memory_stall_percent() -> Option<f64> {
+    None
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn parse_pressure_full_avg10(text: &str) -> Option<f64> {
     for line in text.lines() {
         if !line.starts_with("full ") {
