@@ -94,6 +94,10 @@ fn a_worker_on_another_risc0_or_protocol_is_refused_at_the_handshake() {
         format!("{err:#}").contains("Protocol version mismatch"),
         "{err:#}"
     );
+    assert!(
+        !pool.is_backend_healthy("risc0"),
+        "a refused worker left risc0 healthy"
+    );
     pool.insert_test_worker("risc0:c", "risc0", mock_worker_path(), skewed(&this, None))
         .expect("this build's risc0 on this protocol is accepted");
 }
