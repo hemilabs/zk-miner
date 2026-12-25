@@ -172,7 +172,9 @@ fn count_rows(
 }
 
 #[cfg(windows)]
-pub(crate) use sys::{filetime_now, register_job, sockets_of_worker, terminate_job_of};
+pub(crate) use sys::{
+    filetime_now, job_pids_of, register_job, sockets_of_worker, terminate_job_of,
+};
 #[cfg(windows)]
 pub use sys::{job_pids, socket_table};
 
@@ -323,6 +325,15 @@ mod sys {
         jobs.iter()
             .find(|(p, _)| *p == pid)
             .and_then(|(_, j)| j.upgrade())
+    }
+
+    /// The pids of every process in worker `pid`'s job now (empty if it has none, or it cannot be
+    /// read): everything the worker started and that still runs, whoever its parent was and
+    /// whatever it lets others see of itself, as the job allows no breaking away.
+    pub(crate) fn job_pids_of(pid: u32) -> Vec<u32> {
+        job_of(pid)
+            .and_then(|job| job_pids(&job).ok())
+            .unwrap_or_default()
     }
 
     /// Worker `pid`'s processes (its job's; just `pid` if it has none) and what they hold in `table`.

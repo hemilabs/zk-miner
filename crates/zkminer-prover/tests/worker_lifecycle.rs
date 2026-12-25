@@ -771,11 +771,20 @@ fn a_lost_server_after_a_host_oom_is_a_memory_shortage() {
 
 // ---- Windows: a failure for want of host memory is not the card's ----
 
-/// A worker that exits with `STATUS_COMMITMENT_LIMIT` died because the host's commit ran out, not
-/// because its card failed: a memory shortage that costs the attempt and is not charged to the slot.
+/// A worker that exits with `STATUS_COMMITMENT_LIMIT` while the host has commit to spare did not die
+/// of the host's shortage, whatever its exit code says: the code is the worker's own word, and a
+/// worker that a guest took over exits with any code it likes. Its own failure, charged to the slot
+/// and the attempt like any crash. (With commit at its low-water mark while the proof ran, the
+/// same exit is a host shortage: `memory::windows_failure_is_host_shortage`.)
 #[cfg(windows)]
 #[test]
-fn a_worker_that_died_out_of_commit_is_a_host_memory_shortage() {
+fn an_out_of_memory_exit_with_commit_to_spare_is_the_workers_own_failure() {
+    let roomy = zkminer_prover::memory::commit_bytes()
+        .is_some_and(|(_, free)| free > 2 * zkminer_prover::memory::HOST_SHORT_LOW_WATER_BYTES);
+    if !roomy {
+        eprintln!("skipped: this host is short of commit now, which is the other case");
+        return;
+    }
     let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
     let mut env = mock_env("", "prove");
     env.insert(
@@ -788,15 +797,12 @@ fn a_worker_that_died_out_of_commit_is_a_host_memory_shortage() {
     let e = pool
         .prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
         .expect_err("this worker exits on the proof");
-    let shortage = e
-        .downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
-        .unwrap_or_else(|| panic!("not read as a host shortage: {e:#}"));
-    assert!(shortage.attempted);
-    assert_eq!(
-        pool.test_consecutive_failures("mock:generic"),
-        Some(0),
-        "a host shortage is not charged to the slot"
+    assert!(
+        e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+            .is_none(),
+        "read as a host shortage on the worker's word: {e:#}"
     );
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(1));
 }
 
 /// The same death with another code, and the host not short, is the worker's own failure.

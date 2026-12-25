@@ -759,6 +759,14 @@ escape its executor:
   SP1 server, the Groth16 artifacts) the worker binary installs first at Medium
   (`--install-artifacts`), so no Low process writes anything a worker later runs or reads from
   there.
+- **Whose failure it is.** A failed proof is the host's memory shortage (retried without counting
+  an attempt, nothing held against the job) only when the miner itself measured free commit at
+  its low-water mark while the proof ran, never on the worker's exit code alone. A proof stopped
+  because Windows was moving its memory off the card is the card being short for another
+  program's memory only when other programs' memory on that card grew while the proof ran, or
+  they held 1 GiB or more of it when it started; otherwise the proof's own memory did not fit, and
+  the attempt counts as failed. A worker chooses its exit code and how much memory it asks for,
+  so neither is taken as its word that the fault lies elsewhere.
 - **What an escaped guest in a Low worker can still do.** Use the network: a Low process has it,
   and no firewall rule is installed. Read what the user's files grant Everyone or Users and the
   user's files without a label or the DACL above (the operator's documents, any other file in the

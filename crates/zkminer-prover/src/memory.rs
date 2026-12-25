@@ -2819,17 +2819,24 @@ pub const HOST_SHORT_FALL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// nothing: an allocation past the commit limit fails, and the process that asked dies of it or
 /// reports it. A CUDA host allocation that fails says `cudaErrorMemoryAllocation: out of memory`,
 /// word for word what a card out of memory says, so the text cannot tell them apart, and it may in
-/// any case come from a job's guest program. Two facts can:
+/// any case come from a job's guest program. What can is what the miner measured itself, free
+/// commit while the proof ran, which every verdict here needs to have been at
+/// `HOST_SHORT_LOW_WATER_BYTES` or below at some sample (`lowest`):
 ///
-/// * the worker's exit code (`exit_code`, `None` while it lives) is one Windows gives a process that
-///   could not get memory: `STATUS_COMMITMENT_LIMIT`, `STATUS_NO_MEMORY`,
+/// * with that, the worker's exit code (`exit_code`, `None` while it lives) being one Windows gives
+///   a process that could not get memory: `STATUS_COMMITMENT_LIMIT`, `STATUS_NO_MEMORY`,
 ///   `STATUS_INSUFFICIENT_RESOURCES`, or `ERROR_COMMITMENT_LIMIT` as a plain code;
-/// * or free commit fell during the proof, by `HOST_SHORT_FALL_BYTES` or more from where it
-///   started (`start`), to `HOST_SHORT_LOW_WATER_BYTES` or below (`lowest`).
+/// * or free commit having fallen there during the proof, by `HOST_SHORT_FALL_BYTES` or more from
+///   where it started (`start`).
 ///
-/// Neither catches everything: a Rust allocation failure aborts with `0xC0000409`, which other
-/// aborts share, and a single large request that fails leaves commit where it was. Those read as
-/// the worker's failure, as before. The other error, a card out of memory while another proof
+/// Never the exit code by itself. A worker runs a requester's guest, and one the guest took over
+/// exits with any code it likes: taken at its word, it had its failure read as the host's, which
+/// costs the job no attempt, is retried for as long as the host is waited for, and is held against
+/// neither the program nor its submitter.
+///
+/// Not everything is caught: a Rust allocation failure aborts with `0xC0000409`, which other
+/// aborts share, and a single large request that fails leaves commit where it was (whatever code
+/// the worker then exits with). Those read as the worker's failure. The other error, a card out of memory while another proof
 /// drained commit, costs the attempt and goes back to the same card at the same size (for SP1,
 /// lowered on the next out-of-memory there); a host shortage read as the card's excludes a healthy
 /// card from the job and, for SP1, lowers what the card proves at for good.
@@ -2842,15 +2849,18 @@ pub fn windows_failure_is_host_shortage(
     const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
     const STATUS_COMMITMENT_LIMIT: u32 = 0xC000_012D;
     const ERROR_COMMITMENT_LIMIT: u32 = 1455;
-    let by_code = exit_code.is_some_and(|c| {
-        matches!(
-            c as u32,
-            STATUS_NO_MEMORY
-                | STATUS_INSUFFICIENT_RESOURCES
-                | STATUS_COMMITMENT_LIMIT
-                | ERROR_COMMITMENT_LIMIT
-        )
-    });
+    // The miner's own measurement, which no worker chooses: commit was that short while it ran.
+    let at_low_water = lowest.is_some_and(|l| l <= HOST_SHORT_LOW_WATER_BYTES);
+    let by_code = at_low_water
+        && exit_code.is_some_and(|c| {
+            matches!(
+                c as u32,
+                STATUS_NO_MEMORY
+                    | STATUS_INSUFFICIENT_RESOURCES
+                    | STATUS_COMMITMENT_LIMIT
+                    | ERROR_COMMITMENT_LIMIT
+            )
+        });
     let by_fall = match (start, lowest) {
         (Some(start), Some(lowest)) => {
             lowest <= HOST_SHORT_LOW_WATER_BYTES
@@ -2863,8 +2873,7 @@ pub fn windows_failure_is_host_shortage(
     // proof, even if it started there (no fall to see): 9 of 9 such deaths on a 5090 came seconds
     // after a sibling worker was recycled with commit near the limit, and each excluded the card.
     const STATUS_IN_PAGE_ERROR: u32 = 0xC000_0006;
-    let in_page = exit_code.is_some_and(|c| c as u32 == STATUS_IN_PAGE_ERROR)
-        && lowest.is_some_and(|l| l <= HOST_SHORT_LOW_WATER_BYTES);
+    let in_page = at_low_water && exit_code.is_some_and(|c| c as u32 == STATUS_IN_PAGE_ERROR);
     by_code || by_fall || in_page
 }
 
@@ -4564,24 +4573,37 @@ mod windows_commit_tests {
         );
     }
 
-    /// A failure is the host's when the exit code says the process could not get memory, or when
-    /// free commit fell during the proof to the low-water bound; otherwise it is not.
+    /// A failure is the host's when free commit was at the low-water bound during the proof and
+    /// either the exit code says the process could not get memory or commit fell there while it
+    /// ran; otherwise it is not. Never by the exit code alone, which is the worker's own word: a
+    /// worker that a guest took over exits with whatever code it likes.
     #[test]
-    fn a_failure_is_the_hosts_by_its_exit_code_or_a_fall_in_commit() {
+    fn a_failure_is_the_hosts_by_measured_commit_never_by_its_exit_code_alone() {
         let plenty = (Some(40 * GIB), Some(40 * GIB));
-        // NTSTATUS codes, as the negative numbers `ExitStatus::code` gives.
-        for status in [0xC000_012Du32, 0xC000_0017, 0xC000_009A] {
+        // NTSTATUS codes, as the negative numbers `ExitStatus::code` gives, and the plain code.
+        for status in [0xC000_012Du32, 0xC000_0017, 0xC000_009A, 1455] {
+            let code = Some(status as i32);
+            // With commit to spare, or unread: the code says nothing.
+            assert!(!windows_failure_is_host_shortage(code, plenty.0, plenty.1));
+            assert!(!windows_failure_is_host_shortage(
+                code,
+                Some(64 * GIB),
+                Some(60 * GIB)
+            ));
+            assert!(!windows_failure_is_host_shortage(code, None, None));
+            assert!(!windows_failure_is_host_shortage(
+                code,
+                Some(GIB),
+                Some(HOST_SHORT_LOW_WATER_BYTES + GIB)
+            ));
+            // With commit at the low water while it ran, even with no fall (it started there).
+            assert!(windows_failure_is_host_shortage(code, Some(GIB), Some(GIB)));
             assert!(windows_failure_is_host_shortage(
-                Some(status as i32),
-                plenty.0,
-                plenty.1
+                code,
+                None,
+                Some(HOST_SHORT_LOW_WATER_BYTES)
             ));
         }
-        assert!(windows_failure_is_host_shortage(
-            Some(1455),
-            plenty.0,
-            plenty.1
-        ));
         // An access violation, a fast-fail abort, a plain error exit, an in-page error: not by
         // their code.
         for other in [0xC000_0005u32, 0xC000_0409, 1, 0xC000_0006] {

@@ -1607,6 +1607,26 @@ const SPILL_CONFIRM: usize = 3;
 /// window's growth, well under what halved a risc0 benchmark on an RTX 4070 (6 GB).
 const DISTURBED_GROWTH_MIB: u64 = 512;
 
+/// What other programs must have held of a card when a proof was admitted for a spill of that proof
+/// to count as their doing without their memory having grown since ([`spill_is_anothers`]): more
+/// than a desktop's own windows hold, what a game, a render or a model does.
+const SPILL_FOREIGN_NOTABLE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Whether a spill that stopped a proof was another program's doing, as far as the miner can tell
+/// from what it measured: other processes' memory on the card rose by more than
+/// [`DISTURBED_GROWTH_MIB`] while the proof ran (`others_grew_mib`), or other programs already held
+/// [`SPILL_FOREIGN_NOTABLE_BYTES`] of the card when it was admitted (`foreign_at_admission`, `None`
+/// for a card that could not be read then).
+///
+/// Otherwise the proof's own memory did not fit its card, and that is a failure of the attempt like
+/// any other. A worker decides how much device memory it asks for, so a spill by itself is no
+/// evidence of anybody else: taken for one, a worker that a guest took over had its failure read
+/// as the card being short for a moment, which costs the job no attempt and is held against nobody.
+fn spill_is_anothers(others_grew_mib: u64, foreign_at_admission: Option<u64>) -> bool {
+    others_grew_mib > DISTURBED_GROWTH_MIB
+        || foreign_at_admission.is_some_and(|held| held >= SPILL_FOREIGN_NOTABLE_BYTES)
+}
+
 /// What one evicted-memory sample makes of a running proof (`SpillDetector::observe`).
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1869,6 +1889,16 @@ impl SpillWatch {
         }
     }
 
+    /// Whether the spill the watch stopped the proof for was another program's doing
+    /// ([`spill_is_anothers`]), given what other programs held of the card when the proof was
+    /// admitted.
+    fn anothers_doing(&self, foreign_at_admission: Option<u64>) -> bool {
+        spill_is_anothers(
+            self.others_grew_mib.load(Ordering::Acquire),
+            foreign_at_admission,
+        )
+    }
+
     /// The MiB that were off the card when the watch stopped the proof, if it did.
     fn stopped(&self) -> Option<u64> {
         match self.stopped_mib.load(Ordering::Acquire) {
@@ -1926,11 +1956,20 @@ impl Watched {
                 return;
             }
             let started = starttime_ref.load(Ordering::Acquire);
-            let tree: Vec<u32> =
+            let mut tree: Vec<u32> =
                 crate::memory::process_tree(pid, (started != 0).then_some(started))
                     .into_iter()
                     .map(|(p, _)| p)
                     .collect();
+            // And every process in the worker's job, which the walk above (by recorded parent and
+            // creation time, each read by opening the process) need not find: a child whose parent
+            // has exited, or one that lets nobody open it. Left out, such a process's memory on the
+            // card would count as another program's.
+            for p in crate::netwatch::job_pids_of(pid) {
+                if !tree.contains(&p) {
+                    tree.push(p);
+                }
+            }
             // No reading is no opinion: the proof goes on.
             let Some(card) = crate::windows_gpu_memory::proof_card_use(&tree, &pci) else {
                 continue;
@@ -17665,6 +17704,8 @@ impl WorkerPool {
 
         // How a worker that died mid-proof ended and what it said last, added to the error (below).
         let mut death_note: Option<String> = None;
+        // The MiB off the card when a spill of the proof's own making stopped it (below).
+        let mut own_spill: Option<u64> = None;
         // If recv_proof failed (EOF, stream corruption, protocol desync),
         // kill the worker to prevent reusing a corrupted IPC stream.
         if let Err(ref e) = proof_response {
@@ -17821,8 +17862,26 @@ impl WorkerPool {
             // that card is short of memory now, not ill and not the job's fault. Reported as the
             // shortage it is, so the job goes to a card where it fits (or waits for this one) rather
             // than spending an attempt; the slot was not counted a failure (an intentional kill).
+            // Only with evidence of that other program (`spill_is_anothers`): without it the proof's
+            // own memory did not fit its card, which is a failure of this attempt like any other
+            // (below), counted against the job.
             if let Some(evicted_mib) = spill_watch.stopped() {
-                return Err(self.spill_shortage(key, evicted_mib));
+                let admitted = self
+                    .admitted_foreign
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(key)
+                    .copied();
+                if spill_watch.anothers_doing(admitted) {
+                    return Err(self.spill_shortage(key, evicted_mib));
+                }
+                tracing::warn!(
+                    "{key}: the proof stopped for its memory moving off the card ({evicted_mib} \
+                     MiB) had no other program's memory there to account for it (none that grew \
+                     while it ran, under 1 GiB when it started): its own did not fit, and the \
+                     attempt counts as failed"
+                );
+                own_spill = Some(evicted_mib);
             }
 
             // Distinguish a DEADLINE-driven kill from a GPU wedge. When the deadline
@@ -17858,6 +17917,15 @@ impl WorkerPool {
         // Context, not a new error: callers still find the `WorkerDied` underneath.
         let proof_response = match death_note {
             Some(note) => proof_response.map_err(|e| e.context(format!("{key}: {note}"))),
+            None => proof_response,
+        };
+        let proof_response = match own_spill {
+            Some(mib) => proof_response.map_err(|e| {
+                e.context(format!(
+                    "{key}: stopped, its own memory did not fit its card ({mib} MiB of it moved \
+                     off the card, with no other program's memory there to account for it)"
+                ))
+            }),
             None => proof_response,
         };
 
@@ -21240,6 +21308,24 @@ mod tests {
         assert!(shortage.contains("GpuMemoryShortage {"));
         assert!(shortage.contains("ours_in_the_way: false"));
         assert!(shortage.contains("evicted_bytes: evicted_mib.saturating_mul(1024 * 1024)"));
+    }
+
+    /// A spill is another program's doing only with evidence of one: other processes' memory on the
+    /// card grew while the proof ran, or other programs held a notable part of it when the proof
+    /// was admitted. A spill with neither is the proof's own memory not fitting, whatever was moved
+    /// off the card: a worker chooses how much device memory it asks for.
+    #[test]
+    fn a_spill_is_anothers_only_with_evidence_of_another_program() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert!(!spill_is_anothers(0, None));
+        assert!(!spill_is_anothers(0, Some(0)));
+        assert!(!spill_is_anothers(DISTURBED_GROWTH_MIB, Some(GIB - 1)));
+        // Their memory grew while it ran, on a card read at admission or not.
+        assert!(spill_is_anothers(DISTURBED_GROWTH_MIB + 1, None));
+        assert!(spill_is_anothers(6 * 1024, Some(0)));
+        // Or they were there in strength when it started.
+        assert!(spill_is_anothers(0, Some(GIB)));
+        assert!(spill_is_anothers(0, Some(6 * GIB)));
     }
 
     /// A benchmark or calibration run the spill watch stopped is measured again, up to
