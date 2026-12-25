@@ -464,6 +464,53 @@ fn whole_journal(journal: Option<Vec<u8>>, journal_len: u64) -> Option<Vec<u8>> 
     })
 }
 
+/// How often at most a measurement that its job's commit limit refused memory pages the operator
+/// ([`note_measure_limit_hit`]): a requester can make one happen at will, for free, and each one
+/// is logged anyway.
+const MEASURE_LIMIT_PAGE_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Whether a page is due at `now` when the last one went out at `last` (`None`: never).
+fn page_due(last: Option<Instant>, now: Instant, every: Duration) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= every)
+}
+
+/// What a measurement that its job's commit limit (`limit` bytes) refused memory adds to its
+/// failure: why the worker ended, in the operator's words.
+fn measure_limit_context(key: &str, limit: u64) -> String {
+    format!(
+        "{key}: the measurement asked for more than its worker's memory limit ({:.1} GiB of \
+         commit) and was ended",
+        limit as f64 / (1u64 << 30) as f64
+    )
+}
+
+/// Windows: a measurement on `key` whose worker the commit limit on its job (`limit` bytes,
+/// `memory::measure_job_commit_limit`) refused memory. Logged each time, and paged at most every
+/// [`MEASURE_LIMIT_PAGE_EVERY`]: the guest's doing, counted against its (program, input) by the
+/// caller, as Linux counts a measure worker its cgroup ended; a limit that honest jobs reach would
+/// show here first.
+fn note_measure_limit_hit(key: &str, limit: u64) {
+    static LAST_PAGE: Mutex<Option<Instant>> = Mutex::new(None);
+    let gib = limit as f64 / (1u64 << 30) as f64;
+    let now = Instant::now();
+    let mut last = LAST_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if page_due(*last, now, MEASURE_LIMIT_PAGE_EVERY) {
+        *last = Some(now);
+        tracing::error!(
+            "PAGE: MEASURE-MEMORY-LIMIT — a measurement on {key} asked for more memory than its \
+             worker may commit ({gib:.1} GiB) and was ended. Its job is counted as failing to \
+             measure, and after three such failures it is not measured again. A guest that does \
+             this on purpose costs only its own job; if honest jobs reach the limit, report it \
+             with this line. (Paged at most once an hour; each one is logged.)"
+        );
+    } else {
+        tracing::warn!(
+            "a measurement on {key} asked for more memory than its worker may commit ({gib:.1} \
+             GiB) and was ended"
+        );
+    }
+}
+
 use anyhow::{bail, Result};
 use zkminer_prover_protocol::types::{Sp1Config, Sp1Gpu};
 use zkminer_prover_protocol::{BenchmarkEntry, ErrorKind, WorkerCommand, WorkerResponse};
@@ -8069,6 +8116,18 @@ impl WorkerPool {
                 );
                 // It proves no job: no retention store to read, no segment directory to write.
                 menv.insert(crate::worker::NO_WITNESS_DIRS.to_string(), "1".to_string());
+                // Windows: its job's commit limit (`memory::measure_job_commit_limit`), which the
+                // RSS self-guard above does not give: a guest's allocation that is committed and
+                // not yet touched is in no working set. Carried across respawns.
+                #[cfg(windows)]
+                menv.insert(
+                    crate::worker::JOB_COMMIT_LIMIT.to_string(),
+                    crate::memory::measure_job_commit_limit(
+                        &backend,
+                        crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
+                    )
+                    .to_string(),
+                );
                 // A guest can see the keccak proof size (`sys_keccak` reports full by it), and the SDK
                 // reads it from the environment. A simulation measures the one run every reader can
                 // reproduce, whatever this host's environment says; a miner keeps its own setting.
@@ -8201,6 +8260,17 @@ impl WorkerPool {
                 menv.insert(
                     crate::metal_sizing::WORKER_MAX_FOOTPRINT_ENV.to_string(),
                     crate::memory::sp1_metal_measure_ceiling_bytes(
+                        crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
+                    )
+                    .to_string(),
+                );
+                // Windows, for the same host buffers: its job's commit limit
+                // (`memory::measure_job_commit_limit`). Carried across respawns.
+                #[cfg(windows)]
+                menv.insert(
+                    crate::worker::JOB_COMMIT_LIMIT.to_string(),
+                    crate::memory::measure_job_commit_limit(
+                        &backend,
                         crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
                     )
                     .to_string(),
@@ -11600,6 +11670,17 @@ impl WorkerPool {
         let response = match handle.recv_proof(request_id, &None) {
             Ok(r) => r,
             Err(e) => {
+                // Windows: the commit limit on the worker's job refused it memory, and it died of
+                // that (a Rust allocation that fails aborts). The guest's doing, never the host's:
+                // a death like any other below, which the caller strikes as Linux strikes a
+                // measure worker its cgroup ended.
+                let e = match handle.memory_limit_hit() {
+                    Some(limit) => {
+                        note_measure_limit_hit(key, limit);
+                        e.context(measure_limit_context(key, limit))
+                    }
+                    None => e,
+                };
                 if preempt.load(Ordering::Acquire) {
                     // A committed (claimed) proof reclaimed this measurement's resources by killing
                     // its worker (`preempt_measures_for_host`). Checked
@@ -11660,12 +11741,21 @@ impl WorkerPool {
             }
         };
         slot.note_used(UseKind::Other);
+        // Read before the worker is ended: an allocation its job's limit refused, which the worker
+        // survived and answered for (`end_used_measure_worker` drops the handle).
+        let limit_hit = slot.handle.as_ref().and_then(|h| h.memory_limit_hit());
         // It answered for the guest it was sent, and answers for no other
         // (`end_used_measure_worker`).
         if self.measure_workers.contains_key(backend) {
             self.end_used_measure_worker(backend, key, &mut slot, entry);
         }
         match response {
+            WorkerResponse::Error { message, .. } if limit_hit.is_some() => {
+                let limit = limit_hit.unwrap_or_default();
+                note_measure_limit_hit(key, limit);
+                Err(anyhow::anyhow!("cycle measurement failed: {message}")
+                    .context(measure_limit_context(key, limit)))
+            }
             WorkerResponse::ExecuteResult {
                 cycles,
                 duration_secs,

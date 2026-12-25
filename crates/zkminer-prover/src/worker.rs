@@ -136,6 +136,24 @@ fn is_test_hook(name: &str) -> bool {
 /// way; it needs neither.
 pub(crate) const NO_WITNESS_DIRS: &str = "ZKMINER_NO_WITNESS_DIRS";
 
+/// In a worker's overrides, from whoever spawns one that only measures: the commit, in bytes, its
+/// processes may hold together (Windows: the limit on its job, `windows_job::new_worker_job_limited`;
+/// elsewhere ignored). For the spawn alone ([`worker_env`] does not pass it on). A worker that cannot
+/// be given it is not started.
+pub const JOB_COMMIT_LIMIT: &str = "ZKMINER_WORKER_JOB_COMMIT_LIMIT";
+
+/// The job commit limit `overrides` ask for ([`JOB_COMMIT_LIMIT`]): `Err` for a value that is not a
+/// positive number of bytes, so that a measure worker is never started without one by a slip.
+fn job_commit_limit(overrides: &HashMap<String, String>) -> Result<Option<u64>> {
+    match overrides.get(JOB_COMMIT_LIMIT) {
+        None => Ok(None),
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(bytes) if bytes > 0 => Ok(Some(bytes)),
+            _ => anyhow::bail!("{JOB_COMMIT_LIMIT} is not a number of bytes: {v:?}"),
+        },
+    }
+}
+
 /// Whether a worker spawned with `overrides` proves jobs, and so is told of the witness directories:
 /// not one marked [`NO_WITNESS_DIRS`], nor an SP1 worker that only measures.
 fn proves_jobs(overrides: &HashMap<String, String>) -> bool {
@@ -337,14 +355,15 @@ fn is_worker_env_name(name: &str) -> bool {
 }
 
 /// Whether `name` must never reach a worker, from the miner's environment or the dispatcher's
-/// overrides: [`REMOTE_PROVER_AND_DEV_ENV`], [`NOT_FOR_WORKERS_ENV`], the dispatcher's own marker
-/// and the workers' test hooks. Matched as the worker's own lookups match: without case on Windows.
+/// overrides: [`REMOTE_PROVER_AND_DEV_ENV`], [`NOT_FOR_WORKERS_ENV`], the dispatcher's own markers
+/// ([`NO_WITNESS_DIRS`], [`JOB_COMMIT_LIMIT`]) and the workers' test hooks. Matched as the worker's own lookups match: without case on Windows.
 fn is_never_for_workers(name: &str) -> bool {
     REMOTE_PROVER_AND_DEV_ENV
         .iter()
         .chain(NOT_FOR_WORKERS_ENV)
         .any(|n| same_env_name(n, name))
         || same_env_name(NO_WITNESS_DIRS, name)
+        || same_env_name(JOB_COMMIT_LIMIT, name)
         || (!PASS_TEST_HOOKS && is_test_hook(name))
 }
 
@@ -2097,13 +2116,19 @@ impl WorkerHandle {
             cmd.process_group(0);
         }
 
+        // A measure worker's commit limit (Windows), checked before anything starts: a value that
+        // does not parse is the dispatcher's mistake, and such a worker must not start unlimited.
+        let commit_limit = job_commit_limit(env_overrides)?;
         #[cfg(not(windows))]
-        let child = cmd.spawn();
+        let child = {
+            let _ = commit_limit;
+            cmd.spawn()
+        };
         // `std::process::Command` can start neither suspended in a job nor at Low integrity.
         #[cfg(windows)]
         let child = {
             drop(cmd);
-            crate::windows_sandbox::spawn_worker(backend, path, env)
+            crate::windows_sandbox::spawn_worker_limited(backend, path, env, commit_limit)
         };
         let child = child
             .with_context(|| format!("Failed to spawn worker {backend} at {}", path.display()))?;
@@ -3051,6 +3076,20 @@ impl WorkerHandle {
             path.display(),
             code as u32
         ))
+    }
+
+    /// The commit limit on this worker's job (Windows, a measure worker: [`JOB_COMMIT_LIMIT`]), if
+    /// it has one and one of its processes has asked for memory past it, as Windows told the
+    /// miner. `None` elsewhere, and for a worker without one.
+    pub fn memory_limit_hit(&self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            self.child.memory_limit_hit()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 
     /// Windows: the worker's exit code, waiting up to `budget` for it to exit; `None` if it has
@@ -4320,6 +4359,32 @@ mod secret_env_tests {
         let env = super::worker_env("risc0", Vec::new(), &marked(super::NO_WITNESS_DIRS));
         assert!(
             env.iter().all(|(k, _)| k != super::NO_WITNESS_DIRS),
+            "{env:?}"
+        );
+    }
+
+    /// A measure worker's job commit limit is the spawn's alone: read from the overrides, never in
+    /// the worker's environment, and a value that is not a positive number of bytes stops the spawn
+    /// rather than starting it without a limit.
+    #[test]
+    fn a_job_commit_limit_is_read_for_the_spawn_and_kept_from_the_worker() {
+        let with = |v: &str| {
+            std::collections::HashMap::from([(super::JOB_COMMIT_LIMIT.to_string(), v.to_string())])
+        };
+        assert_eq!(
+            super::job_commit_limit(&std::collections::HashMap::new()).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::job_commit_limit(&with("1073741824")).unwrap(),
+            Some(1 << 30)
+        );
+        for bad in ["", "0", "-1", "8 GiB", "18446744073709551616"] {
+            assert!(super::job_commit_limit(&with(bad)).is_err(), "{bad:?}");
+        }
+        let env = super::worker_env("sp1", Vec::new(), &with("1073741824"));
+        assert!(
+            env.iter().all(|(k, _)| k != super::JOB_COMMIT_LIMIT),
             "{env:?}"
         );
     }

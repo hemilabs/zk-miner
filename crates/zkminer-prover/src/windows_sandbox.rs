@@ -3745,12 +3745,23 @@ pub(crate) struct WorkerChild {
     /// is still in it. Shared only weakly, with the outage recycle's socket check
     /// (`netwatch::register_job`), so this is still its only owner.
     job: std::sync::Arc<OwnedHandle>,
+    /// The commit limit on its job, for a worker started with one ([`spawn_worker_limited`]).
+    memory_limit: Option<crate::windows_job::JobMemoryLimit>,
     low: bool,
 }
 
 impl WorkerChild {
     pub fn id(&self) -> u32 {
         self.pid
+    }
+
+    /// The commit limit on its job, if it was started with one and a process of the job has asked
+    /// for memory past it (`windows_job::JobMemoryLimit::was_hit`).
+    pub(crate) fn memory_limit_hit(&self) -> Option<u64> {
+        self.memory_limit
+            .as_ref()
+            .filter(|limit| limit.was_hit())
+            .map(|limit| limit.bytes())
     }
 
     /// Whether it runs at Low integrity.
@@ -3839,7 +3850,19 @@ impl WorkerChild {
 pub(crate) fn spawn_worker(
     backend: &str,
     program: &Path,
+    env: Vec<(OsString, OsString)>,
+) -> io::Result<WorkerChild> {
+    spawn_worker_limited(backend, program, env, None)
+}
+
+/// [`spawn_worker`], its job's commit limited to `memory_limit` bytes when that is given
+/// (`windows_job::new_worker_job_limited`): for a worker that only measures. Such a worker is not
+/// started at all if its job cannot be given the limit.
+pub(crate) fn spawn_worker_limited(
+    backend: &str,
+    program: &Path,
     mut env: Vec<(OsString, OsString)>,
+    memory_limit: Option<u64>,
 ) -> io::Result<WorkerChild> {
     #[cfg(test)]
     let test_root = TEST_LOW_ROOT.with(|root| root.borrow().clone());
@@ -3922,7 +3945,7 @@ pub(crate) fn spawn_worker(
         ));
         #[cfg(test)]
         TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
-        return spawn(program, &[], &env, low)
+        return spawn_limited(program, &[], &env, low, memory_limit)
             .inspect(|child| {
                 if let Some(dir) = &progress {
                     lowdir::remove_when_gone(dir.clone(), child.process());
@@ -3937,7 +3960,7 @@ pub(crate) fn spawn_worker(
     }
     #[cfg(test)]
     TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
-    spawn(program, &[], &env, low).map_err(|e| spawn_refused(backend, program, low, e))
+    spawn_limited(program, &[], &env, low, memory_limit).map_err(|e| spawn_refused(backend, program, low, e))
 }
 
 /// Pages why a worker of `backend` (`program`, at Low integrity if `low`) was not started, from
@@ -4700,6 +4723,18 @@ fn spawn(
     env: &[(OsString, OsString)],
     low: bool,
 ) -> io::Result<WorkerChild> {
+    spawn_limited(program, args, env, low, None)
+}
+
+/// [`spawn`], with its job's commit limited to `memory_limit` bytes when that is given
+/// ([`spawn_worker_limited`]).
+fn spawn_limited(
+    program: &Path,
+    args: &[&OsStr],
+    env: &[(OsString, OsString)],
+    low: bool,
+    memory_limit: Option<u64>,
+) -> io::Result<WorkerChild> {
     #[cfg(test)]
     let refuse_ui = TEST_REFUSE_UI_JOB.with(|r| r.get());
     #[cfg(not(test))]
@@ -4707,11 +4742,11 @@ fn spawn(
     let first = if refuse_ui {
         Err(io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED))
     } else {
-        spawn_in(program, args, env, low, true)
+        spawn_in(program, args, env, low, true, memory_limit)
     };
     match first {
         Err(e) if e.raw_os_error() == Some(ERROR_NOT_SUPPORTED) => {
-            let child = spawn_in(program, args, env, low, false)?;
+            let child = spawn_in(program, args, env, low, false, memory_limit)?;
             ui_limits_off(program);
             Ok(child)
         }
@@ -4750,6 +4785,7 @@ fn spawn_in(
     env: &[(OsString, OsString)],
     low: bool,
     ui_limits: bool,
+    memory_limit: Option<u64>,
 ) -> io::Result<WorkerChild> {
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -4805,7 +4841,16 @@ fn spawn_in(
     // the job all workers share, which keeps them at the Normal priority class and under a CPU
     // cap that leaves the miner a CPU of its own (`windows_job::workers_job`): the first job
     // listed is joined first, and the worker's own then nests in it.
-    let job = std::sync::Arc::new(crate::windows_job::worker_job(ui_limits)?);
+    // A measure worker's commit limit is set on it here, before it runs: such a worker never runs
+    // without its limit, since what it bounds is a requester's guest, before any claim.
+    let (job, memory_limit) = crate::windows_job::new_worker_job_limited(ui_limits, memory_limit)
+        .map_err(|e| match memory_limit {
+            Some(_) => io::Error::other(format!(
+                "its job could not be given its commit limit ({e}), so it was not started"
+            )),
+            None => e,
+        })?;
+    let job = std::sync::Arc::new(job);
     let jobs: [Handle; 2] = [crate::windows_job::workers_job()?, job.as_raw_handle()];
     // No legacy extension point loads into it: no global hook, AppInit DLL, Winsock layered
     // provider or legacy IME of another program (`WORKER_MITIGATIONS`).
@@ -4979,6 +5024,7 @@ fn spawn_in(
         process: std::sync::Arc::new(process),
         pid,
         job,
+        memory_limit,
         low,
     })
 }
@@ -6560,6 +6606,63 @@ mod tests {
         drop(client);
         // ERROR_CANT_OPEN_ANONYMOUS: the impersonation is anonymous.
         assert_eq!(got, Err(1347), "the server end impersonated the miner");
+    }
+
+    /// A worker that asks for `ZKMINER_TEST_ALLOC_MIB` MiB at once and writes it, as SP1's executor
+    /// builds the buffer a guest's `write` names.
+    #[test]
+    #[ignore = "run by a_measure_workers_job_refuses_memory_past_its_limit"]
+    fn allocating_helper() {
+        if std::env::var(HELPER).as_deref() != Ok("alloc") {
+            return;
+        }
+        let mib: usize = std::env::var("ZKMINER_TEST_ALLOC_MIB")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let buffer = std::hint::black_box(vec![1u8; mib << 20]);
+        println!("ALLOCATED {}", buffer.len());
+    }
+
+    /// A worker started with a commit limit on its job (a measure worker, `spawn_worker_limited`)
+    /// that asks for more than the limit is refused it and dies of it, and the miner learns that the
+    /// limit was hit from the job itself, not from anything the worker says. One that stays under
+    /// the limit runs as before, and nothing is reported for it.
+    #[test]
+    fn a_measure_workers_job_refuses_memory_past_its_limit() {
+        const LIMIT: u64 = 256 << 20;
+        let run = |mib: u64| {
+            let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+            env.push((HELPER.into(), "alloc".into()));
+            env.push(("ZKMINER_TEST_ALLOC_MIB".into(), mib.to_string().into()));
+            let args = [
+                "--ignored",
+                "--exact",
+                "windows_sandbox::tests::allocating_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ]
+            .map(OsStr::new);
+            let mut child = spawn_limited(
+                &std::env::current_exe().unwrap(),
+                &args,
+                &env,
+                false,
+                Some(LIMIT),
+            )
+            .unwrap();
+            let out = read_all(&mut child);
+            let status = child.wait().unwrap();
+            (status, out, child.memory_limit_hit())
+        };
+        let (status, out, hit) = run(1024);
+        assert!(!status.success(), "{out}");
+        assert!(!out.contains("ALLOCATED"), "{out}");
+        assert_eq!(hit, Some(LIMIT), "the job's port did not report the limit");
+        let (status, out, hit) = run(16);
+        assert!(status.success(), "{out}");
+        assert!(out.contains("ALLOCATED 16777216"), "{out}");
+        assert_eq!(hit, None);
     }
 
     /// A worker's pipe exists for a moment before the miner connects its own end, and has one

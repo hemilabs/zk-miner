@@ -217,6 +217,52 @@ pub fn sp1_metal_measure_ceiling_bytes(total: u64) -> u64 {
 /// runtime, the guest's public values and hints, and what the 50 ms guard polls let through.
 pub const SP1_MEASURE_CEILING_SLACK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Windows: room a measure worker's job commit limit ([`measure_job_commit_limit`]) leaves over
+/// the guest's own memory cap, for what the executor itself commits beside the guest's pages (its
+/// gas executors, the run's bookkeeping, an honest guest's public values and hints). Commit, not
+/// resident memory: an allocation counts in full when it is made, touched or not. No Windows run
+/// has measured an honest measurement's commit; this is four times what the Mac's guard leaves for
+/// the same things ([`SP1_MEASURE_CEILING_SLACK_BYTES`]), and a limit that an honest measurement
+/// reaches says so in a page (`dispatcher`), with the figure.
+pub const WINDOWS_MEASURE_COMMIT_SLACK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Windows: the commit a measure worker's processes may hold together (its job's limit,
+/// `windows_job::new_worker_job_limited`), on a host with `total` bytes of RAM.
+///
+/// A guest's `write` to its public values or hint stream makes SP1's executor build a host buffer of
+/// whatever size the guest names, in one allocation and for a fixed 256 cycles, outside the
+/// executor's own cap, which counts the guest's pages only; and a worker that a guest took over
+/// allocates what it likes. Linux ends such a worker at its cgroup's ceiling and a Mac's ends itself
+/// at its footprint guard ([`sp1_metal_measure_ceiling_bytes`]); here the job refuses the allocation,
+/// and the worker dies of it (a Rust allocation that fails aborts): a death the measure path counts
+/// against the guest, as Linux counts a cgroup's kill. Without it one free measurement could take
+/// all the host's commit, and with it the proofs in flight.
+///
+/// SP1: the worker, the CPU prover it keeps (the Mac's measured figures:
+/// `sp1_metal_sizing::WORKER_BYTES`, `CPU_PROVER_BYTES`), the guest's pages up to the cap
+/// ([`sp1_measure_cap_bytes`]) and [`WINDOWS_MEASURE_COMMIT_SLACK_BYTES`]. risc0 (and any other
+/// backend measured on a pool): its measure charge, which its worker's own guard holds the guest
+/// to, plus the same slack. Never on a worker that proves: under WDDM a process's VRAM is charged to
+/// its commit (see `commit_figures`). Pagefile-backed sections (SP1's trace chunks are such, see
+/// [`SP1_MEASURE_TRACE_SECTIONS_BYTES`]) do not count against a job's limit.
+pub fn measure_job_commit_limit(backend: &str, total: u64) -> u64 {
+    let guest = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        crate::sp1_metal_sizing::WORKER_BYTES
+            .saturating_add(crate::sp1_metal_sizing::CPU_PROVER_BYTES)
+            .saturating_add(sp1_measure_cap_bytes(total))
+    } else {
+        RISC0_EXECUTE_PEAK_BYTES.min(max_admissible_budget(total))
+    };
+    guest.saturating_add(WINDOWS_MEASURE_COMMIT_SLACK_BYTES)
+}
+
+/// Windows: the commit an SP1 measurement takes in pagefile-backed sections, which no job limit
+/// counts: SP1's portable executor maps each gas trace chunk with `memmap2`'s anonymous map
+/// (`CreateFileMappingW` on the page file), about 2.2 GiB each (2^27 entries of 16 bytes, and a
+/// ninth more), committed when mapped, and up to five live at once (two gas executors, two queued,
+/// one being filled). Rounded up.
+pub const SP1_MEASURE_TRACE_SECTIONS_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+
 /// SP1 Metal port ZS13b (owner option (c), DECISIONS.md amendment 1b): the guest memory an SP1
 /// proof on a Mac is charged ON TOP of ZS3's table figure, at the claim and when the proof starts.
 /// `measured`: the job's claim-time measurement (`ExecuteMeasurement::peak_host_bytes`: on a Mac
@@ -3203,6 +3249,40 @@ mod tests {
                 "at {t} GiB"
             );
         }
+    }
+
+    /// Windows: a measure worker's job may commit what an honest measurement holds (for SP1 the
+    /// worker, its CPU prover and the guest's pages up to the cap the executor enforces; for risc0
+    /// its measure charge, which its own guard enforces) and the slack, and no more: a bound far under
+    /// the host's commit, and never below what the executor itself lets a guest have.
+    #[test]
+    fn a_measure_workers_job_limit_covers_an_honest_measurement_and_little_more() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for t in [16u64, 32, 64, 128] {
+            let total = t * GIB;
+            let sp1 = measure_job_commit_limit(zkminer_prover_protocol::BACKEND_SP1, total);
+            let honest = crate::sp1_metal_sizing::WORKER_BYTES
+                + crate::sp1_metal_sizing::CPU_PROVER_BYTES
+                + sp1_measure_cap_bytes(total);
+            assert_eq!(
+                sp1,
+                honest + WINDOWS_MEASURE_COMMIT_SLACK_BYTES,
+                "at {t} GiB"
+            );
+            assert!(sp1 > sp1_measure_charge_bytes(total, false), "at {t} GiB");
+            let risc0 = measure_job_commit_limit(zkminer_prover_protocol::BACKEND_RISC0, total);
+            assert_eq!(
+                risc0,
+                RISC0_EXECUTE_PEAK_BYTES.min(max_admissible_budget(total))
+                    + WINDOWS_MEASURE_COMMIT_SLACK_BYTES,
+                "at {t} GiB"
+            );
+        }
+        // The SP1 limit on a 64 GiB host: 39.5 GiB, a fixed figure, not the host's commit.
+        assert_eq!(
+            measure_job_commit_limit(zkminer_prover_protocol::BACKEND_SP1, 64 * GIB),
+            sp1_measure_cap_bytes(64 * GIB) + 31 * GIB / 2
+        );
     }
 
     /// macOS (A-2): what idle workers and running proofs hold counts as available to the pressure

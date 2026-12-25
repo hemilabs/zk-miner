@@ -19,15 +19,25 @@
 //! (no exit for a service manager to restart, locks held to their deadlines). The miner joins the
 //! job first thing ([`join_early`]), and its own crash handler (`windows_crash`) records the crash
 //! and exits before this applies; the job is the backstop if a library replaced that handler.
+//!
+//! A worker that only measures gets a commit limit on its job ([`new_worker_job_limited`]): it
+//! runs a requester's guest before any claim, for free, and SP1's executor builds a host buffer of
+//! whatever size a guest's `write` names, outside the executor's own memory cap. Linux ends such a
+//! worker at its cgroup's ceiling; here the job refuses the allocation, and the worker dies of it.
 
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
+const JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION: i32 = 7;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0200;
 const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x0400;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+const JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT: u32 = 9;
+const JOB_OBJECT_MSG_JOB_MEMORY_LIMIT: u32 = 10;
 const JOB_OBJECT_UILIMIT_HANDLES: u32 = 0x0001;
 const JOB_OBJECT_UILIMIT_READCLIPBOARD: u32 = 0x0002;
 const JOB_OBJECT_UILIMIT_WRITECLIPBOARD: u32 = 0x0004;
@@ -65,6 +75,13 @@ struct ExtendedLimitInformation {
     peak_job_memory_used: usize,
 }
 
+/// `JOBOBJECT_ASSOCIATE_COMPLETION_PORT`.
+#[repr(C)]
+struct AssociateCompletionPort {
+    completion_key: *mut c_void,
+    completion_port: *mut c_void,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
@@ -85,6 +102,105 @@ extern "system" {
     ) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn CreateIoCompletionPort(
+        file: *mut c_void,
+        existing: *mut c_void,
+        key: usize,
+        threads: u32,
+    ) -> *mut c_void;
+    fn GetQueuedCompletionStatus(
+        port: *mut c_void,
+        bytes: *mut u32,
+        key: *mut usize,
+        overlapped: *mut *mut c_void,
+        milliseconds: u32,
+    ) -> i32;
+}
+
+/// The commit limit on a worker's job ([`new_worker_job_limited`]), and what tells the miner the
+/// limit refused memory: the job's completion port, to which Windows sends
+/// `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT` when a process in the job asks for memory past it. The request
+/// fails; the process is not ended for it, but a Rust worker aborts on a failed allocation.
+///
+/// Counts what the job's processes commit privately, which under WDDM includes the VRAM they
+/// allocate: never put on a worker that proves on a GPU. Not what pagefile-backed sections take,
+/// which the job does not see.
+pub(crate) struct JobMemoryLimit {
+    bytes: u64,
+    /// `None` when the port could not be made or tied to the job: the limit holds all the same,
+    /// and only the miner's knowing of a hit is lost.
+    port: Option<OwnedHandle>,
+    hit: AtomicBool,
+}
+
+impl JobMemoryLimit {
+    /// The limit, in bytes.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Whether a process of the job has asked for memory past the limit, by the messages Windows
+    /// has posted to the job's port so far, read without waiting. Windows does not promise every
+    /// message (only notification limits are), so `false` does not prove the limit was not hit.
+    pub(crate) fn was_hit(&self) -> bool {
+        let Some(port) = &self.port else {
+            return self.hit.load(Ordering::Acquire);
+        };
+        loop {
+            let (mut message, mut key, mut overlapped) = (0u32, 0usize, std::ptr::null_mut());
+            // SAFETY: a valid port handle; the out-parameters are this call's own.
+            let got = unsafe {
+                GetQueuedCompletionStatus(
+                    port.as_raw_handle(),
+                    &mut message,
+                    &mut key,
+                    &mut overlapped,
+                    0,
+                )
+            };
+            // Nothing queued (a timeout of 0), or the port failed: done either way.
+            if got == 0 {
+                break;
+            }
+            if is_memory_limit_message(message) {
+                self.hit.store(true, Ordering::Release);
+            }
+        }
+        self.hit.load(Ordering::Acquire)
+    }
+}
+
+/// Whether a job's completion-port message says a process asked for memory past a limit.
+fn is_memory_limit_message(message: u32) -> bool {
+    matches!(
+        message,
+        JOB_OBJECT_MSG_JOB_MEMORY_LIMIT | JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT
+    )
+}
+
+/// A completion port tied to `job`, for its limit messages; `None` if either step failed.
+fn limit_port(job: &OwnedHandle) -> Option<OwnedHandle> {
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    // SAFETY: plain kernel32 calls; the port is owned as soon as it exists, and `info` outlives
+    // the call that reads it.
+    unsafe {
+        let port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1);
+        if port.is_null() {
+            return None;
+        }
+        let port = OwnedHandle::from_raw_handle(port);
+        let info = AssociateCompletionPort {
+            completion_key: std::ptr::null_mut(),
+            completion_port: port.as_raw_handle(),
+        };
+        (SetInformationJobObject(
+            job.as_raw_handle(),
+            JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION,
+            (&info as *const AssociateCompletionPort).cast(),
+            std::mem::size_of::<AssociateCompletionPort>() as u32,
+        ) != 0)
+            .then_some(port)
+    }
 }
 
 /// The job's handle (as an address), made once; `Err` if it could not be made.
@@ -218,16 +334,32 @@ pub(crate) fn end_with_this_process(process: RawHandle, pid: u32) {
 /// limit would fail GPU allocations.
 #[cfg(test)]
 pub(crate) fn new_worker_job() -> std::io::Result<OwnedHandle> {
-    worker_job(true)
+    new_worker_job_limited(true, None).map(|(job, _)| job)
 }
 
-/// [`new_worker_job`] without its user-interface limits (`ui` false), every other limit kept: for a
-/// Windows that nests no job with such limits under another (`windows_sandbox::spawn`).
-pub(crate) fn worker_job(ui: bool) -> std::io::Result<OwnedHandle> {
+/// [`new_worker_job`], without its user-interface limits when `ui` is false (every other limit
+/// kept: for a Windows that nests no job with such limits under another, `windows_sandbox::spawn`),
+/// and with the commit its processes may hold together limited to `memory_limit` bytes when that is
+/// given (`JOB_OBJECT_LIMIT_JOB_MEMORY`), for a worker that never touches a GPU (see
+/// [`JobMemoryLimit`]). An error when the limit cannot be set: such a worker is not started without
+/// it.
+pub(crate) fn new_worker_job_limited(
+    ui: bool,
+    memory_limit: Option<u64>,
+) -> std::io::Result<(OwnedHandle, Option<JobMemoryLimit>)> {
     #[repr(C)]
     struct UiRestrictions {
         class: u32,
     }
+    let limit = match memory_limit {
+        Some(bytes) => Some(usize::try_from(bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a job memory limit too large for this system",
+            )
+        })?),
+        None => None,
+    };
     // SAFETY: plain kernel32 calls; the handle is owned at once, and every `info` outlives its
     // call.
     unsafe {
@@ -239,6 +371,10 @@ pub(crate) fn worker_job(ui: bool) -> std::io::Result<OwnedHandle> {
         let mut info = ExtendedLimitInformation::default();
         info.basic.limit_flags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        if let Some(bytes) = limit {
+            info.basic.limit_flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.job_memory_limit = bytes;
+        }
         if SetInformationJobObject(
             job.as_raw_handle(),
             JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -273,7 +409,12 @@ pub(crate) fn worker_job(ui: bool) -> std::io::Result<OwnedHandle> {
         {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(job)
+        let watch = memory_limit.map(|bytes| JobMemoryLimit {
+            bytes,
+            port: limit_port(&job),
+            hit: AtomicBool::new(false),
+        });
+        Ok((job, watch))
     }
 }
 

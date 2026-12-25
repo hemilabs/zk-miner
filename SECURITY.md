@@ -1164,6 +1164,18 @@ escape its executor:
   beside the installed circuit (`SP1_GROTH16_R1CS_CACHE`), never in the temporary directory all
   Low workers share, so no Low process can plant the circuit the cards prove with; one that holds
   the installed copy's marker open only makes the wraps read the full circuit.
+- **Memory.** A worker that only measures (it runs a requester's guest before any claim, for free)
+  has its job's commit limited (`memory::measure_job_commit_limit`: for SP1 the worker, its CPU
+  prover, the guest's 24 GiB cap and 8 GiB more, 39.5 GiB on a host of 36 GiB or more; for RISC Zero
+  its 8 GiB measure charge and 8 GiB more). SP1's executor builds a host buffer of whatever size a
+  guest's `write` names, outside the executor's own cap, and nothing else bounds it here (Linux ends
+  such a worker at its cgroup's ceiling, a Mac's worker at its footprint guard). The job refuses an
+  allocation past the limit and the worker dies of it: the job's measurement counts as failed (after
+  three it is not measured again), as on Linux. The miner learns of it from the job itself, logs it,
+  and pages at most once an hour (`PAGE: MEASURE-MEMORY-LIMIT`). A measure worker whose job cannot
+  be given the limit is not started. Pagefile-backed sections are outside a job's limit. Proving
+  workers have none: under WDDM a process's VRAM is charged to its commit, and no Windows run has
+  measured the peaks such a limit would have to stay above on every card.
 - **Whose failure it is.** A failed proof is the host's memory shortage (retried without counting
   an attempt, nothing held against the job) only when the miner itself measured free commit at
   its low-water mark while the proof ran, never on the worker's exit code alone. A proof stopped
