@@ -51,6 +51,7 @@ pub(super) fn init_uploaders(
     client: &ChainClient,
     config: &zkminer_config::ZkMinerConfig,
     gpus: usize,
+    state: &zkminer_tui::state::SharedState,
 ) {
     if super::watch_only() || UPLOADERS.get().is_some() {
         return;
@@ -63,7 +64,13 @@ pub(super) fn init_uploaders(
             zkminer_chain::da::BacklogReader::default(),
         )),
     };
-    match new_pool(client, &config.prover.pq, gpus, backlog) {
+    match new_pool(
+        client,
+        &config.prover.pq,
+        gpus,
+        backlog,
+        Some(state.clone()),
+    ) {
         Ok(pool) => {
             if UPLOADERS.set(pool.clone()).is_ok() {
                 tracing::info!(
@@ -96,6 +103,7 @@ fn new_pool(
     knobs: &zkminer_config::pq::PqConfig,
     gpus: usize,
     backlog: zkminer_chain::da::BacklogSource,
+    state: Option<zkminer_tui::state::SharedState>,
 ) -> Result<Arc<UploaderPool>> {
     let policy = UploadPolicy::from_config(
         knobs,
@@ -107,7 +115,16 @@ fn new_pool(
     );
     let root = dirs::home_dir().map(|h| h.join(".zkminer").join("pq-seals"));
     let probe = zkminer_chain::pq_session::router_lock_probe(client);
-    Ok(Arc::new(UploaderPool::new(client, policy, root, probe)?))
+    let pool = UploaderPool::new(client, policy, root, probe)?;
+    // A top-up leaves on the staked key what the fulfils of the locks it holds need, as a stake
+    // from inside the miner does (the same count: `MinerState::locks_held`).
+    Ok(Arc::new(match state {
+        Some(state) => pool.keeping_for(Arc::new(move || {
+            let state = state.clone();
+            Box::pin(async move { state.read().await.locks_held() })
+        })),
+        None => pool,
+    }))
 }
 
 /// How often the keys' balances are read for the claim gate (and topped up); sooner while a key
@@ -131,9 +148,18 @@ async fn fund_uploaders(pool: Arc<UploaderPool>) {
                     if f.ready == 0 {
                         tracing::warn!(
                             "Keccak STARK: no uploader key holds a session's worth ({} wei; the \
-                             least holds {} wei): hash claims wait for the staked key's top-ups",
+                             least holds {} wei): hash claims wait for the staked key's top-ups{}",
                             f.session_wei,
-                            f.least_wei
+                            f.least_wei,
+                            if f.stopped > 0 {
+                                format!(
+                                    ", which are stopped for {} of {} key(s) (see the PQ-TOPUP \
+                                     page)",
+                                    f.stopped, f.keys
+                                )
+                            } else {
+                                String::new()
+                            }
                         );
                     }
                     if f.ready < f.keys {
@@ -177,6 +203,7 @@ fn uploaders(client: &ChainClient, gpus: usize) -> Result<Arc<UploaderPool>> {
         zkminer_chain::da::BacklogSource::Reader(Arc::new(
             zkminer_chain::da::BacklogReader::default(),
         )),
+        None,
     )?;
     Ok(UPLOADERS.get_or_init(|| pool).clone())
 }

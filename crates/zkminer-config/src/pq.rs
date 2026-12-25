@@ -48,8 +48,13 @@ pub struct PqConfig {
     /// and twice a worst-case session's cost at the live fees (App. E.2). Default 0.003 ETH.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_uploader_floor_wei: Option<u64>,
-    /// What the staked key tops an uploader key up to (wei): the most it funds one with (unless
-    /// twice a worst-case session costs more). Default 0.01 ETH.
+    /// What the staked key tops an uploader key up to (wei), or twice a worst-case session's cost
+    /// where that is more. Nothing sweeps that ETH back, so two bounds follow from this figure
+    /// (the larger of it and `pq_uploader_floor_wei`), whatever fees and balances the RPC reports:
+    /// one transfer never brings a key above 4 times it, and a key is sent at most 24 times it in
+    /// any 24 hours. The staked key also keeps the gas the fulfils of its held locks need. The
+    /// miner pages when one of these stops a top-up (`PQ-TOPUP-LIMIT`, `PQ-TOPUP-CAPPED`,
+    /// `PQ-TOPUP-RESERVE`, `PQ-TOPUP-UNSEEN`); raise this to raise both bounds. Default 0.01 ETH.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_uploader_top_up_wei: Option<u64>,
     /// Seconds before the deadline exit's point the withheld final chunk needs to go out at all

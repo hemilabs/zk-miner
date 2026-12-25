@@ -924,6 +924,18 @@ pub(super) fn claim_terms(
     // A session needs an uploader key that can pay for it (plan App. E.2 *Uploader keys*).
     match readings.uploaders {
         Some(f) if f.ready > 0 => {}
+        // The staked key refills none of them now: said, as waiting changes nothing.
+        Some(f) if f.stopped == f.keys => {
+            return Err(hold(
+                CLAIMS_HELD,
+                format!(
+                    "Keccak STARK: no uploader key can pay for a session ({} wei; the least \
+                     holds {} wei) and the staked key's top-ups are stopped: see the PQ-TOPUP \
+                     page for what to do",
+                    f.session_wei, f.least_wei
+                ),
+            ))
+        }
         Some(f) => {
             return Err(hold(
                 CLAIMS_HELD,
@@ -1307,6 +1319,7 @@ mod tests {
             } else {
                 10_000_000_000_000_000
             },
+            stopped: 0,
         }
     }
 

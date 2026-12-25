@@ -370,6 +370,69 @@ pub fn cost_wei(gas: u64, max_fee: u128) -> u128 {
     u128::from(gas).saturating_mul(max_fee)
 }
 
+// ── top-ups ──────────────────────────────────────────────────────────────────
+
+/// A top-up never brings a key above this many times the configured top-up level, whatever the
+/// fees read from the chain make of the floor.
+pub const TOP_UP_CAP_MULTIPLE: u128 = 4;
+/// The staked key sends one uploader key at most this many times the configured top-up level in
+/// any 24 hours.
+pub const TOP_UP_DAILY_MULTIPLE: u128 = 24;
+
+/// Why a key below its floor gets no top-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopUpRefusal {
+    /// It already holds the most a top-up brings a key to.
+    AtCap,
+    /// The key's 24-hour total leaves no room for it.
+    Daily,
+    /// The staked key needs what it holds for the fulfils of the locks held.
+    Reserve,
+}
+
+/// What a top-up brings a key to: the configured level, or `floor` (twice a worst-case session at
+/// the fees used) where that is higher, never above `cap`.
+pub fn top_up_target(top_up_wei: u128, floor: u128, cap: u128) -> u128 {
+    top_up_wei.max(floor).min(cap)
+}
+
+/// The wei to send a key holding `have`, towards `target`: all of it when the key's 24-hour total
+/// (`daily_left`) and what the staked key can spare (`spare`) leave room; else what brings the key
+/// to one session's worth (`one`), when they leave room for that; else nothing.
+pub fn top_up_value(
+    have: u128,
+    target: u128,
+    one: u128,
+    daily_left: u128,
+    spare: u128,
+) -> Result<u128, TopUpRefusal> {
+    if have >= target {
+        return Err(TopUpRefusal::AtCap);
+    }
+    let want = target - have;
+    let room = daily_left.min(spare);
+    if want <= room {
+        return Ok(want);
+    }
+    if have < one && one <= target && one - have <= room {
+        return Ok(one - have);
+    }
+    Err(if daily_left <= spare {
+        TopUpRefusal::Daily
+    } else {
+        TopUpRefusal::Reserve
+    })
+}
+
+/// Whether a key's balance `bal`, read at or after a transfer's block, shows that transfer of
+/// `value` on top of the `before` it held. The key may have spent since (a session that began
+/// right after the transfer), and `before` may have been read a block early, so one session's
+/// cost (`one`), or half the transfer where that is more, may be missing.
+pub fn top_up_shown(bal: u128, before: u128, value: u128, one: u128) -> bool {
+    let slack = one.max(value / 2);
+    bal.saturating_add(slack) >= before.saturating_add(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,6 +592,64 @@ mod tests {
         assert!(send_fits(exit - 78, exit, 1, 30));
         assert!(!send_fits(exit - 77, exit, 1, 30));
         assert!(!send_fits(exit, exit, 0, 0));
+    }
+
+    /// A top-up's size comes from the configured level: capped at a multiple of it, held to what
+    /// the key's 24-hour total and the staked key's own needs leave.
+    #[test]
+    fn a_top_up_is_bounded_by_the_configured_level_the_daily_total_and_the_reserve() {
+        const ETH: u128 = 1_000_000_000_000_000_000;
+        let level = ETH / 100;
+        let cap = TOP_UP_CAP_MULTIPLE * level;
+        // Calm fees: the configured level. A floor above it: the floor. A floor far above (a base
+        // fee of 50 gwei makes it 3 ETH): the cap.
+        assert_eq!(top_up_target(level, 3 * level / 10, cap), level);
+        assert_eq!(top_up_target(level, 2 * level, cap), 2 * level);
+        assert_eq!(top_up_target(level, 315 * level, cap), cap);
+        let one = level / 6;
+        let plenty = 10 * ETH;
+        assert_eq!(top_up_value(0, level, one, plenty, plenty), Ok(level));
+        assert_eq!(
+            top_up_value(level / 4, level, one, plenty, plenty),
+            Ok(level - level / 4)
+        );
+        // At (or above) what a top-up gives: nothing.
+        assert_eq!(
+            top_up_value(level, level, one, plenty, plenty),
+            Err(TopUpRefusal::AtCap)
+        );
+        // Room for less than all of it: a session's worth, if the key is below that.
+        assert_eq!(top_up_value(0, level, one, level / 2, plenty), Ok(one));
+        assert_eq!(top_up_value(0, level, one, plenty, one), Ok(one));
+        // No room for a session's worth either, or the key already holds one: nothing, and the
+        // tighter bound is named.
+        assert_eq!(
+            top_up_value(0, level, one, one - 1, plenty),
+            Err(TopUpRefusal::Daily)
+        );
+        assert_eq!(
+            top_up_value(0, level, one, plenty, 0),
+            Err(TopUpRefusal::Reserve)
+        );
+        assert_eq!(
+            top_up_value(one, level, one, level / 2, plenty),
+            Err(TopUpRefusal::Daily)
+        );
+        // A session that costs more than a top-up may give is not chased.
+        assert_eq!(
+            top_up_value(0, level, 2 * level, level / 2, plenty),
+            Err(TopUpRefusal::Daily)
+        );
+        // Shown: the transfer on top of what the key held, less at most half of it (more than a
+        // session here) spent since.
+        assert!(top_up_shown(level, 0, level, one));
+        assert!(top_up_shown(level / 2, 0, level, one));
+        assert!(!top_up_shown(level / 2 - 1, 0, level, one));
+        assert!(!top_up_shown(0, 0, level, one), "a balance stuck at 0");
+        assert!(!top_up_shown(level / 4, level / 4, level, one), "unchanged");
+        // A session that costs more than half the transfer: that much may be missing.
+        assert!(top_up_shown(level / 4, 0, level, 3 * level / 4));
+        assert!(!top_up_shown(level / 4 - 1, 0, level, 3 * level / 4));
     }
 
     #[test]

@@ -36,9 +36,10 @@
 pub mod pool;
 pub mod record;
 pub mod rules;
+pub mod top_ups;
 
 pub use pool::{
-    lock_view, read_lock_view, router_lock_probe, top_up, Funding, LockProbe, LockView,
+    lock_view, read_lock_view, router_lock_probe, Funding, HeldLocks, LockProbe, LockView,
     UploadPolicy, UploadStop, UploaderPool,
 };
 

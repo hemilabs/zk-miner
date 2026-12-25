@@ -5034,6 +5034,7 @@ pub async fn run(
         &client,
         &config,
         zkminer_prover::engine::worker_pool().map_or(1, |p| p.proving_gpu_count()),
+        &state,
     );
     // SP1's one-time setup, in the background: SP1 jobs are not claimed until it is done (see the
     // pre-claim gate), and everything else proceeds meanwhile. Not when watching: it proves on the

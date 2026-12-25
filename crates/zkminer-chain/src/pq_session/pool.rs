@@ -7,7 +7,16 @@
 //! - *Funding:* before a session, a key below the floor (the larger of
 //!   [`UploadPolicy::floor_wei`] and twice a worst-case session's cost at the live fees) is topped
 //!   up to [`UploadPolicy::top_up_wei`] by the staked key, only while none of the staked key's
-//!   transactions waits in the pool. Nothing is swept back.
+//!   transactions waits in the pool. Nothing is swept back, so what leaves the staked key is
+//!   bounded by the operator's figures, not by what the RPC reports: a transfer is sized with the
+//!   base fee held to the fee ceiling and never brings a key above
+//!   [`UploadPolicy::top_up_max_wei`]; a key is sent at most [`UploadPolicy::top_up_daily_wei`] in
+//!   any 24 hours; a key gets no second transfer until a balance read at or after the first one's
+//!   block shows it; and the staked key keeps what the fulfils of the locks it holds need
+//!   ([`UploaderPool::keeping_for`]). Each transfer is remembered on disk before its broadcast
+//!   ([`super::top_ups`]). A key that is not refilled goes on with what it holds while that pays
+//!   for a session, and the stop is paged (`PQ-TOPUP-LIMIT`, `PQ-TOPUP-UNSEEN`,
+//!   `PQ-TOPUP-RESERVE`, `PQ-TOPUP-CAPPED`).
 //! - *Crash safety:* every signed transaction is recorded ([`super::record`]) before its broadcast.
 //!   Before a key sends anything new (at startup, [`UploaderPool::recover`], and at every lease) it
 //!   settles each recorded nonce the chain has not consumed: the recorded bytes are broadcast again
@@ -51,7 +60,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use futures::future::BoxFuture;
 
 use super::record::{self, TxKind, TxRecord};
-use super::rules::{self, BlockSeen, FloorStreak, RungWatch, TipLadder, TipTrigger};
+use super::rules::{self, BlockSeen, FloorStreak, RungWatch, TipLadder, TipTrigger, TopUpRefusal};
+use super::top_ups::{self, Ledger, Seen, TopUp};
 use super::{
     chunk_gas_limit, derive_uploader, facts_revert_name, is_unknown_session, session_state, short,
     verified_at, IRiscZeroStarkFacts, SentTx, Session, Uploaded, ALL_QUERIES, FIXED_LEN,
@@ -72,6 +82,11 @@ pub struct UploadPolicy {
     pub tip_cap_wei: u128,
     pub floor_wei: u128,
     pub top_up_wei: u128,
+    /// The most a top-up brings a key to, whatever the fees read from the chain make of the
+    /// floor.
+    pub top_up_max_wei: u128,
+    /// The most the staked key sends one key in any 24 hours.
+    pub top_up_daily_wei: u128,
     /// The final chunk's margin before the exit point; 0 = the rule's.
     pub final_chunk_margin_secs: u64,
     /// The release's inclusion budget before the cutoff (the lifecycle's release margin).
@@ -99,13 +114,19 @@ impl UploadPolicy {
         fulfil_floor_secs: u64,
         backlog: BacklogSource,
     ) -> Self {
+        let floor_wei = u128::from(c.uploader_floor_wei());
+        let top_up_wei = u128::from(c.uploader_top_up_wei());
+        // The level the two bounds are multiples of: what a key is topped up to at ordinary fees.
+        let level = top_up_wei.max(floor_wei);
         Self {
             keys: c.uploader_keys(gpus),
             start_tip_wei: u128::from(c.upload_tip_wei()),
             fixed_tip_wei: u128::from(c.upload_fixed_tip_wei()),
             tip_cap_wei,
-            floor_wei: u128::from(c.uploader_floor_wei()),
-            top_up_wei: u128::from(c.uploader_top_up_wei()),
+            floor_wei,
+            top_up_wei,
+            top_up_max_wei: level.saturating_mul(rules::TOP_UP_CAP_MULTIPLE),
+            top_up_daily_wei: level.saturating_mul(rules::TOP_UP_DAILY_MULTIPLE),
             final_chunk_margin_secs: c.final_chunk_margin_secs(),
             release_margin_secs,
             fulfil_floor_secs,
@@ -228,13 +249,96 @@ type ClaimGate = Arc<tokio::sync::Mutex<()>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Funding {
     pub keys: usize,
-    /// Keys holding at least one worst-case session at the live fees.
+    /// Keys a session can count on: holding at least one worst-case session at the live fees,
+    /// and, for a key whose top-ups are stopped, at least the floor it would be refilled at.
     pub ready: usize,
     /// One worst-case session's cost, and the floor keys are topped up below (wei).
     pub session_wei: u128,
     pub floor_wei: u128,
     /// The smallest key balance (wei).
     pub least_wei: u128,
+    /// Keys the staked key does not refill now: their 24-hour total is reached, the chain does
+    /// not show their last top-up, or the staked key needs its ETH for the locks it holds.
+    pub stopped: usize,
+}
+
+/// How many locks the staked key holds now (each may still need its fulfil sent): what a top-up
+/// leaves on the staked key is sized on it ([`UploaderPool::keeping_for`]).
+pub type HeldLocks = Arc<dyn Fn() -> BoxFuture<'static, usize> + Send + Sync>;
+
+/// Why a key below its floor is not topped up now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TopUpHold {
+    /// A transaction of the staked key's own waits in the pool.
+    StakedBusy,
+    /// The key's last top-up is not settled yet, or its balance cannot be read at that block.
+    Awaiting(String),
+    /// The key's last top-up was mined and its balance does not show it.
+    Unseen,
+    /// The key's 24-hour total is reached.
+    Daily,
+    /// The staked key needs what it holds for the fulfils of the locks held.
+    Reserve,
+}
+
+impl TopUpHold {
+    /// One that passes by itself in a moment: waited out before a session.
+    fn passes(&self) -> bool {
+        matches!(self, TopUpHold::StakedBusy | TopUpHold::Awaiting(_))
+    }
+
+    /// One that stays until the operator acts or the day's window moves on: the key is not
+    /// refilled meanwhile.
+    fn stops(&self) -> bool {
+        matches!(
+            self,
+            TopUpHold::Unseen | TopUpHold::Daily | TopUpHold::Reserve
+        )
+    }
+}
+
+impl std::fmt::Display for TopUpHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TopUpHold::StakedBusy => f.write_str("the staked key's transactions still wait"),
+            TopUpHold::Awaiting(why) => f.write_str(why),
+            TopUpHold::Unseen => {
+                f.write_str("its balance does not show its last top-up (PQ-TOPUP-UNSEEN)")
+            }
+            TopUpHold::Daily => f.write_str("its 24 h top-up total is reached (PQ-TOPUP-LIMIT)"),
+            TopUpHold::Reserve => f.write_str(
+                "the staked key needs its ETH for the fulfils of the locks it holds \
+                 (PQ-TOPUP-RESERVE)",
+            ),
+        }
+    }
+}
+
+/// One look at a key's funding ([`UploaderPool::top_up_once`]).
+enum Funded {
+    /// At or above its floor, topped up now, or holding the most a top-up gives.
+    Yes,
+    /// Below its floor (holding `have`; one session costs up to `one`) and not topped up.
+    No {
+        have: U256,
+        one: u128,
+        hold: TopUpHold,
+    },
+}
+
+/// How long a top-up's receipt is waited for.
+const TOP_UP_RECEIPT_WAIT: Duration = Duration::from_secs(180);
+/// How often a top-up stop that lasts is paged again, per key and kind.
+const TOP_UP_PAGE_EVERY: Duration = Duration::from_secs(3600);
+
+/// The wall clock, unix seconds: the top-up totals' time. Not the chain's clock, which the RPC's
+/// headers move.
+fn unix_now() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+fn eth(wei: U256) -> String {
+    crate::gas::fmt_eth(wei.saturating_to(), false)
 }
 
 /// One uploader key's state, behind its lease.
@@ -281,6 +385,13 @@ pub struct UploaderPool {
     funded: Mutex<Option<Funding>>,
     /// Each key's balance as last read (wei), for the lease's order.
     balances_seen: Mutex<Vec<Option<U256>>>,
+    /// What the staked key sent each key lately ([`super::top_ups`]).
+    top_ups: Mutex<Ledger>,
+    /// Each key's lasting top-up stop, if one is in force.
+    top_up_holds: Mutex<Vec<Option<TopUpHold>>>,
+    /// When each (key, page code) was last paged.
+    top_up_paged: Mutex<HashMap<(usize, &'static str), Instant>>,
+    held_locks: Option<HeldLocks>,
 }
 
 /// What to send.
@@ -426,6 +537,11 @@ impl UploaderPool {
                 }
             }
         }
+        let top_ups = Ledger::open(
+            root.as_deref()
+                .map(|r| top_ups::ledger_path(r, client.chain_id)),
+            unix_now(),
+        );
         Ok(Self {
             client: client.clone(),
             policy,
@@ -441,7 +557,19 @@ impl UploaderPool {
             claims: Mutex::new(HashMap::new()),
             funded: Mutex::new(None),
             balances_seen: Mutex::new(vec![None; n as usize]),
+            top_ups: Mutex::new(top_ups),
+            top_up_holds: Mutex::new(vec![None; n as usize]),
+            top_up_paged: Mutex::new(HashMap::new()),
+            held_locks: None,
         })
+    }
+
+    /// Keep on the staked key what the fulfils of the locks `held` counts need
+    /// ([`crate::gas::held_need`] at the fees of the moment) before any top-up. Without it no lock
+    /// is known, and a top-up leaves only its own gas.
+    pub fn keeping_for(mut self, held: HeldLocks) -> Self {
+        self.held_locks = Some(held);
+        self
     }
 
     pub fn addresses(&self) -> &[Address] {
@@ -1496,56 +1624,558 @@ impl UploaderPool {
         )
     }
 
-    /// Top `st`'s key up to the top-up level when it is below the floor, from the staked key and
-    /// only while none of the staked key's transactions (fulfils, releases) waits: waited for up to
-    /// `wait`, after which a key holding one session's worth goes on unfunded.
+    /// Top `st`'s key up when it is below the floor, from the staked key, within the top-up bounds
+    /// (see the module docs) and only while none of the staked key's transactions (fulfils,
+    /// releases) waits. What passes by itself (those transactions, a top-up not mined yet) is
+    /// waited for up to `wait`; after that, and at once for a stop that lasts, a key holding one
+    /// session's worth goes on unfunded and any other is an error.
     async fn fund_key(&self, st: &KeyState, wait: Duration) -> Result<()> {
+        let i = st.index as usize;
         let key = st.signer.address();
+        let until = Instant::now() + wait;
+        loop {
+            let (have, one, hold) = match self.top_up_once(i, key).await? {
+                Funded::Yes => return Ok(()),
+                Funded::No { have, one, hold } => (have, one, hold),
+            };
+            if hold.passes() && Instant::now() < until {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+            if have >= U256::from(one) {
+                tracing::debug!(
+                    "Keccak STARK: uploader {key} is not topped up now ({hold}); it holds one \
+                     session's worth ({have} wei) and goes on with that"
+                );
+                return Ok(());
+            }
+            bail!(
+                "uploader {key} holds {have} wei, under one session's worth ({one} wei), and is \
+                 not topped up now: {hold}"
+            );
+        }
+    }
+
+    fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.top_ups.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Key `i`'s lasting top-up stop, if one is in force.
+    fn top_up_hold(&self, i: usize) -> Option<TopUpHold> {
+        self.top_up_holds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(i)
+            .cloned()
+            .flatten()
+    }
+
+    fn set_top_up_hold(&self, i: usize, hold: Option<TopUpHold>) {
+        if let Some(slot) = self
+            .top_up_holds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(i)
+        {
+            *slot = hold;
+        }
+    }
+
+    /// Key `i` stays below its floor: remembered when the stop lasts (the claim gate reads it).
+    fn not_funded(&self, i: usize, have: U256, one: u128, hold: TopUpHold) -> Funded {
+        if hold.stops() {
+            self.set_top_up_hold(i, Some(hold.clone()));
+        }
+        Funded::No { have, one, hold }
+    }
+
+    /// Whether key `i`'s stop `code` is said now: when it starts, then hourly while it lasts.
+    fn say_now(&self, i: usize, code: &'static str) -> bool {
+        let mut said = self.top_up_paged.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        match said.get(&(i, code)) {
+            Some(at) if now.duration_since(*at) < TOP_UP_PAGE_EVERY => false,
+            _ => {
+                said.insert((i, code), now);
+                true
+            }
+        }
+    }
+
+    /// Whether none of the staked key's own transactions waits in the pool.
+    async fn staked_idle(&self) -> Result<bool> {
+        let staked = self.client.address;
+        Ok(self.count(staked, true).await? <= self.count(staked, false).await?)
+    }
+
+    /// One look at key `i`'s funding: a top-up when it is below its floor and the bounds leave
+    /// room for one, or why not.
+    async fn top_up_once(&self, i: usize, key: Address) -> Result<Funded> {
         let base = self.base_fee().await;
         let floor = self.floor_wei(base);
         let one = self.session_wei(base);
-        let mut have = self.balance_of(st.index as usize, key).await?;
-        if have >= U256::from(floor) {
-            return Ok(());
+        let now = unix_now();
+        let mut have = self.balance_of(i, key).await?;
+        // A top-up whose fate is not read yet is looked at whatever the balance reads now: left
+        // for later, what the key spends meanwhile would hide it.
+        if self.ledger().pending(key, now).is_none() {
+            if have >= U256::from(floor) {
+                self.set_top_up_hold(i, None);
+                return Ok(Funded::Yes);
+            }
+            // Only while none of the staked key's transactions waits; looked at before the funding
+            // lock is taken, so other keys' top-ups are not held behind a wait for it.
+            if !self.staked_idle().await? {
+                let hold = TopUpHold::StakedBusy;
+                return Ok(Funded::No { have, one, hold });
+            }
         }
-        if self.policy.top_up_wei < floor {
+        let _one_at_a_time = self.funding.lock().await;
+        // The key's last top-up first: no other is sized before a balance read at or after its
+        // block shows it.
+        have = match self.balance_after_top_ups(i, key, one, now).await? {
+            Ok(b) => b,
+            Err((hold, seen)) => return Ok(self.not_funded(i, seen.unwrap_or(have), one, hold)),
+        };
+        if have >= U256::from(floor) {
+            self.set_top_up_hold(i, None);
+            return Ok(Funded::Yes);
+        }
+        if !self.staked_idle().await? {
+            let hold = TopUpHold::StakedBusy;
+            return Ok(Funded::No { have, one, hold });
+        }
+        // Sized from the operator's figures, not the chain's: the base fee held to the fee
+        // ceiling, the target to a multiple of the configured level.
+        let target = rules::top_up_target(
+            self.policy.top_up_wei,
+            self.floor_wei(base.min(self.client.fee_ceiling)),
+            self.policy.top_up_max_wei,
+        );
+        let have_wei: u128 = have.saturating_to();
+        let sent = self.ledger().total(key, now);
+        let daily_left = self
+            .policy
+            .top_up_daily_wei
+            .saturating_sub(sent.saturating_to());
+        // What stays on the staked key: the fulfils of the locks it holds, at the fees this
+        // transfer goes out at, and the transfer's own gas.
+        let (base_tip, base_max_fee) = self.client.base_fees().await;
+        let tip = base_tip.max(crate::client::MIN_PRIORITY_FEE_WEI);
+        let max_fee = base_max_fee.max(tip.saturating_mul(2));
+        let locks = match &self.held_locks {
+            Some(held) => held().await,
+            None => 0,
+        };
+        let keep = crate::gas::held_need(self.client.fulfill_gas_limit, max_fee, locks)
+            .saturating_add(21_000u128.saturating_mul(max_fee));
+        let staked = self.client.address;
+        let staked_have: u128 = self.client.get_eth_balance().await?.saturating_to();
+        let spare = staked_have.saturating_sub(keep);
+        let fmt = crate::gas::fmt_eth;
+        let value = match rules::top_up_value(have_wei, target, one, daily_left, spare) {
+            Ok(v) => v,
+            Err(TopUpRefusal::AtCap) => {
+                // Not a stop: the key holds what a top-up gives, and goes on with it.
+                self.set_top_up_hold(i, None);
+                if self.say_now(i, "PQ-TOPUP-CAPPED") {
+                    if have_wei < one {
+                        tracing::error!(
+                            "PAGE: PQ-TOPUP-CAPPED: fees are high: one Keccak STARK session may \
+                             cost up to {} at the live base fee ({base} wei), and uploader key {i} \
+                             ({key}) holds {}, the most a top-up brings a key to ({} x the larger \
+                             of [prover] pq_uploader_top_up_wei and pq_uploader_floor_wei). Its \
+                             sessions go on with that; a transaction it cannot pay for ends the \
+                             session and its lock is released at the penalty. No Keccak STARK job \
+                             is claimed while no key holds a session's worth. If the base fee is \
+                             real and you want sessions funded at it, raise \
+                             pq_uploader_top_up_wei or send ETH to {key}; if it is not, check \
+                             [chain] rpc_url",
+                            fmt(one, true),
+                            eth(have),
+                            rules::TOP_UP_CAP_MULTIPLE
+                        );
+                    } else {
+                        tracing::warn!(
+                            "Keccak STARK: uploader key {i} ({key}) holds {}, the most a top-up \
+                             brings a key to ({} x the larger of [prover] pq_uploader_top_up_wei \
+                             and pq_uploader_floor_wei); twice a worst-case session costs {} at \
+                             the live fees. Raise pq_uploader_top_up_wei if fees stay there",
+                            eth(have),
+                            rules::TOP_UP_CAP_MULTIPLE,
+                            fmt(floor, true)
+                        );
+                    }
+                }
+                return Ok(Funded::Yes);
+            }
+            Err(TopUpRefusal::Daily) => {
+                if self.say_now(i, "PQ-TOPUP-LIMIT") {
+                    let until = self
+                        .ledger()
+                        .frees_at(key, now)
+                        .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
+                        .map_or_else(
+                            || "the oldest of them is 24 h old".to_string(),
+                            |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+                        );
+                    tracing::error!(
+                        "PAGE: PQ-TOPUP-LIMIT: the staked key sent uploader key {i} ({key}) {} in \
+                         the last 24 h, and the most it sends one key in 24 h is {} ({} x the \
+                         larger of [prover] pq_uploader_top_up_wei and pq_uploader_floor_wei): no \
+                         top-up to it before {until}. It holds {}; one Keccak STARK session costs \
+                         up to {}. No Keccak STARK job is claimed while no key can pay for a \
+                         session, and a held lock whose session finds none is released at the \
+                         penalty. If this key's sessions spent that much, raise \
+                         pq_uploader_top_up_wei or send ETH to {key}; if they did not, the \
+                         balances [chain] rpc_url reports for it are wrong: check that endpoint",
+                        eth(sent),
+                        fmt(self.policy.top_up_daily_wei, false),
+                        rules::TOP_UP_DAILY_MULTIPLE,
+                        eth(have),
+                        fmt(one, true)
+                    );
+                }
+                return Ok(self.not_funded(i, have, one, TopUpHold::Daily));
+            }
+            Err(TopUpRefusal::Reserve) => {
+                if self.say_now(i, "PQ-TOPUP-RESERVE") {
+                    // What would let the smallest useful transfer go.
+                    let least = if have_wei < one {
+                        one - have_wei
+                    } else {
+                        target - have_wei
+                    };
+                    let short = keep.saturating_add(least).saturating_sub(staked_have);
+                    let what = format!(
+                        "PQ-TOPUP-RESERVE: the staked key {staked} holds {}, and the fulfils of \
+                         the {locks} lock(s) it holds need {} of it at today's fees: uploader key \
+                         {i} ({key}) is not topped up (it holds {}; one Keccak STARK session costs \
+                         up to {})",
+                        fmt(staked_have, false),
+                        fmt(keep, true),
+                        eth(have),
+                        fmt(one, true)
+                    );
+                    if have_wei < one {
+                        tracing::error!(
+                            "PAGE: {what}. No Keccak STARK job is claimed while no key can pay \
+                             for a session, and a held lock whose session finds none is released \
+                             at the penalty. Send at least {} to {staked}",
+                            fmt(short, true)
+                        );
+                    } else {
+                        tracing::warn!(
+                            "Keccak STARK: {what}; it goes on with what it holds. Send at least \
+                             {} to {staked}",
+                            fmt(short, true)
+                        );
+                    }
+                }
+                return Ok(self.not_funded(i, have, one, TopUpHold::Reserve));
+            }
+        };
+        if value < target - have_wei {
+            tracing::warn!(
+                "Keccak STARK: uploader {key} gets {value} wei, one session's worth, not the \
+                 {} wei that would bring it to its top-up level: its 24 h total or what the \
+                 staked key must keep leaves no more",
+                target - have_wei
+            );
+        } else if self.policy.top_up_wei < target {
             tracing::warn!(
                 "Keccak STARK: twice a worst-case session ({floor} wei) is above \
-                 pq_uploader_top_up_wei ({} wei) at the live fees: topping up to the floor",
+                 pq_uploader_top_up_wei ({} wei) at the live fees: topping {key} up to {target} \
+                 wei",
                 self.policy.top_up_wei
             );
         }
-        // Only while none of the staked key's transactions waits; waited for without holding the
-        // funding lock, so other keys' top-ups are not held behind this wait.
-        let staked = self.client.address;
-        let until = Instant::now() + wait;
-        loop {
-            if self.count(staked, true).await? <= self.count(staked, false).await? {
-                let _one_at_a_time = self.funding.lock().await;
-                // Another top-up may have been sent meanwhile: look again under the lock.
-                have = self.balance_of(st.index as usize, key).await?;
-                if have >= U256::from(floor) {
-                    return Ok(());
+        self.send_top_up(
+            i,
+            key,
+            U256::from(value),
+            have,
+            one,
+            (tip, max_fee, base_max_fee),
+        )
+        .await
+    }
+
+    /// `key`'s balance as its next top-up may be sized on it: read at or after the block of its
+    /// last transfer, once that transfer's fate is known and, if it was mined, shown. `Err`: not
+    /// yet (with the balance read, if one was).
+    async fn balance_after_top_ups(
+        &self,
+        i: usize,
+        key: Address,
+        one: u128,
+        now: u64,
+    ) -> Result<std::result::Result<U256, (TopUpHold, Option<U256>)>> {
+        /// What became of a transfer not yet shown.
+        enum Fate {
+            Mined(u64),
+            Reverted,
+            /// No receipt, and the staked key's count is past its nonce.
+            NonceUsed,
+        }
+        let awaiting = |why: String| Ok(Err((TopUpHold::Awaiting(why), None)));
+        let pending = self.ledger().pending(key, now);
+        if pending.is_none() && self.ledger().last_block(key).is_none() {
+            // No transfer on record. Another may have been sent meanwhile: look again.
+            return Ok(Ok(self.balance_of(i, key).await?));
+        }
+        let provider = &self.client.provider;
+        let head = provider.get_block_number().await.context("block number")?;
+        let fate = match &pending {
+            None => None,
+            // Recorded with a block only once its receipt was read.
+            Some(t) if t.block.is_some() => t.block.map(Fate::Mined),
+            Some(t) => match provider.get_transaction_receipt(t.tx).await {
+                Ok(Some(r)) => {
+                    let block = r.block_number.unwrap_or(head);
+                    let ok = r.status();
+                    self.ledger().set(t.tx, |t| {
+                        t.block = Some(block);
+                        if !ok {
+                            t.seen = Seen::Gone;
+                        }
+                    });
+                    Some(if ok {
+                        Fate::Mined(block)
+                    } else {
+                        Fate::Reverted
+                    })
                 }
-                if self.count(staked, true).await? <= self.count(staked, false).await? {
-                    let target = self.policy.top_up_wei.max(floor);
-                    let value = U256::from(target).saturating_sub(have);
-                    top_up(&self.client, key, value).await?;
-                    self.balance_of(st.index as usize, key).await?;
-                    return Ok(());
+                // Not mined. It cannot be once the staked key's count is past its nonce: the
+                // balance at such a block says whether it was this transfer that used it.
+                Ok(None) => {
+                    let used = provider
+                        .get_transaction_count(self.client.address)
+                        .block_id(BlockId::number(head))
+                        .await;
+                    match used {
+                        Ok(n) if n > t.nonce => Some(Fate::NonceUsed),
+                        Ok(_) => return awaiting(format!("its top-up {} is not mined yet", t.tx)),
+                        Err(e) => {
+                            return awaiting(format!(
+                                "the staked key's count at block {head} could not be read ({e})"
+                            ))
+                        }
+                    }
                 }
+                Err(e) => {
+                    return awaiting(format!(
+                        "the receipt of its top-up {} could not be read ({e})",
+                        t.tx
+                    ))
+                }
+            },
+        };
+        let since = self.ledger().last_block(key).unwrap_or(0);
+        if head < since {
+            return awaiting(format!(
+                "the RPC's head ({head}) is behind block {since} of its last top-up"
+            ));
+        }
+        let bal = match provider
+            .get_balance(key)
+            .block_id(BlockId::number(head))
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                return awaiting(format!(
+                    "its balance at block {head} could not be read ({e})"
+                ))
             }
-            if Instant::now() >= until {
-                if have >= U256::from(one) {
-                    tracing::debug!(
-                        "Keccak STARK: the staked key's transactions still wait; uploader {key} \
-                         holds one session's worth ({have} wei), not topping it up now"
+        };
+        self.note_balance(i, bal);
+        let Some((t, fate)) = pending.zip(fate) else {
+            return Ok(Ok(bal));
+        };
+        let shown = rules::top_up_shown(
+            bal.saturating_to(),
+            t.before.saturating_to(),
+            t.value.saturating_to(),
+            one,
+        );
+        match fate {
+            Fate::Reverted => {}
+            _ if shown => self.ledger().set(t.tx, |t| {
+                t.seen = Seen::Shown;
+                t.block = t.block.or(Some(head));
+            }),
+            Fate::Mined(block) => {
+                if self.say_now(i, "PQ-TOPUP-UNSEEN") {
+                    tracing::error!(
+                        "PAGE: PQ-TOPUP-UNSEEN: the top-up {} of {} to uploader key {i} ({key}) \
+                         was mined in block {block}, but its balance at block {head} reads {} (it \
+                         held {} before): no further top-up to this key until its balance shows \
+                         that transfer. The RPC's answers disagree: check [chain] rpc_url. No \
+                         Keccak STARK job is claimed while no key can pay for a session, and a \
+                         held lock whose session finds none is released at the penalty",
+                        t.tx,
+                        eth(t.value),
+                        eth(bal),
+                        eth(t.before)
                     );
-                    return Ok(());
                 }
-                bail!("the staked key's transactions still wait: not topping up {key} now");
+                return Ok(Err((TopUpHold::Unseen, Some(bal))));
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            Fate::NonceUsed => {
+                tracing::warn!(
+                    "Keccak STARK: the top-up {} of {} wei to uploader {key} did not land: \
+                     another transaction used the staked key's nonce {}",
+                    t.tx,
+                    t.value,
+                    t.nonce
+                );
+                self.ledger().set(t.tx, |t| {
+                    t.seen = Seen::Gone;
+                    t.block = Some(head);
+                });
+            }
+        }
+        Ok(Ok(bal))
+    }
+
+    /// The staked key sends `value` wei to uploader key `i` through its nonce allocator (the
+    /// uploader's `FundUploader`), signed for the configured chain and remembered on disk before
+    /// its broadcast, so a restart, or a send the node never answered, cannot have it sent twice.
+    async fn send_top_up(
+        &self,
+        i: usize,
+        key: Address,
+        value: U256,
+        before: U256,
+        one: u128,
+        (tip, max_fee, seed_max_fee): (u128, u128, u128),
+    ) -> Result<Funded> {
+        let client = &self.client;
+        let nonce = client.reserve_nonce().await?;
+        let mut tx = TxEip1559 {
+            chain_id: client.chain_id,
+            nonce,
+            gas_limit: 21_000,
+            max_fee_per_gas: max_fee,
+            max_priority_fee_per_gas: tip,
+            to: To::Call(key),
+            value,
+            access_list: Default::default(),
+            input: Bytes::new(),
+        };
+        let sig = match client.signer.sign_transaction_sync(&mut tx) {
+            Ok(sig) => sig,
+            Err(e) => {
+                client.abort_nonce(nonce);
+                return Err(anyhow!("funding the uploader {key}: signing: {e}"));
+            }
+        };
+        let raw: Bytes = TxEnvelope::from(tx.into_signed(sig)).encoded_2718().into();
+        let hash = keccak256(&raw);
+        let now = unix_now();
+        let remembered = self.ledger().add(
+            TopUp {
+                key,
+                at: now,
+                value,
+                tx: hash,
+                nonce,
+                before,
+                block: None,
+                seen: Seen::Pending,
+            },
+            now,
+        );
+        if let Err(e) = remembered {
+            client.abort_nonce(nonce);
+            return Err(e.context(format!(
+                "funding the uploader {key}: the transfer could not be recorded, so it is not sent"
+            )));
+        }
+        let sent = {
+            let _guard = client.tx_lock.lock().await;
+            client.provider.send_raw_transaction(&raw).await
+        };
+        if let Err(e) = sent {
+            let text = e.to_string().to_ascii_lowercase();
+            if !(text.contains("already known") || text.contains("known transaction")) {
+                client.abort_nonce(nonce);
+                if e.as_error_resp().is_some() {
+                    // The node's own refusal: it was never sent.
+                    self.ledger().remove(hash);
+                    bail!("funding the uploader {key}: the send was refused: {e:#}");
+                }
+                // No answer: the node may hold it. It stays on record, and nothing more goes to
+                // this key until its fate is read.
+                client.resync_nonce().await.ok();
+                tracing::warn!(
+                    "Keccak STARK: the top-up {hash} of {value} wei to uploader {key} got no \
+                     answer from the node ({e}); it may still land"
+                );
+                let hold = TopUpHold::Awaiting(format!("its top-up {hash} got no answer"));
+                return Ok(Funded::No {
+                    have: before,
+                    one,
+                    hold,
+                });
+            }
+        }
+        client.note_broadcast_fee(nonce, tip, max_fee, seed_max_fee);
+        tracing::info!(
+            "Keccak STARK: topping up the session uploader {key} with {value} wei ({hash})"
+        );
+        match client.await_own_receipt(hash, TOP_UP_RECEIPT_WAIT).await {
+            Some(r) => {
+                client.commit_nonce(nonce);
+                let block = r.block_number;
+                if !r.status() {
+                    self.ledger().set(hash, |t| {
+                        t.block = block;
+                        t.seen = Seen::Gone;
+                    });
+                    bail!("funding the uploader {key}: the transfer {hash} reverted")
+                }
+                self.ledger().set(hash, |t| t.block = block);
+                match self.balance_after_top_ups(i, key, one, now).await? {
+                    Err((hold @ TopUpHold::Unseen, seen)) => {
+                        Ok(self.not_funded(i, seen.unwrap_or(before), one, hold))
+                    }
+                    // Mined: funded, also where no read at its block was to be had yet (the
+                    // next look takes that read before anything more is sent).
+                    _ => {
+                        self.set_top_up_hold(i, None);
+                        Ok(Funded::Yes)
+                    }
+                }
+            }
+            None => {
+                client.settle_nonce(nonce, None).await;
+                tracing::warn!(
+                    "Keccak STARK: no receipt for the top-up {hash} of uploader {key} in {} s",
+                    TOP_UP_RECEIPT_WAIT.as_secs()
+                );
+                let hold = TopUpHold::Awaiting(format!(
+                    "no receipt for its top-up {hash} in {} s",
+                    TOP_UP_RECEIPT_WAIT.as_secs()
+                ));
+                Ok(Funded::No {
+                    have: before,
+                    one,
+                    hold,
+                })
+            }
+        }
+    }
+
+    fn note_balance(&self, i: usize, b: U256) {
+        if let Some(slot) = self
+            .balances_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(i)
+        {
+            *slot = Some(b);
         }
     }
 
@@ -1557,14 +2187,7 @@ impl UploaderPool {
             .get_balance(key)
             .await
             .context("uploader balance")?;
-        if let Some(slot) = self
-            .balances_seen
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_mut(i)
-        {
-            *slot = Some(b);
-        }
+        self.note_balance(i, b);
         Ok(b)
     }
 
@@ -1576,28 +2199,37 @@ impl UploaderPool {
     /// Read every key's balance and, with `top_up`, top up each key below the floor that no
     /// session holds (a leased key is funded at its lease), without waiting on a busy staked key.
     /// The claim gate reads the result ([`Self::funding`]): no hash claim while no key holds one
-    /// worst-case session.
+    /// worst-case session, or, for a key that is not refilled now, its floor.
     pub async fn refresh_funding(&self, top_up: bool) -> Result<Funding> {
         let base = self.base_fee().await;
         let floor = self.floor_wei(base);
         let session = self.session_wei(base);
         let mut ready = 0;
+        let mut stopped = 0;
         let mut least = U256::MAX;
         for (i, a) in self.addrs.iter().enumerate() {
             let mut have = self.balance_of(i, *a).await?;
-            if top_up && have < U256::from(floor) {
+            let unsettled = self.ledger().pending(*a, unix_now()).is_some();
+            if top_up && (have < U256::from(floor) || unsettled) {
                 if let Ok(guard) = self.keys[i].clone().try_lock_owned() {
-                    match self.fund_key(&guard, Duration::ZERO).await {
-                        Ok(()) => {
-                            have = self.balance_of(i, *a).await?;
-                        }
-                        Err(e) => tracing::debug!(
+                    if let Err(e) = self.fund_key(&guard, Duration::ZERO).await {
+                        tracing::debug!(
                             "Keccak STARK: uploader key {i} ({a}) not topped up now: {e:#}"
-                        ),
+                        );
                     }
+                    // What that look read last: at its last top-up's block where one is on
+                    // record.
+                    let seen = self.balances_seen.lock().unwrap_or_else(|p| p.into_inner());
+                    have = seen.get(i).copied().flatten().unwrap_or(have);
                 }
             }
-            if have >= U256::from(session) {
+            // A key that is not refilled is counted on only while it holds its floor: below it,
+            // nothing brings it back up as its sessions spend.
+            let held = self.top_up_hold(i).is_some_and(|h| h.stops());
+            if held {
+                stopped += 1;
+            }
+            if have >= U256::from(if held { floor } else { session }) {
                 ready += 1;
             }
             least = least.min(have);
@@ -1608,6 +2240,7 @@ impl UploaderPool {
             session_wei: session,
             floor_wei: floor,
             least_wei: least.saturating_to(),
+            stopped,
         };
         *self.funded.lock().unwrap_or_else(|p| p.into_inner()) = Some(f);
         Ok(f)
@@ -2288,53 +2921,6 @@ enum Reverted {
     UnknownSession,
 }
 
-/// The staked key sends `value` wei to `to` through its nonce allocator (the uploader's
-/// `FundUploader`). Returns the transfer's hash.
-pub async fn top_up(client: &ChainClient, to: Address, value: U256) -> Result<B256> {
-    let nonce = client.reserve_nonce().await?;
-    let (base_tip, base_max_fee) = client.base_fees().await;
-    let tip = base_tip.max(crate::client::MIN_PRIORITY_FEE_WEI);
-    let max_fee = base_max_fee.max(tip.saturating_mul(2));
-    let tx = TransactionRequest::default()
-        .to(to)
-        .value(value)
-        .nonce(nonce)
-        .gas_limit(21_000)
-        .max_priority_fee_per_gas(tip)
-        .max_fee_per_gas(max_fee);
-    let sent = {
-        let _guard = client.tx_lock.lock().await;
-        client.provider.send_transaction(tx).await
-    };
-    let pending = match sent {
-        Ok(p) => p,
-        Err(e) => {
-            client.abort_nonce(nonce);
-            bail!("funding the uploader {to}: the send was refused: {e:#}");
-        }
-    };
-    let hash = *pending.tx_hash();
-    client.note_broadcast_fee(nonce, tip, max_fee, base_max_fee);
-    tracing::info!("Keccak STARK: topping up the session uploader {to} with {value} wei ({hash})");
-    match client
-        .await_own_receipt(hash, Duration::from_secs(180))
-        .await
-    {
-        Some(r) if r.status() => {
-            client.commit_nonce(nonce);
-            Ok(hash)
-        }
-        Some(_) => {
-            client.commit_nonce(nonce);
-            bail!("funding the uploader {to}: the transfer {hash} reverted")
-        }
-        None => {
-            client.settle_nonce(nonce, None).await;
-            bail!("funding the uploader {to}: no receipt for {hash} in 180 s")
-        }
-    }
-}
-
 /// The pool against a stand-in node (a loopback JSON-RPC stub): one account nonce per sender,
 /// transactions mined the moment they arrive unless their tip is under the sequencer's floor (then
 /// pooled until a replacement clears it), a nonce another transaction takes the moment one of ours
@@ -2357,6 +2943,7 @@ mod stub_chain_tests {
     const FACTS: Address = Address::repeat_byte(0xFA);
     /// Milliseconds a block lasts.
     const BLOCK_MS: u128 = 200;
+    const ONE_ETH: u128 = 1_000_000_000_000_000_000;
 
     #[derive(Default)]
     struct Chain {
@@ -2379,6 +2966,39 @@ mod stub_chain_tests {
         min_tip: u128,
         /// Nonces another transaction takes the moment one of ours arrives at them.
         steal: BTreeSet<(Address, u64)>,
+        /// The base fee every block reports (0: 1,000 wei).
+        base_fee: u64,
+        /// What an account holds, as (block, balance) from each change on (none: 1 ETH).
+        balances: HashMap<Address, Vec<(u64, U256)>>,
+        /// Balance reads without a block number answer as of this many blocks ago (a replica
+        /// behind the chain).
+        balance_lag: u64,
+        /// Balance reads at a block number fail (a replica that does not have the block).
+        pinned_balance_fails: bool,
+        /// Every balance read of these accounts answers this, whatever they hold.
+        balance_lie: HashMap<Address, U256>,
+        /// Every value transfer mined: (from, to, wei).
+        transfers: Vec<(Address, Address, U256)>,
+    }
+
+    impl Chain {
+        fn balance_at(&self, who: Address, block: u64) -> U256 {
+            match self.balances.get(&who) {
+                None => U256::from(ONE_ETH),
+                Some(h) => h
+                    .iter()
+                    .rev()
+                    .find(|(at, _)| *at <= block)
+                    .map_or(U256::ZERO, |(_, b)| *b),
+            }
+        }
+
+        fn set_balance(&mut self, who: Address, block: u64, balance: U256) {
+            self.balances
+                .entry(who)
+                .or_insert_with(|| vec![(0, U256::from(ONE_ETH))])
+                .push((block, balance));
+        }
     }
 
     struct Stub {
@@ -2409,14 +3029,14 @@ mod stub_chain_tests {
         json!(format!("0x{}", "00".repeat(n)))
     }
 
-    fn block(number: u64) -> Value {
+    fn block(number: u64, base_fee: u64) -> Value {
         json!({
             "hash": format!("{:#x}", B256::from(U256::from(number))), "parentHash": zeros(32),
             "sha3Uncles": zeros(32), "miner": zeros(20), "stateRoot": zeros(32),
             "transactionsRoot": zeros(32), "receiptsRoot": zeros(32), "logsBloom": zeros(256),
             "difficulty": "0x0", "number": hex(number), "gasLimit": hex(30_000_000),
             "gasUsed": "0x0", "timestamp": hex(1_700_000_000 + number), "extraData": "0x",
-            "mixHash": zeros(32), "nonce": zeros(8), "baseFeePerGas": hex(1_000),
+            "mixHash": zeros(32), "nonce": zeros(8), "baseFeePerGas": hex(base_fee),
             "transactions": [], "uncles": []
         })
     }
@@ -2446,13 +3066,34 @@ mod stub_chain_tests {
             "eth_chainId" => reply(id, hex(CHAIN_ID)),
             "eth_blockNumber" => reply(id, hex(head)),
             "eth_gasPrice" | "eth_maxPriorityFeePerGas" => reply(id, json!("0x3e8")),
-            "eth_getBalance" => reply(id, json!("0xde0b6b3a7640000")),
+            "eth_getBalance" => {
+                let who: Address = params[0].as_str().unwrap_or_default().parse().unwrap();
+                let c = stub.chain();
+                let at = match params[1].as_str().unwrap_or("latest") {
+                    "latest" | "pending" | "safe" | "finalized" => {
+                        head.saturating_sub(c.balance_lag)
+                    }
+                    n => match u64::from_str_radix(n.trim_start_matches("0x"), 16) {
+                        Ok(n) if n <= head && !c.pinned_balance_fails => n,
+                        _ => return error(id, "header not found"),
+                    },
+                };
+                let b = match c.balance_lie.get(&who) {
+                    Some(lie) => *lie,
+                    None => c.balance_at(who, at),
+                };
+                reply(id, json!(format!("{b:#x}")))
+            }
             "eth_getBlockByNumber" => {
                 let n = match params[0].as_str().unwrap_or("latest") {
                     "latest" | "pending" | "safe" | "finalized" => head,
                     n => u64::from_str_radix(n.trim_start_matches("0x"), 16).unwrap_or(head),
                 };
-                reply(id, block(n.min(head)))
+                let base_fee = match stub.chain().base_fee {
+                    0 => 1_000,
+                    b => b,
+                };
+                reply(id, block(n.min(head), base_fee))
             }
             "eth_getTransactionCount" => {
                 let who: Address = params[0].as_str().unwrap_or_default().parse().unwrap();
@@ -2530,6 +3171,12 @@ mod stub_chain_tests {
                 c.pooled.remove(&(from, nonce));
                 *c.counts.entry(from).or_default() += 1;
                 c.receipts.insert(hash, (head, from, nonce));
+                if let (Some(to), false) = (tx.to(), tx.value().is_zero()) {
+                    let (had, has) = (c.balance_at(from, head), c.balance_at(to, head));
+                    c.set_balance(from, head, had.saturating_sub(tx.value()));
+                    c.set_balance(to, head, has.saturating_add(tx.value()));
+                    c.transfers.push((from, to, tx.value()));
+                }
                 facts_effect(&mut c, tx.input(), head);
                 reply(id, json!(format!("{hash:#x}")))
             }
@@ -2614,10 +3261,21 @@ mod stub_chain_tests {
         stub: Arc<Stub>,
         pool: UploaderPool,
         key: Address,
+        client: ChainClient,
+        policy: UploadPolicy,
     }
 
     /// The stub, its chain set up by `setup` (given the pool's first key), and a one-key pool.
     async fn world(setup: impl FnOnce(&mut Chain, Address)) -> World {
+        world_with(None, |_| {}, setup).await
+    }
+
+    /// [`world`] with the pool's records under `root` and its policy changed by `edit`.
+    async fn world_with(
+        root: Option<PathBuf>,
+        edit: impl FnOnce(&mut UploadPolicy),
+        setup: impl FnOnce(&mut Chain, Address),
+    ) -> World {
         let stub = Arc::new(Stub {
             started: Instant::now(),
             chain: Mutex::new(Chain::default()),
@@ -2634,13 +3292,15 @@ mod stub_chain_tests {
         config.contracts.hemi_token = fmt(0xAA);
         let operator = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x22)).unwrap();
         let client = ChainClient::new(&config, operator).await.unwrap();
-        let policy = UploadPolicy {
+        let mut policy = UploadPolicy {
             keys: 1,
             start_tip_wei: 1_000_000,
             fixed_tip_wei: 10_000_000,
             tip_cap_wei: 1_000_000_000,
             floor_wei: 0,
             top_up_wei: 1,
+            top_up_max_wei: 4,
+            top_up_daily_wei: 24,
             final_chunk_margin_secs: 0,
             release_margin_secs: 0,
             fulfil_floor_secs: 30,
@@ -2663,10 +3323,48 @@ mod stub_chain_tests {
                 })
             })
         });
-        let pool = UploaderPool::new(&client, policy, None, probe).unwrap();
+        edit(&mut policy);
+        let pool = UploaderPool::new(&client, policy.clone(), root, probe).unwrap();
         let key = pool.addresses()[0];
         setup(&mut stub.chain(), key);
-        World { stub, pool, key }
+        World {
+            stub,
+            pool,
+            key,
+            client,
+            policy,
+        }
+    }
+
+    fn always_ours() -> LockProbe {
+        Arc::new(|_| {
+            Box::pin(async {
+                Ok(LockView {
+                    ours: true,
+                    clock_stopped: false,
+                    cutoff: chain_now() + 3_600,
+                    block: 0,
+                })
+            })
+        })
+    }
+
+    /// The operator's figures of the funding tests: a 0.003 ETH floor, keys topped up to 0.01 ETH,
+    /// to 0.04 ETH at most, 0.24 ETH in a day.
+    fn funding_policy(p: &mut UploadPolicy) {
+        p.floor_wei = 3 * ONE_ETH / 1_000;
+        p.top_up_wei = ONE_ETH / 100;
+        p.top_up_max_wei = 4 * p.top_up_wei;
+        p.top_up_daily_wei = 24 * p.top_up_wei;
+    }
+
+    /// The transfers the staked key sent `key`, in wei.
+    fn top_ups_to(c: &Chain, key: Address) -> Vec<U256> {
+        c.transfers
+            .iter()
+            .filter(|(_, to, _)| *to == key)
+            .map(|(_, _, v)| *v)
+            .collect()
     }
 
     /// An unbound session for claim `keccak256(seed)` (8 + 8 queries, then query 16 alone).
@@ -2821,5 +3519,164 @@ mod stub_chain_tests {
             .unwrap();
         assert!(mined_tip >= c.min_tip, "mined at {mined_tip}");
         one_payload_per_nonce(&c, w.key);
+    }
+
+    /// An RPC that reports a base fee of 50 gwei makes twice a worst-case session cost 3 ETH. The
+    /// transfer is sized from the operator's figures all the same: the base fee held to the fee
+    /// ceiling, the key brought to four times its top-up level at most, once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_top_up_is_sized_by_the_operators_figures_whatever_base_fee_the_rpc_reports() {
+        let w = world_with(None, funding_policy, |c, key| {
+            c.base_fee = 50_000_000_000;
+            c.set_balance(key, 0, U256::ZERO);
+        })
+        .await;
+        let f = w.pool.refresh_funding(true).await.unwrap();
+        assert!(f.floor_wei > 3 * ONE_ETH, "the floor at 50 gwei: {f:?}");
+        let cap = U256::from(w.policy.top_up_max_wei);
+        assert_eq!(top_ups_to(&w.stub.chain(), w.key), vec![cap]);
+        // Not a session's worth at that base fee: no hash claim counts on the key, and it is not
+        // a stop of the top-ups either.
+        assert_eq!((f.ready, f.stopped), (0, 0), "{f:?}");
+        assert_eq!(f.least_wei, w.policy.top_up_max_wei);
+        // It holds what a top-up gives: nothing more is sent, however often it is looked at.
+        for _ in 0..2 {
+            w.pool.refresh_funding(true).await.unwrap();
+        }
+        assert_eq!(top_ups_to(&w.stub.chain(), w.key), vec![cap]);
+    }
+
+    /// An RPC that keeps answering 0 for an uploader's balance gets one transfer, not one per
+    /// pass: the first was mined, a read at its block does not show it, and nothing more goes to
+    /// that key (its top-ups count as stopped, so no hash claim counts on it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mined_top_up_the_balance_never_shows_is_not_sent_again() {
+        let w = world_with(None, funding_policy, |c, key| {
+            c.set_balance(key, 0, U256::ZERO);
+            c.balance_lie.insert(key, U256::ZERO);
+        })
+        .await;
+        let level = U256::from(w.policy.top_up_wei);
+        for pass in 0..3 {
+            let f = w.pool.refresh_funding(true).await.unwrap();
+            assert_eq!((f.ready, f.stopped), (0, 1), "pass {pass}: {f:?}");
+            assert_eq!(
+                top_ups_to(&w.stub.chain(), w.key),
+                vec![level],
+                "pass {pass}"
+            );
+        }
+        // Its balance shows the transfer after all: the stop ends, and nothing more is needed.
+        w.stub.chain().balance_lie.clear();
+        let f = w.pool.refresh_funding(true).await.unwrap();
+        assert_eq!((f.ready, f.stopped), (1, 0), "{f:?}");
+        assert_eq!(top_ups_to(&w.stub.chain(), w.key), vec![level]);
+    }
+
+    /// A replica behind the top-up's block still reports the old balance. The next transfer is
+    /// sized on a read at or after that block, so none is sent; nor while no such read is to be
+    /// had.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_balance_read_behind_a_top_up_sends_no_second_one() {
+        let w = world_with(None, funding_policy, |c, key| {
+            c.set_balance(key, 0, U256::ZERO);
+            c.balance_lag = 1_000_000;
+        })
+        .await;
+        let level = U256::from(w.policy.top_up_wei);
+        let f = w.pool.refresh_funding(true).await.unwrap();
+        assert_eq!((f.ready, f.stopped), (1, 0), "{f:?}");
+        assert_eq!(f.least_wei, w.policy.top_up_wei, "read at its block");
+        for _ in 0..2 {
+            let f = w.pool.refresh_funding(true).await.unwrap();
+            assert_eq!((f.ready, f.stopped), (1, 0), "{f:?}");
+        }
+        assert_eq!(top_ups_to(&w.stub.chain(), w.key), vec![level]);
+        // No replica has the block: nothing is decided, so nothing is sent.
+        w.stub.chain().pinned_balance_fails = true;
+        w.pool.refresh_funding(true).await.unwrap();
+        assert_eq!(top_ups_to(&w.stub.chain(), w.key), vec![level]);
+    }
+
+    /// A key that spends what it is sent is refilled, up to its 24-hour total; then its top-ups
+    /// stop, and a restart remembers what was sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_is_sent_no_more_than_its_daily_total() {
+        let root = std::env::temp_dir().join(format!("pq-daily-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let edit = |p: &mut UploadPolicy| {
+            funding_policy(p);
+            p.top_up_daily_wei = 2 * p.top_up_wei;
+        };
+        let w = world_with(Some(root.clone()), edit, |c, key| {
+            c.set_balance(key, 0, U256::ZERO)
+        })
+        .await;
+        let level = U256::from(w.policy.top_up_wei);
+        let spend_all = || {
+            let head = w.stub.head();
+            w.stub.chain().set_balance(w.key, head, U256::ZERO);
+        };
+        for sent in 1..=2 {
+            let f = w.pool.refresh_funding(true).await.unwrap();
+            assert_eq!((f.ready, f.stopped), (1, 0), "{f:?}");
+            assert_eq!(top_ups_to(&w.stub.chain(), w.key).len(), sent);
+            // Its sessions spend it (a real spend: every read shows it).
+            spend_all();
+        }
+        let f = w.pool.refresh_funding(true).await.unwrap();
+        assert_eq!((f.ready, f.stopped), (0, 1), "{f:?}");
+        assert_eq!(top_ups_to(&w.stub.chain(), w.key), vec![level, level]);
+        // The next run reads the same record: still nothing.
+        let again = UploaderPool::new(
+            &w.client,
+            w.policy.clone(),
+            Some(root.clone()),
+            always_ours(),
+        )
+        .unwrap();
+        let f = again.refresh_funding(true).await.unwrap();
+        assert_eq!((f.ready, f.stopped), (0, 1), "{f:?}");
+        assert_eq!(top_ups_to(&w.stub.chain(), w.key).len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The staked key keeps what the fulfils of the locks it holds need: no top-up out of that,
+    /// and one as soon as it can spare it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_staked_key_keeps_what_its_held_locks_need() {
+        let World {
+            stub,
+            pool,
+            key,
+            client,
+            policy,
+        } = world_with(None, funding_policy, |c, key| {
+            c.set_balance(key, 0, U256::ZERO)
+        })
+        .await;
+        // 0.0105 ETH: a top-up (0.01) fits, but not beside the fulfils of 200 locks (10M gas each
+        // at 0.02 gwei: 0.04 ETH).
+        stub.chain()
+            .set_balance(client.address, 0, U256::from(105 * ONE_ETH / 10_000));
+        let locks = Arc::new(std::sync::atomic::AtomicUsize::new(200));
+        let held = locks.clone();
+        let pool = pool.keeping_for(Arc::new(move || {
+            let held = held.clone();
+            Box::pin(async move { held.load(std::sync::atomic::Ordering::SeqCst) })
+        }));
+        for _ in 0..2 {
+            let f = pool.refresh_funding(true).await.unwrap();
+            assert_eq!((f.ready, f.stopped), (0, 1), "{f:?}");
+        }
+        assert!(top_ups_to(&stub.chain(), key).is_empty());
+        // The locks are settled: the top-up goes.
+        locks.store(0, std::sync::atomic::Ordering::SeqCst);
+        let f = pool.refresh_funding(true).await.unwrap();
+        assert_eq!((f.ready, f.stopped), (1, 0), "{f:?}");
+        assert_eq!(
+            top_ups_to(&stub.chain(), key),
+            vec![U256::from(policy.top_up_wei)]
+        );
     }
 }

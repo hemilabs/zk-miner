@@ -625,7 +625,8 @@ max_locked_stake_fraction = 0.5     # every held lock together: at most this sha
 # pq_gas_headroom = 3               # a hash job's price: this x its modelled gas (claim, session, fulfil)
 # pq_uploader_keys = 3              # session uploader keys from the staked key; unset = GPUs + 1
 # pq_upload_tip_wei = 100000000     # a session transaction's starting tip (testnet RPC floor)
-# pq_uploader_top_up_wei = 10000000000000000   # the staked key tops a key up to this (0.01 ETH)
+# pq_uploader_top_up_wei = 10000000000000000   # the staked key tops a key up to this (0.01 ETH);
+#                                   # at most 4x it per transfer and 24x it per key in 24 h
 
 [egress]                            # optional
 deny_cidrs = ["203.0.113.0/24"]     # the rest of your fleet, your VPC's ranges
@@ -953,6 +954,22 @@ to what the node admits for the balance. While the going tip is above the ceilin
 miner's transactions wait, and a lock whose fulfil and release both wait past its deadline is
 slashed: raise `fee_ceiling_gwei` if you want the miner to bid higher in a spike, and fund the key
 for it (`fulfill_gas_limit` x the ceiling per lock held).
+
+The Keccak STARK ids send their sessions from uploader keys the miner derives from the prover key
+(one per GPU, plus one; their addresses are logged at start), and the prover key keeps them funded:
+a key below its floor is topped up to `[prover] pq_uploader_top_up_wei` (0.01 ETH). Nothing sweeps
+that ETH back, so what leaves the prover key is bounded by your figures, not by what the RPC
+reports: one transfer never brings a key above 4 times the top-up level, a key is sent at most 24
+times that level in any 24 hours (0.24 ETH per key by default), a key gets no second transfer until
+its balance, read at the first one's block, shows it, and the prover key keeps what the fulfils of
+the locks it holds need. Each transfer is recorded in `~/.zkminer/pq-seals/top-ups-<chain id>.json`,
+so a restart does not forget them. When a bound stops a top-up the miner pages and says what to do:
+`PQ-TOPUP-LIMIT` (the 24-hour total), `PQ-TOPUP-UNSEEN` (a mined transfer the key's balance does not
+show: check the RPC), `PQ-TOPUP-RESERVE` (send ETH to the prover key), `PQ-TOPUP-CAPPED` (fees above
+what four top-ups cover). The key goes on with what it holds, no Keccak STARK job is claimed while
+no key can pay for a session, and a held Keccak STARK lock whose session finds no key that can is
+released at the penalty, as before when no key could be funded. You may always send ETH to an
+uploader address yourself, or raise `pq_uploader_top_up_wei`, which raises both bounds.
 
 `run --watch-only` runs every check up to the claim against the live market and logs each
 job's verdict instead of claiming it: `WATCH <job>: WOULD CLAIM at …` for a job this miner
