@@ -90,7 +90,7 @@ pub(super) const UNSERVED_RATE_EXPIRED: &str =
     "a witness job (the [witness] HEMI/ETH rate has expired)";
 #[cfg(any(target_os = "linux", windows))]
 pub(super) const UNSERVED_CLOCK_SKEW: &str =
-    "a witness job (this host's clock is further from the chain's than the broker's head_fresh_secs)";
+    "a witness job (this host's clock is behind the chain's by more than the broker's head_fresh_secs)";
 #[cfg(any(target_os = "linux", windows))]
 pub(super) const UNSERVED_NO_PROVE_WORKER: &str =
     "a witness job (no prove worker of its proof system here)";

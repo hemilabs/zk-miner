@@ -8635,17 +8635,21 @@ fn sp1_vkey_failed(timed_out_or_died: bool, ended_by_host: bool) -> bool {
     timed_out_or_died && !ended_by_host
 }
 
-/// Why witness jobs are not simulated at the chain clock skew `skew` (chain minus host, seconds;
-/// `None` before a header was read, which the claim gate holds for itself): the broker reads a
-/// node's head as fresh within `fresh_secs` of this host's clock, which must be at least that close.
+/// Why witness jobs are not simulated at the chain clock reading `skew` (`chain_clock_skew_secs`:
+/// the chain's clock minus this host's; `None` before a header was read, which the claim gate holds
+/// for itself): the broker reads a node's head as fresh within `fresh_secs` of this host's clock,
+/// and only a host clock BEHIND the chain's makes a lagging node read fresh (one ahead makes the
+/// broker stricter). The reading is the true skew less the age of the chain's latest block when it
+/// was read (0 to a block time, plus the RPC's lag), so a hold at `skew > fresh_secs` holds only a
+/// clock that is behind by at least that much, never a correct one (review F2); it may miss one
+/// behind by up to a block's age more.
 fn freshness_skew_refusal(skew: Option<i64>, fresh_secs: u64) -> Option<String> {
     let s = skew?;
-    (s.unsigned_abs() > fresh_secs).then(|| {
+    (s > 0 && s.unsigned_abs() > fresh_secs).then(|| {
         format!(
-            "this host's clock is {}s {} the chain's, more than the broker's head_fresh_secs \
-             ({fresh_secs}s) against which it judges a node at the chain's head (check NTP)",
-            s.unsigned_abs(),
-            if s < 0 { "ahead of" } else { "behind" }
+            "this host's clock is at least {s}s behind the chain's, more than the broker's \
+             head_fresh_secs ({fresh_secs}s) against which it judges a node at the chain's head \
+             (check NTP)"
         )
     })
 }
@@ -10019,17 +10023,17 @@ mod tests {
         ));
     }
 
-    /// Witness jobs are held back while the host clock is further from the chain's than the
-    /// broker's freshness tolerance, either way; within it, or before any header, they are not.
+    /// Witness jobs are held back while the host clock is behind the chain's by more than the
+    /// broker's freshness tolerance; ahead, within it, or before any header, they are not.
     #[test]
     fn a_clock_off_by_more_than_the_brokers_freshness_holds_witness_jobs() {
         assert!(freshness_skew_refusal(Some(100), 36)
             .unwrap()
             .contains("behind"));
-        assert!(freshness_skew_refusal(Some(-37), 36)
-            .unwrap()
-            .contains("ahead of"));
         assert_eq!(freshness_skew_refusal(Some(36), 36), None);
+        // Ahead, or a reading that is only the latest block's age: never held (review F2).
+        assert_eq!(freshness_skew_refusal(Some(-37), 36), None);
+        assert_eq!(freshness_skew_refusal(Some(-8), 6), None);
         assert_eq!(freshness_skew_refusal(Some(-5), 36), None);
         assert_eq!(freshness_skew_refusal(None, 36), None);
         let src = include_str!("runtime.rs");
