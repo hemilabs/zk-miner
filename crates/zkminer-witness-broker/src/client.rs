@@ -67,6 +67,8 @@
 //! while the broker sends nothing at all, for [`UNANSWERED_SILENCE`] from the first one's send, is
 //! a violation, as a send that times out is on Linux. One stall, however many calls it catches at
 //! once, is a timeout and no more; any frame, or a quiet spell with no call waiting, starts over.
+//! A frame the broker begins must be whole within `fdpass::FRAME_TIMEOUT` here too, whether or not
+//! a call waits: one left unfinished is a violation then, as on Linux.
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -1954,6 +1956,26 @@ mod tests_windows {
             client.violation().unwrap().contains("sent nothing for 90s"),
             "{:?}",
             client.violation()
+        );
+    }
+
+    /// A frame has `FRAME_TIMEOUT` from its first byte to its last on Windows as on Linux: a broker
+    /// that begins one and stops is cut off for it then, whether or not a call is waiting (the
+    /// silence rule judges only while calls wait, and 90 s on).
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_left_unfinished_is_a_violation() {
+        let (client, broker) = pair();
+        broker.send_all(&[KIND_CONTROL, 0, 0, 0, 64]).await.unwrap();
+        let t0 = tokio::time::Instant::now();
+        let limit = crate::fdpass::FRAME_TIMEOUT + Duration::from_secs(5);
+        let why = tokio::time::timeout(limit, client.violated())
+            .await
+            .expect("a violation");
+        assert!(why.contains("left unfinished"), "{why}");
+        assert!(
+            t0.elapsed() >= crate::fdpass::FRAME_TIMEOUT,
+            "{:?}",
+            t0.elapsed()
         );
     }
 

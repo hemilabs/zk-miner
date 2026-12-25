@@ -1228,7 +1228,8 @@ the connection is relayed over: above). The connector:
   that closes its connector socket and is still running 5 seconds later (an honest broker closes
   it only by exiting), and one that breaks the rules of its control channel. Among those: a
   frame carries at most one file descriptor, with its header, and must be whole within 30 seconds
-  of its first byte. A descriptor is in the miner's process as soon as the byte it came with is
+  of its first byte (on Windows too, where a frame carries a handle's value, not the handle). A
+  descriptor is in the miner's process as soon as the byte it came with is
   read, so the read that brings one where none may be ends the channel, with everything the
   frame brought closed; a frame the broker begins and never finishes leaves the miner one
   descriptor at most, for those 30 seconds (it could leave a thousand, without end). A cut-off is final until the miner is restarted: nothing replaces a broker

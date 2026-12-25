@@ -54,6 +54,7 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use zkminer_witness::ipc::{FrameError, FRAME_HEADER_BYTES};
 
+pub use crate::frame_fds::FRAME_TIMEOUT;
 pub use crate::winpipe::is_pipe;
 use crate::winpipe::Pipe;
 
@@ -112,40 +113,49 @@ pub async fn send_with_fd_async(
 }
 
 /// Reads one frame. `Ok(None)` is a clean close at a frame boundary; a frame longer than `max`
-/// (not counting an attached value) is refused before its payload is read.
+/// (not counting an attached value) is refused before its payload is read. The wait for a frame's
+/// first byte is as long as the channel idles; from that byte the frame has [`FRAME_TIMEOUT`] to
+/// be whole, or it is given up (an I/O error of kind `TimedOut`), as on Linux. Nothing is held
+/// meanwhile: a handle value names a handle in the other process.
 pub async fn recv_with_fd_async(sock: &Pipe, max: u32) -> Result<Option<FdFrame>, FrameError> {
     let mut header = [0u8; FRAME_HEADER_BYTES];
-    let mut got = 0;
-    while got < header.len() {
-        let n = sock.recv(&mut header[got..]).await?;
-        if n == 0 {
-            return if got == 0 {
-                Ok(None)
-            } else {
-                Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()))
-            };
+    let first = sock.recv(&mut header).await?;
+    if first == 0 {
+        return Ok(None);
+    }
+    let rest = async {
+        let mut got = first;
+        while got < header.len() {
+            let n = sock.recv(&mut header[got..]).await?;
+            if n == 0 {
+                return Err(FrameError::Io(io::ErrorKind::UnexpectedEof.into()));
+            }
+            got += n;
         }
-        got += n;
-    }
-    let has_handle = header[0] & HANDLE_KIND_FLAG != 0;
-    let kind = header[0] & !HANDLE_KIND_FLAG;
-    let mut len = u32::from_be_bytes(header[1..].try_into().expect("4 bytes"));
-    let mut fd = None;
-    if has_handle {
-        if (len as usize) < HANDLE_VALUE_BYTES {
-            return Err(FrameError::Malformed);
+        let has_handle = header[0] & HANDLE_KIND_FLAG != 0;
+        let kind = header[0] & !HANDLE_KIND_FLAG;
+        let mut len = u32::from_be_bytes(header[1..].try_into().expect("4 bytes"));
+        let mut fd = None;
+        if has_handle {
+            if (len as usize) < HANDLE_VALUE_BYTES {
+                return Err(FrameError::Malformed);
+            }
+            let mut v = [0u8; HANDLE_VALUE_BYTES];
+            sock.recv_exact(&mut v).await?;
+            len -= HANDLE_VALUE_BYTES as u32;
+            fd = Some(u64::from_be_bytes(v));
         }
-        let mut v = [0u8; HANDLE_VALUE_BYTES];
-        sock.recv_exact(&mut v).await?;
-        len -= HANDLE_VALUE_BYTES as u32;
-        fd = Some(u64::from_be_bytes(v));
+        if len > max {
+            return Err(FrameError::TooLarge { len, max });
+        }
+        let mut payload = vec![0u8; len as usize];
+        sock.recv_exact(&mut payload).await?;
+        Ok(FdFrame { kind, payload, fd })
+    };
+    match tokio::time::timeout(FRAME_TIMEOUT, rest).await {
+        Ok(frame) => frame.map(Some),
+        Err(_) => Err(crate::frame_fds::Refused::Unfinished.into()),
     }
-    if len > max {
-        return Err(FrameError::TooLarge { len, max });
-    }
-    let mut payload = vec![0u8; len as usize];
-    sock.recv_exact(&mut payload).await?;
-    Ok(Some(FdFrame { kind, payload, fd }))
 }
 
 /// The broker process, as the miner holds it: a handle with `PROCESS_DUP_HANDLE` access (the one
@@ -684,6 +694,45 @@ mod tests {
             Err(FrameError::Malformed)
         ));
         assert!(frame_bytes(HANDLE_KIND_FLAG | 1, b"", None).is_err());
+    }
+
+    /// The wait for a frame's first byte is as long as the channel idles; from that byte the frame
+    /// has `FRAME_TIMEOUT` to be whole, as on Linux. One stalled in its header, its handle value or
+    /// its payload is given up then; one whose bytes come slowly but in time is read whole.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_begun_must_be_whole_within_its_time() {
+        let (_a, b) = pipes();
+        let idle = tokio::time::timeout(FRAME_TIMEOUT * 20, recv_with_fd_async(&b, 16)).await;
+        assert!(idle.is_err(), "an idle channel is waited on: {idle:?}");
+        for begun in [
+            &[KIND_CONTROL, 0][..],
+            &[KIND_CONTROL | HANDLE_KIND_FLAG, 0, 0, 0, 12, 1, 2][..],
+            &[KIND_CONTROL, 0, 0, 0, 8, 1, 2, 3][..],
+        ] {
+            let (a, b) = pipes();
+            a.send_all(begun).await.unwrap();
+            let started = tokio::time::Instant::now();
+            let read = tokio::time::timeout(FRAME_TIMEOUT * 2, recv_with_fd_async(&b, 16)).await;
+            let Ok(Err(FrameError::Io(e))) = read else {
+                panic!("{begun:?}: {read:?}")
+            };
+            assert_eq!(
+                crate::frame_fds::refusal(&e),
+                Some(crate::frame_fds::Refused::Unfinished),
+                "{begun:?}"
+            );
+            assert!(started.elapsed() >= FRAME_TIMEOUT, "{begun:?}");
+        }
+        let (a, b) = pipes();
+        let writer = tokio::spawn(async move {
+            a.send_all(&[KIND_CONTROL, 0, 0, 0, 3]).await.unwrap();
+            tokio::time::sleep(FRAME_TIMEOUT - std::time::Duration::from_secs(5)).await;
+            a.send_all(b"abc").await.unwrap();
+            a
+        });
+        let f = recv_with_fd_async(&b, 16).await.unwrap().unwrap();
+        assert_eq!(f.payload, b"abc");
+        drop(writer.await.unwrap());
     }
 
     #[tokio::test]

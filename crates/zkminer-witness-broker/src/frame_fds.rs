@@ -19,7 +19,8 @@
 //!   ([`refusal`], and `client`'s reader).
 //!
 //! An unfinished frame so holds at most one descriptor, for at most [`FRAME_TIMEOUT`].
-// Windows passes handle values, not descriptors (`fdpass_windows`): only `refusal` is used there.
+// Windows passes handle values, not descriptors (`fdpass_windows`): only the frame's time
+// (`FRAME_TIMEOUT`, `Refused::Unfinished`) and `refusal` are used there.
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use std::io;
