@@ -4411,7 +4411,7 @@ fn divergence_record(
                 })
         })
         .collect();
-    failers.sort_unstable_by(|a, b| b.at.cmp(&a.at));
+    failers.sort_unstable_by_key(|f| std::cmp::Reverse(f.at));
     failers.truncate(BREAKER_KEPT);
     let mut recent: Vec<Failure> = st
         .recent
@@ -4424,7 +4424,7 @@ fn divergence_record(
             at: ago(*t),
         })
         .collect();
-    recent.sort_unstable_by(|a, b| b.at.cmp(&a.at));
+    recent.sort_unstable_by_key(|f| std::cmp::Reverse(f.at));
     recent.truncate(BREAKER_KEPT);
     BreakerRecord {
         programs,
@@ -31907,6 +31907,8 @@ mod r2_sizing_tests {
     /// check returns at its short wait, a second check while one runs returns at once, and the
     /// answer still lands when the unit lets go.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // The guard held across the awaits is the busy unit this test stands for.
+    #[allow(clippy::await_holding_lock)]
     async fn the_keccak_unit_check_never_holds_the_brain_behind_a_busy_unit() {
         static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let unit = std::sync::Arc::new(std::sync::Mutex::new(()));
