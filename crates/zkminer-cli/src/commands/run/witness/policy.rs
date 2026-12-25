@@ -218,6 +218,70 @@ pub(crate) fn carry(
     }
 }
 
+/// How long a witness job is set aside after a refusal for a condition that passes on its own
+/// ([`passes_on_its_own`]): the inline path's set-aside for a job it cannot claim now.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) const PASSING_SET_ASIDE_SECS: u64 = 600;
+
+/// Whether a refusal of `reason` by a gate before the claim that judged no run of the job's builder
+/// or guest (the descriptor read, the chain gates, the claim gate) is for a condition that passes
+/// on its own and costs a few reads to look at again: host RAM or commit in use, a price still
+/// rising, fees, free stake our own locks hold, an endpoint, the DA backlog, the retention store's
+/// room, an internal error. Such a refusal sets the job aside ([`passing_plan`]) rather than
+/// spending an attempt: after eight looks in about an hour it was final for 8 days, longer than any
+/// job lives, whatever the condition did meanwhile.
+///
+/// Named one by one, not every backoff reason: an ELF that could not be fetched
+/// (`ElfUnavailable`, refused at the static gates too) keeps its backoff and its end, since each
+/// look downloads it again, outside the day's fetch allowances (a requester whose ELF source keeps
+/// failing would have had it downloaded every ten minutes for the life of the job).
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn passes_on_its_own(reason: SkipReason) -> bool {
+    matches!(
+        reason,
+        SkipReason::ProveResources
+            | SkipReason::BelowReservation
+            | SkipReason::NotClaimable
+            | SkipReason::OperatorEndpoint
+            | SkipReason::FulfilDaTooLarge
+            | SkipReason::RetentionFull
+            | SkipReason::HostInternal
+    )
+}
+
+/// The verdict of a refusal that [`passes_on_its_own`]: no attempt, never final, looked at again
+/// in [`PASSING_SET_ASIDE_SECS`]; what the job's earlier verdicts counted (`stored`) carries on
+/// unchanged, as a deferral's does.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn passing_plan(
+    stored: Option<&zkminer_witness::verdict::VerdictRecord>,
+) -> (Carry, VerdictPlan) {
+    let carry = match stored {
+        Some(s) => Carry {
+            prior: s.attempts,
+            count_of: s
+                .count_of
+                .or((!counts_nothing(s.reason)).then_some(s.reason)),
+            simulation_failures: s.simulation_failures,
+            backoff_verdicts: s.backoff_verdicts,
+        },
+        None => Carry {
+            prior: 0,
+            count_of: None,
+            simulation_failures: 0,
+            backoff_verdicts: 0,
+        },
+    };
+    (
+        carry,
+        VerdictPlan {
+            attempts: carry.prior,
+            ttl_secs: PASSING_SET_ASIDE_SECS,
+            final_verdict: false,
+        },
+    )
+}
+
 /// [`verdict_plan`] on a [`Carry`]: also final once the job's failed simulations reach
 /// [`SIMULATION_FAILURE_LIMIT`].
 #[cfg(any(target_os = "linux", windows, test))]
@@ -2285,6 +2349,66 @@ mod tests {
             held_lock_prove_sizes(&mixed, &q, &[21], any).is_empty(),
             "never at an unexecuted size"
         );
+    }
+
+    /// The refusals before a claim that pass on their own are the backoff reasons; their plan
+    /// takes no attempt, is never final and carries the job's earlier counts on.
+    #[test]
+    fn a_passing_condition_takes_no_attempt_and_is_never_final() {
+        use SkipReason::*;
+        for r in [
+            ProveResources,
+            BelowReservation,
+            NotClaimable,
+            OperatorEndpoint,
+            FulfilDaTooLarge,
+            RetentionFull,
+            HostInternal,
+        ] {
+            assert!(passes_on_its_own(r), "{r:?}");
+            // A set-aside only ever replaces a backoff verdict.
+            assert!(matches!(r.verdict().retry, Retry::Backoff { .. }), "{r:?}");
+        }
+        // An ELF that could not be fetched is downloaded again at each look: it keeps its backoff
+        // and its end, as do the other backoff reasons the list does not name.
+        for r in [
+            ElfUnavailable,
+            VerifierSelectorMismatch,
+            ArtifactUnavailable,
+            BuilderSourceLagging,
+            RunnerCrashed,
+            GuestFailed,
+            NotAdmitted,
+            LimitsAboveHostMaxima,
+            JournalTooLarge,
+        ] {
+            assert!(!passes_on_its_own(r), "{r:?}");
+        }
+        let (carry, plan) = passing_plan(None);
+        assert_eq!(
+            plan,
+            VerdictPlan {
+                attempts: 0,
+                ttl_secs: PASSING_SET_ASIDE_SECS,
+                final_verdict: false
+            }
+        );
+        assert_eq!(carry.backoff_verdicts, 0);
+        let stored = zkminer_witness::verdict::VerdictRecord {
+            job_id: B256::ZERO,
+            reason: GuestFailed,
+            attempts: 1,
+            recorded_at: 0,
+            expires_at: 0,
+            wasmtime_version: None,
+            count_of: None,
+            simulation_failures: 1,
+            backoff_verdicts: 3,
+        };
+        let (carry, plan) = passing_plan(Some(&stored));
+        assert_eq!((plan.attempts, plan.final_verdict), (1, false));
+        assert_eq!(carry.count_of, Some(GuestFailed));
+        assert_eq!((carry.simulation_failures, carry.backoff_verdicts), (1, 3));
     }
 
     /// A job only the quarantined (fast) card can finish is not claimed: a new claim is planned on

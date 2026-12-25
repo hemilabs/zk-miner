@@ -3359,6 +3359,27 @@ impl WitnessRuntime {
         }
     }
 
+    /// A refusal before the claim for a condition that passes on its own
+    /// ([`super::policy::passes_on_its_own`]): the job is set aside for
+    /// [`super::policy::PASSING_SET_ASIDE_SECS`], with no attempt counted and never final; others
+    /// are verdicts ([`Self::record_verdict`]).
+    async fn record_gate_refusal(
+        &self,
+        jid: B256,
+        caller: Address,
+        reason: SkipReason,
+        detail: &str,
+    ) {
+        if !super::policy::passes_on_its_own(reason) {
+            return self.record_verdict(jid, caller, reason, detail).await;
+        }
+        if !keeps_reservation(reason) {
+            run::collateral::unreserve(jid);
+        }
+        self.record_verdict_planned(jid, caller, reason, detail, None, true)
+            .await;
+    }
+
     /// [`Self::record_verdict`], with the retry after `ttl_secs` instead of its plan's when given.
     async fn record_verdict_with(
         &self,
@@ -3367,6 +3388,20 @@ impl WitnessRuntime {
         reason: SkipReason,
         detail: &str,
         ttl_secs: Option<u64>,
+    ) {
+        self.record_verdict_planned(jid, caller, reason, detail, ttl_secs, false)
+            .await;
+    }
+
+    /// [`Self::record_verdict_with`]; `passing`: as [`Self::record_gate_refusal`] records it.
+    async fn record_verdict_planned(
+        &self,
+        jid: B256,
+        caller: Address,
+        reason: SkipReason,
+        detail: &str,
+        ttl_secs: Option<u64>,
+        passing: bool,
     ) {
         // Only a deferral waits for a card; a judgement of the job is not woken by one.
         if reason != SkipReason::NotAdmitted {
@@ -3385,8 +3420,15 @@ impl WitnessRuntime {
             }
             None => None,
         };
-        let carry = super::policy::carry(last.as_ref(), reason);
-        let mut plan = super::policy::plan_with(reason, carry, rand::random::<f64>());
+        let (carry, mut plan) = if passing {
+            super::policy::passing_plan(last.as_ref())
+        } else {
+            let carry = super::policy::carry(last.as_ref(), reason);
+            (
+                carry,
+                super::policy::plan_with(reason, carry, rand::random::<f64>()),
+            )
+        };
         if let Some(t) = ttl_secs.filter(|_| !plan.final_verdict) {
             plan.ttl_secs = t;
         }
@@ -3950,7 +3992,7 @@ impl WitnessRuntime {
                     return None;
                 }
                 Ok(Err(e)) => {
-                    self.record_verdict(
+                    self.record_gate_refusal(
                         jid,
                         caller,
                         SkipReason::OperatorEndpoint,
@@ -3960,7 +4002,7 @@ impl WitnessRuntime {
                     return None;
                 }
                 Err(_) => {
-                    self.record_verdict(
+                    self.record_gate_refusal(
                         jid,
                         caller,
                         SkipReason::OperatorEndpoint,
@@ -4102,7 +4144,8 @@ impl WitnessRuntime {
                 match self.chain_gates(&gate_input).await {
                     Ok(q) => (c, q),
                     Err(r) => {
-                        self.record_verdict(jid, caller, r, "the chain gates").await;
+                        self.record_gate_refusal(jid, caller, r, "the chain gates")
+                            .await;
                         return None;
                     }
                 }
@@ -4186,8 +4229,12 @@ impl WitnessRuntime {
                         } else {
                             reason
                         };
-                        self.record_verdict(jid, caller, reason, &format!("{step:?}: {detail}"))
-                            .await;
+                        let detail = format!("{step:?}: {detail}");
+                        if step == zkminer_witness_host::pipeline::Step::StaticGates {
+                            self.record_gate_refusal(jid, caller, reason, &detail).await;
+                        } else {
+                            self.record_verdict(jid, caller, reason, &detail).await;
+                        }
                         return None;
                     }
                     Err(Skip::Aborted { reason, step }) => {
@@ -4240,7 +4287,7 @@ impl WitnessRuntime {
                 return None;
             }
             Err((reason, detail)) => {
-                self.record_verdict(jid, caller, reason, &format!("claim gate: {detail}"))
+                self.record_gate_refusal(jid, caller, reason, &format!("claim gate: {detail}"))
                     .await;
                 return None;
             }
@@ -9784,6 +9831,38 @@ mod tests {
         rt.shutdown();
         assert!(!rt.drive_recovered(B256::repeat_byte(0x61)));
         assert!(rt.owned_jobs().is_empty());
+    }
+
+    /// A refusal before the claim for a condition that passes on its own (host RAM or commit in use,
+    /// a price still rising, fees, stake our own locks hold, an endpoint) sets the job aside for
+    /// ten minutes, however often: as a backoff verdict, the eighth look in about an hour was final
+    /// for 8 days. A judgement of the job's own run keeps its verdict.
+    #[tokio::test]
+    async fn a_passing_condition_before_the_claim_sets_the_job_aside_and_is_never_final() {
+        let (rt, _s) = test_runtime(true).await;
+        let jid = B256::repeat_byte(0x5a);
+        for _ in 0..20 {
+            rt.record_gate_refusal(jid, Address::ZERO, SkipReason::ProveResources, "host RAM")
+                .await;
+        }
+        let v = rt.store().unwrap().verdict(jid).unwrap().unwrap();
+        assert_eq!((v.reason, v.attempts), (SkipReason::ProveResources, 0));
+        let left = v.expires_at.saturating_sub(now_unix());
+        assert!(
+            (super::super::policy::PASSING_SET_ASIDE_SECS - 5
+                ..=super::super::policy::PASSING_SET_ASIDE_SECS)
+                .contains(&left),
+            "{left}"
+        );
+        assert!(!lock(&rt.verdict_lasting).contains(&jid), "not declined");
+        // A guest's own failure is still judged.
+        let guest = B256::repeat_byte(0x5b);
+        rt.record_gate_refusal(guest, Address::ZERO, SkipReason::GuestFailed, "x")
+            .await;
+        rt.record_gate_refusal(guest, Address::ZERO, SkipReason::GuestFailed, "x")
+            .await;
+        let v = rt.store().unwrap().verdict(guest).unwrap().unwrap();
+        assert_eq!(v.attempts, 2);
     }
 
     /// A fulfil that cannot land in its window (an endpoint down, fees above the ceiling, the DA
