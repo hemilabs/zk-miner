@@ -99,6 +99,22 @@ mod imp {
         Ok(())
     }
 
+    /// Why [`confine`] would refuse, judged before any guest is sent (at the handshake): no
+    /// private temporary directory, or a directory the confined worker would write that is a place
+    /// no worker may write in (a default cache below a refused home, say). Neither changes while
+    /// the worker lives, so it declines its handshake rather than refuse every guest it is sent:
+    /// the miner then holds the jobs it has claimed for this backend instead of spending their
+    /// attempts on a worker that cannot run them. `None` once confined.
+    pub fn refusal() -> Option<String> {
+        if confine::report().is_some() {
+            return None;
+        }
+        let Some(tmp) = TMPDIR.get() else {
+            return Some("no private temporary directory to confine this worker to".to_string());
+        };
+        policy(tmp).err()
+    }
+
     fn home() -> Option<PathBuf> {
         dirs::home_dir()
     }
@@ -315,7 +331,15 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::{allow_benchmark_receipt_dir, confine, is_confined, original_tmpdir, prepare};
+pub use imp::{
+    allow_benchmark_receipt_dir, confine, is_confined, original_tmpdir, prepare, refusal,
+};
+
+/// No confinement off Linux, so nothing to refuse.
+#[cfg(not(target_os = "linux"))]
+pub fn refusal() -> Option<String> {
+    None
+}
 
 /// No confinement off Linux, so the receipt directory needs no grant.
 #[cfg(not(target_os = "linux"))]

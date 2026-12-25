@@ -582,8 +582,20 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 tracing::info!("Hello from host (protocol v{protocol_version})");
                 // Told where witness proofs' segments go but without a directory of its own there,
                 // it would refuse every witness proof after the claim: it declines (the miner pages
-                // with the reason, and tries a fresh worker later).
-                let resp = match segments::refusal() {
+                // with the reason, and tries a fresh worker later). So it does when it could not
+                // confine itself: it would run no guest (`guest_may_run`), and what refuses it (a
+                // refused default cache, no private temporary directory) lasts for its life, so a
+                // decline (the backend is not offered, held jobs wait) rather than an error on
+                // every guest.
+                let refusal = segments::refusal().or_else(|| {
+                    confinement::refusal().map(|why| {
+                        format!(
+                            "this worker could not confine itself, so it runs no requester's \
+                             guest: {why}"
+                        )
+                    })
+                });
+                let resp = match refusal {
                     Some(why) => {
                         tracing::error!("{why}");
                         WorkerResponse::Error {

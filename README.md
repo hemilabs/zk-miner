@@ -346,8 +346,11 @@ miner's there; `zkminer-prove-risc0-cpu` and `zkminer-prove-sp1` are workers too
 The miner checks this when it starts: if the key file, `.env`, such a config or a key file of the
 witness broker lies where a worker reads, it logs `PAGE: SECRETS-IN-WORKER-REACH`, naming the
 file, the path that reaches it and the move that takes it out of reach, and starts no worker
-until that is done and the miner restarted. Until then it proves nothing, the locks it already
-holds included, so act on that page at once; `zkminer doctor` reports the same without starting
+until that is done and the miner restarted. Until then it proves and claims nothing: each lock
+it already holds waits (`PAGE: BACKEND-UNAVAILABLE`) and, unless the miner is restarted with the
+move done before then, is released at its release point, at the release penalty. The same holds
+for a refused directory (`PAGE: WORKER-WRITABLE-DIR`) and, for that worker, a refused default
+cache. So act on that page at once; `zkminer doctor` reports the same without starting
 anything, and is worth running before an upgrade. An install made as this README used to
 describe, with `zkminer` and the witness binaries in `~/.zkminer` itself, beside the key file,
 still starts its workers: they read none of the miner's files there. (That holds for the workers

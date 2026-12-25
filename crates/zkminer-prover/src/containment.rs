@@ -283,10 +283,13 @@ impl Prepared {
 /// Before a worker is spawned: the reaper and the mount watch running (an error means no worker may
 /// start), and, below a delegated root, a cgroup of its own with `memory_max` as its ceiling. No
 /// worker at all while a secret of the miner lies where a worker's confinement lets it read (the
-/// miner's start-up check, `PAGE: SECRETS-IN-WORKER-REACH`): every worker runs guests.
+/// miner's start-up check, `PAGE: SECRETS-IN-WORKER-REACH`): every worker runs guests. That
+/// refusal is a decline (`WORKER_DECLINED`): it holds for the run, so a slot it refuses is no
+/// healthy one to respawn, and a lock held for its backend waits for its release point
+/// (`BACKEND-UNAVAILABLE`) instead of spending its attempts on spawns that cannot succeed.
 pub(crate) fn prepare(memory_max: Option<u64>) -> Result<Option<Prepared>, String> {
     if let Some(why) = zkminer_witness_sandbox::confine::guest_workers_refused() {
-        return Err(why);
+        return Err(refused_text(&why));
     }
     ensure_reaper()?;
     start_mount_watch()?;
@@ -310,6 +313,14 @@ pub(crate) fn prepare(memory_max: Option<u64>) -> Result<Option<Prepared>, Strin
         .map_err(|e| format!("the worker's cgroup below {}: {e}", root.display()))?;
     let procs = zkminer_witness_sandbox::cgroup_procs_fd(&cgroup).map_err(|e| e.to_string())?;
     Ok(Some(Prepared { cgroup, procs }))
+}
+
+/// The spawn error for workers the miner refuses (`refuse_guest_workers`): a decline.
+fn refused_text(why: &str) -> String {
+    format!(
+        "{} no worker that runs guests is started: {why}",
+        zkminer_prover_protocol::types::WORKER_DECLINED
+    )
 }
 
 /// After the spawn: the worker in its own cgroup, made by [`prepare`].
@@ -616,6 +627,21 @@ fn start_mount_watch() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The miner's own refusal of guest workers is a decline, which the dispatcher reads from the
+    /// spawn error's text: a slot it refuses is never a healthy one, and a held lock waits.
+    #[test]
+    fn a_refused_guest_worker_is_a_decline() {
+        let text = refused_text("the key file is within a worker's reach");
+        assert!(
+            text.starts_with(zkminer_prover_protocol::types::WORKER_DECLINED),
+            "{text}"
+        );
+        assert!(
+            text.contains("the key file is within a worker's reach"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn the_user_bus_is_found_where_busctl_looks() {
