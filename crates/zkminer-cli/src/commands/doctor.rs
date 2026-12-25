@@ -3691,7 +3691,6 @@ mod tests {
     /// A PC that cannot give one proof the RAM it takes is told so; one that can is not.
     #[test]
     fn doctor_says_when_a_proof_cannot_have_its_ram() {
-        const G: u64 = 1 << 30;
         let warned = |ram: u64, learned: Option<u64>| {
             let mut report = Report::default();
             ram_check(
