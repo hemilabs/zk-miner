@@ -1175,7 +1175,11 @@ escape its executor:
   and pages at most once an hour (`PAGE: MEASURE-MEMORY-LIMIT`). A measure worker whose job cannot
   be given the limit is not started. Pagefile-backed sections are outside a job's limit. Proving
   workers have none: under WDDM a process's VRAM is charged to its commit, and no Windows run has
-  measured the peaks such a limit would have to stay above on every card. An SP1 measurement reports
+  measured the peaks such a limit would have to stay above on every card. Each measurement is charged
+  the commit its limit lets it take (for SP1 its trace chunks' sections as well, 44 GiB in all
+  beside its 24 GiB of RAM), so a proof is admitted only on commit no measurement can take; a
+  claimed proof waiting for commit goes before new measurements and may end a running one, and
+  idle workers are recycled for a measurement only while no proof runs. An SP1 measurement reports
   how far its worker's private commit rose (the system's own peak, never 0), and an SP1 job whose
   rise does not fit in RAM beside an SP1 proof, as admission charges one, is not claimed, as on
   Linux; a measurement that reports 0 is weighed as the most one may take.

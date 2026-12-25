@@ -273,6 +273,29 @@ pub fn sp1_execute_peak_to_gate(measured: u64, windows: bool, total: u64) -> Opt
     }
 }
 
+/// Windows: the commit one measurement is charged (`WorkerPool::execute_cycles`), beside its RAM,
+/// on a host with `total` bytes of RAM: what its worker's job limit (`measure_job_commit_limit`) lets
+/// it commit beyond what the worker holds when it starts (its CPU prover, once built: `set_up`), and
+/// for SP1 its trace chunks' sections ([`SP1_MEASURE_TRACE_SECTIONS_BYTES`]), which the limit does
+/// not count. The most it can take, as RAM is charged its cap: a charge that covered only what an
+/// ordinary guest takes would leave the rest to come out of the commit proofs were admitted on.
+pub fn measure_commit_charge(backend: &str, total: u64, set_up: bool) -> u64 {
+    let limit = measure_job_commit_limit(backend, total);
+    if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        let held = if set_up {
+            crate::sp1_metal_sizing::WORKER_BYTES
+                .saturating_add(crate::sp1_metal_sizing::CPU_PROVER_BYTES)
+        } else {
+            0
+        };
+        limit
+            .saturating_sub(held)
+            .saturating_add(SP1_MEASURE_TRACE_SECTIONS_BYTES)
+    } else {
+        limit
+    }
+}
+
 /// Windows: the commit an SP1 measurement takes in pagefile-backed sections, which no job limit
 /// counts: SP1's portable executor maps each gas trace chunk with `memmap2`'s anonymous map
 /// (`CreateFileMappingW` on the page file), about 2.2 GiB each (2^27 entries of 16 bytes, and a
@@ -3537,6 +3560,34 @@ mod tests {
                 cap,
                 SP1_DEFAULT_MEMORY_LIMIT_BYTES.min(max_admissible_budget(total)),
                 "at {t} GiB"
+            );
+        }
+    }
+
+    /// Windows: what a measurement is charged in commit: what its job's limit lets it take beyond
+    /// what its worker holds when it starts (the CPU prover, once built), and for SP1 its trace
+    /// chunks' sections, which the limit does not count.
+    #[test]
+    fn a_measurement_is_charged_the_commit_its_limit_and_sections_allow() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let total = 64 * GIB;
+        let sp1 = zkminer_prover_protocol::BACKEND_SP1;
+        let limit = measure_job_commit_limit(sp1, total);
+        let prover =
+            crate::sp1_metal_sizing::WORKER_BYTES + crate::sp1_metal_sizing::CPU_PROVER_BYTES;
+        assert_eq!(
+            measure_commit_charge(sp1, total, true),
+            limit - prover + SP1_MEASURE_TRACE_SECTIONS_BYTES
+        );
+        assert_eq!(
+            measure_commit_charge(sp1, total, false),
+            limit + SP1_MEASURE_TRACE_SECTIONS_BYTES
+        );
+        let risc0 = zkminer_prover_protocol::BACKEND_RISC0;
+        for set_up in [false, true] {
+            assert_eq!(
+                measure_commit_charge(risc0, total, set_up),
+                measure_job_commit_limit(risc0, total)
             );
         }
     }
