@@ -694,6 +694,14 @@ fn label_owner(child: Handle, pid: u32) -> Result<bool, String> {
         Err(e) if e.raw_os_error() == Some(87) => return Ok(false),
         Err(e) => return Err(format!("this account may not change its label ({e})")),
     };
+    // Ended already (its object kept by a handle someone still holds): nothing to protect.
+    const STILL_ACTIVE: u32 = 259;
+    let mut code = 0u32;
+    // SAFETY: a handle with PROCESS_QUERY_LIMITED_INFORMATION and a valid pointer.
+    if unsafe { GetExitCodeProcess(owner.as_raw_handle(), &mut code) } != 0 && code != STILL_ACTIVE
+    {
+        return Ok(false);
+    }
     // The handle keeps the pid from going to another process from here on; one already taken by a
     // later process is told by its start.
     match (
