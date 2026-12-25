@@ -643,7 +643,11 @@ fn console_host_label(current: &str) -> String {
 /// The console host `pid`, opened to read its label and set it (`WRITE_OWNER`, which is all a label
 /// at or below this process's level needs); why this account cannot, otherwise.
 fn open_console_host(pid: u32) -> Result<OwnedHandle, String> {
-    open_pid(pid, READ_CONTROL_RIGHT | WRITE_OWNER).map_err(|e| {
+    open_pid(
+        pid,
+        READ_CONTROL_RIGHT | WRITE_OWNER | PROCESS_QUERY_LIMITED_INFORMATION,
+    )
+    .map_err(|e| {
         format!(
             "this account may not change its label ({e}), as with an elevated terminal or \
              another account's"
@@ -655,12 +659,59 @@ fn open_console_host(pid: u32) -> Result<OwnedHandle, String> {
 /// why it does not carry it, otherwise. The label only: its DACL and owner are left as they are.
 fn label_console_host(process: Handle, pid: u32) -> Result<(), String> {
     let host = open_console_host(pid)?;
+    // The record may name a host that has ended (after Windows 11's default-terminal hand-off the
+    // inbox conhost may leave), its pid since another process's: only a console host's program is
+    // labelled. The handle keeps the pid from going to yet another one from here on.
+    match image_file_name(host.as_raw_handle()) {
+        Ok(name) if is_console_host_image(&name) => {}
+        Ok(name) => {
+            return Err(format!(
+                "the process named as its host runs {name}, not a console host (the console's \
+                 record may name one that has ended, its pid since another process's); nothing \
+                 was labelled"
+            ))
+        }
+        Err(e) => return Err(format!("its program could not be read ({e})")),
+    }
     // The handle keeps the pid from going to another process: asked again, it is still the console
     // host, so the process labelled below is the one the console lives in.
     if console_host_pid(process).ok().flatten() != Some(pid) {
         return Err("the console moved to another host while this one was being labelled".into());
     }
     label_open_process(host.as_raw_handle())
+}
+
+/// The file name, lower-cased, of the program the process `process` is open on (with
+/// `PROCESS_QUERY_LIMITED_INFORMATION`) runs.
+fn image_file_name(process: Handle) -> io::Result<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+    }
+    let mut name = vec![0u16; 1024];
+    let mut len = name.len() as u32;
+    // SAFETY: a process handle, and a buffer of `len` UTF-16 units; `len` comes back as the count
+    // written.
+    if unsafe { QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = String::from_utf16_lossy(&name[..(len as usize).min(name.len())]);
+    Ok(path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&path)
+        .to_ascii_lowercase())
+}
+
+/// Whether `name` ([`image_file_name`]) is a console host's program: the inbox `conhost.exe`, or
+/// `OpenConsole.exe`, which Windows Terminal runs (and editors ship) for a pseudoconsole.
+fn is_console_host_image(name: &str) -> bool {
+    matches!(name, "conhost.exe" | "openconsole.exe")
 }
 
 /// Give the process `process` is open on (with `READ_CONTROL` and `WRITE_OWNER`) the console host's
@@ -5249,6 +5300,20 @@ mod tests {
         assert_eq!(label_owner(younger.as_raw_handle(), older_pid), Ok(false));
         let _ = younger.kill();
         let _ = younger.wait();
+    }
+
+    /// Only a console host's program is labelled as the console's host: a record naming a host that
+    /// has ended, its pid since another process's, labels nothing (review W8 L1).
+    #[test]
+    fn only_a_console_hosts_program_is_labelled_as_one() {
+        assert!(is_console_host_image("conhost.exe"));
+        assert!(is_console_host_image("openconsole.exe"));
+        assert!(!is_console_host_image("cmd.exe"));
+        assert!(!is_console_host_image("windowsterminal.exe"));
+        // SAFETY: the pseudo-handle of this process.
+        let me = image_file_name(unsafe { GetCurrentProcess() }).unwrap();
+        assert!(me.ends_with(".exe") && !me.contains('\\'), "{me}");
+        assert!(!is_console_host_image(&me));
     }
 
     /// An owner this account may not label is reported only where this account may end it (and so
