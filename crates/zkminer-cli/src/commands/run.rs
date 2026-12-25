@@ -4278,6 +4278,21 @@ fn release_point_on_chain(chain_now: u64, left: Duration) -> u64 {
     chain_now.saturating_add(left.as_secs())
 }
 
+/// A measurement's in-flight marker in [`MeasuringJobs`], removed when it drops (the task ended,
+/// returned or panicked).
+struct MeasuringMark {
+    map: MeasuringJobs,
+    dh: B256,
+}
+
+impl Drop for MeasuringMark {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.map.lock() {
+            m.remove(&self.dh);
+        }
+    }
+}
+
 /// The jobs of `journal` whose proof is still ahead: an entry not yet at its fulfil.
 fn proofs_ahead(journal: &crate::journal::JobJournal) -> std::collections::HashSet<B256> {
     journal
@@ -17373,6 +17388,13 @@ async fn miner_brain(
                     // burst to ONE execution per (backend, program, input).
                     let started = std::time::Instant::now();
                     let spent = measure_share::Spent::default();
+                    // The in-flight marker goes whatever happens: a panic in the measurement left
+                    // it for good, and with it the executes it was admitted for (no measurement of
+                    // that backend started once they added up to its workers).
+                    let _marker = MeasuringMark {
+                        map: inflight.clone(),
+                        dh,
+                    };
                     measure_cycles(
                         &c2,
                         &st2,
@@ -17407,10 +17429,8 @@ async fn miner_brain(
                         measure_share::charged_secs(started.elapsed(), spent.get(), rebuild),
                         std::time::Instant::now(),
                     );
-                    // Clear the per-descriptor in-flight marker so a transient failure can retry.
-                    if let Ok(mut m) = inflight.lock() {
-                        m.remove(&dh);
-                    }
+                    // The per-descriptor in-flight marker is cleared as `_marker` drops, so a
+                    // transient failure can retry.
                 });
             }
         }
@@ -32129,6 +32149,21 @@ mod r2_sizing_tests {
             "the opt-out stops new claims only"
         );
         assert!(f.contains("ProofSystemRefused"));
+    }
+
+    /// A measurement's in-flight marker goes when its task ends, a panic included.
+    #[test]
+    fn a_measurement_that_panics_leaves_no_in_flight_marker() {
+        let map: MeasuringJobs = Default::default();
+        let dh = B256::repeat_byte(0x6d);
+        map.lock().unwrap().insert(dh, Default::default());
+        let m2 = map.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _marker = MeasuringMark { map: m2, dh };
+            panic!("a measurement that panics");
+        }));
+        assert!(r.is_err());
+        assert!(!map.lock().unwrap().contains_key(&dh));
     }
 
     /// The breaker's marks, its failures and its hold come back after a restart (kept in the slash
