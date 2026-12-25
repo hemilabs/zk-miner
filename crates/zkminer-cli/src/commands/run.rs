@@ -10852,6 +10852,21 @@ fn fastest_benchmarked_device(
         .map(|d| d.device_id.clone())
 }
 
+/// The cards a job of `backend` can queue for (the `cards` of [`expected_queue_wait_secs`]): every
+/// GPU with a row for that backend. A card with rows for another zkVM only cannot take the job, so
+/// counting it made an SP1 job read "starts now" while the only SP1 card ran a long RISC Zero job:
+/// claimed, it waited behind that job and was released at its cutoff with the penalty.
+fn queue_cards<'a>(rows: &'a [(String, String, f64)], backend: &str) -> Vec<&'a str> {
+    let mut cards: Vec<&str> = rows
+        .iter()
+        .filter(|(d, b, _)| d.starts_with("gpu") && b == backend)
+        .map(|(d, _, _)| d.as_str())
+        .collect();
+    cards.sort_unstable();
+    cards.dedup();
+    cards
+}
+
 /// How long, in seconds, a job of `backend` claimed now waits before it can start, with the planner
 /// off. Once every one of the `cards` has a job, the work already claimed and not yet proven
 /// (`outstanding`: cycles and backend) at all the cards' combined rate for each backend (`rates`, each
@@ -15148,13 +15163,7 @@ async fn miner_brain(
             let queue_wait;
             let prove_window = {
                 let backend = backend_opt.unwrap_or("");
-                let mut cards: Vec<&str> = device_backend_throughputs
-                    .iter()
-                    .map(|(d, _, _)| d.as_str())
-                    .filter(|d| d.starts_with("gpu"))
-                    .collect();
-                cards.sort_unstable();
-                cards.dedup();
+                let cards = queue_cards(&device_backend_throughputs, backend);
                 let card_count = if planner_active {
                     if side_by_side >= cards.len() {
                         0
@@ -28663,6 +28672,40 @@ mod tests {
         assert_eq!(
             expected_queue_wait_secs(&both, "risc0", 2, 4, rates, fixed),
             260
+        );
+    }
+
+    /// An SP1 job queues only for the cards with an SP1 row: on a rig whose second card has RISC
+    /// Zero rows only, one RISC Zero job running is enough to put the SP1 job behind it, where both
+    /// cards used to count and the SP1 job read "starts now", waited behind the RISC Zero job on
+    /// the one SP1 card, and was released at its cutoff.
+    #[test]
+    fn an_sp1_job_queues_only_for_the_cards_that_prove_sp1() {
+        let rows = vec![
+            ("gpu0".to_string(), "risc0".to_string(), 5_000_000.0),
+            ("gpu0".to_string(), "sp1".to_string(), 13_000_000.0),
+            ("gpu1".to_string(), "risc0".to_string(), 1_000_000.0),
+            ("cpu".to_string(), "sp1".to_string(), 100_000.0),
+        ];
+        assert_eq!(queue_cards(&rows, "sp1"), vec!["gpu0"]);
+        assert_eq!(queue_cards(&rows, "risc0"), vec!["gpu0", "gpu1"]);
+        assert!(queue_cards(&rows, "openvm").is_empty());
+        let rates = |b: &str| match b {
+            "sp1" => vec![13_000_000.0],
+            "risc0" => vec![5_000_000.0, 1_000_000.0],
+            _ => Vec::new(),
+        };
+        let ahead = [(600_000_000u64, "risc0")];
+        let cards = queue_cards(&rows, "sp1").len();
+        assert_eq!(
+            expected_queue_wait_secs(&ahead, "sp1", cards, 2, rates, |_| 0.0),
+            120,
+            "the RISC Zero job ahead, at the one card's RISC Zero rate"
+        );
+        assert_eq!(
+            expected_queue_wait_secs(&ahead, "sp1", 2, 2, rates, |_| 0.0),
+            0,
+            "what counting both cards gave"
         );
     }
 
