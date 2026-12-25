@@ -24394,9 +24394,11 @@ async fn release_and_clean_with_nonce(
         tokio::time::sleep(Duration::from_secs(5)).await;
         release = client.release_job_with_nonce(job_id, None, seen).await;
     }
+    let mut ended_fulfilled = false;
     let release_ok = match release {
-        Ok(()) => {
+        Ok(end) => {
             journal_update(journal, |j| j.remove(job_id));
+            ended_fulfilled = end == zkminer_chain::jobs::ReleaseEnd::FulfilledByUs;
             true
         }
         Err(e) => {
@@ -24411,12 +24413,14 @@ async fn release_and_clean_with_nonce(
             false
         }
     };
-    // `release_job_with_nonce` reports success whenever our lock is gone, which includes the fulfil
-    // it was displacing having mined: the history says which.
-    let fulfilled = release_ok
-        && client.get_job_status_view(job_id).await.is_ok_and(|v| {
-            v.status == zkminer_chain::jobs::JOB_STATUS_FULFILLED && v.prover == client.address
-        });
+    // `release_job_with_nonce` reports success whenever our lock is gone. It says when it ended on
+    // the job Fulfilled by us (the fulfil it was displacing mined first); a lock it saw gone may
+    // still have ended that way (the fulfil mined between its reads): the history says which.
+    let fulfilled = ended_fulfilled
+        || (release_ok
+            && client.get_job_status_view(job_id).await.is_ok_and(|v| {
+                v.status == zkminer_chain::jobs::JOB_STATUS_FULFILLED && v.prover == client.address
+            }));
     let penalty = match penalty_early {
         Some(p) => p,
         // During a stop the release is out; its penalty is waited for a few seconds more at most.

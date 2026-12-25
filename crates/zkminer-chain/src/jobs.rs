@@ -963,6 +963,16 @@ pub struct LockSeen {
     pub reopens: Option<u8>,
 }
 
+/// How a release ended once our lock is gone (see [`ChainClient::release_job_with_nonce`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseEnd {
+    /// The lock left this key: our release landed, or the job was reopened, slashed or taken.
+    LockGone,
+    /// The job is Fulfilled by this key: a fulfil of ours (the one the release was displacing, or an
+    /// earlier one) landed first. Nothing was released and no penalty was paid.
+    FulfilledByUs,
+}
+
 /// Parsed job data from chain (derived from JobStatusView + events).
 #[derive(Debug, Clone, Default)]
 pub struct JobInfo {
@@ -3679,8 +3689,9 @@ impl ChainClient {
     ///
     /// Success is defined as "our lock is gone" (`view.prover != self.address`):
     /// after a release the job reopens (prover cleared) or is reclaimed by another
-    /// prover — in every case our collateral is no longer tied to a lock we hold.
-    pub async fn release_job(&self, job_id: B256) -> Result<()> {
+    /// prover — in every case our collateral is no longer tied to a lock we hold. A job Fulfilled by
+    /// this key ends the lock too ([`ReleaseEnd::FulfilledByUs`]).
+    pub async fn release_job(&self, job_id: B256) -> Result<ReleaseEnd> {
         self.release_job_with_nonce(job_id, None, LockSeen::default())
             .await
     }
@@ -3698,7 +3709,7 @@ impl ChainClient {
         job_id: B256,
         preassigned: Option<u64>,
         seen: LockSeen,
-    ) -> Result<()> {
+    ) -> Result<ReleaseEnd> {
         // In the pacer's held-lock lane, like the fulfil: the release has only its margin.
         let out = crate::rpc_meter::with_lane(
             crate::rpc_meter::Lane::HeldLock,
@@ -3715,13 +3726,34 @@ impl ChainClient {
         out
     }
 
+    /// Whether `view` shows the job Fulfilled by this key, which ends the lock whatever our release
+    /// was doing: a Fulfilled job keeps its prover, so [`Self::lock_gone_on_evidence`] never calls
+    /// it gone, and every `releaseJob` sent for it is refused (`JobNotLocked`). A terminal state is
+    /// not shown by a replica before it happened, so the view is enough; a `jobs()` read gives the
+    /// block to settle `nonce` at: the fulfil the release was displacing there may be what settled
+    /// the job, and a nonce a mined transaction used must not be offered again.
+    async fn ended_fulfilled_by_us(&self, job_id: B256, view: &JobStatusView, nonce: u64) -> bool {
+        if view.status != JOB_STATUS_FULFILLED || view.prover != self.address {
+            return false;
+        }
+        let at = match self.read_job_record(job_id, None).await {
+            Ok((rec, at)) if rec.status == JOB_STATUS_FULFILLED && rec.prover == self.address => {
+                Some(at)
+            }
+            _ => None,
+        };
+        self.settle_nonce(nonce, at).await;
+        tracing::info!("Job {job_id} is Fulfilled by this key — no release is needed");
+        true
+    }
+
     /// [`Self::release_job_with_nonce`]'s send ladder.
     async fn release_job_send(
         &self,
         job_id: B256,
         preassigned: Option<u64>,
         seen: LockSeen,
-    ) -> Result<()> {
+    ) -> Result<ReleaseEnd> {
         const MAX_ATTEMPTS: u32 = MAX_TX_ATTEMPTS;
         let fulfill = IHemiProveFulfill::new(self.hemi_prove, &*self.provider);
         // If a fulfill for THIS job gave up with its tx likely still pending, reuse
@@ -3781,13 +3813,16 @@ impl ChainClient {
             // never saw, or the job was reopened/slashed out from under us). Our lock
             // being gone means our collateral is free — treat as success.
             if let Ok(view) = self.get_job_status_view(job_id).await {
+                // The fulfil we were displacing (or an earlier one) mined first: the lock ended paid.
+                if self.ended_fulfilled_by_us(job_id, &view, nonce).await {
+                    return Ok(ReleaseEnd::FulfilledByUs);
+                }
                 if self.lock_gone_on_evidence(job_id, &view, seen, sent).await {
-                    // Our lock is gone (release landed, or the fulfill we were displacing
-                    // actually mined) → success. Commit the nonce if one of ours at it mined,
-                    // else recycle it.
+                    // Our lock is gone (release landed, or the job was reopened or taken) →
+                    // success. Commit the nonce if one of ours at it mined, else recycle it.
                     self.settle_nonce(nonce, None).await;
                     tracing::info!("Job {} no longer locked by us (released/reopened)", job_id);
-                    return Ok(());
+                    return Ok(ReleaseEnd::LockGone);
                 }
             }
 
@@ -4047,7 +4082,7 @@ impl ChainClient {
                             job_id,
                             receipt.transaction_hash
                         );
-                        return Ok(());
+                        return Ok(ReleaseEnd::LockGone);
                     }
                     // Genuine revert — retrying won't help, and the reverted tx consumed the nonce
                     // on-chain. Replay it at its block for the typed reason: "At or past deadline"
@@ -4071,6 +4106,22 @@ impl ChainClient {
                         },
                         Ok(_) => (FulfilClass::Unknown, String::new()),
                     };
+                    // A release refused because a fulfil of ours settled the job first (a ladder
+                    // that started while the job could not be read): the lock ended paid. The
+                    // reverted release spent its gas and its nonce (committed above), nothing more.
+                    if class == FulfilClass::Stale {
+                        if let Ok((rec, _)) =
+                            self.read_job_record(job_id, Some(receipt_block)).await
+                        {
+                            if rec.status == JOB_STATUS_FULFILLED && rec.prover == self.address {
+                                tracing::info!(
+                                    "releaseJob {tx_hash:?} reverted because job {job_id} is \
+                                     Fulfilled by this key — no release is needed"
+                                );
+                                return Ok(ReleaseEnd::FulfilledByUs);
+                            }
+                        }
+                    }
                     return Err(FulfilFailure {
                         class,
                         reason: format!(
@@ -4103,6 +4154,9 @@ impl ChainClient {
                     let deadline = std::time::Instant::now() + RELEASE_STATE_POLL;
                     while std::time::Instant::now() < deadline {
                         if let Ok(view) = self.get_job_status_view(job_id).await {
+                            if self.ended_fulfilled_by_us(job_id, &view, nonce).await {
+                                return Ok(ReleaseEnd::FulfilledByUs);
+                            }
                             if self.lock_gone_on_evidence(job_id, &view, seen, sent).await {
                                 // "Our lock is gone" is NOT uniquely our doing — a keeper's
                                 // slashAndReopen or another prover's reclaim clears it too, in
@@ -4116,7 +4170,7 @@ impl ChainClient {
                                     "Job {} released (confirmed via state poll)",
                                     job_id
                                 );
-                                return Ok(());
+                                return Ok(ReleaseEnd::LockGone);
                             }
                         }
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -4154,10 +4208,13 @@ impl ChainClient {
         // attempt failed at `send` (persistent 429s) nothing was broadcast, so a ZERO read
         // here is UNKNOWN, not success.
         if let Ok(view) = self.get_job_status_view(job_id).await {
+            if self.ended_fulfilled_by_us(job_id, &view, nonce).await {
+                return Ok(ReleaseEnd::FulfilledByUs);
+            }
             if self.lock_gone_on_evidence(job_id, &view, seen, sent).await {
                 self.settle_nonce(nonce, None).await;
                 tracing::info!("Job {} released (confirmed on final check)", job_id);
-                return Ok(());
+                return Ok(ReleaseEnd::LockGone);
             }
         }
         // Gave up without confirmation. A nonce that carries our broadcast release may still mine it:
