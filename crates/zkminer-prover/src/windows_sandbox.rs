@@ -4387,6 +4387,9 @@ fn spawn(
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
     const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
 
+    // In the miner's job before the first worker: the job all workers share is nested where the
+    // first worker is created, and every later one must be created in that same hierarchy.
+    crate::windows_job::join();
     let application = wide(program.as_os_str());
     let mut line = command_line(program, args)?;
     let block = environment_block(env)?;
@@ -4425,9 +4428,12 @@ fn spawn(
     // Its job, which it is created in (`PROC_THREAD_ATTRIBUTE_JOB_LIST`): it runs no instruction
     // outside it, and a worker Windows cannot create in it is not created at all. (Assigned after
     // the creation, a refusal left the worker to run without it: the miner started inside another
-    // program's job that limits the user interface, where Windows nests no such job.)
+    // program's job that limits the user interface, where Windows nests no such job.) Made inside
+    // the job all workers share, which keeps them at the Normal priority class and under a CPU
+    // cap that leaves the miner a CPU of its own (`windows_job::workers_job`): the first job
+    // listed is joined first, and the worker's own then nests in it.
     let job = std::sync::Arc::new(crate::windows_job::new_worker_job()?);
-    let jobs: [Handle; 1] = [job.as_raw_handle()];
+    let jobs: [Handle; 2] = [crate::windows_job::workers_job()?, job.as_raw_handle()];
 
     // SAFETY: the attribute list is sized by the first call, initialised once, deleted below, and
     // `inherited` and `jobs` outlive every use of it; every structure passed to CreateProcess
@@ -6538,6 +6544,83 @@ mod tests {
                 Err(e) => println!("SPAWN low={low} Err({:?})", e.raw_os_error()),
             }
         }
+    }
+
+    /// A Low worker that tries to raise its own priority class, and says the class it then has.
+    #[test]
+    #[ignore = "run by a_worker_keeps_the_normal_priority_class_under_the_workers_cap"]
+    fn priority_raising_helper() {
+        if std::env::var(HELPER).as_deref() != Ok("priority") {
+            return;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetPriorityClass(process: Handle, class: u32) -> i32;
+            fn GetPriorityClass(process: Handle) -> u32;
+        }
+        const HIGH_PRIORITY_CLASS: u32 = 0x80;
+        // SAFETY: plain kernel32 calls on this process's pseudo-handle.
+        unsafe {
+            SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+            println!("CLASS {:#x}", GetPriorityClass(GetCurrentProcess()));
+        }
+    }
+
+    /// Every worker is in the job all workers share (`windows_job::workers_job`): a Low worker's
+    /// raise of its own priority class has no effect there, and the job's CPU cap is set to all
+    /// of the machine but one logical CPU.
+    #[test]
+    fn a_worker_keeps_the_normal_priority_class_under_the_workers_cap() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryInformationJobObject(
+                job: Handle,
+                class: i32,
+                info: *mut c_void,
+                length: u32,
+                returned: *mut u32,
+            ) -> i32;
+            fn GetActiveProcessorCount(group: u16) -> u32;
+        }
+        const NORMAL_PRIORITY_CLASS: u32 = 0x20;
+        const JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION: i32 = 15;
+        let mut worker = low_helper_child(
+            "windows_sandbox::tests::priority_raising_helper",
+            &[(HELPER, "priority".into())],
+        );
+        let workers = crate::windows_job::workers_job().unwrap();
+        let mut in_workers = 0;
+        // SAFETY: valid process and job handles.
+        let ok =
+            unsafe { IsProcessInJob(worker.process.as_raw_handle(), workers, &mut in_workers) };
+        let out = read_all(&mut worker);
+        let status = worker.wait().unwrap();
+        assert!(status.success(), "{status:?}\n{out}");
+        assert!(
+            ok != 0 && in_workers != 0,
+            "the worker is not in the workers' job"
+        );
+        assert!(
+            out.contains(&format!("CLASS {NORMAL_PRIORITY_CLASS:#x}")),
+            "a worker raised its priority class:\n{out}"
+        );
+        let mut cap = [0u32; 2];
+        // SAFETY: a valid job handle and a buffer of the size given.
+        let read = unsafe {
+            QueryInformationJobObject(
+                workers,
+                JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
+                cap.as_mut_ptr().cast(),
+                std::mem::size_of_val(&cap) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(read != 0, "{}", io::Error::last_os_error());
+        // Enabled and a hard cap, at all of the machine but one logical CPU.
+        assert_eq!(cap[0] & 0x5, 0x5, "{cap:?}");
+        // SAFETY: a plain kernel32 call.
+        let cpus = unsafe { GetActiveProcessorCount(0xFFFF) };
+        assert_eq!(cap[1], crate::windows_job::workers_cpu_rate(cpus));
     }
 
     /// A miner started inside another program's job that limits the user interface (where

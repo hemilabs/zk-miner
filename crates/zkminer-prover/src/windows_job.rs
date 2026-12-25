@@ -21,7 +21,7 @@
 //! and exits before this applies; the job is the backstop if a library replaced that handler.
 
 use std::ffi::c_void;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle};
 use std::sync::OnceLock;
 
 const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
@@ -216,6 +216,95 @@ pub(crate) fn new_worker_job() -> std::io::Result<OwnedHandle> {
     }
 }
 
+/// The share of the machine's CPU the workers may take together, in the 1/10,000 a job's CPU rate
+/// counts the whole machine's cycles in: all but one of its `logical_cpus`, so the miner (its chain
+/// watch, its fulfils and releases, its watchdogs) always keeps at least one; never less than half.
+pub(crate) fn workers_cpu_rate(logical_cpus: u32) -> u32 {
+    let n = logical_cpus.max(1);
+    (10_000 * (n - 1) / n).max(5_000)
+}
+
+/// The job every worker's own job is made in (`windows_sandbox::spawn`), inside the miner's. A
+/// process at Low integrity may raise its own priority class and threads (to 15 with no privilege),
+/// and the miner's threads, at Normal, then run only when Windows' anti-starvation boost lets them:
+/// held locks could run to their deadlines with nothing paged. So in this job every process keeps
+/// the Normal priority class, and all of them together get at most [`workers_cpu_rate`] of the
+/// machine, a hard cap that binds whatever priority they give their threads (measured: a
+/// priority-15 thread capped at half a CPU left a Normal one on its CPU 81%). It does not bind a
+/// thread the multimedia scheduler (MMCSS) runs at 26 (measured), which that scheduler itself
+/// holds to about four fifths of a CPU. Made once; ends everything in it with the miner.
+pub(crate) fn workers_job() -> std::io::Result<RawHandle> {
+    const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetActiveProcessorCount(group: u16) -> u32;
+    }
+    static WORKERS: OnceLock<Result<usize, String>> = OnceLock::new();
+    WORKERS
+        .get_or_init(|| {
+            // SAFETY: a plain kernel32 call.
+            let cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+            // Kept for the life of the process: the system closes it when the miner ends, which
+            // ends every worker still in it.
+            capped_job(workers_cpu_rate(cpus))
+                .map(|job| job.into_raw_handle() as usize)
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map(|h| h as RawHandle)
+        .map_err(std::io::Error::other)
+}
+
+/// A job (see [`workers_job`]) whose processes keep the Normal priority class and get together at
+/// most `rate` 1/10,000 of the machine's CPU, whatever their threads' priorities, and that ends them
+/// when its last handle closes.
+pub(crate) fn capped_job(rate: u32) -> std::io::Result<OwnedHandle> {
+    const JOB_OBJECT_LIMIT_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION: i32 = 15;
+    const JOB_OBJECT_CPU_RATE_CONTROL_ENABLE: u32 = 0x1;
+    const JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP: u32 = 0x4;
+    #[repr(C)]
+    struct CpuRateControl {
+        control_flags: u32,
+        cpu_rate: u32,
+    }
+    // SAFETY: plain kernel32 calls; the handle is owned at once, and every `info` outlives its
+    // call.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(job);
+        let mut info = ExtendedLimitInformation::default();
+        info.basic.limit_flags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        info.basic.priority_class = NORMAL_PRIORITY_CLASS;
+        let cap = CpuRateControl {
+            control_flags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            cpu_rate: rate,
+        };
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            (&info as *const ExtendedLimitInformation).cast(),
+            std::mem::size_of::<ExtendedLimitInformation>() as u32,
+        ) == 0
+            || SetInformationJobObject(
+                job.as_raw_handle(),
+                JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION,
+                (&cap as *const CpuRateControl).cast(),
+                std::mem::size_of::<CpuRateControl>() as u32,
+            ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
 /// Put `process` in `job` (a [`new_worker_job`]). For tests: a worker is created in its job
 /// (`windows_sandbox::spawn`), never put in one afterwards.
 #[cfg(test)]
@@ -229,6 +318,19 @@ pub(crate) fn assign(job: &OwnedHandle, process: RawHandle) -> std::io::Result<(
 
 #[cfg(test)]
 mod tests {
+    /// The workers together get all of the machine but one logical CPU, and never less than half
+    /// of it (a one- or two-CPU machine).
+    #[test]
+    fn the_workers_cap_leaves_the_miner_one_cpu() {
+        use super::workers_cpu_rate;
+        assert_eq!(workers_cpu_rate(0), 5_000);
+        assert_eq!(workers_cpu_rate(1), 5_000);
+        assert_eq!(workers_cpu_rate(2), 5_000);
+        assert_eq!(workers_cpu_rate(4), 7_500);
+        assert_eq!(workers_cpu_rate(16), 9_375);
+        assert_eq!(workers_cpu_rate(32), 9_687);
+    }
+
     /// A child joined to the job is ended when the process that joined it ends, however it ends.
     /// Run in a child test process, so this one's job is left alone.
     #[test]

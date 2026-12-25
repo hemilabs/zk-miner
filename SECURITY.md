@@ -1158,7 +1158,14 @@ escape its executor:
   a file it made open so that it cannot be deleted, or hold an oplock on it so that each delete
   waits about ten seconds (the miner deletes such files only on a background thread). It cannot
   change those directories themselves (above), nor put anything in their place. Reach the GPU
-  driver's kernel interface. End and wait for any process of the user's that carries no label of its
+  driver's kernel interface. Take CPU time: a Low process may raise its own threads'
+  priority above the miner's (to 15 with no privilege). Every worker is in one job all workers
+  share, which keeps their priority class Normal and holds them together, whatever their
+  threads' priorities, to all of the machine's logical CPUs but one, so the miner keeps at least
+  one (an honest worker's CPU phases, SP1's execution and risc0's witness generation, lose that
+  share). A thread registered with Windows' multimedia scheduler (MMCSS, priority 26) is not held
+  to that cap (measured), but that scheduler itself leaves other threads about a fifth of each
+  CPU it runs on: the miner then runs slower, not never. End and wait for any process of the user's that carries no label of its
   own: the user's other programs. The program that started the miner's console host (the terminal
   program: Windows Terminal, an editor's terminal, an SSH session's host; for a classic console
   window, the program that opened it) and, under a service, the service host that started the miner
