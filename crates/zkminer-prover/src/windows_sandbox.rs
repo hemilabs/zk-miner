@@ -15,8 +15,9 @@
 //!   run` with Low workers gives it the same label when it starts ([`protect_console_host`]), so a
 //!   Low worker cannot end it and take the miner's terminal away. Its label only, and only that
 //!   process: a terminal program around it, and every other program of the user's, stays as it is.
-//! - Every worker starts suspended in a job of its own (`windows_job::new_worker_job`: no desktop,
-//!   no clipboard, no breakaway) and is resumed once it is in it ([`spawn_worker`]).
+//! - Every worker starts suspended in a job of its own (`windows_job::new_worker_job`: no switching
+//!   desktops, no clipboard, no breakaway; it still shares the operator's desktop, where it may
+//!   open windows of its own) and is resumed once it is in it ([`spawn_worker`]).
 //! - Every worker runs at Low integrity ([`low_il_workers`]): it cannot open the miner at all
 //!   (another process of the user's at Medium, only to see and end it), nor write a file or
 //!   registry key at Medium. Its temporary, cache and segment directories are made writable at Low

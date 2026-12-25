@@ -873,7 +873,8 @@ from the operator's key by the Windows integrity levels instead
 escape its executor:
 
 - **Low integrity, by default.** Each worker is created suspended, lowered to Low and resumed
-  in a job of its own (no desktop, clipboard or breakaway). `ZKMINER_WINDOWS_LOW_IL_WORKERS=0`
+  in a job of its own (no switching or making desktops, no clipboard, no breakaway; it still
+  shares the operator's desktop, see the last point). `ZKMINER_WINDOWS_LOW_IL_WORKERS=0`
   runs them at Medium instead, as the operator's own processes; that is paged at every start
   (`PAGE: MEDIUM-WORKERS`) and `zkminer doctor` warns. A Low worker's token is the operator's
   with one rarely granted group deny-only (the *marker*, `zkminer_prover_protocol::logon`): the
@@ -906,8 +907,18 @@ escape its executor:
   rights give a Low worker nothing). One that cannot be given it refuses Low workers the same
   way. With `ZKMINER_WORKER_KEEP_MARKER=1` the workers hold the marker and can read them.
 - **The miner.** Its process and threads grant the user only seeing, waiting for and ending them,
-  and carry a Medium no-write, no-read, no-execute-up label: a Low worker can neither read nor
-  end the miner. A job whose proof the miner died in the middle of in three runs in a row (counted
+  and carry a Medium no-write, no-read, no-execute-up label: a Low worker can neither read the
+  miner's memory nor end its process, nor even wait for it. That label covers the miner's own
+  process only. Its console host (the `conhost.exe`, or the host process a terminal started, that
+  the miner's console lives in) is another process of the user's: `zkminer run` with Low workers
+  gives it the same label when it starts, read back, so a Low worker cannot end it either; where
+  this account may not label it (another account's terminal, an elevated one) the miner warns
+  and starts all the same, and `zkminer doctor` checks the terminal it runs in. Should the
+  dashboard lose its console anyway (no console event comes when a host is ended, and every
+  console write then fails), the miner carries on without the dashboard, as a headless miner,
+  and pages `DASHBOARD-GONE`, rather than draining, which would release every lock no proof runs
+  for at its penalty and exit; `zkminer stop` stops it. A job whose proof the miner died in the
+  middle of in three runs in a row (counted
   from when a worker accepts the proof) is released (`PAGE: JOB-CRASH-LOOP`) and marked in the
   journal so it is not claimed again, so a guest that ends the miner each time cannot hold every
   lock past its deadline. A proof is not started while its start cannot be recorded (a full disk:
@@ -967,16 +978,32 @@ escape its executor:
   witness proof's segments (the guest's memory) or spoil them, failing that proof. No DACL tells
   one Low worker from another (they are all the user at Low), so a directory per job cannot be
   kept from the others. A link planted there is removed as itself when the directory is emptied. Reach the GPU driver's kernel
-  interface. It cannot read the key, the miner's memory or the journal, nor write a file a
-  Medium worker or the miner later runs: that holds where NTFS gives those files and directories
-  their implicit Medium label, so before the miner first starts a program it reads the label of
-  the program, the libraries beside it and every directory above it, and starts none that a Low
-  label (one an earlier build put on a directory named for workers to write in survives a changed
-  setting), a link others could re-point or a network drive leaves open (README: Install the
-  workers). It can listen on a loopback port, and end a chain node the user runs as an ordinary
-  program to take its port: for an `rpc_url` on this machine the miner sends nothing to a listener
-  that is a worker or below Medium integrity ("Known limits", "A node on this host"). With the
-  network it can also cut the miner off its RPC
+  interface. End and wait for any process of the user's that carries no label of its own: the user's
+  other programs, and the terminal program around the miner's console host when there is one
+  (Windows Terminal; a classic console window is the host itself, which is labelled). With that
+  terminal ended, the miner either gets the close event of a closed window, and stops as then
+  (keep-locks: start it again soon), or gets none and carries on without its dashboard, as above.
+  Read those processes' command lines: nothing the miner starts (workers, the SP1 install step, the
+  broker) is given a secret on its command line, only through its environment or a file, and no
+  option may ever pass one that way; give none to another program so either. It shares the
+  operator's desktop: its job keeps it from switching desktops, the clipboard and other processes'
+  windows, not from opening windows of its own there, which Windows marks with nothing that tells
+  them from the miner's or any other program's; and per Windows' documentation an integrity level
+  does not keep it from reading the keyboard's state, so the keys typed on that desktop while it
+  runs may be seen. Never type a key, a password or a recovery phrase into a window that appears
+  while the miner runs requesters' jobs (the miner and its commands ask for secrets only in the
+  terminal they run in, never in a window of their own), and keep typing secrets on that desktop to
+  a minimum while it mines. A miner run as a service (README: Windows service) runs in the services'
+  session with its workers, not on the operator's desktop. It cannot read the key, the miner's
+  memory or the journal, nor write a file a Medium worker or the miner later runs: that holds where
+  NTFS gives those files and directories their implicit Medium label, so before the miner first
+  starts a program it reads the label of the program, the libraries beside it and every directory
+  above it, and starts none that a Low label (one an earlier build put on a directory named for
+  workers to write in survives a changed setting), a link others could re-point or a network drive
+  leaves open (README: Install the workers). It can listen on a loopback port, and end a chain node
+  the user runs as an ordinary program to take its port: for an `rpc_url` on this machine the miner
+  sends nothing to a listener that is a worker or below Medium integrity ("Known limits", "A node on
+  this host"). With the network it can also cut the miner off its RPC
   without ending it (the host's ephemeral ports held open, or the uplink flooded), so nothing
   crashes and every held lock runs to a slash. The miner pages that (`PAGE: CHAIN-UNREACHABLE`),
   and once no chain read has succeeded for 10 minutes with locks held and workers running it counts

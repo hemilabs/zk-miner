@@ -1470,14 +1470,20 @@ Worth knowing:
   and use the
   temporary and cache directories every Low worker shares, and the witness proofs' segment
   directory (`[retention] segment_dir`, every job's below it), where one can read or spoil another
-  job's segments. Builds before this one labelled whatever `segment_dir` or `SP1_GROTH16_QUEUE_DIR`
-  named Low-writable, the directory the miner itself is in included, and that label stays after the
-  setting is changed: a setting that names such a directory is refused at start, and if the
-  directory still carries exactly the label the miner put there, the miner takes it off (Medium
-  again, for everything below it) and says so; one no setting names any more is found when a
-  program below it is to be started, which is then refused with the `icacls ... /setintegritylevel
-  (OI)(CI)M` command that resets it. Either way replace the programs in it from the release. It
-  fails closed: a worker that cannot
+  job's segments. Builds before this one labelled whatever `segment_dir` or
+  `SP1_GROTH16_QUEUE_DIR` named Low-writable, the directory the miner itself is in included, and
+  that label stays after the setting is changed: a setting that names such a directory is refused
+  at start, and if the directory still carries exactly the label the miner put there, the miner
+  takes it off (Medium again, for everything below it) and says so; one no setting names any more
+  is found when a program below it is to be started, which is then refused with the `icacls ...
+  /setintegritylevel (OI)(CI)M` command that resets it. Either way replace the programs in it from
+  the release. Low workers can also end your other programs and read their command lines (pass no
+  secret to a program on its command line), Windows Terminal around the miner's console included
+  (the miner then stops as when its window is closed, or carries on without its dashboard), and
+  they share your desktop: they can open windows that look like any other and, per Windows'
+  documentation, read the keyboard's state. Never type a key or a password into a window that
+  appears while the miner mines; a miner run as a service is not on your desktop. It fails closed:
+  a worker that cannot
   start at Low is never started at Medium instead; its slot proves nothing, with `PAGE:
   LOW-IL-WORKER-FAILED` naming the worker binary and its last words (`PAGE: LOW-IL-WARMUP-FAILED`
   for one whose warm-up fails), and the miner tries it again at Low with back-off. A job whose
