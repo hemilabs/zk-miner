@@ -302,6 +302,12 @@ publishes (`.github/workflows/release.yml`).
   short is detected and redone. Final Groth16 proofs on one host take turns through lock files in
   `~/.zkminer/locks/` (hemilabs/sp1 v6.8.1 and later).
 
+The first job of an SP1 program this miner has not seen waits for one CPU set-up before it can be
+claimed: the miner derives the verifying key of the program's ELF on a measure worker (SP1's
+`setup`, minutes for a large guest; one program at a time, a few new programs per submitter per
+hour) and measures and claims its jobs only when that key is the job's `programId`. The keys are
+kept in `~/.zkminer/sp1_vkeys.json`, so a restart does not repeat it; a new SP1 worker build does.
+
 **Intel**: copy `zkminer-intel/` together with `zkminer-prove-risc0-intel`. A release built on a large
 CI runner has the kernels compiled in advance for the Arc B580/B570, the B-series Pro cards and the
 A770/A750/A580; otherwise, and on any other Intel card, they are compiled for the card on first use,

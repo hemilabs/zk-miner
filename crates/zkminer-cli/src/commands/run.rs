@@ -41,6 +41,10 @@ pub(crate) mod collateral;
 /// Disk for risc0 proof segments, reserved for every proof planned or running, inline and witness.
 mod segment_disk;
 
+/// An inline SP1 job's ELF is held to its `programId` (its verifying key) before it is measured or
+/// claimed.
+mod sp1_bind;
+
 /// The slash latch: after a slash, no new claims until `zkminer resume-claims` (review r6 M6-1).
 pub(crate) mod slash_latch;
 
@@ -2627,16 +2631,16 @@ fn fulfill_payload_over_cap(
 }
 
 /// `(programId, backend)` pairs whose on-chain `programId` cannot be satisfied by the ELF the submitter
-/// serves UNDER THAT BACKEND: the prover derived the verifying key / image id and it did not equal
-/// `programId`, so EVERY job for this program ON THIS BACKEND fails at PROVE — after the collateral-
-/// locking claim — and releases at a penalty. SP1 cannot detect this before claiming (deriving the vkey
-/// needs the minutes-long `setup`, far over the measure watchdog), so the binding is only proven on the
-/// prove path. Recording a mismatch here caps the loss to the jobs already claimed in the batch in flight
-/// when its first prove faults — ONE claim WAVE, not a release penalty per submitted job: once marked,
-/// the claim gate, the measure gate, the batch-claim task, and each per-job lifecycle task all skip every
-/// future job for it. Write-once per bad program, read once per candidate per tick — a process-wide static
-/// like the other brain-wide flags, bounded like the measured cache so a flood of distinct decoys cannot
-/// grow it.
+/// serves UNDER THAT BACKEND: the verifying key / image id derived from it does not equal
+/// `programId`, so EVERY job for this program ON THIS BACKEND would fail at PROVE — after the
+/// collateral-locking claim — and release at a penalty. Both backends learn it BEFORE a claim: the
+/// risc0 measure worker refuses to execute an ELF of another image id, and an SP1 ELF's key (the
+/// minutes-long `setup`, far over the measure watchdog) is derived once per ELF on a measure worker
+/// before its first job is measured or claimed (`sp1_bind`), which records a mismatch here. A prove
+/// worker's typed mismatch is recorded too. Once marked, the claim gate, the measure gate and each
+/// per-job lifecycle task all skip every future job for it. Write-once per bad program, read once per
+/// candidate per tick — a process-wide static like the other brain-wide flags, bounded like the
+/// measured cache so a flood of distinct decoys cannot grow it.
 ///
 /// KEYED BY BACKEND, not programId alone: `programId` and `proofSystemId` are INDEPENDENT, fully
 /// submitter-controlled fields (`resolve_backend` maps proofSystemId→backend with no binding to
@@ -2659,7 +2663,8 @@ fn vkey_mismatch_programs(
 }
 
 /// Record a `(programId, backend)` whose served ELF can never match its `programId` UNDER THAT BACKEND,
-/// learned from the TYPED prove-path worker error (`WorkerProofError::is_program_mismatch`) —
+/// learned from a measure worker's derivation of the ELF's key (`sp1_bind`) or from the TYPED
+/// prove-path worker error (`WorkerProofError::is_program_mismatch`) —
 /// authoritative and permanent, so the claim and measure gates skip/evict every future job for it. NOTE:
 /// a pre-fulfill eth_call revert must NOT be recorded here — a revert is a non-authoritative,
 /// non-deterministic signal (a reorg, a router pause, or a load-balanced RPC serving pre-claim state all
@@ -2695,6 +2700,52 @@ fn program_vkey_mismatched_for(
     proof_system_id: alloy::primitives::B256,
 ) -> bool {
     resolve_backend(proof_system_id).is_some_and(|b| program_vkey_mismatched(program_id, b))
+}
+
+/// What the lifecycle does with an SP1 job right before its claim, from what this host derived of
+/// the verifying key of the ELF it would prove (`sp1_bind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sp1ClaimGate {
+    /// The key is the job's `programId`.
+    Claim,
+    /// It is this other key: the ELF is not the job's program, and no job of the program is claimed.
+    NotTheProgram(alloy::primitives::B256),
+    /// Not derived here (yet): the job waits. Never a claim.
+    Wait,
+}
+
+fn sp1_claim_gate(
+    vkey: Option<alloy::primitives::B256>,
+    program_id: alloy::primitives::B256,
+) -> Sp1ClaimGate {
+    match vkey {
+        Some(vkey) if vkey == program_id => Sp1ClaimGate::Claim,
+        Some(vkey) => Sp1ClaimGate::NotTheProgram(vkey),
+        None => Sp1ClaimGate::Wait,
+    }
+}
+
+/// Derive an SP1 ELF's verifying key in the background, for a measured job that reached its claim
+/// without one (the key was dropped from the bounded set since). Under the same budget as the
+/// measure path's derivation (`sp1_bind::bind`); a key that is not the program's marks it.
+fn schedule_sp1_setup(
+    program_id: alloy::primitives::B256,
+    submitter: alloy::primitives::Address,
+    elf_keccak: alloy::primitives::B256,
+    elf: Vec<u8>,
+) {
+    tokio::spawn(async move {
+        if let sp1_bind::Binding::Mismatch(vkey) =
+            sp1_bind::bind(program_id, submitter, elf_keccak, Arc::new(elf)).await
+        {
+            tracing::warn!(
+                "SP1 program {}: the ELF its registry entry names has verifying key {vkey}, not \
+                 this program id — its jobs are not measured or claimed",
+                short_id(program_id)
+            );
+            mark_program_vkey_mismatch(program_id, zkminer_prover_protocol::BACKEND_SP1);
+        }
+    });
 }
 
 /// Cooldown for a pre-fulfill eth_call sim-revert verdict. A revert is NOT an authoritative,
@@ -11295,14 +11346,14 @@ async fn miner_brain(
                     .retain(|j| j.info.job_id != jid);
                 continue;
             }
-            // EVICT a program whose served ELF can never satisfy its on-chain programId: a prior prove
-            // derived the verifying key / image id and it did not match, so EVERY job for this program
-            // fails AFTER the collateral-locking claim and releases at a penalty. SP1 cannot check this
-            // before claiming (deriving the vkey needs the minutes-long setup), so it is only learned on
-            // the TYPED prove-path worker error — recording it there caps the loss to the ONE claim wave
-            // already in flight (this claim gate, the batch-claim task, and each per-job lifecycle task
-            // all re-check the mark). The mismatch is program-wide, deterministic, and PERMANENT (the
-            // worker error cannot be forged by guest text), so remove the job from the Open set rather
+            // EVICT a program whose served ELF can never satisfy its on-chain programId: its
+            // verifying key / image id was derived and did not match, so EVERY job for this program
+            // would fail AFTER the collateral-locking claim and release at a penalty. An SP1 ELF's key
+            // is derived on a measure worker before the program's first job is measured (`sp1_bind`),
+            // so a decoy program is marked without a claim; a prove worker's TYPED mismatch marks one
+            // too (this claim gate and each per-job lifecycle task re-check the mark). The mismatch is
+            // program-wide, deterministic, and PERMANENT (neither source can be forged by guest text),
+            // so remove the job from the Open set rather
             // than merely skip it, so a flood of high-min_price mismatched decoys cannot permanently
             // occupy the value-ranked retained slots and starve genuine work. A legitimate program's
             // vkey always matches, so this never false-evicts real work.
@@ -12918,6 +12969,7 @@ async fn miner_brain(
                     .unwrap_or(None);
                 if let Some(admitted) = fresh {
                     let sizes2 = job_sizes.clone();
+                    let submitter = job.info.caller;
                     let (
                         c2,
                         st2,
@@ -12958,6 +13010,7 @@ async fn miner_brain(
                             jid,
                             dh,
                             pid,
+                            submitter,
                             &cache,
                             &resolver,
                             &inflight_inputs,
@@ -14284,6 +14337,7 @@ async fn watch_inspect(
             job_id,
             dh,
             program_id,
+            job.info.caller,
             &c.measured,
             &c.desc_input,
             &c.measuring_inputs,
@@ -14297,6 +14351,16 @@ async fn watch_inspect(
         if let Ok(mut m) = c.measuring.lock() {
             m.remove(&dh);
         }
+    }
+    // An ELF whose verifying key (SP1; derived before the execute) is not the job's program id is
+    // never measured: no measurement will come.
+    if program_vkey_mismatched_for(program_id, view.proofSystemId) {
+        return Inspected::Done(
+            "not its program",
+            format!(
+                "{head}: the ELF its registry entry names is another program's (see the log above)"
+            ),
+        );
     }
     // Checked before the measurement: an over-cap descriptor is refused without one.
     if desc_is_unfulfillable(&c.desc_input, dh) {
@@ -14575,13 +14639,12 @@ async fn process_job_lifecycle(
         return Ok(());
     }
 
-    // A prior prove already proved this program's served ELF can never satisfy its on-chain
-    // programId (SP1 vkey / risc0 image-id mismatch). The brain's claim gate skips such programs,
-    // but a job can be evaluated as claimable at one tick and spawned into this task just as a
-    // CONCURRENT sibling's prove marks the program — so re-check here, the last point before any
-    // collateral is locked, and drop the fresh job (nothing is on-chain yet). This keeps a decoy
-    // program's damage to the one claim wave already in flight when its first prove faulted, instead
-    // of letting spawn-window stragglers lock still more collateral. Fresh jobs only: a recovery job
+    // This program's served ELF is known not to satisfy its on-chain programId (SP1 vkey / risc0
+    // image-id mismatch: derived on a measure worker, or seen at a prior prove). The brain's claim
+    // gate skips such programs, but a job can be evaluated as claimable at one tick and spawned into
+    // this task just as the program is marked — so re-check here, before any collateral is locked,
+    // and drop the fresh job (nothing is on-chain yet), instead of letting spawn-window stragglers
+    // lock collateral on it. Fresh jobs only: a recovery job
     // already holds its lock and MUST be driven to prove→release by the normal path (its prove faults
     // terminally and `release_and_clean` frees the collateral) — bailing here would strand it to a slash.
     if !is_recovery && program_vkey_mismatched_for(program_id, snapshot.proof_system_id) {
@@ -14920,6 +14983,65 @@ async fn process_job_lifecycle(
                         .retain(|j| j.info.job_id != job_id);
                 }
                 return Ok(());
+            }
+        }
+        // An SP1 job is claimed only on bytes whose verifying key IS its programId. The registry
+        // `elf_hash` the fetch above held them to is its registrant's word, and the worker derives
+        // the key only at the prove, after the lock: claimed on that word, a decoy program's lock
+        // was released at the penalty. The key was derived when the program was first measured
+        // (`sp1_bind`); it is asked for by the keccak of the bytes in hand, the ones the prove gets.
+        // Without the answer nothing is locked: the job waits while the key is derived.
+        if resolve_backend(snapshot.proof_system_id) == Some(zkminer_prover_protocol::BACKEND_SP1) {
+            let hashed = match elf_in_hand.take() {
+                // Up to 248 MiB to hash: off the async runtime, the bytes handed back uncopied.
+                Some(elf) => tokio::task::spawn_blocking(move || {
+                    let keccak = alloy::primitives::keccak256(&elf);
+                    (elf, keccak)
+                })
+                .await
+                .ok(),
+                None => None,
+            };
+            let Some((elf, elf_keccak)) = hashed else {
+                note_transient_preclaim_failure(job_id);
+                requeue_open_job(state, requeue_job.clone()).await;
+                return Ok(());
+            };
+            match sp1_claim_gate(sp1_bind::known(elf_keccak).await, program_id) {
+                Sp1ClaimGate::Claim => elf_in_hand = Some(elf),
+                Sp1ClaimGate::NotTheProgram(vkey) => {
+                    tracing::warn!(
+                        "not claiming {}: its SP1 program's ELF has verifying key {vkey}, not its \
+                         program id — nothing locked; the program's jobs are skipped from now on",
+                        short_id(job_id)
+                    );
+                    mark_program_vkey_mismatch(program_id, zkminer_prover_protocol::BACKEND_SP1);
+                    let mut s = state.write().await;
+                    s.open_jobs.retain(|j| j.info.job_id != job_id);
+                    s.add_log(
+                        LogLevel::Info,
+                        format!(
+                            "Skipping job {}: its SP1 program's ELF is not the program it names",
+                            short_id(job_id)
+                        ),
+                    );
+                    return Ok(());
+                }
+                Sp1ClaimGate::Wait => {
+                    tracing::debug!(
+                        "not claiming {} yet: its SP1 program's ELF has no verifying key derived \
+                         here yet — deriving it, nothing locked",
+                        short_id(job_id)
+                    );
+                    note_job_retry_after(
+                        job_id,
+                        ELF_PREFETCH_RETRY,
+                        "waiting for its SP1 program's set-up",
+                    );
+                    requeue_open_job(state, requeue_job.clone()).await;
+                    schedule_sp1_setup(program_id, submitter, elf_keccak, elf);
+                    return Ok(());
+                }
             }
         }
     }
@@ -17947,6 +18069,8 @@ async fn measure_cycles(
     job_id: alloy::primitives::B256,
     descriptor_hash: alloy::primitives::B256,
     program_id: alloy::primitives::B256,
+    // Who submitted the job: an SP1 program's set-up is budgeted per submitter (`sp1_bind`).
+    submitter: alloy::primitives::Address,
     measured: &MeasuredCache,
     desc_input: &DescInputCache,
     measuring_inputs: &MeasuringInputs,
@@ -17981,7 +18105,8 @@ async fn measure_cycles(
     }
 
     // SP1 requires a program-wide registry `elf_hash` to guarantee measure-ELF == prove-ELF: SP1 has no
-    // cheap programId->bytes binding (its vkey needs the minutes-long `setup`), so the ONLY guarantee is
+    // cheap programId->bytes binding (its vkey needs the minutes-long `setup`, paid once per ELF
+    // further down: `sp1_bind`), so the guarantee that the bytes measured are the bytes proven is
     // that `download_elf` enforces `elf_hash` as its `expected_hash` against EVERY served URI, on BOTH
     // the measure and the prove fetch. A per-URI `content_hash` does NOT suffice — download_elf serves
     // the first reachable URI and checks only that one (skipping a zero hash), so a zero-hash sibling URL
@@ -18499,8 +18624,9 @@ async fn measure_cycles(
     // ELF unrelated to the registered program. Never against a zero id. risc0's worker checks the image
     // id at execute, which binds the bytes to the programId. SP1's Execute arm does NOT check the vkey
     // (deriving it needs the minutes-long `setup`, which would blow the measure watchdog), so for SP1
-    // this `program_id_bytes` is advisory and the load-bearing guarantee is the host-side `elf_hash`
-    // gate above.
+    // this `program_id_bytes` is advisory: the bytes are held to the programId by their key, derived
+    // once per ELF before the execute below (`sp1_bind`), and to the bytes a claim proves by the
+    // host-side `elf_hash` gate above.
     let program_id_bytes: Option<[u8; 32]> =
         (program_id != alloy::primitives::B256::ZERO).then_some(program_id.0);
 
@@ -18514,8 +18640,8 @@ async fn measure_cycles(
     // measure-ELF == prove-ELF for risc0 the way the registry `elf_hash` does for SP1 — closing the
     // post-measure ELF-swap slash/blacklist window. The keccak is stored IN the measurement entry
     // (`Measured::verified_elf_hash`), so it co-evicts with the cycle count a claim rides on. SP1 does
-    // NOT get this: its Execute arm does not derive the vkey, so keccak(elf) here is not a verified
-    // binding; SP1 is bound by the mandatory registry `elf_hash` gate above instead.
+    // NOT get this from its execute (its Execute arm does not derive the vkey): its bytes are held to
+    // the mandatory registry `elf_hash` by the fetch above, and to the programId by `sp1_bind` below.
     let capture_risc0_keccak = backend == "risc0";
     let elf = std::sync::Arc::new(elf);
     // Another backend's bytes were checked against the registry `elf_hash` by the fetch above, so
@@ -18531,6 +18657,51 @@ async fn measure_cycles(
             .await
             .ok()
     };
+    // An SP1 ELF is executed, and its jobs claimed, only once its verifying key is known to be the
+    // job's programId. The registry `elf_hash` the fetch held these bytes to is its registrant's
+    // word, and anyone may register any programId with any ELF: measured on that word alone, a decoy
+    // program's job measured clean, was claimed, and failed in the prove worker's `setup`, after the
+    // lock. The key is derived once per ELF (minutes of one measure worker, kept across restarts);
+    // a job whose program cannot be set up now waits, unmeasured and so unclaimable.
+    if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        // No keccak (its hashing task failed): nothing to look the key up by.
+        let Some(elf_keccak) = registry_elf_hash else {
+            return;
+        };
+        match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone()).await {
+            sp1_bind::Binding::Bound => {}
+            sp1_bind::Binding::Mismatch(vkey) => {
+                // The ELF's verdict, for every job of the program under this backend: none is
+                // measured or claimed (the candidate loop evicts them).
+                tracing::warn!(
+                    "measure {} (sp1): the ELF its registry entry names has verifying key {vkey}, \
+                     not this program id — its jobs are not measured or claimed",
+                    short_id(program_id)
+                );
+                mark_program_vkey_mismatch(program_id, zkminer_prover_protocol::BACKEND_SP1);
+                return;
+            }
+            sp1_bind::Binding::Deferred(refusal) => {
+                let (wait, why) = match refusal {
+                    sp1_bind::Refusal::Later { wait, why }
+                    | sp1_bind::Refusal::Verdict { wait, why } => (wait, why),
+                };
+                tracing::debug!(
+                    "measure {} (sp1): not measured yet: {why} (asked again in {}s)",
+                    short_id(program_id),
+                    wait.as_secs()
+                );
+                if paces_claims {
+                    match refusal {
+                        sp1_bind::Refusal::Later { .. } => note_job_retry_after(job_id, wait, why),
+                        // A verdict that lasts: it also leaves the per-tick candidate cut.
+                        sp1_bind::Refusal::Verdict { .. } => set_job_aside(job_id, wait, why),
+                    }
+                }
+                return;
+            }
+        }
+    }
     let input = std::sync::Arc::new(input);
     // One execute per missing size, side by side (the brain admitted as many as had free workers; the
     // rest race for one): blocking, since the worker protocol is synchronous, and each bounded by the
@@ -22711,6 +22882,80 @@ mod tests {
         // No pool to ask: every row is kept, as before.
         let sp1 = row("gpu0", "sp1", "");
         assert!(planned_throughput(&sp1, &[], &none, None, None, one).is_some());
+    }
+
+    /// An SP1 job is claimed only when the key this host derived for its ELF is its program id:
+    /// another key drops it and marks the program, and no key yet is a wait, never a claim.
+    #[test]
+    fn an_sp1_job_is_claimed_only_on_an_elf_whose_key_is_its_program_id() {
+        let (program, other) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+        assert_eq!(sp1_claim_gate(Some(program), program), Sp1ClaimGate::Claim);
+        assert_eq!(
+            sp1_claim_gate(Some(other), program),
+            Sp1ClaimGate::NotTheProgram(other)
+        );
+        assert_eq!(sp1_claim_gate(None, program), Sp1ClaimGate::Wait);
+        // A zero key is a key like any other.
+        assert_eq!(
+            sp1_claim_gate(Some(B256::ZERO), program),
+            Sp1ClaimGate::NotTheProgram(B256::ZERO)
+        );
+    }
+
+    /// Where the SP1 key is asked for: by the lifecycle after the ELF is in hand and before
+    /// anything is recorded or sent for a claim (the watch-only preview included), on the bytes
+    /// the prove gets; and by the measure path before the guest is executed. A mismatch marks the
+    /// program in both, and the lifecycle's wait puts the job back.
+    #[test]
+    fn the_sp1_key_is_checked_before_the_execute_and_before_the_claim() {
+        let src = include_str!("run.rs");
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let gate = job
+            .find("match sp1_claim_gate(sp1_bind::known(elf_keccak).await, program_id) {")
+            .expect("the lifecycle asks for the key");
+        assert_eq!(job.matches("sp1_claim_gate(").count(), 1);
+        let fetched = job
+            .find("match preclaim_elf_action(&fetched")
+            .expect("the pre-claim ELF fetch");
+        assert!(fetched < gate, "the key is asked for of the bytes fetched");
+        for later in [
+            "if watch_only() {",
+            "j.record_claim_intent(job_id",
+            ".claim_job_idempotent(job_id",
+        ] {
+            let at = job.find(later).unwrap_or_else(|| panic!("{later} moved"));
+            assert!(gate < at, "the key is checked before `{later}`");
+        }
+        let arms = &job[gate..job[gate..].find("\n    }\n").unwrap() + gate];
+        assert!(arms.contains("Sp1ClaimGate::Claim => elf_in_hand = Some(elf),"));
+        let not_the_program = &arms[arms.find("Sp1ClaimGate::NotTheProgram(vkey) => {").unwrap()..];
+        assert!(not_the_program.contains(
+            "mark_program_vkey_mismatch(program_id, zkminer_prover_protocol::BACKEND_SP1);"
+        ));
+        let wait = &arms[arms.find("Sp1ClaimGate::Wait => {").unwrap()..];
+        assert!(wait.contains("requeue_open_job(state, requeue_job.clone()).await;"));
+        assert!(wait.contains("schedule_sp1_setup(program_id, submitter, elf_keccak, elf);"));
+        assert!(wait.contains("return Ok(());"));
+
+        let measure = body(src, "\nasync fn measure_cycles(");
+        let bind = measure
+            .find("match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone()).await {")
+            .expect("the measure path asks for the key");
+        let execute = measure.find("pool.execute_cycles(").expect("the execute");
+        assert!(
+            bind < execute,
+            "no guest is executed before its ELF's key is known"
+        );
+        let arms = &measure[bind..execute];
+        let mismatch = &arms[arms.find("sp1_bind::Binding::Mismatch(vkey) => {").unwrap()..];
+        assert!(mismatch.contains(
+            "mark_program_vkey_mismatch(program_id, zkminer_prover_protocol::BACKEND_SP1);\n                return;"
+        ));
+        let deferred = &arms[arms
+            .find("sp1_bind::Binding::Deferred(refusal) => {")
+            .unwrap()..];
+        assert!(deferred.contains("return;"));
+        assert!(!deferred.contains("mark_program_vkey_mismatch"));
     }
 
     /// `f`'s body in `src`, up to the next item at module or impl depth.
