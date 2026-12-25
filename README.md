@@ -275,8 +275,12 @@ what is wrong and the command that mends it; its backend then has no worker, bef
 claimed, and a lock already held for it waits for one as for any backend that cannot run here. The profile passes (the
 layout below); a folder made at the root of another drive (`D:\zk`) does not, as it inherits
 Modify for Authenticated Users from the drive: install the workers below your profile, or in
-`C:\Program Files\zkminer` for a service. `zkminer doctor` reports the same, in the same words,
-under "who can replace the miner".
+`C:\Program Files\zkminer` for a service. Nor does a folder a sync client keeps in step with an
+online account (OneDrive, a SharePoint or Teams library): whoever can change that account's files
+has the client write them on this PC, as you. OneDrive often holds the Desktop and Documents, so
+on Windows unzip the release to a local folder only you can change, such as
+`%LOCALAPPDATA%\Programs\zkminer`, and run `zkminer.exe` from there. `zkminer doctor` reports the
+same, in the same words, under "who can replace the miner".
 
 The tools the miner and its workers start on Windows are found the same way, never by name
 alone: `nvidia-smi` is run from the Windows system directory, where NVIDIA's driver installs it

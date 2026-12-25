@@ -850,6 +850,23 @@ fn replaceable_findings(
             // A Low label alone: no other user, but every Low-integrity process of this account
             // (a worker that ran a requester's guest) can change it; `zkminer run` refuses to
             // start a program below one, so this fails on a console too.
+            // A folder a sync client keeps in step with an online account: whoever can change that
+            // account's files replaces it here (`zkminer run` refuses what is run from there).
+            Ok(Some(what)) if found.as_ref().is_ok_and(|found| found.cloud) => {
+                let refusal = zkminer_prover::windows_account::Refusal {
+                    path: path.clone(),
+                    found: found.clone(),
+                };
+                findings.push((
+                    Level::Fail,
+                    format!(
+                        "{} {what}: what the miner runs or reads from there can be replaced from \
+                         that online account. {}",
+                        path.display(),
+                        refusal.remedy()
+                    ),
+                ))
+            }
             Ok(Some(what))
                 if found.as_ref().is_ok_and(|found| {
                     found.owner.is_none() && found.writers.is_empty() && !found.remote
@@ -2825,6 +2842,33 @@ mod tests {
 
     /// Windows: a file another user can write fails under a service and warns on a console; a
     /// service's unquoted path fails and a missing `sc privs` warns; nothing found passes.
+    /// A folder a sync client keeps in step with an online account (OneDrive) fails, on a
+    /// console too, with where to unzip the release instead.
+    #[cfg(windows)]
+    #[test]
+    fn doctor_fails_a_synced_folder() {
+        use zkminer_prover::windows_account::Replacers;
+        let found = replaceable_findings(
+            &[(
+                PathBuf::from(r"C:\Users\me\OneDrive\Desktop\zkminer"),
+                Ok(Replacers {
+                    cloud: true,
+                    ..Replacers::default()
+                }),
+            )],
+            false,
+            &[],
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, Level::Fail);
+        assert!(
+            found[0].1.contains("online account")
+                && found[0].1.contains(r"%LOCALAPPDATA%\Programs\zkminer"),
+            "{}",
+            found[0].1
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn doctor_reports_who_can_replace_the_miner() {

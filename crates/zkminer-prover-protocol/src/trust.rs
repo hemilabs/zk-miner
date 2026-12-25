@@ -278,6 +278,10 @@ mod windows {
         /// The root of a network drive: who may change what is there is the server's to say,
         /// and this computer's integrity labels do not hold there.
         pub remote: bool,
+        /// A folder or file a sync client keeps in step with an online account (OneDrive, a
+        /// SharePoint or Teams library, another Cloud Files provider), as it stands here: whoever
+        /// can change that account's files has the client write them here, as this account.
+        pub cloud: bool,
     }
 
     impl Replacers {
@@ -286,12 +290,21 @@ mod windows {
                 && self.writers.is_empty()
                 && self.low_label.is_none()
                 && !self.remote
+                && !self.cloud
         }
 
         /// What is wrong, to follow the path in a sentence (`is owned by …`, `can be written by
         /// …`), or `None` if nothing is.
         pub fn describe(&self) -> Option<String> {
             let mut parts = Vec::new();
+            if self.cloud {
+                parts.push(
+                    "is kept in step with an online account by a sync client (OneDrive, a \
+                     SharePoint library): whoever can change that account's files there replaces it \
+                     here, as this account"
+                        .to_string(),
+                );
+            }
             if self.remote {
                 parts.push(
                     "is a network drive, where the server decides who may change what is on it and \
@@ -668,6 +681,7 @@ mod windows {
             link: place == Place::Link,
             low_label: low_label(descriptor, place == Place::Target)?,
             remote: false,
+            cloud: false,
         })
     }
 
@@ -734,7 +748,205 @@ mod windows {
     pub fn replacers_of(path: &Path, own: &str, place: Place) -> io::Result<Replacers> {
         let mut found = replacers(&owner_and_dacl(path)?, own, place).map_err(io::Error::other)?;
         found.remote = path.parent().is_none() && is_network_root(path);
+        found.cloud = synced(path, &sync_roots(own));
         Ok(found)
+    }
+
+    /// Whether `tag` is a Cloud Files reparse tag (`IO_REPARSE_TAG_CLOUD` and its sixteen
+    /// variants): what a sync client puts on the files and folders it keeps in step online.
+    pub fn is_cloud_tag(tag: u32) -> bool {
+        tag & 0xFFFF_0FFF == 0x9000_001A
+    }
+
+    /// The reparse tag of `path` itself (not followed), if it is a reparse point.
+    fn reparse_tag(path: &Path) -> Option<u32> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        /// `FileAttributeTagInfo`.
+        const ATTRIBUTE_TAG_INFO: i32 = 9;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandleEx(
+                handle: *mut c_void,
+                class: i32,
+                info: *mut c_void,
+                size: u32,
+            ) -> i32;
+        }
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(0x7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        // FILE_ATTRIBUTE_TAG_INFO: the attributes, then the tag.
+        let mut info = [0u32; 2];
+        // SAFETY: an open handle and a buffer of the size given.
+        let read = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                ATTRIBUTE_TAG_INFO,
+                info.as_mut_ptr().cast(),
+                8,
+            )
+        } != 0;
+        (read && info[0] & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(info[1])
+    }
+
+    /// Whether `path` is a folder or file a sync client keeps in step with an online account: one
+    /// of `roots`, or it carries a Cloud Files reparse tag or a placeholder's attributes (content
+    /// still online: `FILE_ATTRIBUTE_RECALL_ON_OPEN`, `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`). Of
+    /// the path itself, not followed: the chain asks this of every path on the way.
+    pub(crate) fn synced(path: &Path, roots: &[PathBuf]) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const RECALL: u32 = 0x0004_0000 | 0x0040_0000;
+        let key = shown(path).to_string_lossy().to_lowercase();
+        if roots
+            .iter()
+            .any(|root| shown(root).to_string_lossy().to_lowercase() == key)
+        {
+            return true;
+        }
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & RECALL != 0)
+            || reparse_tag(path).is_some_and(is_cloud_tag)
+    }
+
+    /// The folders a sync client keeps in step with an online account for the account `own`:
+    /// OneDrive's (`%OneDrive%`, `%OneDriveConsumer%`, `%OneDriveCommercial%`,
+    /// `%USERPROFILE%\OneDrive`), and every sync root registered with Windows for it
+    /// ([`registered_sync_roots`]: OneDrive's, SharePoint and Teams libraries, other Cloud Files
+    /// providers'). Read once per process.
+    fn sync_roots(own: &str) -> Vec<PathBuf> {
+        static ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+        ROOTS
+            .get_or_init(|| {
+                let mut roots: Vec<PathBuf> =
+                    ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+                        .iter()
+                        .filter_map(|var| std::env::var_os(var).filter(|v| !v.is_empty()))
+                        .map(PathBuf::from)
+                        .collect();
+                if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+                    roots.push(PathBuf::from(profile).join("OneDrive"));
+                }
+                roots.extend(registered_sync_roots(own));
+                roots
+            })
+            .clone()
+    }
+
+    /// The sync roots registered with Windows for the account `own`: under
+    /// `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager`, each provider
+    /// key's `UserSyncRoots` value named by the account's SID ([`registry_string`]).
+    fn registered_sync_roots(own: &str) -> Vec<PathBuf> {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegOpenKeyExW(
+                key: isize,
+                sub: *const u16,
+                options: u32,
+                access: u32,
+                out: *mut isize,
+            ) -> i32;
+            fn RegEnumKeyExW(
+                key: isize,
+                index: u32,
+                name: *mut u16,
+                name_len: *mut u32,
+                reserved: *mut u32,
+                class: *mut u16,
+                class_len: *mut u32,
+                time: *mut c_void,
+            ) -> i32;
+            fn RegQueryValueExW(
+                key: isize,
+                name: *const u16,
+                reserved: *mut u32,
+                kind: *mut u32,
+                data: *mut u8,
+                data_len: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(key: isize) -> i32;
+        }
+        const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+        const KEY_READ: u32 = 0x2_0019;
+        const REG_SZ: u32 = 1;
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let base = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager");
+        let mut manager = 0isize;
+        // SAFETY: a NUL-terminated name and an out handle, closed below.
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, base.as_ptr(), 0, KEY_READ, &mut manager) }
+            != 0
+        {
+            return Vec::new();
+        }
+        let sid = wide(own);
+        let mut roots = Vec::new();
+        for index in 0..1024u32 {
+            let mut name = [0u16; 512];
+            let mut name_len = name.len() as u32;
+            // SAFETY: an open key and a buffer of the length given.
+            let status = unsafe {
+                RegEnumKeyExW(
+                    manager,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if status != 0 {
+                break;
+            }
+            let mut sub: Vec<u16> = name[..(name_len as usize).min(name.len())].to_vec();
+            sub.extend("\\UserSyncRoots".encode_utf16());
+            sub.push(0);
+            let mut user_roots = 0isize;
+            // SAFETY: as above.
+            if unsafe { RegOpenKeyExW(manager, sub.as_ptr(), 0, KEY_READ, &mut user_roots) } != 0 {
+                continue;
+            }
+            let mut data = vec![0u8; 4096];
+            let (mut kind, mut len) = (0u32, data.len() as u32);
+            // SAFETY: an open key, a NUL-terminated value name and a buffer of the length given.
+            let read = unsafe {
+                RegQueryValueExW(
+                    user_roots,
+                    sid.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    data.as_mut_ptr(),
+                    &mut len,
+                )
+            } == 0;
+            // SAFETY: opened above.
+            unsafe { RegCloseKey(user_roots) };
+            if read && kind == REG_SZ {
+                if let Some(path) = registry_string(&data[..(len as usize).min(data.len())]) {
+                    roots.push(path);
+                }
+            }
+        }
+        // SAFETY: opened above.
+        unsafe { RegCloseKey(manager) };
+        roots
+    }
+
+    /// A `REG_SZ` value's bytes (UTF-16, perhaps NUL-terminated) as a path, if it holds one.
+    pub(crate) fn registry_string(bytes: &[u8]) -> Option<PathBuf> {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        (!units.is_empty()).then(|| PathBuf::from(OsString::from_wide(&units)))
     }
 
     /// Whether the volume root `root` is a network drive's: a share (`\\server\share\`, as named
@@ -833,17 +1045,27 @@ mod windows {
 
         /// What the operator can do about it, as a sentence, for a program the miner runs.
         pub fn remedy(&self) -> String {
-            self.remedy_keeping(
+            self.remedy_with(
                 "install the miner and its workers again in a directory this account made",
                 "install the workers where only this account and administrators can write \
                  (`%USERPROFILE%\\.zkminer\\provers`, or `C:\\Program Files\\zkminer` for a \
                  service)",
+                "unzip the release to a local folder only you can change, such as \
+                 `%LOCALAPPDATA%\\Programs\\zkminer`, and run the miner from there",
             )
         }
 
-        /// [`Refusal::remedy`], with what else to do where an owner (`again`) or the access list
-        /// (`elsewhere`) is the problem: for a file that is not a program, where to keep it.
+        /// [`Refusal::remedy`], for a file that is not a program (a configuration, a key file),
+        /// with where to keep it instead where an owner (`again`), the access list, a network drive
+        /// or a sync client (`elsewhere`) is the problem.
         pub fn remedy_keeping(&self, again: &str, elsewhere: &str) -> String {
+            self.remedy_with(again, elsewhere, elsewhere)
+        }
+
+        /// The remedy, with what else to do where an owner (`again`) or the access list
+        /// (`elsewhere`) is the problem, and where to move what is on a network drive or in a
+        /// synced folder (`away`).
+        fn remedy_with(&self, again: &str, elsewhere: &str, away: &str) -> String {
             let path = self.path.display();
             let found = match &self.found {
                 Ok(found) => found,
@@ -855,11 +1077,8 @@ mod windows {
             };
             let dir = std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_dir());
             let mut steps: Vec<String> = Vec::new();
-            if found.remote {
-                steps.push(
-                    "copy the miner and its workers to a local NTFS drive and run them from there"
-                        .to_string(),
-                );
+            if found.remote || found.cloud {
+                steps.push(away.to_string());
             }
             if found.low_label.is_some() {
                 steps.push(if dir {
@@ -968,6 +1187,25 @@ mod windows {
         program: &Path,
         look: impl Fn(&Path, Place) -> io::Result<Replacers>,
     ) -> Option<Refusal> {
+        // In a folder a sync client keeps in step with an online account: said as such first,
+        // whatever else could be read through the client.
+        if let Some(path) = std::path::absolute(program).ok().and_then(|named| {
+            let roots = crate::logon::own_user_sid()
+                .map(|own| sync_roots(&own))
+                .unwrap_or_default();
+            named
+                .ancestors()
+                .find(|path| synced(path, &roots))
+                .map(Path::to_path_buf)
+        }) {
+            return Some(Refusal {
+                path: shown(&path),
+                found: Ok(Replacers {
+                    cloud: true,
+                    ..Replacers::default()
+                }),
+            });
+        }
         // One that is there but whose real location cannot be read (a reparse point of a kind the
         // system cannot follow, put on the file itself) could only be checked as named: refused.
         if std::fs::symlink_metadata(program).is_ok() {
@@ -1905,7 +2143,42 @@ mod tests {
                     ..Replacers::default()
                 },
             );
-            assert!(text.contains("is a network drive") && text.contains("local NTFS drive"));
+            assert!(
+                text.contains("is a network drive")
+                    && text.contains(r"`%LOCALAPPDATA%\Programs\zkminer`"),
+                "{text}"
+            );
+            // A file that is not a program (a configuration, a key file) is told where to keep it.
+            let kept = Refusal {
+                path: PathBuf::from(r"\\server\share\"),
+                found: Ok(Replacers {
+                    remote: true,
+                    ..Replacers::default()
+                }),
+            }
+            .remedy_keeping(
+                "keep it in a directory this account made",
+                "keep it in `here`",
+            );
+            assert_eq!(kept, "Keep it in `here`");
+            // A synced folder: the program is moved out of it; a file that is not one, kept elsewhere.
+            let synced = Refusal {
+                path: PathBuf::from(r"C:\Users\me\OneDrive\Desktop\zkminer"),
+                found: Ok(Replacers {
+                    cloud: true,
+                    ..Replacers::default()
+                }),
+            };
+            let text = synced.to_string();
+            assert!(
+                text.contains("is kept in step with an online account by a sync client")
+                    && text.contains(r"`%LOCALAPPDATA%\Programs\zkminer`"),
+                "{text}"
+            );
+            assert_eq!(
+                synced.remedy_keeping("again", "keep it in `here`"),
+                "Keep it in `here`"
+            );
             let text = Refusal {
                 path: file.clone(),
                 found: Err("denied".to_string()),
@@ -2126,6 +2399,135 @@ mod tests {
             icacls(&hidden, &["/remove:d", &format!("*{own}")]);
             let why = why.unwrap();
             assert!(why.contains("what is in it could not be listed"), "{why}");
+        }
+
+        /// A Cloud Files tag is any of `IO_REPARSE_TAG_CLOUD`'s seventeen; a sync root registered
+        /// with Windows is read from its `REG_SZ` value.
+        #[test]
+        fn cloud_tags_and_registered_roots_are_read() {
+            for tag in [0x9000_001A, 0x9000_101A, 0x9000_F01A] {
+                assert!(is_cloud_tag(tag), "{tag:#x}");
+            }
+            for tag in [0xA000_0003, 0x8000_001B, 0x0000_1234, 0x9000_0019] {
+                assert!(!is_cloud_tag(tag), "{tag:#x}");
+            }
+            let value: Vec<u8> = r"C:\Users\me\Contoso\Site - Documents"
+                .encode_utf16()
+                .chain([0])
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect();
+            assert_eq!(
+                registry_string(&value),
+                Some(PathBuf::from(r"C:\Users\me\Contoso\Site - Documents"))
+            );
+            assert_eq!(registry_string(&[0, 0]), None);
+            assert_eq!(registry_string(&[]), None);
+        }
+
+        /// On this host's file system: a program a sync client keeps in step (here: one that carries
+        /// a Cloud Files tag, as every file in a OneDrive folder does) is refused as such, and so is
+        /// one below a sync root; the same program without it is not.
+        #[test]
+        fn a_program_a_sync_client_keeps_is_refused() {
+            let base = Scratch::new("cloud");
+            let program = base.path().join("worker.exe");
+            std::fs::write(&program, b"MZ program").unwrap();
+            // Whatever stands above the temporary directory on this host is not this test's.
+            let before = refusal(&program).unwrap();
+            cloud_tag(&program, true);
+            let found = refusal(&program).unwrap();
+            cloud_tag(&program, false);
+            let found = found.unwrap();
+            assert!(
+                before.is_some() || (found.path == program && found.found.as_ref().unwrap().cloud),
+                "{found}"
+            );
+            assert!(
+                found
+                    .to_string()
+                    .contains(r"%LOCALAPPDATA%\Programs\zkminer"),
+                "{found}"
+            );
+            assert_eq!(refusal(&program).unwrap(), before);
+            // A sync root by its path, as `%OneDrive%` or the registration names it.
+            assert!(synced(base.path(), &[base.path().to_path_buf()]));
+            assert!(!synced(base.path(), &[]));
+            assert!(
+                !synced(&program, &[base.path().to_path_buf()]),
+                "the root itself only"
+            );
+        }
+
+        /// Put a Cloud Files tag (`IO_REPARSE_TAG_CLOUD`) on the file `path` (`on`), or take it off,
+        /// as a sync client does; with no sync root registered there the filter leaves it be.
+        fn cloud_tag(path: &Path, on: bool) {
+            reparse_point(path, 0x9000_001A, on);
+        }
+
+        /// Put the reparse tag `tag` with a little data on the file `path` (`on`), or take it off,
+        /// through a handle with `FILE_WRITE_ATTRIBUTES` alone.
+        fn reparse_point(path: &Path, tag: u32, on: bool) {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateFileW(
+                    name: *const u16,
+                    access: u32,
+                    share: u32,
+                    security: *const c_void,
+                    disposition: u32,
+                    flags: u32,
+                    template: *mut c_void,
+                ) -> *mut c_void;
+                fn DeviceIoControl(
+                    handle: *mut c_void,
+                    code: u32,
+                    input: *const c_void,
+                    input_len: u32,
+                    output: *mut c_void,
+                    output_len: u32,
+                    returned: *mut u32,
+                    overlapped: *mut c_void,
+                ) -> i32;
+                fn CloseHandle(handle: *mut c_void) -> i32;
+            }
+            let data: &[u8] = if on { b"zk-test" } else { b"" };
+            let mut buffer = tag.to_le_bytes().to_vec();
+            buffer.extend((data.len() as u16).to_le_bytes());
+            buffer.extend([0, 0]);
+            buffer.extend([0x5a; 16]);
+            buffer.extend(data);
+            let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: a NUL-terminated name; a buffer of the length given; the handle is closed.
+            unsafe {
+                let handle = CreateFileW(
+                    name.as_ptr(),
+                    0x100 | 0x10_0000,
+                    7,
+                    std::ptr::null(),
+                    3,
+                    0x0020_0000,
+                    std::ptr::null_mut(),
+                );
+                assert!(
+                    !handle.is_null() && handle as isize != -1,
+                    "{}",
+                    io::Error::last_os_error()
+                );
+                let mut returned = 0u32;
+                let done = DeviceIoControl(
+                    handle,
+                    if on { 0x0009_00A4 } else { 0x0009_00AC },
+                    buffer.as_ptr().cast(),
+                    buffer.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                let error = io::Error::last_os_error();
+                CloseHandle(handle);
+                assert!(done != 0, "{error}");
+            }
         }
 
         /// Put a third party's reparse tag on the file `path` (`on`), or take it off, through a
