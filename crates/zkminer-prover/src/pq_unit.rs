@@ -782,9 +782,9 @@ mod tests {
     /// Rewrap it would guard is not sent: it is never armed silently without one.
     #[test]
     fn a_watchdog_without_its_thread_is_refused() {
-        crate::worker::REFUSE_GUARD_THREADS.with(|refuse| refuse.set(true));
+        crate::worker::REFUSE_GUARD_THREADS.with(|refuse| refuse.set(Some("pq-unit-watchdog")));
         let armed = Watchdog::arm(std::process::id(), None, Duration::from_secs(60));
-        crate::worker::REFUSE_GUARD_THREADS.with(|refuse| refuse.set(false));
+        crate::worker::REFUSE_GUARD_THREADS.with(|refuse| refuse.set(None));
         let e = armed.err().expect("armed without its thread");
         assert!(format!("{e:#}").contains("no thread to watch"), "{e:#}");
     }

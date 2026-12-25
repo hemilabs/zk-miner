@@ -1656,7 +1656,7 @@ where
     T: Send + 'static,
 {
     #[cfg(test)]
-    if REFUSE_GUARD_THREADS.with(|refuse| refuse.get()) {
+    if REFUSE_GUARD_THREADS.with(|refuse| refuse.get().is_some_and(|p| name.starts_with(p))) {
         return Err(std::io::Error::other(
             "refused by the test, as at the commit limit",
         ));
@@ -1666,10 +1666,10 @@ where
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: [`guard_thread`] fails on this thread, as `CreateThread` does on Windows at the
-    /// commit limit (error 1455).
-    pub(crate) static REFUSE_GUARD_THREADS: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+    /// Tests: [`guard_thread`] fails on this thread for a thread whose name starts so, as
+    /// `CreateThread` does on Windows at the commit limit (error 1455).
+    pub(crate) static REFUSE_GUARD_THREADS: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A guard thread could not be started (`e`), so `what` (what was not done for want of it).
@@ -2037,10 +2037,11 @@ impl WorkerHandle {
         let recent_output = RecentOutput::default();
         let recent_for_drain = recent_output.clone();
         let drain_pid = spawn_guard.get().id();
-        let stderr_task = child_stderr.and_then(|stderr| {
-            std::thread::Builder::new()
-                .name(format!("worker-stderr-{backend_name}"))
-                .spawn(move || {
+        // A worker whose output cannot be drained is not started: a pipe nobody reads fills, and a
+        // guest that prints (onto the worker's stderr) would then fail on every write.
+        let stderr_task = child_stderr
+            .map(|stderr| {
+                guard_thread(format!("worker-stderr-{backend_name}"), move || {
                     use std::io::Read;
                     // Read with a per-line BYTE CAP, not BufRead::lines(): because a guest's stdout
                     // is dup2'd onto worker stderr, a malicious guest can emit gigabytes with no
@@ -2165,8 +2166,18 @@ impl WorkerHandle {
                         }
                     }
                 })
-                .ok()
-        });
+            })
+            .transpose()
+            .map_err(|e| {
+                guard_thread_refused(
+                    &format!(
+                        "the reader of worker {backend}'s output, so the worker was ended before \
+                         its handshake"
+                    ),
+                    &e,
+                );
+                anyhow::anyhow!("no thread to read worker {backend}'s output ({e})")
+            })?;
 
         let pid_for_cap = spawn_guard.get().id();
         // macOS: no systemd, so no `busctl` to try (every spawn used to warn that the cap failed and
@@ -5006,9 +5017,11 @@ mod low_integrity_tests {
         let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32")
             .join("where.exe");
-        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(true));
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(Some("handshake-watchdog")));
         let refused = WorkerHandle::spawn_on_this_thread("mock", &program, &HashMap::new());
-        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(false));
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(Some("worker-stderr")));
+        let undrained = WorkerHandle::spawn_on_this_thread("mock", &program, &HashMap::new());
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(None));
         TEST_LOW_ROOT.with(|r| *r.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&root);
         let refused = format!(
@@ -5016,6 +5029,14 @@ mod low_integrity_tests {
             refused.err().expect("a handshake without its watchdog")
         );
         assert!(refused.contains("not begun"), "{refused}");
+        // Nor one whose output nothing would read.
+        let undrained = format!(
+            "{:#}",
+            undrained
+                .err()
+                .expect("a worker without its output's reader")
+        );
+        assert!(undrained.contains("no thread to read"), "{undrained}");
     }
 
     /// The Medium install step is not left running when the threads that read its output and
@@ -5026,7 +5047,7 @@ mod low_integrity_tests {
         let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32")
             .join("where.exe");
-        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(true));
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(Some("install-artifacts")));
         let ran = install_artifacts_at_medium(
             "mock",
             &program,
@@ -5034,7 +5055,7 @@ mod low_integrity_tests {
             Duration::from_secs(60),
             &mut |_| {},
         );
-        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(false));
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(None));
         let e = format!(
             "{:#}",
             ran.expect_err("an install step without its threads")
