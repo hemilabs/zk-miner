@@ -79,9 +79,12 @@
 //!   verified reads of a version a readable pin names (or the last readable pin of a key whose
 //!   re-pin failed) ([`Store::read`], [`Store::open_w`],
 //!   [`Store::w_path`], [`Store::verify`]) and of a bundle's ELF ([`Store::open_bundle_elf`]),
-//!   which re-check every byte they return, so a held lock is still proven. A publish whose final fsync fails is renamed back
-//!   into `tmp/` and never indexed; a pin whose write fails leaves its key's pin unknown, protecting
-//!   every version of the key, while the pin it had stays readable.
+//!   which re-check every byte they return, so a held lock is still proven; and a post-lock
+//!   failure's verdicts, still written (best effort) and read ([`Store::put_verdict`],
+//!   [`Store::verdict`]), so the restart that clears the poison does not lock their job again. A
+//!   publish whose final fsync fails is renamed back into `tmp/` and never indexed; a pin whose
+//!   write fails leaves its key's pin unknown, protecting every version of the key, while the pin
+//!   it had stays readable.
 //!
 //! # Admission
 //!

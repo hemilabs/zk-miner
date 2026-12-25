@@ -26,9 +26,20 @@ impl Store {
     /// whose lock failed from being locked again, and the per-caller and per-device tallies): like
     /// pins, they protect stake, so only a full filesystem refuses them. They are few (one per
     /// released lock, caller and device class) and small.
+    ///
+    /// For the same reason a poisoned store still writes them (and [`Store::verdict`] reads
+    /// them): otherwise the restart that clears the poison would reopen a store without the
+    /// verdict, and the job could be locked again. The write is best effort there: a new file,
+    /// fsynced and renamed as always, durable when its own fsyncs succeed. Every other verdict is
+    /// refused on a poisoned store.
     pub fn put_verdict(&self, v: &VerdictRecord) -> Result<(), StoreError> {
         let inner = &self.inner;
-        inner.check_usable()?;
+        let post_lock = v.reason == SkipReason::PostLockFailure;
+        if post_lock {
+            inner.check_root()?;
+        } else {
+            inner.check_usable()?;
+        }
         let json = serde_json::to_vec(v).expect("verdict serializes");
         debug_assert!(json.len() as u64 <= MAX_SMALL_RECORD_BYTES);
         let verdicts = inner.verdicts()?;
@@ -42,17 +53,19 @@ impl Store {
             Ok(None) => Usage::new(json.len() as u64, 1),
             Err(e) => return Err(StoreError::io(e, &verdicts.child(&name))),
         };
-        if v.reason != SkipReason::PostLockFailure {
+        if !post_lock {
             inner.admit(&st, add)?;
         }
         inner.write_atomic(&mut st, &verdicts, &name, &json, 0o600)
     }
 
     /// A job's verdict: `None` when there is none, [`StoreError::Corrupt`] when its file does not
-    /// read back as a record for this job.
+    /// read back as a record for this job. Read on a poisoned store too, where post-lock verdicts
+    /// are still written ([`Store::put_verdict`]): a post-lock tally read as nothing would be
+    /// counted up from zero and written back.
     pub fn verdict(&self, job_id: B256) -> Result<Option<VerdictRecord>, StoreError> {
         let inner = &self.inner;
-        inner.check_usable()?;
+        inner.check_root()?;
         let verdicts = inner.verdicts()?;
         let name = verdict_name(&job_id);
         let p = verdicts.child(&name);

@@ -1949,7 +1949,8 @@ Witness serving stays disabled in code until the steps of its phase are in place
   otherwise it is kept until the room rule decides. A *poisoned* store (a failed fsync) refuses every
   write but serves the version a readable pin names, or the last durable pin of a key whose re-pin
   failed, every byte re-verified; nothing is pinned,
-  unpinned, deleted or evicted until a restart reopens it.
+  unpinned, deleted or evicted until a restart reopens it. It still writes (best effort) and reads
+  the post-lock failure verdicts and tallies, so the restart does not lock a failed job again.
 - **Pins.** A pin is a record in the store, fsynced before the claim intent is journaled and before the
   lock transaction is signed. A pin records the job's reopen count, the chain time it was taken and,
   once confirmed, the lock block. It is removed only on a terminal read; a read showing a higher

@@ -24,7 +24,8 @@ fn terminal(job_id: alloy_primitives::B256) -> TerminalProof {
 
 /// Every public call on a poisoned store is refused, and none of them touches the disk, except the
 /// verified reads of a version a readable pin names (`pinned_readable`): a held lock is proven from
-/// them while the store waits for a restart.
+/// them while the store waits for a restart. Verdicts are read (and post-lock ones written: see
+/// `a_poisoned_store_still_keeps_post_lock_verdicts`); any other verdict is refused.
 fn assert_all_refused(
     s: &Store,
     f: &faults::Faults,
@@ -63,7 +64,18 @@ fn assert_all_refused(
     poisoned(s.put_elf(sha256(&elf(1)), &elf(1), &image_id));
     poisoned(s.hold_elf(sha256(&elf(1))));
     poisoned(s.open_elf(sha256(&elf(1)), &image_id));
-    poisoned(s.verdict(r.job_id));
+    assert_eq!(s.verdict(r.job_id).unwrap(), None);
+    poisoned(s.put_verdict(&zkminer_witness::verdict::VerdictRecord {
+        job_id: r.job_id,
+        reason: zkminer_witness::verdict::SkipReason::HostInternal,
+        attempts: 1,
+        recorded_at: 1,
+        expires_at: 2,
+        wasmtime_version: None,
+        count_of: None,
+        simulation_failures: 0,
+        backoff_verdicts: 0,
+    }));
     poisoned(s.expire_verdicts(0));
     assert!(s.is_poisoned());
     assert_eq!(
@@ -313,6 +325,51 @@ fn an_identical_pin_is_skipped_only_when_written_here() {
             .any(|m| m.starts_with("Fsync") && m.ends_with("/pins")),
         "after a reopen"
     );
+}
+
+/// A post-lock failure's verdict keeps a job whose witness lock failed from being locked again, and
+/// the miner records it before it releases the lock. On a poisoned store it was refused, and the
+/// restart that clears the poison reopened a store without it: the job could be locked again. A
+/// poisoned store now still writes (best effort) and reads post-lock verdicts and tallies (a tally
+/// read as nothing would be counted up from zero), and refuses every other verdict as before.
+#[test]
+fn a_poisoned_store_still_keeps_post_lock_verdicts() {
+    use zkminer_witness::verdict::{SkipReason, VerdictRecord};
+    let d = tmpdir();
+    let s = open(d.path());
+    let r = put_and_publish(&s, &Spec::new(job(0x33)), &witness(3, 2000));
+    let f = faults::install();
+    f.fail(Op::Fsync, "/pins", errc::EIO, 0, 1);
+    assert!(s.pin(&pin_rec(&s, &r)).is_err());
+    drop(f);
+    assert!(s.is_poisoned());
+    let mk = |reason, attempts| VerdictRecord {
+        job_id: r.job_id,
+        reason,
+        attempts,
+        recorded_at: 1,
+        expires_at: u64::MAX,
+        wasmtime_version: None,
+        count_of: None,
+        simulation_failures: 0,
+        backoff_verdicts: 0,
+    };
+    poisoned(s.put_verdict(&mk(SkipReason::HostInternal, 1)));
+    s.put_verdict(&mk(SkipReason::PostLockFailure, 1)).unwrap();
+    assert_eq!(
+        s.verdict(r.job_id).unwrap(),
+        Some(mk(SkipReason::PostLockFailure, 1))
+    );
+    s.put_verdict(&mk(SkipReason::PostLockFailure, 2)).unwrap();
+    drop(s);
+    let s = open(d.path());
+    assert!(!s.is_poisoned());
+    assert_eq!(
+        s.verdict(r.job_id).unwrap(),
+        Some(mk(SkipReason::PostLockFailure, 2)),
+        "it survived the restart"
+    );
+    assert_accounting(&s);
 }
 
 /// An unpin whose directory fsync fails leaves the key unknown and poisons.
