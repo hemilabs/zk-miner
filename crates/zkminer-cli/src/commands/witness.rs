@@ -63,6 +63,15 @@ pub fn init_store(
         #[cfg(not(windows))]
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     }
+    // Windows: a root the miner did not make (a volume's root, a folder made beforehand) keeps its
+    // own ACL, which every file of the store inherits. Checked before anything is written.
+    #[cfg(windows)]
+    for warning in init_store_exposure(super::run::store_access::check(&[(
+        "retention store",
+        dir.as_path(),
+    )]))? {
+        println!("WARNING: {warning}");
+    }
     let require = require_dedicated_mount
         || config
             .retention
@@ -89,15 +98,30 @@ pub fn init_store(
     );
     println!("Put this in the [retention] section of the miner's config:");
     println!("store_uuid = \"{}\"", id.store_uuid);
-    // Windows: a root the miner did not make (a volume's root) keeps its own ACL.
-    #[cfg(windows)]
-    for found in super::run::store_access::check(&[("retention store", dir.as_path())]) {
-        match found {
-            Ok(e) => println!("WARNING: {}", e.text),
-            Err(why) => println!("WARNING: {why}"),
+    Ok(())
+}
+
+/// What `init-store` makes of the exposure check of the store root (`run::store_access::check`):
+/// refused when another account can write it, or when its ACL cannot be read (a file system
+/// without ACLs: FAT under `--allow-any-filesystem`), since the miner takes no witness job from
+/// such a store and anyone who can write it can spoil a held lock's bundle or plant a tree that
+/// keeps the store from opening; the warnings to print when others can only read it.
+#[cfg(windows)]
+fn init_store_exposure(
+    found: Vec<Result<super::run::store_access::Exposure, String>>,
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    for f in found {
+        match f {
+            Ok(e) if e.refuse => bail!("not initialising the retention store: {}", e.text),
+            Ok(e) => warnings.push(e.text),
+            Err(why) => bail!(
+                "not initialising the retention store: {why}; a store whose ACL cannot be read \
+                 cannot be made this account's alone (on FAT or exFAT every account can write it)"
+            ),
         }
     }
-    Ok(())
+    Ok(warnings)
 }
 
 /// `zkminer witness self-test`.
@@ -246,4 +270,31 @@ pub fn init_store(_: Option<&Path>, _: Option<PathBuf>, _: bool, _: bool) -> Res
 #[cfg(not(any(target_os = "linux", windows)))]
 pub async fn self_test(_: Option<&Path>, _: Option<PathBuf>) -> Result<()> {
     bail!("witness-construction jobs are served on Linux and Windows only")
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::commands::run::store_access::Exposure;
+
+    /// `init-store` refuses a root another account can write, or one whose ACL cannot be read,
+    /// before it writes anything; one others can only read is a warning.
+    #[test]
+    fn init_store_refuses_a_root_others_can_write() {
+        let exposed = |refuse| {
+            Ok(Exposure {
+                refuse,
+                text: format!("the retention store E:\\ (refuse {refuse})"),
+            })
+        };
+        assert_eq!(init_store_exposure(vec![]).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            init_store_exposure(vec![exposed(false)]).unwrap(),
+            vec!["the retention store E:\\ (refuse false)".to_string()]
+        );
+        let e = init_store_exposure(vec![exposed(false), exposed(true)]).unwrap_err();
+        assert!(format!("{e}").contains("refuse true"), "{e}");
+        let e = init_store_exposure(vec![Err("its ACL could not be read".into())]).unwrap_err();
+        assert!(format!("{e}").contains("could not be read"), "{e}");
+    }
 }
