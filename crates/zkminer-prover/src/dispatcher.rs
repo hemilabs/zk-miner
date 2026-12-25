@@ -464,6 +464,16 @@ fn whole_journal(journal: Option<Vec<u8>>, journal_len: u64) -> Option<Vec<u8>> 
     })
 }
 
+/// What a proof's worker held at most while it ran (Windows, read whole by its job): what its card
+/// is taught once the proof has settled (`WorkerPool::learn_from_settled_proof`), and not before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofHostPeaks {
+    key: String,
+    po2: Option<u8>,
+    ram: Option<u64>,
+    commit: Option<u64>,
+}
+
 /// How often at most a measurement that its job's commit limit refused memory pages the operator
 /// ([`note_measure_limit_hit`]): a requester can make one happen at will, for free, and each one
 /// is logged anyway.
@@ -6753,6 +6763,11 @@ impl WorkerPool {
         let Some(path) = &self.host_peaks_path else {
             return;
         };
+        // One save at a time, the snapshot taken inside it: two proofs ending together (or a learn
+        // beside a raise) each wrote the file, and the one that finished last could carry the older
+        // snapshot.
+        static SAVING: Mutex<()> = Mutex::new(());
+        let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         let mut cards: HashMap<String, crate::host_peaks::Card> = HashMap::new();
         for (card, ram) in self
             .learned_peaks
@@ -14447,20 +14462,39 @@ impl WorkerPool {
             .fold(0u64, |sum, (_, held)| sum.saturating_add(*held))
     }
 
+    /// Windows: what a settled proof on `key` at `po2` teaches its card (`ProofOutput::host_peaks`,
+    /// read whole by the worker's job while it ran), once its fulfil has settled on chain: a proof
+    /// the chain never accepted, which a worker a guest took over can answer at once, teaches
+    /// nothing. `guest` is what the job's own guest held in it, by its pre-claim measurement (SP1:
+    /// `ExecuteMeasurement::peak_host_bytes`; 0 when not known), which is the job's and not the
+    /// card's: it comes off both figures, and the job is charged it at its own admission.
+    pub fn learn_from_settled_proof(&self, peaks: &ProofHostPeaks, guest: u64) {
+        self.learn_host_peak(
+            &peaks.key,
+            peaks.po2,
+            peaks.ram.map(|r| r.saturating_sub(guest)),
+            peaks.commit.map(|c| c.saturating_sub(guest)),
+        );
+    }
+
     /// Windows: note `peak` and `commit`, the most `key`'s worker and what it started held at once in
-    /// RAM and committed during a proof at `po2` that succeeded (`memory::LowWater::tree_ram_peak`,
-    /// `tree_peak`), so its next proofs are charged what this card's proofs take (`slot_host_peak`,
-    /// `slot_commit_peak`) rather than a default measured on another machine.
+    /// RAM and committed during a proof at `po2` that settled (`learn_from_settled_proof`), so its
+    /// next proofs are charged what this card's proofs take (`slot_host_peak`, `slot_commit_peak`)
+    /// rather than a default measured on another machine: by `memory::learn_peak`, which no one job
+    /// can raise for good, and which the card's later proofs bring back.
     ///
     /// Not on Linux, where the benchmark's figure stands.
     fn learn_host_peak(&self, key: &str, po2: Option<u8>, peak: Option<u64>, commit: Option<u64>) {
         if !cfg!(windows) {
             return;
         }
+        let backend = key.split(':').next().unwrap_or(key);
         let card = self.learn_key(key);
         let mut changed = false;
         if let Some(commit) = commit {
-            changed |= crate::memory::note_learned_peak(
+            let base = crate::memory::unmeasured_commit_for(backend);
+            let published = po2.map_or(base, |p| crate::memory::peak_for_po2(base, p));
+            changed |= crate::memory::learn_peak(
                 self.learned_commit
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -14468,6 +14502,7 @@ impl WorkerPool {
                     .or_default(),
                 po2,
                 commit,
+                published,
             );
         }
         let Some(peak) = peak else {
@@ -14477,7 +14512,8 @@ impl WorkerPool {
             return;
         };
         let before = self.slot_host_peak(key, po2);
-        let rose = crate::memory::note_learned_peak(
+        let published = self.published_card_host_peak_at_po2(key, po2);
+        let rose = crate::memory::learn_peak(
             self.learned_peaks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -14485,6 +14521,7 @@ impl WorkerPool {
                 .or_default(),
             po2,
             peak,
+            published,
         );
         if rose || changed {
             self.save_host_peaks();
@@ -19377,8 +19414,17 @@ impl WorkerPool {
                 if slot.backend == zkminer_prover_protocol::BACKEND_SP1 {
                     self.confirm_sp1_shard_cap(key, &slot, entry.vram_bytes, program_hash(elf));
                 }
+                // What the card is taught, once the proof has settled (`learn_from_settled_proof`):
+                // a worker that a guest took over answers a success at once, as cheaply as it
+                // likes. Only a whole reading: one that missed a process is a floor.
                 low_water.sample();
-                self.learn_host_peak(key, po2, low_water.tree_ram_peak(), low_water.tree_peak());
+                let host_peaks =
+                    (cfg!(windows) && low_water.tree_complete()).then(|| ProofHostPeaks {
+                        key: key.to_string(),
+                        po2,
+                        ram: low_water.tree_ram_peak(),
+                        commit: low_water.tree_peak(),
+                    });
                 if let Some((tier, _)) = ran_tier {
                     let i = usize::from(tier == crate::metal_sizing::OwnerTier::Active);
                     self.metal_tier_jobs[i].fetch_add(1, Ordering::Relaxed);
@@ -19396,6 +19442,7 @@ impl WorkerPool {
                     duration: Duration::try_from_secs_f64(duration_secs).unwrap_or_default(),
                     cycles,
                     succinct,
+                    host_peaks,
                 }))
             }
             // A witness proof's execution that did not reproduce its bundle. The outcome is the
@@ -20576,6 +20623,9 @@ impl WorkerPool {
             let Some((pid, expected_start)) = entry.signal_target() else {
                 continue;
             };
+            // Ended on purpose, so the request that waits on it reads no host shortage into the
+            // death and teaches its card nothing (Windows reads a death by free commit).
+            entry.intentional_kill.store(true, Ordering::Release);
             // Unix only: Windows has no SIGTERM, so its workers are terminated in phase 3.
             #[cfg(not(unix))]
             let _ = (key, pid, expected_start);
@@ -20611,6 +20661,8 @@ impl WorkerPool {
             let Some((pid, expected_start)) = entry.signal_target() else {
                 continue;
             };
+            // As in phase 2: ended on purpose.
+            entry.intentional_kill.store(true, Ordering::Release);
             // Windows: no SIGTERM in phase 2, so survivors are every worker still running.
             crate::stop::end("", pid, expected_start);
         }
@@ -30008,12 +30060,13 @@ mod learned_host_peak_tests {
             .find("self.lower_sp1_shard_cap(")
             .expect("the lowering");
         assert!(reported < lowered);
+        // A success carries its readings out, and teaches nothing until it has settled
+        // (`learn_from_settled_proof`).
         let learned = prove
-            .find(
-                "self.learn_host_peak(key, po2, low_water.tree_ram_peak(), low_water.tree_peak());",
-            )
-            .expect("a success is learned from");
+            .find("(cfg!(windows) && low_water.tree_complete()).then(|| ProofHostPeaks {")
+            .expect("a success carries what its worker held");
         assert!(learned < prove.find("Ok(SlotProof::Proved(ProofOutput {").unwrap());
+        assert!(!prove.contains("self.learn_host_peak("));
         // And each slot is charged its own figure.
         let want = src.split_once("    fn host_want(").unwrap().1;
         assert!(want[..want.find("\n    }\n").unwrap()].contains("self.slot_host_peak(key, po2)"));
@@ -30530,12 +30583,67 @@ mod learned_host_peak_tests {
         );
     }
 
+    /// The miner's own stop ends the workers on purpose (`intentional_kill`, before each end), so a
+    /// proof it cut short reads no host shortage into the death and teaches its card nothing.
+    #[test]
+    fn a_stop_ends_its_workers_on_purpose() {
+        let src = include_str!("dispatcher.rs");
+        let stop = src
+            .split_once("    pub fn shutdown_all(&self) {")
+            .expect("shutdown_all")
+            .1;
+        let stop = &stop[..stop.find("\n    }\n").expect("its end")];
+        let mark = "entry.intentional_kill.store(true, Ordering::Release);";
+        assert_eq!(stop.matches(mark).count(), 2, "phases 2 and 3");
+        let last = stop.rfind(mark).unwrap();
+        assert!(
+            last < stop
+                .find("crate::stop::end(\"\", pid, expected_start);")
+                .unwrap()
+        );
+    }
+
     /// A slot with no live worker has nothing to learn from (and off Windows nothing is learned).
     #[test]
     fn nothing_is_learned_without_a_live_worker() {
         let pool = pool(&["risc0:cuda:0"]);
         pool.learn_host_peak("risc0:cuda:0", Some(20), None, None);
         assert!(pool.learned_peaks.lock().unwrap().is_empty());
+    }
+
+    /// Windows: a settled proof teaches its card what it held less what its own guest held (its
+    /// measurement), so a job whose guest held tens of GiB charges the card's next jobs no more than
+    /// an ordinary one; without that measurement it raises the card's figures by an eighth at most.
+    #[test]
+    fn a_settled_proof_teaches_its_card_without_its_guests_own_memory() {
+        if !cfg!(windows) {
+            return;
+        }
+        const GIB: u64 = 1 << 30;
+        let key = "sp1:cuda:0";
+        let peaks = |ram: u64, commit: u64| ProofHostPeaks {
+            key: key.to_string(),
+            po2: None,
+            ram: Some(ram),
+            commit: Some(commit),
+        };
+        let figure = |pool: &WorkerPool| {
+            let card = pool.learn_key(key);
+            let ram = pool.learned_peaks.lock().unwrap()[&card][&crate::memory::BASELINE_PO2];
+            let commit = pool.learned_commit.lock().unwrap()[&card][&crate::memory::BASELINE_PO2];
+            (ram, commit)
+        };
+        let pool = pool(&[key]);
+        pool.learn_from_settled_proof(&peaks(37 * GIB, 64 * GIB), 0);
+        let ordinary = figure(&pool);
+        // A guest that held 30 GiB in its proof, as its measurement said.
+        pool.learn_from_settled_proof(&peaks(67 * GIB, 94 * GIB), 30 * GIB);
+        assert_eq!(figure(&pool), ordinary);
+        // The same with no measurement to go by: an eighth over what the card had, not 67/94.
+        pool.learn_from_settled_proof(&peaks(67 * GIB, 94 * GIB), 0);
+        let (ram, commit) = figure(&pool);
+        assert_eq!(ram, ordinary.0 / 8 * 9);
+        assert_eq!(commit, ordinary.1 / 8 * 9);
     }
 
     /// Windows: what a slot's worker holds is its process tree's commit, read under the worker's

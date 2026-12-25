@@ -22427,6 +22427,17 @@ async fn process_job_lifecycle(
     // Its submitter's jobs are measured ahead of fresh addresses' beyond their share.
     measure_share::note_paid(submitter);
     clear_preclaim_strikes(job_id);
+    // Only a proof the chain has accepted teaches its card what its proofs take (Windows): a
+    // worker that a guest took over answers a success at once, as cheaply as it likes. Less what
+    // the job's own guest held, by its measurement (SP1), which is this job's and not the card's.
+    if let Some(peaks) = &proof.host_peaks {
+        let guest = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+            snapshot.measured_peak.unwrap_or(0)
+        } else {
+            0
+        };
+        pool.learn_from_settled_proof(peaks, guest);
+    }
     journal_update(journal, |j| j.remove(job_id));
     {
         let mut s = state.write().await;

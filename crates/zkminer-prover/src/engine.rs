@@ -61,6 +61,10 @@ pub struct ProofOutput {
     /// succinct receipt the Keccak STARK stage re-proves. `seal` is then empty for a Keccak-only
     /// output. `None` for every other proof.
     pub succinct: Option<Vec<u8>>,
+    /// Windows: what the proof's worker held at most while it ran, for its card's figures once the
+    /// proof has settled on chain (`WorkerPool::learn_from_settled_proof`). `None` elsewhere, and
+    /// when the worker could not be read whole.
+    pub host_peaks: Option<crate::dispatcher::ProofHostPeaks>,
 }
 
 /// Trait for the proving engine, allowing mock implementations for testing.

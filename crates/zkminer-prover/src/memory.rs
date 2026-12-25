@@ -2762,9 +2762,8 @@ pub type LearnedPeaks = std::collections::BTreeMap<u8, u64>;
 pub const LEARNED_PEAK_MARGIN_EIGHTHS: u64 = 9;
 
 /// Note that a proof at `po2` on a card peaked at `peak`; whether the card's figure for that po2
-/// rose. A worker's peak is its lifetime high-water mark, so a later reading never describes less
-/// than an earlier one of the same worker; a lower one comes from a respawned worker, and the
-/// higher figure stands.
+/// rose. The higher figure stands. What a settled proof teaches a card goes through
+/// [`learn_peak`] instead.
 pub fn note_learned_peak(learned: &mut LearnedPeaks, po2: Option<u8>, peak: u64) -> bool {
     let slot = learned.entry(po2.unwrap_or(BASELINE_PO2)).or_insert(0);
     let rose = peak > *slot;
@@ -2772,11 +2771,39 @@ pub fn note_learned_peak(learned: &mut LearnedPeaks, po2: Option<u8>, peak: u64)
     rose
 }
 
+/// What one settled proof at `po2` that peaked at `peak` teaches a card (`learned`), whose figure
+/// without any is `published` (the default, or its benchmark's), in the units `learned` keeps (a
+/// raw peak: the charge adds [`LEARNED_PEAK_MARGIN_EIGHTHS`]); whether the figure changed. A card's
+/// figure follows its proofs, not one job's:
+/// * the first is never below what charges `published`: one proof whose worker kept part of what it
+///   held out of the samples does not lower the default;
+/// * one proof raises it by an eighth at most over the larger of that and what it was, so a job that
+///   held more than its card needs (a guest's own buffers, which it can make as large as it likes)
+///   does not set every later job's charge for good;
+/// * a proof that peaked below it lowers it by an eighth of the difference, so a raise is undone
+///   over a few dozen ordinary proofs, as is a default above what the card's proofs take.
+pub fn learn_peak(learned: &mut LearnedPeaks, po2: Option<u8>, peak: u64, published: u64) -> bool {
+    let at = po2.unwrap_or(BASELINE_PO2);
+    // The raw figure whose charge is `published`.
+    let base = published / LEARNED_PEAK_MARGIN_EIGHTHS * 8;
+    let capped = |from: u64| from.max(base) / 8 * 9;
+    let old = learned.get(&at).copied();
+    let new = match old {
+        // An eighth above `base` is `published` itself.
+        None => peak.clamp(base, published.max(base)),
+        Some(figure) if peak > figure => peak.min(capped(figure)),
+        Some(figure) => figure - (figure - peak) / 8,
+    };
+    learned.insert(at, new);
+    old != Some(new)
+}
+
 /// What a proof at `po2` is charged on a card whose real proofs reached `learned`, or `None` when
 /// none of them says (no proof there yet at this po2 or above). A peak is what the worker and every
 /// process it started held AT ONCE (`LowWater::tree_peak`), which is what the host must hold. It is
 /// sampled, so a spike shorter than `LOW_WATER_SAMPLE` can be missed; the margin covers some of
-/// that, and a proof that runs the host out drops the card's figure (`forget_learned_host_peak`).
+/// that, and a proof that runs the host out raises the card's figure
+/// (`WorkerPool::raise_learned_after_shortage`).
 /// The sum of each process's lifetime peak is no floor for it: SP1's Groth16 helper exits, taking
 /// its peak along, and the sampled figure came in above that sum.
 ///
@@ -5341,6 +5368,51 @@ mod windows_commit_tests {
             None
         );
         assert_eq!(ours(3, 4).commit(), 7);
+    }
+
+    /// What settled proofs teach a card: the first figure never charges less than the published
+    /// one (one proof that hid part of its memory does not lower it), one proof raises a figure by
+    /// an eighth at most (one job's own buffers do not set every later job's charge), and ordinary
+    /// proofs bring a raised figure back within a few dozen.
+    #[test]
+    fn one_job_cannot_set_a_cards_figure_for_good() {
+        let published = 40 * GIB;
+        let base = published / LEARNED_PEAK_MARGIN_EIGHTHS * 8;
+        let total = 512 * GIB;
+        let charged = |learned: &LearnedPeaks| learned_host_peak(learned, None, total).unwrap();
+        // A first proof far below the default (or a worker that answered at once): the default.
+        let mut low = LearnedPeaks::new();
+        assert!(learn_peak(&mut low, None, GIB, published));
+        assert_eq!(low[&BASELINE_PO2], base);
+        assert!(charged(&low) >= published - GIB);
+        // A first proof above it: at most an eighth above.
+        let mut high = LearnedPeaks::new();
+        learn_peak(&mut high, None, 200 * GIB, published);
+        assert_eq!(high[&BASELINE_PO2], published);
+        // A card whose proofs take 37 GiB, then one job that held 80 GiB.
+        let mut card = LearnedPeaks::new();
+        learn_peak(&mut card, None, 37 * GIB, published);
+        assert_eq!(card[&BASELINE_PO2], 37 * GIB);
+        learn_peak(&mut card, None, 80 * GIB, published);
+        assert_eq!(card[&BASELINE_PO2], 37 * GIB / 8 * 9);
+        // Twenty ordinary proofs bring it back to within half a GiB of what they take.
+        for _ in 0..20 {
+            learn_peak(&mut card, None, 37 * GIB, published);
+        }
+        assert!(card[&BASELINE_PO2] < 37 * GIB + GIB / 2, "{card:?}");
+        // A run of such jobs raises it an eighth each, never at once.
+        let mut spiked = LearnedPeaks::new();
+        learn_peak(&mut spiked, None, 37 * GIB, published);
+        let mut figure = spiked[&BASELINE_PO2];
+        for _ in 0..3 {
+            learn_peak(&mut spiked, None, 300 * GIB, published);
+            assert_eq!(spiked[&BASELINE_PO2], figure / 8 * 9);
+            figure = spiked[&BASELINE_PO2];
+        }
+        // Unchanged is reported as such.
+        let mut same = LearnedPeaks::new();
+        learn_peak(&mut same, None, 37 * GIB, published);
+        assert!(!learn_peak(&mut same, None, 37 * GIB, published));
     }
 
     /// A failure is the host's when free commit was at the low-water bound during the proof and

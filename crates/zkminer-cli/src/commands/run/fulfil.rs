@@ -346,6 +346,7 @@ mod tests {
             duration: std::time::Duration::from_secs(1),
             cycles: 1 << 20,
             succinct: None,
+            host_peaks: None,
         }
     }
 
