@@ -643,9 +643,15 @@ mod nonce_jam_page_tests {
     fn a_jam_with_locks_held_says_what_to_do() {
         let page = super::nonce_jam_page(Some(42), 2, 4_000_000_000, Some("10:00 UTC".into()));
         assert_eq!(crate::logging::page_code(&page), "NONCE-JAMMED");
-        assert!(page.contains("nonce 42") && page.contains("4.00 gwei"), "{page}");
+        assert!(
+            page.contains("nonce 42") && page.contains("4.00 gwei"),
+            "{page}"
+        );
         assert!(page.contains("raise fee_ceiling_gwei") && page.contains("before 10:00 UTC"));
-        assert!(page.contains("2 lock(s)") && page.contains("slashed"), "{page}");
+        assert!(
+            page.contains("2 lock(s)") && page.contains("slashed"),
+            "{page}"
+        );
     }
 }
 
@@ -7998,7 +8004,9 @@ pub async fn run(
     // through) say why up front, whatever the chain answers below; the check itself then refuses the
     // adapter with the same text on every re-check.
     if let Some(missing) = risc0_verifier_pin_startup_notice(risc0_seal_selector()) {
-        tracing::error!("PAGE: RISC0-UNVERIFIED — risczero.groth16.v1 cannot be served yet — {missing}");
+        tracing::error!(
+            "PAGE: RISC0-UNVERIFIED — risczero.groth16.v1 cannot be served yet — {missing}"
+        );
     }
     splash.status("Verifying the RISC Zero verifier contract");
     // NOT fatal: a held lock must still be recovered (fulfilled, kept through a Disabled window, or
@@ -14571,7 +14579,12 @@ async fn miner_brain(
                     .collect();
                 tracing::error!(
                     "{}",
-                    nonce_jam_page(nonce, in_flight.len(), client.fee_ceiling, start_by(cutoffs))
+                    nonce_jam_page(
+                        nonce,
+                        in_flight.len(),
+                        client.fee_ceiling,
+                        start_by(cutoffs)
+                    )
                 );
             }
             if tick_count.is_multiple_of(WEDGE_CHECK_TICKS) {

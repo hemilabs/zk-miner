@@ -5076,7 +5076,9 @@ mod tests {
             "no answer within 10 s",
         );
         assert!(page.starts_with("PAGE: LOW-IL-WORKER-FAILED (sp1, zkminer-prove-sp1-cuda.exe)"));
-        assert!(page.contains("zkminer doctor") && page.contains("Do not run the workers at Medium"));
+        assert!(
+            page.contains("zkminer doctor") && page.contains("Do not run the workers at Medium")
+        );
         assert!(!page.contains("runs every worker at Medium"), "{page}");
     }
 

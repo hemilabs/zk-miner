@@ -2669,10 +2669,13 @@ mod tests {
             _ => None,
         });
         assert_eq!(report.warnings, 2, "{:?}", report.lines);
-        assert!(report.lines.iter().any(|l| l.2.contains("ZKMINER_MIN_AVAILABLE_VRAM_MB=\"0\"")
-            && l.2.contains("spilling")));
-        assert!(report.lines.iter().any(|l| l.2.contains("ZKMINER_CRASH_DUMP")
-            && l.2.contains("signing key")));
+        assert!(report.lines.iter().any(
+            |l| l.2.contains("ZKMINER_MIN_AVAILABLE_VRAM_MB=\"0\"") && l.2.contains("spilling")
+        ));
+        assert!(report
+            .lines
+            .iter()
+            .any(|l| l.2.contains("ZKMINER_CRASH_DUMP") && l.2.contains("signing key")));
     }
 
     /// The workers' copy of the flag rules and of their overrides' table (they do not depend on

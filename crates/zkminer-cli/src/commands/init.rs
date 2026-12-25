@@ -767,7 +767,9 @@ mod tests {
     /// copied address against, not the lowercase `Debug` form it accepts unchecked.
     #[test]
     fn the_funding_address_is_shown_checksummed() {
-        let a: Address = "0x52908400098527886e0f7030069857d2e4169ee7".parse().unwrap();
+        let a: Address = "0x52908400098527886e0f7030069857d2e4169ee7"
+            .parse()
+            .unwrap();
         let hint = address_hint(a);
         assert_eq!(hint, " (0x52908400098527886E0F7030069857D2E4169EE7)");
         assert!(funding_steps("testnet", &hint)

@@ -1214,8 +1214,14 @@ mod tests {
         assert!(u.contains("neither fulfilled nor released"));
         // The cutoff is the slash time (the journal's cutoff has the grace in it), and the page
         // says what to do and what a restart buys.
-        assert!(!u.contains("cutoff plus grace") && u.contains("slash opens then"), "{u}");
-        assert!(u.contains("stop --keep-locks") && u.contains("same endpoint gains nothing"), "{u}");
+        assert!(
+            !u.contains("cutoff plus grace") && u.contains("slash opens then"),
+            "{u}"
+        );
+        assert!(
+            u.contains("stop --keep-locks") && u.contains("same endpoint gains nothing"),
+            "{u}"
+        );
         let r = describe(
             &Action::AtRisk {
                 job: B256::repeat_byte(1),

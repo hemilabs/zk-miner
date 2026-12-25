@@ -2265,9 +2265,7 @@ impl MinerState {
                 .chars()
                 .filter_map(|c| match c {
                     '\n' | '\r' | '\t' => Some(' '),
-                    c if c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c) => {
-                        None
-                    }
+                    c if c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c) => None,
                     c => Some(c),
                 })
                 .collect();

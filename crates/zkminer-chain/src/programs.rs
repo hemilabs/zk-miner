@@ -2024,11 +2024,23 @@ mod security_tests {
         assert_eq!(super::sanitize_log("a\r\nb\x1b[31mc\td"), "ab[31mc\td");
         // Bidi overrides/isolates (Cf) and line/paragraph separators (Zl/Zp) stripped.
         for bad in [
-            '\u{202E}', '\u{2066}', '\u{200F}', '\u{061C}', '\u{2028}', '\u{2029}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{200F}',
+            '\u{061C}',
+            '\u{2028}',
+            '\u{2029}',
             // Invisible: zero-width, joiners, the BOM, the soft hyphen, variation selectors and
             // tag characters draw as nothing.
-            '\u{200B}', '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{00AD}', '\u{FE0F}',
-            '\u{E0041}', '\u{E007F}', '\u{E0100}',
+            '\u{200B}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{FEFF}',
+            '\u{00AD}',
+            '\u{FE0F}',
+            '\u{E0041}',
+            '\u{E007F}',
+            '\u{E0100}',
         ] {
             let input = format!("safe{bad}text");
             let out = super::sanitize_log(&input);

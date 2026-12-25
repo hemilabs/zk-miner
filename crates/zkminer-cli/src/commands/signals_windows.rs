@@ -546,8 +546,14 @@ mod tests {
         assert!(page.starts_with("PAGE: LOCKS-KEPT — "), "{page}");
         assert_eq!(crate::logging::page_code(&page), "LOCKS-KEPT");
         let by = crate::commands::run::start_by([now + 3_600]).unwrap();
-        assert!(page.contains(&format!("START IT AGAIN by {by} at the latest")), "{page}");
-        assert!(page.contains("with 2 lock(s) held") && page.contains("as a service"), "{page}");
+        assert!(
+            page.contains(&format!("START IT AGAIN by {by} at the latest")),
+            "{page}"
+        );
+        assert!(
+            page.contains("with 2 lock(s) held") && page.contains("as a service"),
+            "{page}"
+        );
         let unusable = locks_kept_page(0, &[], true);
         assert!(unusable.contains("locks may be held") && unusable.contains("AGAIN soon"));
     }

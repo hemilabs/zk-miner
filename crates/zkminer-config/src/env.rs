@@ -127,7 +127,8 @@ fn whole(value: &str, lifted: fn(u64) -> bool) -> bool {
 pub const LIFTED_LIMITS: &[LiftedLimit] = &[
     LiftedLimit {
         name: "ZKMINER_MIN_AVAILABLE_VRAM_MB",
-        limit: "every free-VRAM check: the free memory a card must have, risc0's per-size need and, \
+        limit:
+            "every free-VRAM check: the free memory a card must have, risc0's per-size need and, \
                 on Windows, the margin that keeps a proof from spilling into system memory and \
                 running past its deadline (0 lifts it)",
         lifted_by: |v| whole(v, |n| n == 0),
@@ -355,7 +356,11 @@ mod tests {
             ]
         );
         let lifts = |name: &str, v: &str| {
-            (LIFTED_LIMITS.iter().find(|l| l.name == name).unwrap().lifted_by)(v)
+            (LIFTED_LIMITS
+                .iter()
+                .find(|l| l.name == name)
+                .unwrap()
+                .lifted_by)(v)
         };
         assert!(lifts("ZKMINER_CRASH_DUMP", "1") && !lifts("ZKMINER_CRASH_DUMP", "0"));
         assert!(!lifts("ZKMINER_ELF_FETCH_TIMEOUT_SECS", "60"));

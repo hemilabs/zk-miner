@@ -1104,7 +1104,10 @@ mod tests {
             assert_eq!(event_id(code), *id, "{code}");
         }
         let mut seen = std::collections::HashSet::new();
-        assert!(ids.iter().all(|(_, id)| seen.insert(*id)), "an id used twice: {ids:?}");
+        assert!(
+            ids.iter().all(|(_, id)| seen.insert(*id)),
+            "an id used twice: {ids:?}"
+        );
         let mut table = String::from("| Code | Event id |\n|---|---|\n");
         for (code, id) in &ids {
             table.push_str(&format!("| `{code}` | {id} |\n"));
@@ -1161,14 +1164,19 @@ mod tests {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let broker_process = path.to_string_lossy().contains("zkminer-witness-broker")
                 && NOT_THE_MINER.contains(&name.as_str());
-            let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n");
             let lines: Vec<&str> = text.lines().collect();
             let mut i = 0;
             while i < lines.len() {
                 let line = lines[i];
                 // A test module: skipped to its closing brace, at its own indentation.
                 if line.trim() == "#[cfg(test)]" {
-                    if let Some(next) = lines.get(i + 1).filter(|l| l.trim_start().starts_with("mod ")) {
+                    if let Some(next) = lines
+                        .get(i + 1)
+                        .filter(|l| l.trim_start().starts_with("mod "))
+                    {
                         let indent = &next[..next.len() - next.trim_start().len()];
                         let close = format!("{indent}}}");
                         i += 2;
@@ -1475,16 +1483,27 @@ mod tests {
         let dir = temp_dir("stamp-after-ack");
         let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
         // No acknowledgement: the clock's time.
-        assert_eq!(page_stamp(&dir, at("2026-12-24T10:00:00Z")), "2026-12-24T10:00:00Z");
+        assert_eq!(
+            page_stamp(&dir, at("2026-12-24T10:00:00Z")),
+            "2026-12-24T10:00:00Z"
+        );
         write_ack(&dir, at("2026-12-24T12:00:00Z")).unwrap();
         // The clock set back two hours: stamped one second after the acknowledgement.
         let stamp = page_stamp(&dir, at("2026-12-24T10:00:05Z"));
         assert_eq!(stamp, "2026-12-24T12:00:01Z");
-        append_page(&dir, &format!("{stamp} PAGE: LOCK-AT-RISK 0x1 — x"), PAGES_CAP).unwrap();
+        append_page(
+            &dir,
+            &format!("{stamp} PAGE: LOCK-AT-RISK 0x1 — x"),
+            PAGES_CAP,
+        )
+        .unwrap();
         let pages = read_pages(&dir);
         assert!(pages.iter().all(|(t, _)| *t > read_ack(&dir)), "{pages:?}");
         // Later than the acknowledgement: the clock's time again.
-        assert_eq!(page_stamp(&dir, at("2026-12-24T13:00:00Z")), "2026-12-24T13:00:00Z");
+        assert_eq!(
+            page_stamp(&dir, at("2026-12-24T13:00:00Z")),
+            "2026-12-24T13:00:00Z"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

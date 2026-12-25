@@ -351,7 +351,8 @@ fn pages_report_at(dir: &Path, ack: bool, now: i64) -> Pages {
             }
         }
         if !earlier.is_empty() {
-            lines.push("  Before these, unacknowledged until now (the latest of each code):".into());
+            lines
+                .push("  Before these, unacknowledged until now (the latest of each code):".into());
         }
         earlier.sort_by_key(|(_, at, ..)| *at);
         for (code, at, line, more) in earlier {
@@ -980,11 +981,18 @@ mod tests {
         let past = held_locks(&Ok(j), now, Some(false));
         assert!(past.harmful, "{:?}", past.lines);
         assert!(
-            past.lines[1].contains("1 lock(s) passed their cutoff") && past.lines[1].contains("Start the"),
+            past.lines[1].contains("1 lock(s) passed their cutoff")
+                && past.lines[1].contains("Start the"),
             "{:?}",
             past.lines
         );
-        assert_eq!(exit_code(&past, &pages_report(&std::env::temp_dir().join("zkminer-sl1-none"), false)), 2);
+        assert_eq!(
+            exit_code(
+                &past,
+                &pages_report(&std::env::temp_dir().join("zkminer-sl1-none"), false)
+            ),
+            2
+        );
         // With a miner running, it settles them: not harmful.
         let mut j = JobJournal::default();
         j.record_claim_intent(B256::repeat_byte(3), now - 600, None);
@@ -1123,7 +1131,8 @@ mod tests {
     /// with a count of the others, and the marks say what was new before the acknowledgement.
     #[test]
     fn ack_shows_every_page_it_acknowledges() {
-        let dir = std::env::temp_dir().join(format!("zkminer-status-ackall-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("zkminer-status-ackall-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut log = String::from(
@@ -1132,7 +1141,9 @@ mod tests {
              2026-11-21T09:02:00Z PAGE: FUNDS-SHORT — second\n",
         );
         for n in 0..12 {
-            log.push_str(&format!("2026-11-21T10:{n:02}:00Z PAGE: CHAIN-UNREACHABLE — {n}\n"));
+            log.push_str(&format!(
+                "2026-11-21T10:{n:02}:00Z PAGE: CHAIN-UNREACHABLE — {n}\n"
+            ));
         }
         std::fs::write(dir.join("pages.log"), &log).unwrap();
         let now = chrono::DateTime::parse_from_rfc3339("2026-11-21T11:00:00Z")
@@ -1142,16 +1153,26 @@ mod tests {
         assert_eq!(pages_report_at(&dir, false, now).shown.len(), PAGES_SHOWN);
         let acked = pages_report_at(&dir, true, now);
         let text = acked.lines.join("\n");
-        assert!(text.contains("[new] 2026-11-21T09:00:00Z PAGE: SLASHED"), "{text}");
+        assert!(
+            text.contains("[new] 2026-11-21T09:00:00Z PAGE: SLASHED"),
+            "{text}"
+        );
         assert!(
             text.contains("FUNDS-SHORT — second (and 1 earlier FUNDS-SHORT page(s))")
                 && !text.contains("FUNDS-SHORT — first"),
             "{text}"
         );
         // Two CHAIN-UNREACHABLE pages before the last ten: one line for them.
-        assert!(text.contains("— 1 (and 1 earlier CHAIN-UNREACHABLE page(s))"), "{text}");
+        assert!(
+            text.contains("— 1 (and 1 earlier CHAIN-UNREACHABLE page(s))"),
+            "{text}"
+        );
         assert_eq!(acked.unacked, 0);
-        assert!(acked.shown.iter().all(|(_, _, new)| *new), "{:?}", acked.shown);
+        assert!(
+            acked.shown.iter().all(|(_, _, new)| *new),
+            "{:?}",
+            acked.shown
+        );
         // Once acknowledged, nothing older is shown again.
         assert_eq!(pages_report_at(&dir, true, now).shown.len(), PAGES_SHOWN);
         let _ = std::fs::remove_dir_all(&dir);
