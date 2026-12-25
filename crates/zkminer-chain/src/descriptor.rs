@@ -482,16 +482,17 @@ async fn decode_descriptor_from_tx(
         .await
         .context("Failed to fetch submitting transaction")?;
     let raw = raw.ok_or_else(|| anyhow::anyhow!("Transaction {} not found", tx_hash))?;
-    // The tx EXISTS (the node returned it); a missing or unparsable `input` cannot heal.
+    // A missing or unparsable `input` is the endpoint's answer, not the chain's: every transaction
+    // carries its calldata, so this is a broken or lying node (a proxy that renames or truncates
+    // the field, an answer for another hash), and another read may heal it. Not a permanent
+    // verdict: for a lock this miner holds that would be a release on an endpoint's word alone.
     let calldata: Bytes = raw
         .get("input")
         .and_then(|v: &serde_json::Value| v.as_str())
-        .ok_or_else(|| undecodable(format!("submitting tx {tx_hash} carries no `input` field")))?
+        .ok_or_else(|| anyhow::anyhow!("submitting tx {tx_hash}: the answer carries no `input`"))?
         .parse()
         .map_err(|e| {
-            undecodable(format!(
-                "submitting tx {tx_hash} has unparsable `input`: {e}"
-            ))
+            anyhow::anyhow!("submitting tx {tx_hash}: the answer's `input` does not parse: {e}")
         })?;
     let calldata = &calldata[..];
     // `to` is null for a contract creation; an address that does not parse is treated the same (not
