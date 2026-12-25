@@ -7121,10 +7121,33 @@ pub async fn run(
     // Resolve the RISC Zero groth16 seal selector (config override or the linked risc0's default,
     // 0x2f34b762 for 3.2) BEFORE verifying it against the live verifier: verifying the default while seals are
     // later prefixed with an override would pass the check and then revert every fulfil.
+    // One that does not parse does not end a start with locks on record (they would go undriven
+    // to their slash): the run drives them on the linked risc0's selector, the only one its
+    // workers' proofs verify under, and claims nothing.
     let sel = match config.prover.risc0_groth16_selector.as_deref() {
-        Some(s) => parse_seal_selector(s).ok_or_else(|| {
-            anyhow::anyhow!("prover.risc0_groth16_selector {s:?} is not a 4-byte hex selector")
-        })?,
+        Some(s) => match parse_seal_selector(s) {
+            Some(sel) => sel,
+            None => {
+                let why = crate::logging::clean_line(&format!(
+                    "prover.risc0_groth16_selector {s:?} is not a 4-byte hex selector"
+                ));
+                if !locks.any() {
+                    tracing::error!("PAGE: CONFIG-REFUSED — the miner did not start: {why}");
+                    anyhow::bail!("{why}");
+                }
+                HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                let default = risc0_groth16_default_selector();
+                let page = format!(
+                    "PAGE: CONFIG-REFUSED — {why}. The locks on record are driven (RISC Zero seals \
+                     carry the linked risc0's selector 0x{}) and nothing new is claimed: fix or \
+                     remove the setting and start the miner again",
+                    alloy::hex::encode(default)
+                );
+                tracing::error!("{page}");
+                note_page(page);
+                default
+            }
+        },
         None => risc0_groth16_default_selector(),
     };
     let _ = SEAL_SELECTOR.set(sel);
@@ -29621,6 +29644,21 @@ async fn release_and_clean_with_nonce(",
             .find("zkminer_strategy::queue::plan_admission(")
             .expect("before it plans");
         assert!(plan > 0);
+    }
+
+    /// A malformed `prover.risc0_groth16_selector` ends a start only with no lock on record; with
+    /// locks it runs held-locks-only on the linked selector, paged.
+    #[test]
+    fn a_malformed_selector_does_not_leave_held_locks_undriven() {
+        let run = body(include_str!("run.rs"), "\npub async fn run(");
+        let at = run
+            .find("Some(s) => match parse_seal_selector(s) {")
+            .expect("the selector parse");
+        let arm = &run[at..at + 1500];
+        assert!(arm.contains("if !locks.any() {"));
+        assert!(arm.contains("HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);"));
+        assert!(arm.contains("note_page(page);"));
+        assert!(!run.contains("is not a 4-byte hex selector\")\n        })?,"));
     }
 
     /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
