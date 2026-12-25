@@ -663,7 +663,10 @@ executor:
   some CPUs. The ioctl forms of metadata writes (`FS_IOC_SETFLAGS`,
   `FS_IOC_FSSETXATTR`, `FS_IOC_SETVERSION`, their 32-bit twins, `FS_IOC_ENABLE_VERITY`) are
   refused like the rest.
-- **Ending.** Nothing a worker started outlives it. Where the miner runs in a cgroup delegated to
+- **Ending.** No process a worker started outlives it. (What is not a process can: a System V
+  shared-memory segment, message queue or semaphore set a worker made stays when the worker and
+  its cgroup are gone; see "System V IPC of an inline worker" under Known limits.) Where the
+  miner runs in a cgroup delegated to
   it (as witness jobs need: a systemd service with `Delegate=yes`, such as
   `contrib/zkminer.service` with `Delegate=cpu memory pids`, or
   `systemd-run --user --scope -p Delegate=yes`), each worker starts in a cgroup of its own below
@@ -1259,6 +1262,29 @@ no second one):
   costs one reverted fulfil's gas and the release penalty of that lock. A single-leg Keccak STARK
   proof carries no Groth16 seal; its receipt is re-proven by the CPU unit and that result is
   verified.
+- **System V IPC of an inline worker (Linux).** The confinement of the inline workers and of
+  SP1's server leaves the System V IPC calls open (`shmget` and `shmat`, message queues,
+  semaphores): it has not been shown that the GPU runtimes do without them, and Landlock has no
+  say over them. (The witness sandboxes refuse them.) A guest that escaped its executor in such a
+  worker can therefore:
+  - leave memory behind. A shared-memory segment is charged to the worker's cgroup while the
+    cgroup exists, but it is not a process: ending the worker (`cgroup.kill`, the reaper) does
+    not remove it, and with the kernel's default `kernel.shm_rmid_forced=0` it stays, with its
+    pages, until `ipcrm` or a reboot, outside every worker's memory ceiling. One worker's life
+    can leave up to its ceiling behind, and each worker started after it that meets such a guest
+    as much again: the host's free memory shrinks, the miner claims less, and proofs already
+    claimed can fail for memory. On a host that only mines, set `kernel.shm_rmid_forced=1` (in
+    `/etc/sysctl.d`): a segment then goes with the last process attached to it, so with the
+    worker. (It breaks programs that expect a segment to outlive its processes.) `ipcs -m -p`
+    lists what is left and the pid that made each; `ipcrm -m <id>` removes one;
+  - reach every System V segment, queue and semaphore set of the miner's user by key or id,
+    whatever Landlock grants. Another program of that user that keeps data in one (the MIT-SHM
+    images of an X11 session, a database) can be read or changed, and two confined workers can
+    pass data to each other this way: one more reason to run the miner as a user that runs
+    nothing else.
+
+  It cannot reach another user's objects (their permission bits hold), and none of this opens a
+  file, a socket, another process's memory or the key.
 - **SP1's shared memory.** SP1's executor shares the guest's memory and trace ring with its runner
   process through memfds, which have no name. That hides them from confined processes only: an
   unconfined process of the same uid (the miner, a worker before it confines itself, `rocm-smi`, or
