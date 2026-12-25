@@ -9,7 +9,12 @@
 //! given back when its proof is over (its card is released) or its claim does not land.
 //!
 //! The same reading tells a failed inline proof attempt that this host's disk could not hold its
-//! segments ([`inline_short`]) from a failure of the job's, which no worker text can fake.
+//! segments ([`inline_short`]) from a failure of the job's, which no worker text can fake. Space a
+//! worker's directory still holds when its proof has failed is the job's (a worker empties its
+//! directory when a proof ends; a killed one's goes when the next worker starts): a guest that broke
+//! out of its worker and filled the disk from there before failing reads as the job's failure, not
+//! as this host's full disk. On Windows the same goes for what the Low workers' own directories grew
+//! by during the attempt ([`AttemptDisk`]), which every Low worker may write.
 //!
 //! On Windows the page file grows into the same free space: a claim's commit figures do not count
 //! on it growing into the space reserved here ([`disk_held`], `memory::claim_commit_figures`).
@@ -217,21 +222,155 @@ pub(crate) fn reserved(jid: B256) -> Option<u64> {
 /// Whether this host's segment disk, as it reads now, is short of room for an inline proof of
 /// `cycles` sized cycles beside the other reservations: a failed attempt then failed for want of
 /// this host's disk, whatever its worker said. `false` where it cannot be read.
-pub(crate) fn inline_short(jid: B256, cycles: u64) -> bool {
-    inline_root().is_some_and(|root| short_in(&existing(root), jid, inline_need(cycles)))
+///
+/// What the workers' segment directories hold counts as room ([`workers_bytes`]): the failed
+/// proof's worker empties its own when the proof ends, a killed worker's goes when the next starts,
+/// and another proof's files are within its reservation, which is counted whole. So a disk that a
+/// worker filled from its own directory does not read short; one that something else filled does.
+/// `attempt`: what the Low workers' directories held when the attempt began (Windows).
+pub(crate) fn inline_short(jid: B256, cycles: u64, attempt: &AttemptDisk) -> bool {
+    inline_root().is_some_and(|root| {
+        let credit = workers_bytes(root).saturating_add(attempt.grown());
+        short_in(&existing(root), jid, inline_need(cycles), credit)
+    })
 }
 
 /// [`inline_short`] for a witness proof: whether the segment disk under `dir`, as it reads now, is
 /// short of `need` bytes (its measured segments) beside the other reservations.
 #[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn short_under(dir: &Path, jid: B256, need: u64) -> bool {
-    short_in(&existing(dir), jid, need)
+    short_in(&existing(dir), jid, need, 0)
 }
 
-/// Whether `need` bytes for `jid` do not fit under `dir` now beside the other reservations.
-fn short_in(dir: &Path, jid: B256, need: u64) -> bool {
+/// Whether `need` bytes for `jid` do not fit under `dir` now beside the other reservations, with
+/// `credit` bytes that are not this host's shortage added to its free space.
+fn short_in(dir: &Path, jid: B256, need: u64, credit: u64) -> bool {
     let others = with_reserved(|r| others_of(r, jid));
-    free_bytes(dir).is_ok_and(|free| !segments_fit(need, others, free))
+    free_bytes(dir).is_ok_and(|free| !segments_fit(need, others, free.saturating_add(credit)))
+}
+
+/// The room an SP1 proof's files need in the workers' temporary directory (its Groth16 wrap writes
+/// its witness and proof there): under this free, a failed SP1 attempt failed for want of this
+/// host's disk.
+pub(crate) const SP1_TMP_FLOOR_BYTES: u64 = 1 << 30;
+
+/// The SP1 counterpart of [`inline_short`]: the volume of the workers' temporary directory has
+/// under [`SP1_TMP_FLOOR_BYTES`] free, counting what the Low workers' directories grew by during the
+/// attempt as room (`attempt`). `false` where it cannot be read.
+pub(crate) fn sp1_short(attempt: &AttemptDisk) -> bool {
+    let dir = existing(&workers_tmp());
+    free_bytes(&dir).is_ok_and(|free| free.saturating_add(attempt.grown()) < SP1_TMP_FLOOR_BYTES)
+}
+
+/// Where the workers write their temporary files: on Windows the Low workers' `tmp` (their `TMP`),
+/// elsewhere this process's temporary directory, which they inherit.
+fn workers_tmp() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(local) = dirs::data_local_dir() {
+        return local.join("zkminer").join("worker").join("tmp");
+    }
+    std::env::temp_dir()
+}
+
+/// What the directories every Low worker may write held when a proof attempt began (Windows; 0
+/// elsewhere, where a worker writes only its own directories): what they grew by until the attempt
+/// failed is the attempt's, not this host's shortage.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AttemptDisk {
+    low_before: Option<u64>,
+}
+
+impl AttemptDisk {
+    /// Read at the start of an attempt.
+    pub(crate) fn now() -> Self {
+        Self {
+            low_before: low_dirs_bytes(),
+        }
+    }
+
+    /// How much the Low workers' directories grew since [`Self::now`].
+    fn grown(&self) -> u64 {
+        match (self.low_before, low_dirs_bytes()) {
+            (Some(before), Some(now)) => now.saturating_sub(before),
+            _ => 0,
+        }
+    }
+}
+
+/// What the directories the miner makes for every Low worker to write hold (Windows): those under
+/// `%LOCALAPPDATA%\zkminer\worker` (their temporary and cache directories) and SP1's Groth16 queue
+/// (`~/.zkminer/locks`). (The risc0 segment directories are counted apart: [`workers_bytes`].)
+fn low_dirs_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let base = dirs::data_local_dir()?.join("zkminer").join("worker");
+        let queue =
+            dirs::home_dir().map(|h| zkminer_prover_protocol::types::sp1_groth16_queue_dir(&h));
+        Some(std::iter::once(base).chain(queue).fold(0u64, |sum, d| {
+            sum.saturating_add(tree_bytes(&d, TREE_ENTRIES))
+        }))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// The most directory entries one reading walks (a reading that reaches it counts what it saw):
+/// about 0.1 s on NTFS (measured: 5,000 entries listed with their sizes in 7 ms).
+const TREE_ENTRIES: usize = 50_000;
+
+/// What the workers' segment directories under `root` hold: those named as a worker names its own
+/// (`<pid>-<start>`, or `<pid>`), whose files a worker empties at the end of each proof or the next
+/// worker removes once it is gone. Anything else there is not counted.
+fn workers_bytes(root: &Path) -> u64 {
+    let mut sum = 0u64;
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let named = entry.file_name().to_str().is_some_and(worker_dir_name);
+        // `file_type` does not follow a link: a link is not counted, nor walked.
+        if named
+            && entry
+                .file_type()
+                .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+        {
+            sum = sum.saturating_add(tree_bytes(&entry.path(), TREE_ENTRIES));
+        }
+    }
+    sum
+}
+
+/// Whether `name` is a worker's segment directory's: `<pid>-<start>` or `<pid>`, digits only.
+fn worker_dir_name(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match name.split_once('-') {
+        Some((pid, start)) => digits(pid) && digits(start),
+        None => digits(name),
+    }
+}
+
+/// The bytes of the files below `dir`, walking at most `budget` entries and following no link.
+fn tree_bytes(dir: &Path, budget: usize) -> u64 {
+    let mut sum = 0u64;
+    let mut left = budget;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if left == 0 {
+                return sum;
+            }
+            left -= 1;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                sum = sum.saturating_add(entry.metadata().map_or(0, |m| m.len()));
+            }
+        }
+    }
+    sum
 }
 
 /// The drive (`C:`) of the volume holding `dir`, where that volume is mounted at a drive's root
@@ -371,14 +510,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let free = free_bytes(dir.path()).unwrap();
         let (job, other) = (B256::repeat_byte(0x6a), B256::repeat_byte(0x6b));
-        assert!(!short_in(dir.path(), job, 1 << 20));
-        assert!(short_in(dir.path(), job, free));
+        assert!(!short_in(dir.path(), job, 1 << 20, 0));
+        assert!(short_in(dir.path(), job, free, 0));
         // Room taken by another proof's reservation counts; the job's own does not.
         reserve(other, free.saturating_sub(SEGMENT_FLOOR_BYTES));
-        assert!(short_in(dir.path(), job, 1 << 30));
+        assert!(short_in(dir.path(), job, 1 << 30, 0));
         release(other);
         reserve(job, free.saturating_sub(SEGMENT_FLOOR_BYTES));
-        assert!(!short_in(dir.path(), job, 1 << 20));
+        assert!(!short_in(dir.path(), job, 1 << 20, 0));
         release(job);
     }
 
@@ -388,6 +527,63 @@ mod tests {
         assert_eq!(inline_need(u64::MAX), u64::MAX);
         let missing = Path::new("/definitely/not/here/inline");
         assert_eq!(existing(missing), Path::new("/"));
+    }
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::super::witness::policy::SEGMENT_FLOOR_BYTES;
+    use super::*;
+
+    /// A worker that filled the disk from its own segment directory before its proof failed: the
+    /// space its directory holds is the job's, so the disk does not read short for want of it. A
+    /// file elsewhere under the root, or behind a link, is not counted.
+    #[test]
+    fn a_disk_a_worker_filled_from_its_own_directory_is_not_short() {
+        let _serial = serial();
+        let root = tempfile::tempdir().unwrap();
+        let own = root.path().join("4242-133700000000000000");
+        std::fs::create_dir_all(own.join("witness")).unwrap();
+        // A small stand-in for the file a guest would grow to the volume's free space (measured:
+        // SetEndOfFile of 512 MiB in 0.1 ms); the credit is what is found, whatever its size.
+        let planted = 32 << 20;
+        std::fs::write(own.join("witness").join("fill"), vec![0u8; planted]).unwrap();
+        std::fs::write(own.join("segment-0"), vec![0u8; 1000]).unwrap();
+        std::fs::create_dir(root.path().join("not-a-worker")).unwrap();
+        std::fs::write(root.path().join("not-a-worker").join("x"), vec![0u8; 5000]).unwrap();
+        std::fs::write(root.path().join("123"), vec![0u8; 7000]).unwrap();
+        assert_eq!(workers_bytes(root.path()), planted as u64 + 1000);
+        // The decision: with the planted space counted back, the job's segments fit; without it
+        // they would not.
+        let free = free_bytes(root.path()).unwrap();
+        let job = B256::repeat_byte(0x7c);
+        let need = free.saturating_sub(SEGMENT_FLOOR_BYTES) + (8 << 20);
+        assert!(short_in(root.path(), job, need, 0));
+        assert!(!short_in(
+            root.path(),
+            job,
+            need,
+            workers_bytes(root.path())
+        ));
+    }
+
+    #[test]
+    fn worker_directories_are_told_by_their_names() {
+        assert!(worker_dir_name("4242-133700000000000000"));
+        assert!(worker_dir_name("4242"));
+        for name in ["inline", "4242-", "-1", "42a-1", "", "0xab"] {
+            assert!(!worker_dir_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tree_walk_stops_at_its_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            std::fs::write(dir.path().join(format!("{i}")), [0u8; 10]).unwrap();
+        }
+        assert_eq!(tree_bytes(dir.path(), 1000), 100);
+        assert!(tree_bytes(dir.path(), 3) <= 30);
     }
 }
 
@@ -427,6 +623,26 @@ mod windows_tests {
             .map_or(0, |(_, b)| *b);
         release(job);
         assert!(held >= before + (1 << 20), "{held} {before}");
+    }
+
+    /// A junction in a worker's directory is not followed: what it points at is not counted.
+    #[test]
+    fn a_junction_is_not_counted() {
+        let root = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(target.path().join("big"), vec![0u8; 1 << 20]).unwrap();
+        let own = root.path().join("77-1");
+        std::fs::create_dir(&own).unwrap();
+        let link = own.join("j");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(target.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(workers_bytes(root.path()), 0);
+        std::fs::remove_dir(&link).unwrap();
     }
 
     /// The free-space read works here: a failed read refuses every inline risc0 claim.

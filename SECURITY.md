@@ -1126,7 +1126,12 @@ escape its executor:
   (and that server's pipe once it listens: the pipe is open to this user, whom the guest runs as),
   (through that server it can also report false progress for that worker's proof), and tamper with
   what is in the temporary and cache directories every Low worker shares (a poisoned kernel cache,
-  or a full disk), which can fail other jobs' proofs, and with what is in the `inline` folder of the
+  or a full disk), which can fail other jobs' proofs (a full disk also holds new claims,
+  and a proof that fails on it waits up to 5 minutes for room before its attempts count; a lock
+  released for it pays the release penalty, paged as the host's). Its own job's failure on a disk it
+  filled from its segment directory or those shared directories reads as the job's, not the
+  host's; filled from elsewhere the guest may write (`AppData\LocalLow`), it still reads as the
+  host's. And it can tamper with what is in the `inline` folder of the
   witness proofs' segment directory (`[retention] segment_dir`), where every risc0 worker's own
   directory is: it can read another proof's segments (the guest's memory) or spoil them, failing
   that proof. No DACL tells one Low worker from another (they are all the user at Low), so a

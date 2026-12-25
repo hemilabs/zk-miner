@@ -2060,12 +2060,19 @@ Worth knowing:
   saying why). Keep room there:
   an inline risc0 job is claimed only while its segments (estimated at 4 bytes per sized cycle)
   fit beside those of every proof planned or running, witness ones included, with 1 GiB to spare,
-  and a worker does not start a proof with under 1 GiB free. A proof that fails while the disk
-  has no room for its segments (a full disk or quota) is this host's failure: it is not held
-  against the job's program or submitter. Each proof empties its directory, and a worker that was
-  killed has its directory removed when the next one starts. That sweep tells a live worker by
-  its pid and start time in `/proc`. On another OS it cannot, and keeps every directory: remove a
-  killed worker's by hand. Workers that share one home from different pid namespaces (containers)
+  and a worker does not start a proof with under 1 GiB free (Windows included). A proof that fails
+  while the disk has no room for its segments (a full disk or quota) is this host's failure: it is
+  not held against the job's program or submitter, and the job waits for room, not counted as an
+  attempt, for up to 5 minutes in all (past that its attempts count again; a job released for it
+  is paged as the host's). The same goes for
+  an SP1 proof on Windows when the volume of the workers' temporary directory has under 1 GiB free.
+  Space a worker's own segment directory still holds when its proof failed, and (Windows) what the
+  Low workers' shared directories grew by during the attempt, counts as the job's: a guest that
+  broke out of its worker and filled the disk from there fails as the job's failure. Each proof
+  empties its directory, and a worker that was killed has its directory removed when the next one
+  starts. That sweep tells a live worker by its pid and start time (`/proc` on Linux, the
+  process's creation time on Windows). On another OS it cannot, and keeps every directory: remove
+  a killed worker's by hand. Workers that share one home from different pid namespaces (containers)
   cannot see each other and would remove each other's: give each its own home, or its own
   `[retention] segment_dir`.
 - **A card that proves nothing says why.** At startup the log lists, card by card, whether
