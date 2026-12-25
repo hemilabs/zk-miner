@@ -29,6 +29,8 @@ use tokio::time::Instant;
 use zkminer_netguard::{canonical_ip, NetMode, NetPolicy, Prefix};
 use zkminer_witness::ipc::SelfTestCheck;
 
+#[cfg(windows)]
+use super::handed::{held_bound, Handed, HELD_SWEEP_EVERY};
 use super::{
     request_budget, Malformed, Request, Response, Status, MAX_INFLIGHT, MAX_MISUSE, MISUSE_WINDOW,
     RATE_BURST, RATE_PER_SEC, REQUEST_LEN, RESOLVE_BUDGET, RESPONSE_LEN,
@@ -175,6 +177,9 @@ pub struct ConnectorStats {
     /// Sessions whose answer writer failed (the broker shut its reading side, or exited): nothing
     /// more is connected for them.
     pub answer_writes_failed: AtomicU64,
+    /// Windows: requests answered `RateLimited` because the broker still held as many connections
+    /// to their endpoint as it may at once (`connector::handed`).
+    pub held_limited: AtomicU64,
 }
 
 struct Bucket {
@@ -765,6 +770,18 @@ impl Connector {
         let stall = request_budget(self.connect_timeout);
         #[cfg(unix)]
         let mut writer = tokio::spawn(write_answers(sock.clone(), rx, in_flight.clone(), stall));
+        // Windows: the sockets handed over in this session that the broker still holds, counted
+        // against each endpoint's bound (`connector::handed`). Ended with the session.
+        #[cfg(windows)]
+        let handed = Arc::new(Mutex::new(Handed::new(
+            self.endpoints
+                .iter()
+                .map(|e| held_bound(e.ep.max_concurrency))
+                .collect(),
+            Instant::now(),
+        )));
+        #[cfg(windows)]
+        let mut held_limit_logged = false;
         #[cfg(windows)]
         let mut writer = tokio::spawn(write_answers(
             sock.clone(),
@@ -772,6 +789,8 @@ impl Connector {
             in_flight.clone(),
             stall,
             peer.pid(),
+            handed.clone(),
+            self.clone(),
         ));
         let mut writer_end: Option<Result<WriterEnd, tokio::task::JoinError>> = None;
         // Once the writer is gone (a failed write), when: from then on requests are still judged
@@ -781,6 +800,20 @@ impl Connector {
         // The requests being served: aborted when the session ends, so nothing is connected for
         // a broker that is gone or cut off.
         let mut tasks = JoinSet::new();
+        // Windows: what the broker let go of is closed here (until then this end keeps its
+        // connection open), every HELD_SWEEP_EVERY. Ends with the session, as the requests do.
+        #[cfg(windows)]
+        tasks.spawn({
+            let handed = handed.clone();
+            async move {
+                let mut every = tokio::time::interval(HELD_SWEEP_EVERY);
+                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    every.tick().await;
+                    lock(&handed).sweep(Instant::now());
+                }
+            }
+        });
         let mut misuse: VecDeque<Instant> = VecDeque::new();
         let mut frames = FrameReader::default();
         let end = loop {
@@ -896,6 +929,23 @@ impl Connector {
             let Some(slot) = slot else { continue };
             let me = self.clone();
             let index = index.unwrap_or_default();
+            // Windows: no further connection to an endpoint the broker already holds its bound of
+            // (nothing is connected for the request; the answer's own check is the exact one).
+            #[cfg(windows)]
+            if !lock(&handed).has_room(index, Instant::now()) {
+                self.stats.held_limited.fetch_add(1, Ordering::Relaxed);
+                self.stats.refused.fetch_add(1, Ordering::Relaxed);
+                if !std::mem::replace(&mut held_limit_logged, true) {
+                    tracing::warn!(
+                        endpoint = %self.endpoints[index].ep.alias,
+                        bound = held_bound(self.endpoints[index].ep.max_concurrency),
+                        "connector: the broker holds as many connections to this endpoint as it may at once; \
+                         it gets no more until it closes some (said once a session)"
+                    );
+                }
+                slot.send((Response::refused(req.id, Status::RateLimited), None));
+                continue;
+            }
             tasks.spawn(async move {
                 let (resp, fd) = me.clone().connect_for(index, req.id).await;
                 if resp.status == Status::Connected {
@@ -903,7 +953,7 @@ impl Connector {
                 } else {
                     me.stats.refused.fetch_add(1, Ordering::Relaxed);
                 }
-                slot.send((resp, fd));
+                slot.send((resp, fd.map(|fd| (fd, index))));
             });
         };
         drop(tx);
@@ -943,6 +993,21 @@ impl Connector {
                 if writer_end.is_none() {
                     let _ = writer.await;
                 }
+            }
+        }
+        // Windows: every connection the broker still holds is ended under it, however the session
+        // ended and whatever becomes of the broker (a socket an answer hands over from here on is
+        // ended as it is kept).
+        #[cfg(windows)]
+        {
+            let mut handed = lock(&handed);
+            let held = handed.len();
+            handed.end_all();
+            if held > 0 {
+                tracing::debug!(
+                    held,
+                    "connector: ended the connections the broker still held"
+                );
             }
         }
         // The last reference to the socket goes with this task (the writer's is gone): the broker
@@ -1129,8 +1194,9 @@ async fn connect_tcp(
     Ok(OwnedFd::from(stream.into_std()?))
 }
 
-/// One answer and the socket it carries.
-type Answer = (Response, Option<OwnedFd>);
+/// One answer and the socket it carries, with the index of the endpoint the socket is connected
+/// to.
+type Answer = (Response, Option<(OwnedFd, usize)>);
 
 /// Why the answer writer stopped.
 #[derive(Debug)]
@@ -1152,21 +1218,27 @@ async fn write_answers(
     in_flight: Arc<Mutex<HashSet<u64>>>,
     stall: Duration,
     #[cfg(windows)] pid: u32,
+    #[cfg(windows)] handed: Arc<Mutex<Handed<OwnedFd>>>,
+    #[cfg(windows)] connector: Arc<Connector>,
 ) -> WriterEnd {
     while let Some((resp, fd)) = rx.recv().await {
         lock(&in_flight).remove(&resp.id);
         #[cfg(unix)]
-        let written =
-            tokio::time::timeout(stall, write_response(&sock, &resp.encode(), fd.as_ref())).await;
+        let written = {
+            let fd = fd.as_ref().map(|(fd, _)| fd);
+            tokio::time::timeout(stall, write_response(&sock, &resp.encode(), fd)).await
+        };
+        // `fd` closes here: the broker's copy travels in the kernel's queue.
         #[cfg(windows)]
-        let written =
-            tokio::time::timeout(stall, write_response(&sock, &resp, fd.as_ref(), pid)).await;
+        let written = {
+            let frame = hand_over(&resp, fd, pid, &handed, &connector.stats);
+            tokio::time::timeout(stall, sock.send_all(&frame)).await
+        };
         match written {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return WriterEnd::Failed(e),
             Err(_) => return WriterEnd::Stalled,
         }
-        // `fd` closes here: the broker's copy travels in the kernel's queue.
     }
     WriterEnd::Done
 }
@@ -1273,30 +1345,49 @@ impl FrameReader {
     }
 }
 
-/// Windows: writes one answer, [`super::WIRE_RESPONSE_LEN`] bytes: the response and, when it
-/// carries a socket, a duplicate of it for process `pid` (`WSADuplicateSocketW`; the miner's copy
-/// closes with the answer). A socket that cannot be duplicated turns the answer into `Internal`.
+/// Windows: one answer as it is written, [`super::WIRE_RESPONSE_LEN`] bytes: the response and, when
+/// it carries a socket, a duplicate of it for process `pid` (`WSADuplicateSocketW`). The duplicate
+/// is a handle in that process from this call on, so the socket is kept in `handed` from here,
+/// whatever becomes of the write: counted against its endpoint's bound while the broker holds it,
+/// closed once it does not, ended with the session. A socket for an endpoint the broker already
+/// holds its bound of is not handed over (the answer becomes `RateLimited`, the connection is
+/// closed); one that cannot be duplicated turns the answer into `Internal`.
 #[cfg(windows)]
-async fn write_response(
-    sock: &Sock,
+fn hand_over(
     resp: &Response,
-    fd: Option<&OwnedFd>,
+    fd: Option<(OwnedFd, usize)>,
     pid: u32,
-) -> io::Result<()> {
+    handed: &Mutex<Handed<OwnedFd>>,
+    stats: &ConnectorStats,
+) -> [u8; super::WIRE_RESPONSE_LEN] {
     let mut frame = [0u8; super::WIRE_RESPONSE_LEN];
-    let resp = match fd.map(|s| crate::fdpass::share_socket(s, pid)) {
-        Some(Ok(info)) => {
-            frame[RESPONSE_LEN..].copy_from_slice(&info);
-            *resp
-        }
-        Some(Err(e)) => {
-            tracing::error!(id = resp.id, error = %e, "connector: duplicating a socket for the broker failed");
-            Response::refused(resp.id, Status::Internal)
-        }
+    let resp = match fd {
         None => *resp,
+        Some((socket, index)) => {
+            let mut handed = lock(handed);
+            if !handed.has_room(index, Instant::now()) {
+                // Counted as connected when it was made: it is a refusal after all.
+                stats.connected.fetch_sub(1, Ordering::Relaxed);
+                stats.refused.fetch_add(1, Ordering::Relaxed);
+                stats.held_limited.fetch_add(1, Ordering::Relaxed);
+                Response::refused(resp.id, Status::RateLimited)
+            } else {
+                match crate::fdpass::share_socket(&socket, pid) {
+                    Ok(info) => {
+                        frame[RESPONSE_LEN..].copy_from_slice(&info);
+                        handed.keep(index, socket);
+                        *resp
+                    }
+                    Err(e) => {
+                        tracing::error!(id = resp.id, error = %e, "connector: duplicating a socket for the broker failed");
+                        Response::refused(resp.id, Status::Internal)
+                    }
+                }
+            }
+        }
     };
     frame[..RESPONSE_LEN].copy_from_slice(&resp.encode());
-    sock.send_all(&frame).await
+    frame
 }
 
 /// Writes one response frame, with `fd` attached to its first byte.

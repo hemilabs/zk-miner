@@ -119,6 +119,91 @@ async fn connects_only_to_the_configured_endpoint_and_hands_the_socket_over() {
     assert_eq!(s.await.unwrap(), SessionEnd::Closed);
 }
 
+/// A broker holds at most its endpoint's bound of handed connections at once (here it makes a
+/// socket from each and keeps it): the next request is answered `RateLimited`, with nothing
+/// connected for it. Connections it closes close for the endpoint (the connector, which kept a
+/// handle to each, lets go at its next look) and make room again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broker_holds_its_bound_of_connections_and_closing_some_makes_room() {
+    let node = TcpListener::bind("127.0.0.1:0").unwrap();
+    node.set_nonblocking(true).unwrap();
+    let port = node.local_addr().unwrap().port();
+    let (c, _d) = connector_for(
+        &evm(
+            "n",
+            &format!("http://127.0.0.1:{port}"),
+            "cidrs = [\"127.0.0.1/32\"]\nmax_concurrency = 1",
+        ),
+        NetMode::DevPrivate,
+        vec![],
+    );
+    let bound = crate::connector::held_bound(1);
+    let (b, s) = session(&c);
+    let mut held = Vec::new();
+    for id in 0..bound as u64 {
+        let (resp, socket) = request(&b, &req(id, 0, port)).await.unwrap();
+        assert_eq!(resp.status, Status::Connected, "request {id}");
+        held.push(socket.expect("a socket"));
+    }
+    let accepted = |node: &TcpListener| {
+        let mut streams = Vec::new();
+        while let Ok((stream, _)) = node.accept() {
+            stream.set_nonblocking(true).unwrap();
+            streams.push(stream);
+        }
+        streams
+    };
+    let served = accepted(&node);
+    assert_eq!(served.len(), bound);
+    let (over, none) = request(&b, &req(100, 0, port)).await.unwrap();
+    assert_eq!((over.status, none.is_none()), (Status::RateLimited, true));
+    assert_eq!(c.stats.held_limited.load(Ordering::Relaxed), 1);
+    assert!(
+        accepted(&node).is_empty(),
+        "nothing is connected for a request over the bound"
+    );
+
+    // Still usable, each of them: the connector's own handle changes nothing for the broker.
+    held[0].write_all(b"ping").unwrap();
+    // It closes three: the endpoint sees them closed once the connector has looked, and three
+    // more requests are served, the one after them not.
+    held.drain(..3);
+    let closed = |served: &[std::net::TcpStream]| {
+        let mut byte = [0u8; 1];
+        served
+            .iter()
+            .filter(|s| matches!(s.peek(&mut byte), Ok(0)))
+            .count()
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    while closed(&served) < 2 {
+        assert!(Instant::now() < until, "closed for the endpoint in time");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The one written to has a byte to read first, then its end.
+    assert_eq!(closed(&served), 2);
+    for id in 200..203 {
+        let (resp, socket) = request(&b, &req(id, 0, port)).await.unwrap();
+        assert_eq!(resp.status, Status::Connected, "request {id}");
+        held.push(socket.expect("a socket"));
+    }
+    let (over, none) = request(&b, &req(300, 0, port)).await.unwrap();
+    assert_eq!((over.status, none.is_none()), (Status::RateLimited, true));
+
+    // The session ends with the broker still holding its sockets (here: this process): their
+    // connections are ended all the same.
+    let still_served = accepted(&node);
+    assert_eq!(still_served.len(), 3);
+    drop(b);
+    assert_eq!(s.await.unwrap(), SessionEnd::Closed);
+    let until = Instant::now() + Duration::from_secs(5);
+    while closed(&still_served) < 3 {
+        assert!(Instant::now() < until, "ended with the session");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(held);
+}
+
 /// A bad index or role/port is refused; past `MAX_MISUSE` within the window the broker is cut off
 /// and its pipe disconnected.
 #[tokio::test(flavor = "multi_thread")]

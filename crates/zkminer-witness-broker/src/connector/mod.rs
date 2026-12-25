@@ -78,8 +78,22 @@
 //! ([`crate::fdpass::BrokerPeer`]) for each session. Nothing travels the other way but requests.
 //! Without `seccomp` there is no filter on the broker's socket options (see the self-test's
 //! Windows notes).
+//!
+//! **Connections the broker holds.** The duplicate is a handle in the broker's process from the
+//! moment it is made, and keeps the connection open, used or not, until the broker closes it or
+//! ends; Windows caps no process's handles. So the connector keeps its own handle to every socket
+//! it hands over and reads from it whether the broker still holds one (`handed`): a broker may
+//! hold [`held_bound`] connections to an endpoint at once (twice its `max_concurrency` and
+//! [`HELD_SLACK`]: an honest broker's requests in progress and its idle pool), and at the bound
+//! its requests for that endpoint are answered [`Status::RateLimited`] until it closes some. A
+//! connection the broker closed closes for its peer when the connector next looks (every
+//! [`HELD_SWEEP_EVERY`]) and closes its own handle. When a session ends, the connector ends every
+//! connection its broker still holds (`shutdown`, which acts under the broker's handle too), so
+//! none outlives the session whatever becomes of the broker's process.
 
 pub mod client;
+#[cfg(windows)]
+mod handed;
 pub mod server;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -88,6 +102,8 @@ use std::time::Duration;
 use crate::egress::Role;
 
 pub use client::{ConnectError, ConnectorClient};
+#[cfg(windows)]
+pub use handed::{held_bound, HELD_SLACK, HELD_SWEEP_EVERY};
 pub use server::{Connector, CutOff, SessionEnd};
 
 /// Bytes in a request frame.

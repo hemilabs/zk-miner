@@ -973,7 +973,11 @@ its cap is ended (a moment after the fact, where a cgroup's `memory.max` refuses
 AppContainer without a network capability has no outbound connection and no loopback: the broker may
 create a socket, but its `connect` fails (`WSAEACCES`). The connector hands it connected sockets
 with `WSADuplicateSocketW` over named pipes the miner created, in place of `SCM_RIGHTS` over a
-Unix socket pair. There is no socket-option filter: a handed socket is connected already and
+Unix socket pair. A socket handed over that way is a handle in the broker's process from that
+moment and stays open for as long as the broker keeps it, used or not, and Windows caps no
+process's handles; so the connector keeps a handle of its own to each, sees from it whether the
+broker still holds one, hands over no more than twice an endpoint's `max_concurrency` plus eight at
+once, and ends every connection the broker still holds when its session ends. There is no socket-option filter: a handed socket is connected already and
 cannot be connected elsewhere, but the broker can still set options on it (`IP_OPTIONS` among
 them), which the Linux filter refuses. That is a weaker point of the Windows broker. See
 [docs/witness-construction-jobs.md](docs/witness-construction-jobs.md) §10.5 for the whole mapping
@@ -1400,6 +1404,9 @@ no second one):
 - **What a compromised broker can still do.** Within its sandbox, with the connector: open
   connections to the operator's configured endpoints only (at the paced rate), and send them
   anything — including requests its method sets would refuse, with the provider keys it holds.
+  It can keep them open: on Windows at most twice an endpoint's `max_concurrency` plus eight at
+  once (the connector counts what the broker still holds), on Linux as many as its process may
+  hold descriptors (the limit the miner was started with).
   So an endpoint's own exposure (an operator node with admin APIs, a provider account's quota)
   is reachable by a broker compromise; keep endpoint nodes minimal (§11.1 of the design: `eth`,
   `net`, `web3` only) and keys scoped. It can lie to the miner about fetch results (the guest

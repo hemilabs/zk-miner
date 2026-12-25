@@ -37,6 +37,14 @@
 //! makes its socket from them with `WSASocketW(FROM_PROTOCOL_INFO)` ([`socket_from_protocol_info`]).
 //! The broker, in an AppContainer with no network capability, can use a connection it was given
 //! but connect nothing itself.
+//!
+//! `WSADuplicateSocketW` sends nothing: it opens a handle to the socket **in the broker's
+//! process** as it is called, and the bytes only name that handle (measured: each call adds one
+//! handle to the target process and none to the caller; the socket then has two). Whether the
+//! broker ever makes its socket from them or not, that handle keeps the connection open until the
+//! broker closes it or ends; the connector's own close changes nothing. So the connector keeps its
+//! handle and reads from it whether the broker still holds one ([`socket_handles`]), and can end
+//! the connection under the broker ([`end_connection`]): see `connector::handed`.
 #![cfg(windows)]
 
 use std::ffi::CStr;
@@ -50,8 +58,8 @@ use windows_sys::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    WSADuplicateSocketW, WSAGetLastError, WSASocketW, WSAStartup, AF_INET, AF_INET6,
-    FROM_PROTOCOL_INFO, INVALID_SOCKET, IPPROTO_TCP, SOCKET, SOCK_STREAM, WSADATA,
+    shutdown, WSADuplicateSocketW, WSAGetLastError, WSASocketW, WSAStartup, AF_INET, AF_INET6,
+    FROM_PROTOCOL_INFO, INVALID_SOCKET, IPPROTO_TCP, SD_BOTH, SOCKET, SOCK_STREAM, WSADATA,
     WSAPROTOCOL_INFOW, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
 };
 use windows_sys::Win32::System::Memory::{
@@ -659,6 +667,60 @@ pub fn share_socket(sock: &impl AsRawSocket, pid: u32) -> io::Result<[u8; PROTOC
         )
     };
     Ok(out)
+}
+
+/// How many handles are open to the socket `sock`, in every process (`NtQueryObject`,
+/// ObjectBasicInformation): the caller's is one of them. A socket duplicated for another process
+/// ([`share_socket`]) has one more for as long as that process holds it, made into a socket there
+/// or not, and one more for each copy it makes of it.
+pub fn socket_handles(sock: &impl AsRawSocket) -> io::Result<u32> {
+    /// `PUBLIC_OBJECT_BASIC_INFORMATION` (winternl.h).
+    #[repr(C)]
+    #[derive(Default)]
+    struct ObjectBasicInformation {
+        attributes: u32,
+        granted_access: u32,
+        handle_count: u32,
+        pointer_count: u32,
+        reserved: [u32; 10],
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryObject(
+            handle: HANDLE,
+            class: i32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+    const OBJECT_BASIC_INFORMATION: i32 = 0;
+    let mut info = ObjectBasicInformation::default();
+    // SAFETY: plain FFI with a structure of the size passed; a socket is a kernel handle.
+    let status = unsafe {
+        NtQueryObject(
+            sock.as_raw_socket() as usize as HANDLE,
+            OBJECT_BASIC_INFORMATION,
+            (&mut info as *mut ObjectBasicInformation).cast(),
+            std::mem::size_of::<ObjectBasicInformation>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!(
+            "NtQueryObject: NTSTATUS {status:#x}"
+        )));
+    }
+    Ok(info.handle_count)
+}
+
+/// Ends the connection of `sock` in both directions (`shutdown(SD_BOTH)`). It acts on the socket,
+/// not on the caller's handle: a process the socket was duplicated for holds a dead connection
+/// from then on (measured: the peer sees the end at once, the other handle still open).
+pub fn end_connection(sock: &impl AsRawSocket) {
+    // SAFETY: plain FFI on a socket the caller holds; a socket that is not connected any more
+    // fails the call, which changes nothing.
+    unsafe { shutdown(sock.as_raw_socket() as SOCKET, SD_BOTH) };
 }
 
 /// The broker's side: a TCP stream socket from the connector's protocol info. Anything but an
