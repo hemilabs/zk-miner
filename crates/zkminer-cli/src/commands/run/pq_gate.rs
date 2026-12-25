@@ -39,7 +39,7 @@ use alloy::providers::Provider;
 use zkminer_chain::client::ChainClient;
 use zkminer_chain::da::{
     batcher_view, da_bytes_upper_bound, live_tx_cap, Backlog, BacklogReading, BacklogSource,
-    LastReading, FULFIL_DA_WAIT,
+    FULFIL_DA_WAIT,
 };
 use zkminer_contracts::bindings::{IGasPriceOracle, GAS_PRICE_ORACLE};
 
@@ -686,15 +686,12 @@ pub(super) struct Readings {
 struct Cache {
     at: Option<Instant>,
     readings: Readings,
-    /// The last complete backlog reading, for when one is cut off.
-    last_backlog: LastReading,
 }
 
 static CACHE: LazyLock<tokio::sync::Mutex<Cache>> = LazyLock::new(|| {
     tokio::sync::Mutex::new(Cache {
         at: None,
         readings: Readings::default(),
-        last_backlog: LastReading::default(),
     })
 });
 
@@ -707,8 +704,7 @@ pub(super) async fn readings(client: &ChainClient) -> Readings {
 }
 
 async fn chain_readings(client: &ChainClient) -> Readings {
-    let mut guard = CACHE.lock().await;
-    let cache = &mut *guard;
+    let mut cache = CACHE.lock().await;
     if cache.at.is_some_and(|t| t.elapsed() < REFRESH) {
         return cache.readings.clone();
     }
@@ -753,15 +749,16 @@ async fn chain_readings(client: &ChainClient) -> Readings {
     let dev = CONFIG.get().and_then(|c| c.dev_backlog);
     r.backlog = Some(match dev {
         Some(b) => BacklogReading::fixed(Backlog::Known(b), Some(0)),
-        // The miner's one reader (the witness runtime's, the uploader's and every fulfil's),
-        // waiting a few seconds at most: the brain's tick waits for this, and a reading in the
-        // background may hold the lane's turn for up to two minutes. A reading cut off gives way
-        // to the last complete one while that is recent, else it is unknown (claims held).
+        // The miner's one reader (the witness runtime's, the uploader's and every fulfil's), read
+        // for planning: in the default lane whatever the caller's (the brain's tick, a witness
+        // candidate's pre-claim gate at one request a second, a held lock), and a few seconds at
+        // most, since each of them waits for this. A reading cut off gives way to the reader's
+        // latest complete one (the background reading's too) while that is recent, else it is
+        // unknown (claims held until the next refresh).
         None => {
-            let fresh = BacklogSource::Reader(client.backlog_reader())
-                .read_within(client, FULFIL_DA_WAIT)
-                .await;
-            cache.last_backlog.settle(fresh, Instant::now())
+            BacklogSource::Reader(client.backlog_reader())
+                .read_for_planning(client, FULFIL_DA_WAIT)
+                .await
         }
     });
     cache.at = Some(Instant::now());

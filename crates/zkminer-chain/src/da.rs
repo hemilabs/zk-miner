@@ -653,8 +653,9 @@ pub struct BlockDa {
 ///
 /// One reader serves the whole miner ([`ChainClient::backlog_reader`]): the claim gates, the
 /// session uploader and every fulfil read through the same cache, each in the pacer lane of its
-/// own work. Readings in one lane take turns, so they never fetch the same block twice. Readings
-/// in different lanes do not wait for one another (the cache is never locked across a request): a
+/// own work (a planning reading in the default lane: [`BacklogSource::read_for_planning`]).
+/// Readings in one lane take turns, so they never fetch the same block twice. Readings in
+/// different lanes do not wait for one another (the cache is never locked across a request): a
 /// held lock's reading is not held behind a candidate's scan, and at most fetches again a block
 /// the other was fetching at that moment.
 pub struct BacklogReader {
@@ -664,6 +665,9 @@ pub struct BacklogReader {
     turns: [tokio::sync::Mutex<()>; crate::rpc_meter::Lane::ALL.len()],
     /// A reading of [`Self::read_in_background`] is under way.
     background: AtomicBool,
+    /// The latest reading that finished, any caller's (the background one's too), and when its
+    /// turn began ([`Self::recent`]).
+    last: std::sync::Mutex<Option<(std::time::Instant, BacklogReading)>>,
 }
 
 /// The unposted blocks read so far.
@@ -697,11 +701,29 @@ impl BacklogReader {
             cache: std::sync::Mutex::new(BlockCache::default()),
             turns: Default::default(),
             background: AtomicBool::new(false),
+            last: std::sync::Mutex::new(None),
         }
     }
 
     pub fn config(&self) -> BacklogConfig {
         self.cfg
+    }
+
+    /// The latest reading that finished, whoever made it (a background one included), if its turn
+    /// began at most `max_age` ago.
+    pub fn recent(&self, max_age: Duration) -> Option<BacklogReading> {
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        last.as_ref()
+            .filter(|(began, _)| began.elapsed() <= max_age)
+            .map(|(_, r)| r.clone())
+    }
+
+    /// Keep `r`, a reading whose turn began at `began`, unless one that began later finished first.
+    fn remember(&self, began: std::time::Instant, r: &BacklogReading) {
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        if last.as_ref().map_or(true, |(at, _)| *at <= began) {
+            *last = Some((began, r.clone()));
+        }
     }
 
     /// Read the window in the background, for a reading that was cut off
@@ -752,8 +774,22 @@ impl BacklogReader {
     ///
     /// It takes as long as the endpoint takes to serve every unposted block not cached yet (up to
     /// [`BacklogConfig::max_blocks`] receipt reads, one after the other). Dropped part-way, it
-    /// leaves what it read cached.
+    /// leaves what it read cached. One that finishes is kept as the reader's latest
+    /// ([`Self::recent`]).
     pub async fn read(&self, client: &ChainClient) -> BacklogReading {
+        // Taken before the headers are read: a reading that waited here starts from the head as it
+        // is once its turn comes, with the blocks the one before it fetched already cached.
+        let _turn = self.turns[crate::rpc_meter::current_lane() as usize]
+            .lock()
+            .await;
+        let began = std::time::Instant::now();
+        let r = self.read_window(client).await;
+        self.remember(began, &r);
+        r
+    }
+
+    /// [`Self::read`] once its turn has come.
+    async fn read_window(&self, client: &ChainClient) -> BacklogReading {
         let own = client.da_book().unmined_bytes();
         let mut r = BacklogReading::fixed(Backlog::Unknown, None);
         r.own_unmined_bytes = own;
@@ -763,11 +799,6 @@ impl BacklogReader {
             r.note = Some(why);
             r
         };
-        // Taken before the headers are read: a reading that waited here starts from the head as it
-        // is once its turn comes, with the blocks the one before it fetched already cached.
-        let _turn = self.turns[crate::rpc_meter::current_lane() as usize]
-            .lock()
-            .await;
         let lag = match client.safe_head_lag().await {
             Ok(l) => l,
             Err(e) => return unknown(r, format!("head/safe read failed: {e:#}")),
@@ -976,32 +1007,10 @@ pub fn block_da(receipts: &[serde_json::Value], number: u64) -> BlockDa {
     out
 }
 
-/// How old a complete backlog reading may be to stand in for one that was cut off
-/// ([`LastReading::settle`]): the backlog moves by blocks, not by seconds, and a reading this old
-/// is closer to the truth than "unknown".
+/// How old a complete backlog reading may be to stand in for a planning reading that was cut off
+/// ([`BacklogSource::read_for_planning`]): the backlog moves by blocks, not by seconds, and a
+/// reading this old is closer to the truth than "unknown".
 pub const STALE_READING: Duration = Duration::from_secs(120);
-
-/// The last complete reading of a caller that reads with a wait ([`BacklogSource::read_within`])
-/// and plans on what it reads (the session uploader's bands, the Keccak STARK claim gate), for
-/// when a fresh reading is cut off.
-#[derive(Debug, Clone, Default)]
-pub struct LastReading(Option<(std::time::Instant, BacklogReading)>);
-
-impl LastReading {
-    /// `fresh` as such a caller takes it at `now`: a complete reading is kept and returned as it
-    /// is; one cut off ([`BacklogReading::cut_off`]) gives way to the last complete reading while
-    /// that is at most [`STALE_READING`] old, else it stands (unknown).
-    pub fn settle(&mut self, fresh: BacklogReading, now: std::time::Instant) -> BacklogReading {
-        if !fresh.cut_off {
-            self.0 = Some((now, fresh.clone()));
-            return fresh;
-        }
-        match &self.0 {
-            Some((at, last)) if now.saturating_duration_since(*at) <= STALE_READING => last.clone(),
-            _ => fresh,
-        }
-    }
-}
 
 /// Where the fulfil path gets its backlog readings.
 #[derive(Clone)]
@@ -1050,6 +1059,28 @@ impl BacklogSource {
                     wait.as_millis()
                 ))
             }
+        }
+    }
+
+    /// A reading for a caller that plans on it and waits at most `wait` for it (the session
+    /// uploader's bands, the Keccak STARK claim gate; see [`FULFIL_DA_WAIT`]). It is made in the
+    /// pacer's default lane, whatever the caller's: readings in one lane take turns, so in the
+    /// held-lock lane it would take a fulfil's turn, and in the pre-claim lane (one request a
+    /// second at the default rate) a refresh of a few new blocks would be cut off almost every
+    /// time. One cut off gives way to the reader's latest complete reading
+    /// ([`BacklogReader::recent`]: any caller's, the background reading's included) while that is
+    /// at most [`STALE_READING`] old; else it stands ([`Backlog::Unknown`]).
+    pub async fn read_for_planning(&self, client: &ChainClient, wait: Duration) -> BacklogReading {
+        let fresh = crate::rpc_meter::with_lane(
+            crate::rpc_meter::Lane::Default,
+            self.read_within(client, wait),
+        )
+        .await;
+        match self {
+            BacklogSource::Reader(reader) if fresh.cut_off => {
+                reader.recent(STALE_READING).unwrap_or(fresh)
+            }
+            _ => fresh,
         }
     }
 }
@@ -1720,28 +1751,27 @@ mod tests {
         }
     }
 
-    /// A reading cut off gives way to the last complete one while that is recent; a complete one,
-    /// unknown or not, replaces it.
+    /// The reader keeps its latest complete reading, by when its turn began: one that began
+    /// earlier and finished later does not replace it, a complete unknown (a lag past the scan
+    /// cap) is an answer and does, and only one whose turn began within the age asked for is given.
     #[test]
-    fn a_cut_off_reading_gives_way_to_a_recent_complete_one() {
+    fn the_reader_keeps_its_latest_complete_reading() {
+        let reader = BacklogReader::default();
+        assert_eq!(reader.recent(STALE_READING), None);
         let t0 = std::time::Instant::now();
-        let at = |s: u64| t0 + Duration::from_secs(s);
-        let cut = || {
-            let mut r = BacklogReading::fixed(Backlog::Unknown, None);
-            r.cut_off = true;
-            r
-        };
-        let mut last = LastReading::default();
-        // Nothing complete yet: the cut-off reading stands.
-        assert_eq!(last.settle(cut(), t0), cut());
-        let known = BacklogReading::fixed(Backlog::Known(1_234), Some(60));
-        assert_eq!(last.settle(known.clone(), at(10)), known);
-        assert_eq!(last.settle(cut(), at(10 + 120)), known);
-        assert_eq!(last.settle(cut(), at(10 + 121)), cut(), "too old");
-        // A complete unknown (a lag past the scan cap) is an answer: it replaces the last one.
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+        let (older, newer) = (
+            BacklogReading::fixed(Backlog::Known(1_000), Some(60)),
+            BacklogReading::fixed(Backlog::Known(1_234), Some(60)),
+        );
+        reader.remember(ms(2), &newer);
+        reader.remember(ms(1), &older);
+        assert_eq!(reader.recent(STALE_READING), Some(newer));
         let capped = BacklogReading::fixed(Backlog::Unknown, Some(3_000));
-        assert_eq!(last.settle(capped.clone(), at(200)), capped);
-        assert_eq!(last.settle(cut(), at(201)), capped);
+        reader.remember(ms(3), &capped);
+        assert_eq!(reader.recent(STALE_READING), Some(capped));
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(reader.recent(Duration::from_millis(10)), None, "too old");
     }
 
     /// The detector reads the backlog exactly where a trigger needs the evidence.

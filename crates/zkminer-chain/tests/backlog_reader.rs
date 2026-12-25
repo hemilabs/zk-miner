@@ -5,8 +5,10 @@
 //! reader runs against controlled chain state with no node: the sum over (safe, head], the per-block
 //! cache (a second reading fetches only new blocks), reorg handling, the scan cap and an endpoint
 //! whose receipts carry no `l1GasUsed`; readings in several pacer lanes at once: one cache, and
-//! no wait behind a reading in a lower lane; and a fulfil's reading, which waits a few seconds at
-//! most and leaves the rest of the window to a reading in the background.
+//! no wait behind a reading in a lower lane; a fulfil's reading, which waits a few seconds at
+//! most and leaves the rest of the window to a reading in the background; and a planning reading
+//! (the Keccak STARK claim gate's, the session uploader's), made in the default lane whatever its
+//! caller's, with the reader's latest complete reading standing in for one cut off.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,7 +21,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use zkminer_chain::client::ChainClient;
-use zkminer_chain::da::{Backlog, BacklogConfig, BacklogReader, BacklogSource};
+use zkminer_chain::da::{
+    Backlog, BacklogConfig, BacklogReader, BacklogSource, FULFIL_DA_WAIT, STALE_READING,
+};
 use zkminer_chain::rpc_meter::{with_lane, Lane};
 
 const CHAIN_ID: u64 = 743111;
@@ -551,4 +555,68 @@ async fn no_time_left_reads_nothing() {
     assert!(r.cut_off);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(chain.lock().unwrap().calls, before, "a request went out");
+}
+
+/// A planning reading (the Keccak STARK claim gate's) made from the witness pre-claim path, at the
+/// default 4 requests a second, of which that lane gets one a second. In that lane its two
+/// headers and five receipts took about 7 s, so the 5 s wait cut it off at every refresh and the
+/// gate held every Keccak STARK claim. It is made in the default lane and finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planning_reading_from_the_pre_claim_path_takes_the_default_lane() {
+    let (chain, client) = setup_paced(1_005, 1_000, 4).await;
+    let source = BacklogSource::Reader(client.backlog_reader());
+    let before = client.rpc_lane_stats();
+    let started = Instant::now();
+    let r = with_lane(
+        Lane::PreClaim,
+        source.read_for_planning(&client, FULFIL_DA_WAIT),
+    )
+    .await;
+    assert_eq!(
+        r.backlog,
+        Backlog::Known(expected(&chain.lock().unwrap())),
+        "{r:?} after {:?}",
+        started.elapsed()
+    );
+    assert!(!r.cut_off);
+    let after = client.rpc_lane_stats();
+    assert_eq!(
+        after.dispatched(Lane::PreClaim),
+        before.dispatched(Lane::PreClaim),
+        "a request of the reading went out in the pre-claim lane"
+    );
+}
+
+/// A planning reading cut off gives way to the reader's latest complete reading, whoever made it:
+/// here the background reading the first cut-off started, which no caller waited for. With none
+/// yet (a cold reader), the cut-off one stands: unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_planning_reading_gives_way_to_the_readers_latest_complete_one() {
+    let (chain, client) = setup_paced(1_040, 1_000, 50).await;
+    chain.lock().unwrap().receipt_delay = Duration::from_millis(100);
+    let reader = client.backlog_reader();
+    let source = BacklogSource::Reader(reader.clone());
+    let wait = Duration::from_millis(500);
+    let first = source.read_for_planning(&client, wait).await;
+    assert_eq!(first.backlog, Backlog::Unknown, "{first:?}");
+    assert!(first.cut_off);
+    wait_until("the background reading", 30, || {
+        reader.recent(STALE_READING).is_some()
+    })
+    .await;
+    let read = Backlog::Known(expected(&chain.lock().unwrap()));
+    assert_eq!(reader.recent(STALE_READING).unwrap().backlog, read);
+    // Twenty new blocks, slow to serve: the next reading is cut off too, and the background
+    // reading's stands in for it.
+    {
+        let mut c = chain.lock().unwrap();
+        c.head += 20;
+        c.receipt_delay = Duration::from_millis(400);
+    }
+    let next = source.read_for_planning(&client, wait).await;
+    assert_eq!(next.backlog, read, "{next:?}");
+    assert!(!next.cut_off);
+    // The fulfil path's own reading is not given a stand-in: a cut-off stays one for it.
+    let own = source.read_within(&client, wait).await;
+    assert!(own.cut_off && own.backlog == Backlog::Unknown, "{own:?}");
 }

@@ -586,13 +586,14 @@ mod tests {
             let code = src.split("#[cfg(test)]").next().unwrap();
             assert_eq!(code.matches(".backlog_reader()").count(), uses, "{name}");
         }
-        // The Keccak STARK gate's reading, which the brain's tick waits for, waits a few seconds
-        // at most, and falls back to its last complete reading when cut off.
+        // The Keccak STARK gate's reading, which the brain's tick and a witness candidate's
+        // pre-claim gate wait for, is a planning reading: in the default lane, a few seconds at
+        // most, the reader's latest complete reading standing in for one cut off (the lane and
+        // the fallback: `tests/backlog_reader.rs` in zkminer-chain).
         let gate = include_str!("pq_gate.rs");
         let gate = gate.split("#[cfg(test)]").next().unwrap();
-        assert!(gate.contains(".read_within(client, FULFIL_DA_WAIT)"));
-        assert!(gate.contains("cache.last_backlog.settle(fresh, Instant::now())"));
-        assert!(!gate.contains(".backlog_reader().read("));
+        assert!(gate.contains(".read_for_planning(client, FULFIL_DA_WAIT)"));
+        assert!(!gate.contains(".read_within(") && !gate.contains(".backlog_reader().read("));
     }
 
     /// The claim gate's size check: an ordinary job fits whatever its `inputData`; a journal or

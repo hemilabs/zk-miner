@@ -391,8 +391,6 @@ pub struct UploaderPool {
     stats: Mutex<Stats>,
     funding: tokio::sync::Mutex<()>,
     reading: Mutex<Option<(Instant, Backlog)>>,
-    /// The last complete backlog reading, for when one is cut off ([`Self::backlog`]).
-    last_reading: Mutex<crate::da::LastReading>,
     /// One session per claim at a time: jobs sharing a claim (one statement) wait for the first
     /// one's fact instead of uploading a session each.
     claims: Mutex<HashMap<(Address, B256), ClaimGate>>,
@@ -586,7 +584,6 @@ impl UploaderPool {
             stats: Mutex::new(Stats::default()),
             funding: tokio::sync::Mutex::new(()),
             reading: Mutex::new(None),
-            last_reading: Mutex::new(crate::da::LastReading::default()),
             claims: Mutex::new(HashMap::new()),
             funded: Mutex::new(None),
             balances_seen: Mutex::new(vec![None; n as usize]),
@@ -2840,13 +2837,14 @@ impl UploaderPool {
         }
     }
 
-    /// A backlog reading at most a few seconds old. Read in the pacer's default lane, waiting at
-    /// most [`crate::da::FULFIL_DA_WAIT`]: the session's own transactions are a held lock's, but
+    /// A backlog reading at most a few seconds old, read for planning
+    /// ([`crate::da::BacklogSource::read_for_planning`]): in the pacer's default lane, waiting at
+    /// most [`crate::da::FULFIL_DA_WAIT`]. The session's own transactions are a held lock's, but
     /// its reading must neither take the held-lock lane's turn from a fulfil's (readings in one
     /// lane take turns, and a cold window takes tens of seconds to read) nor hold the session on
-    /// such a window. A reading cut off gives way to the last complete one while that is recent
-    /// ([`crate::da::LastReading`]), else it is unknown (the deepest band); the rest of the window
-    /// is read in the background meanwhile.
+    /// such a window. A reading cut off gives way to the reader's latest complete one while that
+    /// is recent, else it is unknown (the deepest band); the rest of the window is read in the
+    /// background meanwhile.
     async fn backlog(&self) -> Backlog {
         {
             let r = self.reading.lock().unwrap_or_else(|p| p.into_inner());
@@ -2856,21 +2854,13 @@ impl UploaderPool {
                 }
             }
         }
-        let fresh = crate::rpc_meter::with_lane(
-            crate::rpc_meter::Lane::Default,
-            self.policy
-                .backlog
-                .read_within(&self.client, crate::da::FULFIL_DA_WAIT),
-        )
-        .await;
-        let now = Instant::now();
         let b = self
-            .last_reading
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .settle(fresh, now)
+            .policy
+            .backlog
+            .read_for_planning(&self.client, crate::da::FULFIL_DA_WAIT)
+            .await
             .backlog;
-        *self.reading.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, b));
+        *self.reading.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), b));
         b
     }
 
