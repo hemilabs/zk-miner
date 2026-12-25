@@ -977,6 +977,12 @@ fn derive(pool: &WorkerPool, elf: &[u8]) -> Derived {
     if stopping() {
         return Derived::NotRun(NotRun::Stopping);
     }
+    // What the worker would refuse from the program headers before anything else is refused here:
+    // sent, it ended a measure worker (one request each) and had it set up again for nothing.
+    if let Some(why) = refused_from_headers(elf) {
+        tracing::warn!("SP1 program set-up: the ELF is refused from its program headers: {why}");
+        return Derived::Refused;
+    }
     match pool.derive_program_id(BACKEND_SP1, elf, Some(DERIVE_TIMEOUT)) {
         Ok(d) => {
             tracing::info!(
@@ -1006,6 +1012,75 @@ fn derive(pool: &WorkerPool, elf: &[u8]) -> Derived {
             Derived::NotRun(not_run_reason(&e))
         }
     }
+}
+
+/// The most an SP1 ELF's loadable segments may span in memory: the SP1 worker's limit
+/// (`SP1_MAX_LOADABLE_BYTES` in `zkminer-prove-sp1`), which it applies to every `ProgramId` and
+/// `Execute` before it builds or runs anything.
+const SP1_MAX_LOADABLE_BYTES: u64 = 1 << 30;
+
+/// Why the SP1 worker refuses `elf` from its program headers alone (`refuse_oversized_elf` there,
+/// in the same words), if it does: headers it cannot read, or loadable segments past
+/// [`SP1_MAX_LOADABLE_BYTES`]. The worker reads nothing else of such an ELF, so it is refused here
+/// without one: a measure worker answers one request and is then set up again (minutes of CPU),
+/// and an ELF of a few hundred bytes made it do that for nothing. A test holds this to the
+/// worker's own code.
+fn refused_from_headers(elf: &[u8]) -> Option<String> {
+    let Some(total) = elf_loadable_bytes(elf) else {
+        return Some("invalid ELF: its program headers cannot be read".to_string());
+    };
+    (total > SP1_MAX_LOADABLE_BYTES).then(|| {
+        format!(
+            "invalid ELF: its loadable segments span {total} bytes in memory, over the {} byte limit",
+            SP1_MAX_LOADABLE_BYTES
+        )
+    })
+}
+
+/// The sum of `p_memsz` over the `PT_LOAD` program headers of a little-endian ELF32 or ELF64, or
+/// `None` if the header or a program header lies outside `elf`, or the sum overflows. The SP1
+/// worker's function of the same name, line for line.
+fn elf_loadable_bytes(elf: &[u8]) -> Option<u64> {
+    const PT_LOAD: u64 = 1;
+    let u16_at = |o: usize| -> Option<u64> {
+        Some(u16::from_le_bytes(elf.get(o..o.checked_add(2)?)?.try_into().ok()?) as u64)
+    };
+    let u32_at = |o: usize| -> Option<u64> {
+        Some(u32::from_le_bytes(elf.get(o..o.checked_add(4)?)?.try_into().ok()?) as u64)
+    };
+    let u64_at = |o: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(
+            elf.get(o..o.checked_add(8)?)?.try_into().ok()?,
+        ))
+    };
+    if elf.get(0..4)? != b"\x7fELF" || *elf.get(5)? != 1 {
+        return None; // not an ELF, or not little-endian
+    }
+    // (e_phoff, e_phentsize, e_phnum) and, in a program header, (p_type, p_memsz), per class.
+    let (phoff, phentsize, phnum, memsz_at, wide) = match *elf.get(4)? {
+        1 => (u32_at(0x1C)?, u16_at(0x2A)?, u16_at(0x2C)?, 0x14, false),
+        2 => (u64_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?, 0x28, true),
+        _ => return None,
+    };
+    let min_entry = if wide { 0x38 } else { 0x20 };
+    if phentsize < min_entry {
+        return None;
+    }
+    let mut total: u64 = 0;
+    for i in 0..phnum {
+        let at = usize::try_from(phoff.checked_add(i.checked_mul(phentsize)?)?).ok()?;
+        if u32_at(at)? != PT_LOAD {
+            continue;
+        }
+        let memsz_off = at.checked_add(memsz_at)?;
+        let memsz = if wide {
+            u64_at(memsz_off)?
+        } else {
+            u32_at(memsz_off)?
+        };
+        total = total.checked_add(memsz)?;
+    }
+    Some(total)
 }
 
 /// Why a derivation that ended in the error `e`, which is not the ELF's, did not run.
@@ -1521,6 +1596,84 @@ mod tests {
             again.standing(B256::repeat_byte(0xE0), who(3), now),
             Standing::Refused { why, .. } if why == SUBMITTER_VERDICT
         ));
+    }
+
+    /// A little-endian ELF64 header with one program header at 0x40 of type `p_type` and
+    /// `p_memsz` (as the SP1 worker's own tests build one).
+    fn elf64(p_type: u32, memsz: u64) -> Vec<u8> {
+        let mut b = vec![0u8; 0x40 + 0x38];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2; // ELFCLASS64
+        b[5] = 1; // little-endian
+        b[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes()); // e_phoff
+        b[0x36..0x38].copy_from_slice(&0x38u16.to_le_bytes()); // e_phentsize
+        b[0x38..0x3A].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        b[0x40..0x44].copy_from_slice(&p_type.to_le_bytes());
+        b[0x40 + 0x28..0x40 + 0x30].copy_from_slice(&memsz.to_le_bytes());
+        b
+    }
+
+    /// An ELF the SP1 worker refuses from its program headers alone is refused before a measure
+    /// worker is used for it, in the worker's words; every other ELF goes to the worker. The
+    /// check is the worker's own: its limit, its messages and its parser, line for line.
+    #[test]
+    fn an_elf_the_worker_refuses_from_its_headers_uses_no_worker() {
+        let crafted = elf64(1, 1 << 40);
+        let why = refused_from_headers(&crafted).expect("refused");
+        assert!(
+            why.contains("loadable segments span 1099511627776 bytes"),
+            "{why}"
+        );
+        assert_eq!(
+            refused_from_headers(&elf64(1, SP1_MAX_LOADABLE_BYTES)),
+            None
+        );
+        assert_eq!(refused_from_headers(&elf64(1, 16)), None);
+        // Only PT_LOAD counts.
+        assert_eq!(refused_from_headers(&elf64(4, 1 << 40)), None);
+        let mut far = elf64(1, 16);
+        far[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes()); // e_phoff past the end
+        let mut short = elf64(1, 16);
+        short.truncate(0x50); // the program header is cut off
+        let mut big_endian = elf64(1, 16);
+        big_endian[5] = 2;
+        for bad in [
+            b"".to_vec(),
+            b"not an elf at all".to_vec(),
+            far,
+            short,
+            big_endian,
+        ] {
+            assert_eq!(
+                refused_from_headers(&bad).as_deref(),
+                Some("invalid ELF: its program headers cannot be read")
+            );
+        }
+
+        let worker = include_str!("../../../../zkminer-prove-sp1/src/main.rs");
+        let ours = include_str!("sp1_bind.rs");
+        // This file's code, not these tests (which name what they look for).
+        let ours = &ours[..ours.find("\n#[cfg(test)]\nmod tests {").expect("the tests")];
+        for same in [
+            "const SP1_MAX_LOADABLE_BYTES: u64 = 1 << 30;",
+            "\"invalid ELF: its program headers cannot be read\"",
+            "\"invalid ELF: its loadable segments span {total} bytes in memory, over the {} byte \
+             limit\",\n            SP1_MAX_LOADABLE_BYTES",
+        ] {
+            assert!(worker.contains(same) && ours.contains(same), "{same}");
+        }
+        let parser = |src: &'static str| {
+            let at = src
+                .find("fn elf_loadable_bytes(elf: &[u8]) -> Option<u64> {")
+                .expect("the parser");
+            &src[at..at + src[at..].find("\n}\n").expect("its end")]
+        };
+        assert_eq!(parser(ours), parser(worker), "the worker's parser changed");
+        // Before the request, so nothing is sent for such an ELF.
+        let derive = &ours[ours.find("\nfn derive(").unwrap()..];
+        let derive = &derive[..derive.find("\n}\n").unwrap()];
+        let check = derive.find("refused_from_headers(elf)").expect("checked");
+        assert!(check < derive.find("pool.derive_program_id(").unwrap());
     }
 
     /// The least recently used key goes first, and a key in use stays.
