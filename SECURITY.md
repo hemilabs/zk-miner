@@ -45,7 +45,12 @@ Every connection a requester can cause goes through one guard
   IPv4 address in `192.0.0.0/29`, as Windows' CLAT numbers itself) that knows no prefix refuses
   every IPv6 destination until `[egress] nat64_prefixes` names it (`netsh interface clat show
   instance` shows it) or its DNS servers reveal one; IPv4 destinations still go out through the
-  CLAT. A DNS answer reveals a prefix only where
+  CLAT. The guard cannot read which prefix the CLAT itself uses (Windows gives no interface to its
+  PREF64 or CLAT setting), so any prefix in force lifts that refusal, one learned from DNS64
+  included: where the network's DNS64 names another prefix than its routers' PREF64 (or a forger
+  on the path answers `ipv4only.arpa`), `<CLAT prefix>::<private IPv4>` is judged as an ordinary
+  address again. Only a configured `nat64_prefixes` entry, the one `netsh` shows, closes that. A
+  DNS answer reveals a prefix only where
   both of `ipv4only.arpa`'s addresses sit under it, at most two per answer; a router names at
   most four; learned prefixes are kept per network and source and synthesized with only on the
   network they were learned on (every one is still refused). A source that names more, or a
