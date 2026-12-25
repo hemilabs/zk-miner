@@ -137,6 +137,21 @@ pub fn event_id(code: &str) -> u32 {
         "PENALTY-BUDGET" => 144,
         "RELEASE-PENALTY" => 145,
         "SECOND-SENDER" => 146,
+        // No new job is claimed (of a proof system, or at all) until the cause is gone.
+        "DEPLOYMENT-UNVERIFIED" => 170,
+        "RISC0-UNVERIFIED" => 171,
+        "SP1-UNVERIFIED" => 172,
+        "PQ-UNIT-NOT-READY" => 173,
+        "NOTHING-PROVES" => 174,
+        "POST-CLAIM-FAILURES" => 175,
+        "PROTOCOL-PAUSED" => 176,
+        "CONNECTOR-SELF-TEST" => 177,
+        // A held lock that needs the operator before its deadline.
+        "FEE-CEILING" => 180,
+        "NONCE-JAMMED" => 181,
+        "LOCKS-KEPT" => 182,
+        "SYS-RAND-RULE" => 183,
+        "FULFIL-DESCRIPTOR" => 184,
         // Chain watch, workers and the host.
         "LOCK-AT-RISK" => 150,
         "WORKERS-RECYCLED" => 151,
@@ -1043,6 +1058,138 @@ mod tests {
                 panic!("{code} and {other} share the event id {id}");
             }
         }
+    }
+
+    /// The `(code, event id)` pairs of [`event_id`], read from its source: the README's table is
+    /// checked against them.
+    fn event_ids_in_source() -> Vec<(String, u32)> {
+        let src = include_str!("logging.rs");
+        let body = &src[src.find("pub fn event_id(").unwrap()..];
+        let body = &body[..body.find("_ => 199").unwrap()];
+        let mut ids: Vec<(String, u32)> = body
+            .lines()
+            .filter_map(|l| {
+                let (code, id) = l.trim().strip_prefix('"')?.split_once("\" => ")?;
+                Some((code.to_string(), id.strip_suffix(',')?.parse().ok()?))
+            })
+            .collect();
+        ids.sort_by_key(|(_, id)| *id);
+        ids
+    }
+
+    /// The README's table of event ids (between its markers) is every code [`event_id`] names,
+    /// with its id, and nothing else: an alert built from it misses none. Print the table to
+    /// paste when it is not.
+    #[test]
+    fn the_readme_lists_every_event_id() {
+        let ids = event_ids_in_source();
+        assert!(ids.len() > 40, "{ids:?}");
+        for (code, id) in &ids {
+            assert_eq!(event_id(code), *id, "{code}");
+        }
+        let mut seen = std::collections::HashSet::new();
+        assert!(ids.iter().all(|(_, id)| seen.insert(*id)), "an id used twice: {ids:?}");
+        let mut table = String::from("| Code | Event id |\n|---|---|\n");
+        for (code, id) in &ids {
+            table.push_str(&format!("| `{code}` | {id} |\n"));
+        }
+        let readme = include_str!("../../../README.md").replace("\r\n", "\n");
+        let (start, end) = ("<!-- event-ids: start -->\n", "<!-- event-ids: end -->");
+        let listed = readme
+            .split_once(start)
+            .and_then(|(_, rest)| rest.split_once(end))
+            .map(|(listed, _)| listed);
+        assert_eq!(
+            listed,
+            Some(table.as_str()),
+            "README.md's event id table is not logging.rs's; between its markers it should be:\n{table}"
+        );
+    }
+
+    /// Every page the miner raises starts with a code of its own (`PAGE: CODE …`): the banner,
+    /// `[A]` and the event log's 5-minute window are keyed by it, so pages without one (or with a
+    /// count or an id where the code goes) merged and hid each other. A source scan of every
+    /// crate's non-test code; a page whose code is a variable is named here, after checking that
+    /// what it formats starts with a code.
+    #[test]
+    fn every_page_has_a_code() {
+        // (file, the literal's start) whose code comes from a variable that holds one.
+        const CODE_IN_A_VARIABLE: &[(&str, &str)] = &[
+            ("monitor.rs", "PAGE: {gap}"),
+            ("pool.rs", "PAGE: {what}"),
+            ("run.rs", "PAGE: {code}"),
+            ("slash_latch.rs", "PAGE: {} — {}"),
+        ];
+        // The broker process's own lines: its stderr reaches the miner's log at INFO, never as a
+        // page.
+        const NOT_THE_MINER: &[&str] = &["lib.rs", "net.rs", "selftest.rs"];
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        let mut dirs = vec![crates];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if !matches!(name.as_str(), "tests" | "target" | "benches" | "examples") {
+                        dirs.push(path);
+                    }
+                } else if name.ends_with(".rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let mut bad = Vec::new();
+        let mut checked = 0;
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let broker_process = path.to_string_lossy().contains("zkminer-witness-broker")
+                && NOT_THE_MINER.contains(&name.as_str());
+            let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().collect();
+            let mut i = 0;
+            while i < lines.len() {
+                let line = lines[i];
+                // A test module: skipped to its closing brace, at its own indentation.
+                if line.trim() == "#[cfg(test)]" {
+                    if let Some(next) = lines.get(i + 1).filter(|l| l.trim_start().starts_with("mod ")) {
+                        let indent = &next[..next.len() - next.trim_start().len()];
+                        let close = format!("{indent}}}");
+                        i += 2;
+                        while i < lines.len() && lines[i] != close {
+                            i += 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                }
+                let mut rest = line;
+                while let Some(at) = rest.find("\"PAGE") {
+                    let literal = &rest[at + 1..];
+                    rest = &rest[at + 5..];
+                    if literal.starts_with("PAGE\"") || broker_process {
+                        continue;
+                    }
+                    checked += 1;
+                    if CODE_IN_A_VARIABLE
+                        .iter()
+                        .any(|(file, start)| *file == name && literal.starts_with(start))
+                    {
+                        continue;
+                    }
+                    let code = page_code(literal);
+                    let named = code.len() >= 2
+                        && code.starts_with(|c: char| c.is_ascii_uppercase())
+                        && code != "PAGE";
+                    if !named {
+                        bad.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+                    }
+                }
+                i += 1;
+            }
+        }
+        assert!(checked > 80, "the scan found only {checked} pages");
+        assert!(bad.is_empty(), "pages without a code:\n{}", bad.join("\n"));
     }
 
     /// A page line keeps no line break, no control character and no URL path or query (where RPC

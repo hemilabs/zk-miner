@@ -2515,7 +2515,7 @@ async fn run_unit_check(
                 "Keccak STARK: the CPU unit answers this build's parameters — hash ids can be claimed"
             ),
             Err(e) => tracing::error!(
-                "PAGE: Keccak STARK: the CPU unit is not ready ({e:#}) — NOT claiming \
+                "PAGE: PQ-UNIT-NOT-READY — Keccak STARK: the CPU unit is not ready ({e:#}) — NOT claiming \
                  risczero.keccak-stark.v1.r2 or risczero.groth16+keccak-stark.v1.r2 jobs"
             ),
             _ => {}
@@ -4178,7 +4178,8 @@ fn note_post_claim_divergence_for(
     );
     if distinct >= DIVERGENCE_HOLD_COUNT {
         tracing::error!(
-            "PAGE: {distinct} programs failed after a clean measurement within {}h — claiming only \
+            "PAGE: POST-CLAIM-FAILURES — {distinct} programs failed after a clean measurement within {}h \
+             — claiming only \
              programs already proven in this session (hostile guests, or our own GPUs failing). \
              This lifts by itself once fewer than {DIVERGENCE_HOLD_COUNT} programs have failed in \
              the last {}h (a restart keeps it; `zkminer resume-claims` clears it)",
@@ -7904,7 +7905,8 @@ pub async fn run(
             }
         }
         Err(e) => tracing::error!(
-            "PAGE: deployment verification failed ({e:#}) — NOT claiming new jobs; locks already \
+            "PAGE: DEPLOYMENT-UNVERIFIED — deployment verification failed ({e:#}) — NOT claiming new \
+             jobs; locks already \
              held are still recovered and driven. Re-checked every {}s.",
             DEPLOYMENT_RETRY.as_secs()
         ),
@@ -7964,7 +7966,7 @@ pub async fn run(
     // through) say why up front, whatever the chain answers below; the check itself then refuses the
     // adapter with the same text on every re-check.
     if let Some(missing) = risc0_verifier_pin_startup_notice(risc0_seal_selector()) {
-        tracing::error!("PAGE: risczero.groth16.v1 cannot be served yet — {missing}");
+        tracing::error!("PAGE: RISC0-UNVERIFIED — risczero.groth16.v1 cannot be served yet — {missing}");
     }
     splash.status("Verifying the RISC Zero verifier contract");
     // NOT fatal: a held lock must still be recovered (fulfilled, kept through a Disabled window, or
@@ -7981,7 +7983,8 @@ pub async fn run(
             alloy::hex::encode(risc0_seal_selector())
         ),
         Err(e) => tracing::error!(
-            "PAGE: risczero.groth16.v1 verification failed ({e:#}) — NOT claiming risc0 jobs; locks \
+            "PAGE: RISC0-UNVERIFIED — risczero.groth16.v1 verification failed ({e:#}) — NOT claiming \
+             risc0 jobs; locks \
              already held are still recovered and driven. Re-checked every few minutes."
         ),
     }
@@ -8203,7 +8206,8 @@ pub async fn run(
         if !super::capability::anything_proves(&rows) && !watch_only() {
             nothing_proves_paged = true;
             tracing::error!(
-                "PAGE: nothing on this host can prove a job this miner claims, so it will claim \
+                "PAGE: NOTHING-PROVES — nothing on this host can prove a job this miner claims, so it will \
+                 claim \
                  none. See the lines above, or run `zkminer doctor`."
             );
         }
@@ -13125,7 +13129,8 @@ async fn miner_brain(
         if !stale.is_empty() {
             let ids: Vec<String> = stale.iter().map(|id| short_id(*id)).collect();
             tracing::error!(
-                "PAGE: {} risc0 job(s) in the journal were measured under an older sys_rand rule ({}): a \
+                "PAGE: SYS-RAND-RULE — {} risc0 job(s) in the journal were measured under an older \
+                 sys_rand rule ({}): a \
                  guest whose journal or path depends on its random bytes may fail or commit something \
                  else when re-proved, and is then released at the job's release penalty.",
                 stale.len(),
@@ -13574,7 +13579,8 @@ async fn miner_brain(
             let provers = provers_here(&backend_sources(), &served_backends());
             match no_prover_page.observe(!provers.is_empty()) {
                 Some(NoProverChange::Raise) => tracing::error!(
-                    "PAGE: nothing on this host can prove a job this miner claims, so it will claim \
+                    "PAGE: NOTHING-PROVES — nothing on this host can prove a job this miner claims, so it will \
+                 claim \
                      none: no prove worker here is up or may start again (each was refused at \
                      start, declined, or is set aside for 5 minutes after 3 failures in a row). \
                      Locks already held are still driven. See the log, or run `zkminer doctor`."
@@ -13799,7 +13805,8 @@ async fn miner_brain(
                     Some((
                         LogLevel::Error,
                         format!(
-                            "PAGE: the deployment no longer verifies ({e:#}) — not claiming new jobs; \
+                            "PAGE: DEPLOYMENT-UNVERIFIED — the deployment no longer verifies ({e:#}) — not \
+                             claiming new jobs; \
                              held locks are still driven. Re-checked every {}s.",
                             DEPLOYMENT_RETRY.as_secs()
                         ),
@@ -13837,7 +13844,8 @@ async fn miner_brain(
                     state.write().await.add_log_logged(LogLevel::Warn, msg);
                 }
                 Err(e) if was_sp1 && !sp1_adapter_verified() => tracing::error!(
-                    "PAGE: sp1.groth16.v1 no longer verifies ({e:#}) — not claiming SP1 jobs; held \
+                    "PAGE: SP1-UNVERIFIED — sp1.groth16.v1 no longer verifies ({e:#}) — not claiming SP1 \
+                     jobs; held \
                      locks are still driven"
                 ),
                 Err(e) => tracing::debug!("sp1.groth16.v1 re-check: {e:#}"),
@@ -13852,7 +13860,8 @@ async fn miner_brain(
                 Err(e) if was && !risc0_adapter_verified() => Some((
                     LogLevel::Error,
                     format!(
-                        "PAGE: risczero.groth16.v1 no longer verifies ({e:#}) — not claiming risc0 jobs; \
+                        "PAGE: RISC0-UNVERIFIED — risczero.groth16.v1 no longer verifies ({e:#}) — not \
+                         claiming risc0 jobs; \
                          held locks are still driven"
                     ),
                 )),
@@ -22273,7 +22282,7 @@ async fn process_job_lifecycle(
                 }
                 if name == "InvalidDescriptorHash" {
                     tracing::error!(
-                        "PAGE: {} fulfil reverted InvalidDescriptorHash — zkminer's descriptor \
+                        "PAGE: FULFIL-DESCRIPTOR — {} fulfil reverted InvalidDescriptorHash — zkminer's descriptor \
                          reconstruction disagrees with the router",
                         short_id(job_id)
                     );

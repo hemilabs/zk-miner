@@ -1038,14 +1038,14 @@ impl Connector {
                         || st.ep.literal.is_some_and(|l| canonical_ip(l) == canonical_ip(probe))
                         || (st.ep.literal.is_none() && st.ep.cidrs.is_empty() && pinned.contains(&probe));
                     if !configured && me.admit(i, probe).is_ok() {
-                        tracing::error!(endpoint = %st.ep.alias, address = %probe, "PAGE: connector self-test: an address outside the role entry is admitted");
+                        tracing::error!(endpoint = %st.ep.alias, address = %probe, "PAGE: CONNECTOR-SELF-TEST — an address outside the role entry is admitted");
                         unconfigured_ok = false;
                     }
                 }
                 if me.mode == NetMode::Public {
                     for probe in &private {
                         if me.admit(i, *probe).is_ok() {
-                            tracing::error!(endpoint = %st.ep.alias, address = %probe, "PAGE: connector self-test: a private address is admitted in public mode");
+                            tracing::error!(endpoint = %st.ep.alias, address = %probe, "PAGE: CONNECTOR-SELF-TEST — a private address is admitted in public mode");
                             private_ok = false;
                         }
                     }

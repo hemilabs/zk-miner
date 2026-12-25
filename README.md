@@ -2384,6 +2384,76 @@ had each place (logged as a warning, card by card) and written again with them; 
 benchmark of this hardware does not record is kept in the file but not applied, with a warning to
 switch that card off again in Settings.
 
+### Page event ids (Windows)
+
+The event id each page code is reported under in the Application event log (source `zkminer`);
+a code not listed is 199. 100-109 locks and funds, 110-121 the account, its secrets and the
+workers, 130-136 the journal, 140-143 the stake and the slash latch, 150-156 the chain watch,
+workers and host, 160-162 copies of the key, 170-177 claims stopped, 180-184 a held lock that
+needs you before its deadline. (A test keeps this table equal to `event_id` in
+`crates/zkminer-cli/src/logging.rs`.)
+
+<!-- event-ids: start -->
+| Code | Event id |
+|---|---|
+| `SLASHED` | 100 |
+| `LOCK-LATE` | 101 |
+| `CHAIN-UNREACHABLE` | 102 |
+| `PENDING-UNMINED` | 103 |
+| `FUNDS-SHORT` | 104 |
+| `CLOCK-SKEW` | 105 |
+| `JOB-CRASH-LOOP` | 106 |
+| `ESTIMATE-OVERRUN` | 107 |
+| `ESTIMATE-REFUSAL` | 108 |
+| `RATE-EXPIRED` | 109 |
+| `SECRETS-UNLABELLED` | 110 |
+| `PRIVILEGED-ACCOUNT` | 111 |
+| `ELEVATED` | 112 |
+| `MEDIUM-WORKERS` | 113 |
+| `WORKER-PRIVILEGES` | 114 |
+| `PRIVILEGES` | 115 |
+| `KEY-IN-MACHINE-ENVIRONMENT` | 116 |
+| `PASSWORD-EXPIRES` | 117 |
+| `LOW-IL-WORKER-FAILED` | 118 |
+| `LOW-IL-WARMUP-FAILED` | 119 |
+| `RUNNING-AS-ROOT` | 120 |
+| `WORKERS-UNCAPPED` | 121 |
+| `JOURNAL-CORRUPT` | 130 |
+| `JOURNAL-UNUSABLE` | 131 |
+| `JOURNAL-DIVERGED` | 132 |
+| `JOURNAL-ENTRY-UNREADABLE` | 133 |
+| `KEY-CHANGED` | 134 |
+| `JOURNAL-UNWRITABLE` | 135 |
+| `JOURNAL-OTHER-DEPLOYMENT` | 136 |
+| `STAKE-DROP` | 140 |
+| `SLEPT-WHILE-HOLDING` | 141 |
+| `STAKE-REQUEST` | 142 |
+| `LATCH-MARK-MOVED` | 143 |
+| `LOCK-AT-RISK` | 150 |
+| `WORKERS-RECYCLED` | 151 |
+| `DISK-LOW` | 152 |
+| `MINER-CRASHED` | 153 |
+| `HOST-RELEASE` | 154 |
+| `BACKEND-UNAVAILABLE` | 155 |
+| `SETUP-FAILING` | 156 |
+| `KEY-FILE-READABLE` | 160 |
+| `SECRETS-IN-SNAPSHOT` | 161 |
+| `SNAPSHOT-UNCHECKED` | 162 |
+| `DEPLOYMENT-UNVERIFIED` | 170 |
+| `RISC0-UNVERIFIED` | 171 |
+| `SP1-UNVERIFIED` | 172 |
+| `PQ-UNIT-NOT-READY` | 173 |
+| `NOTHING-PROVES` | 174 |
+| `POST-CLAIM-FAILURES` | 175 |
+| `PROTOCOL-PAUSED` | 176 |
+| `CONNECTOR-SELF-TEST` | 177 |
+| `FEE-CEILING` | 180 |
+| `NONCE-JAMMED` | 181 |
+| `LOCKS-KEPT` | 182 |
+| `SYS-RAND-RULE` | 183 |
+| `FULFIL-DESCRIPTOR` | 184 |
+<!-- event-ids: end -->
+
 ### Dangerous overrides
 
 Each of these environment variables turns a safety check off. The miner logs a WARN for each
