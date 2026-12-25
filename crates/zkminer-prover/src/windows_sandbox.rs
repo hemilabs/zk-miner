@@ -441,21 +441,9 @@ pub fn lock_down_this_process() -> io::Result<()> {
 /// name in the miner. For the miner's `main`, first thing. A failure is reported, not fatal: the
 /// vendors' libraries are loaded from System32 by full search flags anyway.
 pub fn restrict_library_search() {
-    const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
-    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SetDefaultDllDirectories(flags: u32) -> i32;
-    }
-    // SAFETY: a plain kernel32 call with documented flags.
-    if unsafe {
-        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
-    } == 0
-    {
-        eprintln!(
-            "warning: the library search could not be limited to System32 ({})",
-            io::Error::last_os_error()
-        );
+    // The workers make the same call (`zkminer_prover_protocol::trust::restrict_library_search`).
+    if let Err(e) = zkminer_prover_protocol::trust::restrict_library_search() {
+        eprintln!("warning: the library search could not be limited to System32 ({e})");
     }
 }
 

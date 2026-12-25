@@ -7,7 +7,7 @@
 //! `0000:00:02.0` before any card, shifted every index by one and put the first card's worker on
 //! the integrated GPU.
 //!
-//! The loader is opened at run time (`ze_loader.dll` on Windows, installed with the driver;
+//! The loader is opened at run time (`ze_loader.dll` on Windows, installed with the driver in System32 and loaded from there only;
 //! `libze_loader.so.1` elsewhere, found through this binary's rpath like the SYCL runtime finds it),
 //! so the listing reads the same drivers the prover will.
 
@@ -92,16 +92,28 @@ mod dl {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     }
 
-    /// The loader, as the SYCL runtime's Level Zero adapter loads it. Never freed: the process
-    /// exits after the listing.
+    /// `LOAD_LIBRARY_SEARCH_SYSTEM32`: the library and what it imports from System32 only.
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    /// The loader the Intel graphics driver installs in System32, which the SYCL runtime's Level
+    /// Zero adapter ends up with too (nothing ships another beside this binary). From System32
+    /// only: by name alone it would also be looked for in the current directory and in every
+    /// `PATH` directory, and the listing runs at the miner's own integrity. Never freed: the
+    /// process exits after the listing.
     pub fn open() -> Option<*mut c_void> {
         let name: Vec<u16> = "ze_loader.dll\0".encode_utf16().collect();
-        // SAFETY: a NUL-terminated wide string.
-        let module = unsafe { LoadLibraryW(name.as_ptr()) };
+        // SAFETY: a NUL-terminated wide string, no file handle, documented flags.
+        let module = unsafe {
+            LoadLibraryExW(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         (!module.is_null()).then_some(module)
     }
 

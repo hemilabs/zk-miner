@@ -119,6 +119,13 @@ mod test_leak {
 }
 
 fn main() {
+    // Windows, first, before any GPU runtime or library is touched: libraries loaded by name come
+    // from beside this binary or System32 only, never from its current directory or `PATH`
+    // (`zkminer_prover_protocol::trust::restrict_library_search`), as in the miner.
+    #[cfg(windows)]
+    if let Err(e) = zkminer_prover_protocol::trust::restrict_library_search() {
+        eprintln!("zkminer: the library search could not be limited to System32 ({e})");
+    }
     // First, while the process has one thread: no capability on any thread it will ever have, nor
     // on anything it starts (a no-op unless the miner runs as root). The confinement checks this
     // before the first guest and refuses otherwise.

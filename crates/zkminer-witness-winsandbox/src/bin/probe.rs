@@ -16,6 +16,15 @@ fn main() {}
 
 #[cfg(windows)]
 fn main() {
+    // First: libraries loaded by name come from beside this binary or System32 only, never from
+    // its current directory or `PATH` (`zkminer_prover_protocol::trust::restrict_library_search`),
+    // as in the miner and the GPU workers.
+    if let Err(e) = zkminer_prover_protocol::trust::restrict_library_search() {
+        eprintln!(
+            "zkminer-witness-winsandbox-probe: the library search could not be limited to \
+             System32 ({e})"
+        );
+    }
     use std::io::Write;
     use std::os::windows::io::{FromRawHandle, RawHandle};
 

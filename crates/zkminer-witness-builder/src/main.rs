@@ -54,6 +54,14 @@ fn main() {
 /// directly (a sandboxed process never sees it: its environment is SystemRoot and LOCALAPPDATA).
 #[cfg(windows)]
 fn main() {
+    // First: libraries loaded by name come from beside this binary or System32 only, never from
+    // its current directory or `PATH` (`zkminer_prover_protocol::trust::restrict_library_search`),
+    // as in the miner and the GPU workers.
+    if let Err(e) = zkminer_prover_protocol::trust::restrict_library_search() {
+        eprintln!(
+            "zkminer-witness-builder: the library search could not be limited to System32 ({e})"
+        );
+    }
     use std::fs::File;
     use std::io::Write;
 

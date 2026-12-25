@@ -1037,6 +1037,34 @@ mod windows {
             .collect()
     }
 
+    /// Libraries this process loads by name from now on (its own code's, a GPU runtime's, and what
+    /// those load in turn with no search flags of their own) are looked for beside the program and
+    /// in System32 only, never in the current directory or in a `PATH` directory, where someone
+    /// else, or a Low-integrity process of this account, could put a library of that name. The
+    /// first thing the miner and every worker binary do on Windows, before any GPU runtime is
+    /// touched. What the program imports is resolved before `main` and is not affected. No
+    /// directory is added (`LOAD_LIBRARY_SEARCH_USER_DIRS`): no runtime the workers load needs one;
+    /// their libraries are beside them (the MSVC runtime, HIP, SYCL and its adapters) or in
+    /// System32 (`nvcuda.dll`, `ze_loader.dll`, `OpenCL.dll`, the drivers' own).
+    pub fn restrict_library_search() -> io::Result<()> {
+        const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetDefaultDllDirectories(flags: u32) -> i32;
+        }
+        // SAFETY: a plain kernel32 call with documented flags.
+        if unsafe {
+            SetDefaultDllDirectories(
+                LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// `nvidia-smi`'s file name.
     pub const NVIDIA_SMI_EXE: &str = "nvidia-smi.exe";
 
@@ -1968,6 +1996,94 @@ mod tests {
             // Run through the link, the program is still what `real` holds.
             let why = replace_refusal(&link.join("tool.exe")).unwrap();
             assert!(why.contains("Authenticated Users (S-1-5-11)"), "{why}");
+        }
+
+        /// A process that restricted its library search loads no library by name from its current
+        /// directory or a `PATH` directory; one that did not, does (the control). Each case in a
+        /// child of this test binary with its own current directory and `PATH`, as the setting is
+        /// the whole process's.
+        #[test]
+        fn a_restricted_search_skips_the_current_directory_and_path() {
+            const CHILD: &str = "ZKMINER_TRUST_DLL_CHILD";
+            const NAME: &str = "ZKMINER_TRUST_DLL_NAME";
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn LoadLibraryW(name: *const u16) -> *mut c_void;
+            }
+            if let Some(mode) = std::env::var_os(CHILD) {
+                if mode == "restrict" {
+                    restrict_library_search().unwrap();
+                }
+                let name: Vec<u16> = std::env::var_os(NAME)
+                    .unwrap()
+                    .encode_wide()
+                    .chain([0])
+                    .collect();
+                // SAFETY: a NUL-terminated name of a copy of a System32 library.
+                let loaded = !unsafe { LoadLibraryW(name.as_ptr()) }.is_null();
+                std::process::exit(if loaded { 10 } else { 20 });
+            }
+            let base = Scratch::new("dll-search");
+            let (cwd, on_path) = (base.path().join("cwd"), base.path().join("path"));
+            let system = system_directory().unwrap();
+            for (dir, name) in [(&cwd, "zk-in-cwd.dll"), (&on_path, "zk-on-path.dll")] {
+                std::fs::create_dir(dir).unwrap();
+                std::fs::copy(system.join("winmm.dll"), dir.join(name)).unwrap();
+            }
+            let path = std::env::join_paths([&on_path, &system]).unwrap();
+            for name in ["zk-in-cwd.dll", "zk-on-path.dll"] {
+                for (mode, expected) in [("plain", 10), ("restrict", 20)] {
+                    let status = Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "trust::tests::windows::a_restricted_search_skips_the_current_directory_and_path",
+                            "--nocapture",
+                        ])
+                        .env(CHILD, mode)
+                        .env(NAME, name)
+                        .env("PATH", &path)
+                        .current_dir(&cwd)
+                        .status()
+                        .unwrap();
+                    assert_eq!(status.code(), Some(expected), "{name} {mode}");
+                }
+            }
+        }
+
+        /// Every worker binary restricts its library search first thing in its Windows `main`
+        /// (risc0's, SP1's, the witness builder's and broker's, the sandbox probe's), as the miner
+        /// does.
+        #[test]
+        fn every_worker_main_restricts_its_library_search_first() {
+            let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+            for file in [
+                "zkminer-prove-risc0/src/main.rs",
+                "zkminer-prove-sp1/src/main.rs",
+                "zkminer-witness-builder/src/main.rs",
+                "zkminer-witness-broker/src/main.rs",
+                "zkminer-witness-winsandbox/src/bin/probe.rs",
+            ] {
+                let text = std::fs::read_to_string(crates.join(file)).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                // The `main` Windows runs: the last one not kept off Windows by its attribute.
+                let main = (0..lines.len())
+                    .filter(|&i| lines[i].starts_with("fn main("))
+                    .rfind(|&i| {
+                        !(i > 0
+                            && (lines[i - 1].contains("cfg(unix)")
+                                || lines[i - 1].contains("cfg(not(windows))")))
+                    })
+                    .unwrap_or_else(|| panic!("{file}: no main"));
+                let first = lines[main + 1..]
+                    .iter()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["))
+                    .unwrap();
+                assert!(
+                    first.contains("trust::restrict_library_search()"),
+                    "{file}: `main` begins with {first:?}"
+                );
+            }
         }
 
         /// The system's tools are named by their full path in the system directory, which is read

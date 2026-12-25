@@ -510,10 +510,82 @@ fn init_logging() {
     }
 }
 
+/// Windows: the `PATH` this worker, and so the `sp1-gpu-server` it starts, runs with: the server
+/// build's `<name>-lib/` (`lib`), the installed server's directory (`server_dir`), the system
+/// directory (`system`) and the Windows directory above it; nothing of the `PATH` the worker was
+/// started with. The server finds its DLLs beside itself, in the system directories and on `PATH`,
+/// and starts its helpers (`groth16_gpu_helper`, `r1cs_solve_plan`) from the first `PATH`
+/// directory that has one: from a directory of the operator's `PATH` that another account can
+/// write, that would be their program, run as this account. Neither helper is needed (without one
+/// the server proves the Groth16 wrap with gnark on the CPU and solves on the CPU), and the CUDA
+/// one the release ships is named by its full path (`windows_tuning::apply_cuda_groth16_helper`);
+/// the miner checks who can change those directories before it starts this worker.
+#[cfg(windows)]
+fn server_search_path(
+    lib: Option<std::path::PathBuf>,
+    server_dir: Option<std::path::PathBuf>,
+    system: Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let windows = system
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .map(std::path::Path::to_path_buf);
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for dir in lib
+        .into_iter()
+        .chain(server_dir)
+        .chain(system)
+        .chain(windows)
+    {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+#[cfg(all(test, windows))]
+mod server_search_path_tests {
+    use super::server_search_path;
+    use std::path::PathBuf;
+
+    /// The `PATH` the server inherits holds its build's libraries, its own directory and the
+    /// system's, in that order, each once, and nothing of the `PATH` the worker was started with.
+    #[test]
+    fn the_servers_path_is_its_own() {
+        let p = PathBuf::from;
+        assert_eq!(
+            server_search_path(
+                Some(p(r"C:\w\sp1-gpu-server-hip-lib")),
+                Some(p(r"C:\u\.sp1\bin")),
+                Some(p(r"C:\Windows\System32")),
+            ),
+            [
+                p(r"C:\w\sp1-gpu-server-hip-lib"),
+                p(r"C:\u\.sp1\bin"),
+                p(r"C:\Windows\System32"),
+                p(r"C:\Windows"),
+            ]
+        );
+        assert_eq!(
+            server_search_path(Some(p(r"C:\u\.sp1\bin")), Some(p(r"C:\u\.sp1\bin")), None),
+            [p(r"C:\u\.sp1\bin")]
+        );
+        assert!(server_search_path(None, None, None).is_empty());
+    }
+}
+
 /// The variable that turns the vkey-hash↔programId check off (a yes/no flag).
 const PROGRAM_ID_CHECK_ENV: &str = "ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK";
 
 fn main() {
+    // Windows, first, before any GPU runtime or library is touched: libraries loaded by name come
+    // from beside this binary or System32 only, never from its current directory or `PATH`
+    // (`zkminer_prover_protocol::trust::restrict_library_search`), as in the miner.
+    #[cfg(windows)]
+    if let Err(e) = zkminer_prover_protocol::trust::restrict_library_search() {
+        eprintln!("zkminer: the library search could not be limited to System32 ({e})");
+    }
     // First, while the process has one thread: no capability on any thread it will ever have, nor
     // on anything it starts (a no-op unless the miner runs as root). The confinement checks this
     // before the first guest and refuses otherwise.
@@ -758,12 +830,18 @@ fn main() {
     // there for a DLL that is not beside the executable. Only the installed server's directory was
     // looked at, which nothing creates since the shipped one stopped being copied there: a fresh
     // install never loaded the shipped runtime, and an old copy left there shadowed the new one.
+    // The rest of that PATH is the server's own directory and the system's, never the operator's
+    // (`server_search_path`).
     #[cfg(windows)]
-    if let Some(lib) = bundled_server::server_lib_dir() {
-        let mut dirs = vec![lib];
-        dirs.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
+    {
+        let server_dir = warmup::server_path()
+            .ok()
+            .and_then(|server| server.parent().map(std::path::Path::to_path_buf));
+        let dirs = server_search_path(
+            bundled_server::server_lib_dir(),
+            server_dir,
+            zkminer_prover_protocol::trust::system_directory().ok(),
+        );
         if let Ok(path) = std::env::join_paths(dirs) {
             std::env::set_var("PATH", path);
         }
