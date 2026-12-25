@@ -634,7 +634,11 @@ mod tests {
         body.take(&bytes[7..]).unwrap();
         body.finish().unwrap();
         std::fs::write(&part, &bytes).unwrap();
-        assert_eq!(Body::resume(pin, &part).unwrap().1, 0, "a whole file is not resumed");
+        assert_eq!(
+            Body::resume(pin, &part).unwrap().1,
+            0,
+            "a whole file is not resumed"
+        );
         assert!(!part.exists());
 
         assert_eq!(answer_from(206, Some("bytes 7-14/15"), 7, 15).unwrap(), 7);
@@ -653,7 +657,10 @@ mod tests {
                 "{err:#}"
             );
         }
-        assert!(answer_from(206, Some("bytes 0-14/15"), 0, 15).is_err(), "not asked for");
+        assert!(
+            answer_from(206, Some("bytes 0-14/15"), 0, 15).is_err(),
+            "not asked for"
+        );
     }
 
     /// `tar` gets the archive by a relative name from the staging directory, and unpacks there even

@@ -11646,9 +11646,11 @@ mod setup_retry_tests {
         // before it grew.
         let outage = format!("z {}", setup_failure::DOWNLOAD);
         assert_eq!(retry.after_failure(&outage).0, SETUP_RETRY_PASSING_CAP);
-        assert_eq!(retry.after_failure("CUDA error 700").0, SETUP_RETRY_PASSING_CAP);
+        assert_eq!(
+            retry.after_failure("CUDA error 700").0,
+            SETUP_RETRY_PASSING_CAP
+        );
         assert!(super::repeats_until_fixed(Kind::Disk));
-        use anyhow::Context as _;
         let card = anyhow::Error::new(zkminer_prover_protocol::types::GpuMemoryShortage {
             slot_key: "risc0:cuda:0".into(),
             foreign_bytes: 0,
@@ -11661,7 +11663,9 @@ mod setup_retry_tests {
         })
         .context("no slot could run the one-time setup");
         assert!(super::setup_waits_for_memory(&card));
-        assert!(!super::setup_waits_for_memory(&anyhow::anyhow!("CUDA error 700")));
+        assert!(!super::setup_waits_for_memory(&anyhow::anyhow!(
+            "CUDA error 700"
+        )));
         assert!(!super::repeats_until_fixed(Kind::Download));
         assert!(!super::repeats_until_fixed(Kind::Other));
         assert_eq!(retry_wait_text(SETUP_RETRY_CAP), "4.0 hours");

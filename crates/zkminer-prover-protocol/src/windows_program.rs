@@ -1,9 +1,9 @@
 //! A Windows program's embedded manifest ([`crate::windows_manifest`]), read back from its file, and
 //! what Windows made of this process's: its ANSI code page and whether long paths are on.
 
-use crate::windows_manifest::{PROGRAM_MANIFEST_ID, RT_MANIFEST};
 #[cfg(windows)]
 use crate::windows_manifest::{FIXED_FILE_INFO_SIGNATURE, PRODUCT_NAME};
+use crate::windows_manifest::{PROGRAM_MANIFEST_ID, RT_MANIFEST};
 
 /// The code page number of UTF-8.
 pub const UTF8_CODE_PAGE: u32 = 65001;
@@ -269,9 +269,7 @@ pub fn application_control_status(code: u32) -> Option<&'static str> {
         0xC0E9_0002 | 0xC0E9_0007..=0xC0E9_000D => {
             Some("Windows' App Control (an App Control for Business policy or Smart App Control)")
         }
-        0xC000_0361..=0xC000_0364 => {
-            Some("Windows' AppLocker or a software restriction policy")
-        }
+        0xC000_0361..=0xC000_0364 => Some("Windows' AppLocker or a software restriction policy"),
         _ => None,
     }
 }
@@ -362,23 +360,41 @@ pub fn version_of(exe: &std::path::Path) -> Result<([u16; 4], String), String> {
         let mut len = 0u32;
         // SAFETY: the block read above, a NUL-terminated query and valid out-pointers; what it
         // points at lies within `data`, which outlives the slice.
-        let found = unsafe { VerQueryValueW(data.as_ptr().cast(), sub.as_ptr(), &mut at, &mut len) };
+        let found =
+            unsafe { VerQueryValueW(data.as_ptr().cast(), sub.as_ptr(), &mut at, &mut len) };
         (found != 0 && !at.is_null()).then(|| {
             let start = at as usize - data.as_ptr() as usize;
-            let bytes = if path == "\\" { len as usize } else { len as usize * 2 };
+            let bytes = if path == "\\" {
+                len as usize
+            } else {
+                len as usize * 2
+            };
             &data[start..(start + bytes).min(data.len())]
         })
     };
-    let fixed = query("\\").filter(|f| f.len() >= 52).ok_or("no VS_FIXEDFILEINFO")?;
+    let fixed = query("\\")
+        .filter(|f| f.len() >= 52)
+        .ok_or("no VS_FIXEDFILEINFO")?;
     let word = |i: usize| u32::from_le_bytes(fixed[i * 4..i * 4 + 4].try_into().unwrap());
     if word(0) != FIXED_FILE_INFO_SIGNATURE {
         return Err("VS_FIXEDFILEINFO has the wrong signature".into());
     }
-    let version = [word(2) >> 16, word(2) & 0xFFFF, word(3) >> 16, word(3) & 0xFFFF].map(|p| p as u16);
+    let version = [
+        word(2) >> 16,
+        word(2) & 0xFFFF,
+        word(3) >> 16,
+        word(3) & 0xFFFF,
+    ]
+    .map(|p| p as u16);
     let product = query("\\StringFileInfo\\040904B0\\ProductName")
         .map(|b| {
-            let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            String::from_utf16_lossy(&units).trim_end_matches('\0').to_string()
+            let units: Vec<u16> = b
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+                .trim_end_matches('\0')
+                .to_string()
         })
         .unwrap_or_default();
     Ok((version, product))
@@ -387,7 +403,9 @@ pub fn version_of(exe: &std::path::Path) -> Result<([u16; 4], String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows_manifest::{program_resources, version_info, version_parts, MANIFEST, RT_VERSION};
+    use crate::windows_manifest::{
+        program_resources, version_info, version_parts, MANIFEST, RT_VERSION,
+    };
 
     /// The manifest turns on both settings, and the reader sees them, case and spacing aside; a
     /// manifest without them, or with other values, turns on neither.
@@ -437,7 +455,10 @@ mod tests {
         let version = (64 + MANIFEST.len()).next_multiple_of(4);
         let info = version_info("zkminer-cli", "0.1.0");
         assert_eq!(u32_at(version) as usize, info.len());
-        assert_eq!((u16_at(version + 8), u16_at(version + 10)), (0xFFFF, RT_VERSION));
+        assert_eq!(
+            (u16_at(version + 8), u16_at(version + 10)),
+            (0xFFFF, RT_VERSION)
+        );
         assert_eq!((u16_at(version + 12), u16_at(version + 14)), (0xFFFF, 1));
         assert_eq!(&res[version + 32..version + 32 + info.len()], &info[..]);
         assert!(res.len() - (version + 32 + info.len()) < 4);
@@ -446,10 +467,24 @@ mod tests {
     /// The statuses and errors of a refusal by application control are told from others.
     #[test]
     fn a_refusal_by_application_control_is_named() {
-        for code in [0xC0E9_0002, 0xC0E9_0007, 0xC0E9_000D, 0xC000_0361, 0xC000_0364] {
+        for code in [
+            0xC0E9_0002,
+            0xC0E9_0007,
+            0xC0E9_000D,
+            0xC000_0361,
+            0xC000_0364,
+        ] {
             assert!(application_control_status(code).is_some(), "{code:#x}");
         }
-        for code in [0, 1, 0xC000_0135, 0xC0E9_0006, 0xC0E9_000E, 0xC000_0365, 0xC000_0428] {
+        for code in [
+            0,
+            1,
+            0xC000_0135,
+            0xC0E9_0006,
+            0xC0E9_000E,
+            0xC000_0365,
+            0xC000_0428,
+        ] {
             assert!(application_control_status(code).is_none(), "{code:#x}");
         }
         for error in [4551, 4556, 4559, 4580, 4582, 1260, 577] {
@@ -472,13 +507,25 @@ mod tests {
         let u32_at = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap());
         assert_eq!(usize::from(u16_at(0)), info.len());
         assert_eq!((u16_at(2), u16_at(4)), (52, 0));
-        let key: Vec<u8> = "VS_VERSION_INFO\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let key: Vec<u8> = "VS_VERSION_INFO\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
         assert_eq!(&info[6..6 + key.len()], &key[..]);
         let fixed = (6 + key.len()).next_multiple_of(4);
         assert_eq!(u32_at(fixed), 0xFEEF_04BD);
-        assert_eq!((u32_at(fixed + 8), u32_at(fixed + 12)), ((1 << 16) | 2, 3 << 16));
+        assert_eq!(
+            (u32_at(fixed + 8), u32_at(fixed + 12)),
+            ((1 << 16) | 2, 3 << 16)
+        );
         let text = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
-        for needle in ["ProductName", "zk-miner", "zkminer-prove-sp1", "1.2.3", "040904B0"] {
+        for needle in [
+            "ProductName",
+            "zk-miner",
+            "zkminer-prove-sp1",
+            "1.2.3",
+            "040904B0",
+        ] {
             assert!(
                 info.windows(needle.len() * 2).any(|w| w == text(needle)),
                 "{needle}"

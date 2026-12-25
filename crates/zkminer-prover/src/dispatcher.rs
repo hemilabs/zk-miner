@@ -9253,7 +9253,9 @@ impl WorkerPool {
             );
             self.set_setup_status(key, None);
             let summary = installed.map_err(|e| {
-                e.context(format!("{key}: what its warm-up proves with was not installed"))
+                e.context(format!(
+                    "{key}: what its warm-up proves with was not installed"
+                ))
             })?;
             tracing::info!("{key}: installed before its warm-up: {summary}");
         }
@@ -9283,7 +9285,11 @@ impl WorkerPool {
         // on the card (idle siblings recycled, as an SP1 server left from a proof holds most of a
         // 12 GB card), refused while the card is short rather than run into a spill.
         let _vram_budget = if risc0_proof {
-            self.check_vram_budget(key, abort_at, Some(zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2))?
+            self.check_vram_budget(
+                key,
+                abort_at,
+                Some(zkminer_prover_protocol::RISC0_DEFAULT_JOB_PO2),
+            )?
         } else {
             None
         };
@@ -26071,7 +26077,9 @@ mod tests {
     /// declined by this rule.
     #[test]
     fn a_card_whose_warm_up_proof_failed_is_declined() {
-        use zkminer_prover_protocol::types::{GpuMemoryShortage, HostMemoryKind, HostMemoryShortage};
+        use zkminer_prover_protocol::types::{
+            GpuMemoryShortage, HostMemoryKind, HostMemoryShortage,
+        };
         let failed = anyhow::Error::new(super::WarmUpProofFailed {
             key: "risc0:cuda:1".into(),
             message: "the warm-up proof does not verify".into(),

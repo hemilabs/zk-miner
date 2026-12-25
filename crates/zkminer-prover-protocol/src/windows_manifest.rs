@@ -126,18 +126,18 @@ pub fn version_info(package: &str, version: &str) -> Vec<u8> {
     let mut fixed = Vec::with_capacity(52);
     for word in [
         FIXED_FILE_INFO_SIGNATURE,
-        0x0001_0000,       // dwStrucVersion
-        (a << 16) | b,     // dwFileVersionMS
-        (c << 16) | d,     // dwFileVersionLS
-        (a << 16) | b,     // dwProductVersionMS
-        (c << 16) | d,     // dwProductVersionLS
-        0x3F,              // dwFileFlagsMask
-        0,                 // dwFileFlags
-        0x0004_0004,       // dwFileOS: VOS_NT_WINDOWS32
-        1,                 // dwFileType: VFT_APP
-        0,                 // dwFileSubtype
-        0,                 // dwFileDateMS
-        0,                 // dwFileDateLS
+        0x0001_0000,   // dwStrucVersion
+        (a << 16) | b, // dwFileVersionMS
+        (c << 16) | d, // dwFileVersionLS
+        (a << 16) | b, // dwProductVersionMS
+        (c << 16) | d, // dwProductVersionLS
+        0x3F,          // dwFileFlagsMask
+        0,             // dwFileFlags
+        0x0004_0004,   // dwFileOS: VOS_NT_WINDOWS32
+        1,             // dwFileType: VFT_APP
+        0,             // dwFileSubtype
+        0,             // dwFileDateMS
+        0,             // dwFileDateLS
     ] {
         fixed.extend_from_slice(&word.to_le_bytes());
     }
@@ -162,14 +162,26 @@ pub fn version_info(package: &str, version: &str) -> Vec<u8> {
     let translation = [LANG_EN_US.to_le_bytes(), 1200u16.to_le_bytes()].concat();
     let var = version_node("Translation", &translation, 4, false, &[]);
     let var_info = version_node("VarFileInfo", &[], 0, true, &[var]);
-    version_node("VS_VERSION_INFO", &fixed, 52, false, &[string_info, var_info])
+    version_node(
+        "VS_VERSION_INFO",
+        &fixed,
+        52,
+        false,
+        &[string_info, var_info],
+    )
 }
 
 /// One node of a `VS_VERSIONINFO` tree: `wLength`, `wValueLength` (`value_length`: bytes, or
 /// characters for a string), `wType` (1 for text), the NUL-terminated key, padding to four bytes,
 /// the value, then each child after padding to four bytes. `wLength` does not count padding after
 /// the last part.
-fn version_node(key: &str, value: &[u8], value_length: u16, text: bool, children: &[Vec<u8>]) -> Vec<u8> {
+fn version_node(
+    key: &str,
+    value: &[u8],
+    value_length: u16,
+    text: bool,
+    children: &[Vec<u8>],
+) -> Vec<u8> {
     let mut node = vec![0, 0];
     node.extend_from_slice(&value_length.to_le_bytes());
     node.extend_from_slice(&u16::from(text).to_le_bytes());
