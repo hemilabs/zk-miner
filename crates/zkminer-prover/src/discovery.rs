@@ -141,6 +141,8 @@ fn detect_all_gpus_with(
             intel.len(),
             names.join(", ")
         );
+        // Unix's device nodes (on Windows `/dev/dri` would be a folder at the current drive's root).
+        #[cfg(unix)]
         let render_nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
             .into_iter()
             .flatten()
@@ -148,7 +150,9 @@ fn detect_all_gpus_with(
             .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
             .map(|e| e.path())
             .collect();
+        #[cfg(unix)]
         let render_nodes: Vec<&Path> = render_nodes.iter().map(PathBuf::as_path).collect();
+        #[cfg(unix)]
         warn_if_inaccessible(&render_nodes, "Intel");
         gpus.extend(intel);
     }
@@ -774,6 +778,7 @@ fn apply_gpu_name_filter(gpus: &mut Vec<DetectedGpu>, vendor: &str) {
 }
 
 /// Enumerate /proc/driver/nvidia/gpus/*/information as fallback.
+#[cfg(not(windows))]
 fn detect_nvidia_via_proc() -> Vec<DetectedGpu> {
     let base = Path::new("/proc/driver/nvidia/gpus");
     if !base.is_dir() {
@@ -832,6 +837,15 @@ fn detect_nvidia_via_proc() -> Vec<DetectedGpu> {
     }
 
     gpus
+}
+
+/// Windows has no `/proc`: no card from it, as on every Windows host before (nvidia-smi is the
+/// only source there, and a card it did not list has no index or bus id to pin a worker to). Not
+/// read: there a path rooted at `/` is relative to the current drive, whose root any local
+/// account may create folders in, and its entries would be taken for the driver's cards.
+#[cfg(windows)]
+fn detect_nvidia_via_proc() -> Vec<DetectedGpu> {
+    Vec::new()
 }
 
 /// One device of an Intel worker's `--list-ze-devices`.
@@ -1186,11 +1200,21 @@ fn is_discrete_intel_sysfs_device(
     has_local_memory && !on_root_bus
 }
 
+/// sysfs's DRM class, where the AMD and Intel cards are found off Windows. None on Windows, which
+/// has no sysfs: there a path rooted at `/` is relative to the current drive, whose root any local
+/// account may create folders in.
+#[cfg(not(windows))]
+const DRM_CLASS: Option<&str> = Some("/sys/class/drm");
+#[cfg(windows)]
+const DRM_CLASS: Option<&str> = None;
+
 /// Detect Intel discrete GPUs via /sys/class/drm/card*/device/ (see
 /// `is_discrete_intel_sysfs_device`).
 #[cfg_attr(windows, allow(dead_code))]
 fn detect_intel_gpus_sysfs() -> Vec<DetectedGpu> {
-    let drm_base = Path::new("/sys/class/drm");
+    let Some(drm_base) = DRM_CLASS.map(Path::new) else {
+        return Vec::new();
+    };
     if !drm_base.is_dir() {
         return Vec::new();
     }
@@ -1453,6 +1477,7 @@ fn parse_i915_mem_regions(b: &[u8]) -> Option<(u64, u64)> {
 
 /// Whether the Intel card at `pci_bus_id` is an Alchemist (Xe-HPG: Arc A-series, Arc Pro A, Flex)
 /// part, by its PCI device id (`0x56xx`). False where sysfs has no answer (not Linux, or no such card).
+#[cfg(not(windows))]
 pub fn intel_is_alchemist(pci_bus_id: &str) -> bool {
     let dev = Path::new("/sys/bus/pci/devices").join(pci_bus_id.to_ascii_lowercase());
     let read = |f: &str| std::fs::read_to_string(dev.join(f)).ok();
@@ -1463,7 +1488,15 @@ pub fn intel_is_alchemist(pci_bus_id: &str) -> bool {
             .is_some_and(is_alchemist_device_id)
 }
 
+/// Windows has no sysfs: false, the answer it always got there. Not read: there a path rooted at
+/// `/` is relative to the current drive, whose root any local account may create folders in.
+#[cfg(windows)]
+pub fn intel_is_alchemist(_pci_bus_id: &str) -> bool {
+    false
+}
+
 /// Alchemist's PCI device ids, `0x5690`..=`0x56ff` (Arc A770 `0x56a0`, A750 `0x56a1`, A380 `0x56a5`, ...).
+#[cfg_attr(windows, allow(dead_code))]
 fn is_alchemist_device_id(id: u32) -> bool {
     (0x5690..=0x56ff).contains(&id)
 }
@@ -1721,14 +1754,18 @@ fn parse_hip_device_list_with_vram(output: &str) -> Vec<(DetectedGpu, Option<u64
 /// Detect AMD GPUs via /sys/class/drm/card*/device/.
 #[cfg_attr(windows, allow(dead_code))]
 fn detect_amd_gpus() -> Vec<DetectedGpu> {
-    let drm_base = Path::new("/sys/class/drm");
+    let Some(drm_base) = DRM_CLASS.map(Path::new) else {
+        return Vec::new();
+    };
     if !drm_base.is_dir() {
         return Vec::new();
     }
 
     // HIP device indices from the kernel's KFD topology, which needs no ROCm install; rocm-smi's
     // where that cannot be read (and product names, where rocm-smi is installed).
-    let kfd_index = kfd_hip_indices(Path::new(KFD_TOPOLOGY));
+    let kfd_index = KFD_TOPOLOGY
+        .map(|topology| kfd_hip_indices(Path::new(topology)))
+        .unwrap_or_default();
     let rocm_info = query_rocm_smi_info();
 
     let mut entries: Vec<_> = match std::fs::read_dir(drm_base) {
@@ -1825,8 +1862,14 @@ fn detect_amd_gpus() -> Vec<DetectedGpu> {
     gpus
 }
 
-/// The kernel's KFD topology, which a host with only the amdgpu driver has.
-const KFD_TOPOLOGY: &str = "/sys/class/kfd/kfd/topology";
+/// The kernel's KFD topology, which a host with only the amdgpu driver has. None on Windows,
+/// which has no KFD: there a path rooted at `/` is relative to the current drive, whose root any
+/// local account may create folders in, and a tree there would name every AMD card's target (and
+/// `spawn_refusal` refuse every AMD slot the build has code for).
+#[cfg(not(windows))]
+const KFD_TOPOLOGY: Option<&str> = Some("/sys/class/kfd/kfd/topology");
+#[cfg(windows)]
+const KFD_TOPOLOGY: Option<&str> = None;
 
 /// A GPU node of the KFD topology.
 #[derive(Debug)]
@@ -1931,9 +1974,9 @@ fn first_gfx_target(bus: &str, sources: &[GfxTargetSource]) -> Option<String> {
 }
 
 /// The target of the AMD GPU at `bus` in the kernel's KFD topology, which a Linux host with the
-/// amdgpu driver has.
+/// amdgpu driver has. `None` on Windows, without a read ([`KFD_TOPOLOGY`]).
 fn kfd_gfx_target(bus: &str) -> Option<String> {
-    kfd_gpu(Path::new(KFD_TOPOLOGY), bus)?.gfx()
+    kfd_gpu(Path::new(KFD_TOPOLOGY?), bus)?.gfx()
 }
 
 /// The KFD node of the AMD GPU at `pci_bus_id`.
@@ -1950,9 +1993,10 @@ fn kfd_gpu(topology: &Path, pci_bus_id: &str) -> Option<KfdGpu> {
 /// device limits" for every queue it creates. ROCm 10.1 allows gfx12 8 GiB per XCC; there 4 GiB
 /// changes nothing, because the limit only decides which scratch ROCr gives back after its dispatch,
 /// and ROCr gives back any above an eighth of its scratch pool, at most 1 GiB per XCC, regardless
-/// (`AcquireQueueMainScratch`). `None` when the card's KFD node cannot be read.
+/// (`AcquireQueueMainScratch`). `None` when the card's KFD node cannot be read, and on Windows
+/// ([`KFD_TOPOLOGY`]).
 pub fn amd_max_scratch_bytes(pci_bus_id: &str) -> Option<u64> {
-    let gpu = kfd_gpu(Path::new(KFD_TOPOLOGY), pci_bus_id)?;
+    let gpu = kfd_gpu(Path::new(KFD_TOPOLOGY?), pci_bus_id)?;
     Some(max_scratch_bytes(gpu.num_xcc))
 }
 
@@ -4014,6 +4058,17 @@ mod tests {
             return;
         }
         assert_eq!(amd_gfx_target("0000:03:00.0"), None);
+    }
+
+    /// Windows names no KFD topology, so the KFD source answers nothing and reads nothing (a tree
+    /// at the current drive's root is anybody's): the target is the HIP runtime's, else the PCI
+    /// device id's, as before.
+    #[cfg(windows)]
+    #[test]
+    fn windows_reads_no_kfd_topology() {
+        assert_eq!(KFD_TOPOLOGY, None);
+        assert_eq!(kfd_gfx_target("0000:03:00.0"), None);
+        assert_eq!(amd_max_scratch_bytes("0000:03:00.0"), None);
     }
 
     #[test]
