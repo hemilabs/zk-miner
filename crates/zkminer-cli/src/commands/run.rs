@@ -11014,6 +11014,28 @@ fn preferred_device(
 }
 
 /// Where the next attempt goes after one on `used_slot` failed: an SP1 out-of-memory that lowered
+/// How long a slot left out of a job for GPU memory another program held there stays out before
+/// the job tries it again (`readmit_after_memory_exclusion`).
+const GPU_MEMORY_EXCLUSION: Duration = Duration::from_secs(120);
+
+/// Takes back into a job's cards (out of `excluded`) each slot left out only for GPU memory another
+/// program held there (`memory_excluded`) at least [`GPU_MEMORY_EXCLUSION`] before `now`: the
+/// memory may have cleared (a game closed), and the dispatcher reads the card again before it
+/// starts anything there. A slot excluded for anything else is not in `memory_excluded`.
+fn readmit_after_memory_exclusion(
+    excluded: &mut Vec<String>,
+    memory_excluded: &mut HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+) {
+    memory_excluded.retain(|slot, since| {
+        let due = now.saturating_duration_since(*since) >= GPU_MEMORY_EXCLUSION;
+        if due {
+            excluded.retain(|k| k != slot);
+        }
+        !due
+    });
+}
+
 /// the card's shard size (`sp1_smaller_here`, its benchmark device id) pins the retry there, at the
 /// smaller size; otherwise any failure but an invalid proof excludes the card, and an out-of-memory
 /// asks for a card with more VRAM than it (`used_slot_vram`), or the large-job floor when unknown.
@@ -19041,6 +19063,11 @@ async fn process_job_lifecycle(
         );
     }
     let mut excluded: Vec<String> = Vec::new();
+    // The slots in `excluded` only for GPU memory another program held there, and since when: tried
+    // again after `GPU_MEMORY_EXCLUSION` (`readmit_after_memory_exclusion`), as that memory clears
+    // when a program is closed. Kept for the job's life, a two-card job waited only for the other
+    // card, behind whatever it ran, and was released while this one was free again.
+    let mut memory_excluded: HashMap<String, std::time::Instant> = HashMap::new();
     // The card an SP1 retry belongs on: the one whose shard size was just lowered after this job
     // ran out of GPU memory there (`WorkerPool::take_sp1_retry_card`), preferred for the next
     // attempt.
@@ -19421,17 +19448,59 @@ async fn process_job_lifecycle(
             let program_id_bytes: Option<[u8; 32]> =
                 (program_id != alloy::primitives::B256::ZERO).then_some(program_id.0);
             let mv = min_vram;
+            readmit_after_memory_exclusion(
+                &mut excluded,
+                &mut memory_excluded,
+                std::time::Instant::now(),
+            );
             let excl = excluded.clone();
             // A risc0 job proves only on a card at a size it measured clean at, at that card's size:
             // the guest can tell the size it runs at (see `RISC0_DEFAULT_JOB_PO2`). Read each attempt,
             // as the cards and their sizes are (Settings, a re-benchmark). A recovered lock reads its
             // sizes from its breadcrumb.
             let risc0_job = backend == zkminer_prover_protocol::BACKEND_RISC0;
-            // A risc0 job re-reads the switched-off cards every attempt: with none left it waits
-            // (below) rather than fail, so a card switched back on can take it. Other backends keep
-            // the list they started with: their dispatch fails at once with every card switched off.
-            if risc0_job {
-                disabled_slots = operator_disabled_slots(state).await;
+            // Every job re-reads the switched-off cards each attempt, so a retry never proves on a
+            // card switched off since the job began, and with none left it waits (below for risc0,
+            // here for the others) rather than fail, so a card switched back on can take it. An SP1
+            // job used to keep the list it started with, and with its only card switched off burnt
+            // its three attempts in seconds and was released.
+            disabled_slots = operator_disabled_slots(state).await;
+            if !risc0_job
+                && zkminer_prover::engine::worker_pool()
+                    .is_some_and(|p| p.every_slot_disabled(backend, &disabled_slots))
+            {
+                if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(
+                        HandBack(format!("every {backend} card here is switched off")).into(),
+                    );
+                }
+                waiting_for_card = true;
+                state.write().await.set_job_note(
+                    job_id,
+                    zkminer_tui::state::JobNoteKind::Wait,
+                    format!(
+                        "waiting: every {backend} card here is switched off (switch one on under \
+                         Settings); released before its deadline otherwise"
+                    ),
+                );
+                wait_note_up = true;
+                if !warned_no_card {
+                    warned_no_card = true;
+                    let detail = format!(
+                        "Job {} is waiting for a {backend} card: every one here is switched off in \
+                         Settings. Switch one back on; it is released before its deadline otherwise.",
+                        short_id(job_id)
+                    );
+                    tracing::warn!("{detail}");
+                    state.write().await.add_log_logged(LogLevel::Warn, detail);
+                }
+                attempt = attempt.saturating_sub(1);
+                tokio::time::sleep(no_card_wait(deadline_proof_budget(lock_deadline))).await;
+                continue;
+            }
+            if !risc0_job {
+                waiting_for_card = false;
+                warned_no_card = false;
             }
             let job_sizes: Option<HashMap<String, Vec<u8>>> = if risc0_job {
                 let measured = if snapshot.measured_po2s.is_empty() {
@@ -19938,6 +20007,7 @@ async fn process_job_lifecycle(
                     {
                         if let Some(k) = used_slot.clone() {
                             if !shortage.ours_in_the_way && !excluded.contains(&k) {
+                                memory_excluded.insert(k.clone(), std::time::Instant::now());
                                 excluded.push(k);
                             }
                         }
@@ -20042,6 +20112,8 @@ async fn process_job_lifecycle(
                     {
                         env_declined = true;
                         if let Some(k) = used_slot.clone() {
+                            // For good now: not only for another program's memory.
+                            memory_excluded.remove(&k);
                             if !excluded.contains(&k) {
                                 excluded.push(k);
                             }
@@ -20593,6 +20665,12 @@ async fn process_job_lifecycle(
                         // `used_slot`, NOT `proved_on`: the latter is assigned only on the
                         // success path, so reading it here always yields None and silently
                         // falls back to the inert constant.
+                        // A failure there excludes the card for good, not only for memory.
+                        if !invalid {
+                            if let Some(k) = used_slot.as_deref() {
+                                memory_excluded.remove(k);
+                            }
+                        }
                         steer_after_failure(
                             &mut excluded,
                             &mut retry_card,
@@ -28792,6 +28870,50 @@ mod tests {
             0,
             "what counting both cards gave"
         );
+    }
+
+    /// Every held lock re-reads the cards switched off in Settings at each attempt, SP1's too, and
+    /// with every card of its backend switched off waits (attempt refunded, no mark, released by the
+    /// budget) as a risc0 lock does, rather than burning its attempts in seconds and being released.
+    #[test]
+    fn a_held_lock_of_any_backend_rereads_the_switched_off_cards_and_waits_for_one() {
+        let src = include_str!("run.rs");
+        let flat: String = src.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+        let reread = "disabled_slots = operator_disabled_slots(state).await;\n\
+                      if !risc0_job\n\
+                      && zkminer_prover::engine::worker_pool()\n\
+                      .is_some_and(|p| p.every_slot_disabled(backend, &disabled_slots))\n\
+                      {";
+        let at = flat
+            .find(reread)
+            .expect("re-read for every backend, then the wait");
+        let wait: String = flat[at..].chars().take(2000).collect();
+        assert!(
+            wait.contains("waiting_for_card = true;"),
+            "no mark, paged as no card"
+        );
+        assert!(wait.contains("attempt = attempt.saturating_sub(1);"));
+        assert!(wait.contains("continue;"));
+        assert!(
+            !flat
+                .contains("if risc0_job {\ndisabled_slots = operator_disabled_slots(state).await;"),
+            "no longer risc0's alone"
+        );
+    }
+
+    /// A slot left out for another program's GPU memory is tried again after
+    /// `GPU_MEMORY_EXCLUSION`; one excluded for anything else stays out.
+    #[test]
+    fn a_card_left_out_for_another_programs_memory_is_tried_again_later() {
+        let t0 = std::time::Instant::now();
+        let mut excluded = vec!["sp1:cuda:0".to_string(), "sp1:cuda:1".to_string()];
+        let mut memory: HashMap<String, std::time::Instant> =
+            [("sp1:cuda:1".to_string(), t0)].into();
+        readmit_after_memory_exclusion(&mut excluded, &mut memory, t0 + Duration::from_secs(5));
+        assert_eq!(excluded.len(), 2, "not yet");
+        readmit_after_memory_exclusion(&mut excluded, &mut memory, t0 + GPU_MEMORY_EXCLUSION);
+        assert_eq!(excluded, ["sp1:cuda:0"], "the memory one only");
+        assert!(memory.is_empty());
     }
 
     /// Host memory another program holds is waited for as GPU memory is: while the window covers
