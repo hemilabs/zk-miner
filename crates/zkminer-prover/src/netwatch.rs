@@ -202,6 +202,18 @@ fn row_ports(
     }
 }
 
+/// Whether a bound-endpoint table of `n` rows of `width` 32-bit words, after its 4-byte count, fits
+/// a heap block of `size` bytes (`usize::MAX`: `HeapSize` failed).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn bound_rows_fit(size: usize, n: usize, width: usize) -> bool {
+    size != usize::MAX
+        && size >= 4
+        && n.checked_mul(width)
+            .and_then(|w| w.checked_mul(4))
+            .and_then(|b| b.checked_add(4))
+            .is_some_and(|need| need <= size)
+}
+
 /// What a table of bound TCP endpoints adds to `out` as only-bound sockets: its rows whose
 /// (pid, port) no row of the connection tables has (`connected`: a connection's implicit bind is
 /// listed there too, measured). Layout as [`row_ports`].
@@ -288,6 +300,7 @@ mod sys {
         fn GetProcAddress(module: isize, name: *const u8) -> *mut c_void;
         fn GetProcessHeap() -> *mut c_void;
         fn HeapFree(heap: *mut c_void, flags: u32, memory: *mut c_void) -> i32;
+        fn HeapSize(heap: *mut c_void, flags: u32, memory: *const c_void) -> usize;
     }
 
     /// `InternalGetBoundTcpEndpointTable` / `InternalGetBoundTcp6EndpointTable`: the table, on
@@ -326,10 +339,23 @@ mod sys {
             if ptr.is_null() {
                 return Some(Ok(Vec::new()));
             }
-            let n = *(ptr as *const u32) as usize;
-            let words = std::slice::from_raw_parts(ptr as *const u32, 1 + n * width).to_vec();
+            // Read only what the block holds: a row count, or rows narrower than this layout (a
+            // later Windows), that the block does not fit is no table to read.
+            let size = HeapSize(heap, 0, ptr);
+            let n = if size >= 4 {
+                *(ptr as *const u32) as usize
+            } else {
+                0
+            };
+            let fits = super::bound_rows_fit(size, n, width);
+            let words =
+                fits.then(|| std::slice::from_raw_parts(ptr as *const u32, 1 + n * width).to_vec());
             HeapFree(heap, 0, ptr);
-            Some(Ok(words))
+            Some(words.ok_or_else(|| {
+                io::Error::other(format!(
+                    "its table does not fit its block ({n} rows of {width} words in {size} bytes)"
+                ))
+            }))
         }
     }
 
@@ -375,9 +401,22 @@ mod sys {
         // MIB_TCPROW2: state, address, port, remote address and port, pid, offload state;
         // MIB_TCP6ROW2: address (4), scope, port, remote address (4), scope, port, state, pid,
         // offload state.
+        // Failing open: a table that cannot be read leaves only-bound sockets uncounted (the port
+        // probe still sees an exhaustion), never the whole look.
         for (v6, width, pid_at, port_at) in [(false, 7, 5, 2), (true, 15, 13, 5)] {
-            if let Some(t) = bound_table(v6, width) {
-                count_bound(&t?, width, pid_at, port_at, &connected, &mut out);
+            match bound_table(v6, width) {
+                Some(Ok(t)) => count_bound(&t, width, pid_at, port_at, &connected, &mut out),
+                Some(Err(e)) => {
+                    static WARNED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::warn!(
+                            "the table of only-bound TCP sockets could not be read ({e}): such \
+                             sockets are not counted for the outage recycle"
+                        );
+                    }
+                }
+                None => {}
             }
         }
         for (family, width, pid_at) in [(AF_INET, 3, 2), (AF_INET6, 7, 6)] {
@@ -601,6 +640,19 @@ mod tests {
             Sockets::of(&[7], &out).to_string(),
             "2 TCP (1 established), 1 UDP"
         );
+    }
+
+    /// A bound-endpoint table is read only when its rows fit the block it came in.
+    #[test]
+    fn a_bound_table_is_read_only_within_its_block() {
+        assert!(bound_rows_fit(4 + 3 * 7 * 4, 3, 7));
+        assert!(bound_rows_fit(4, 0, 7));
+        assert!(!bound_rows_fit(4 + 3 * 7 * 4 - 1, 3, 7));
+        // Narrower rows than this layout: the count no longer fits.
+        assert!(!bound_rows_fit(4 + 3 * 6 * 4, 3, 7));
+        assert!(!bound_rows_fit(usize::MAX, 0, 7));
+        assert!(!bound_rows_fit(2, 0, 7));
+        assert!(!bound_rows_fit(1 << 20, usize::MAX / 2, 7));
     }
 
     /// Bound endpoints count as only-bound sockets, except the port a connection of the same pid
