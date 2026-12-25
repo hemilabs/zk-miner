@@ -29,6 +29,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use alloy::primitives::{Bytes, B256};
+
+/// How many nonces' last broadcasts [`NonceManager::note_signed`] keeps at most (the lowest go
+/// first): far above the transactions a miner has in flight at once.
+const SENT_TXS_KEPT: usize = 64;
+
+/// The transaction this process last broadcast at a nonce: its hash, and its signed bytes where the
+/// send path kept them. See [`NonceManager::live_send`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentTx {
+    pub hash: B256,
+    pub raw: Option<Bytes>,
+}
+
 /// Cap on the per-nonce fee floor, as a multiple of the floor first recorded for that
 /// nonce. Without a ceiling the ratchet compounds every retry round and can drive a 21k
 /// self-transfer to absurd cost, or push the bid past the balance pre-check and brick the
@@ -116,6 +130,13 @@ struct Inner {
     ///
     /// [`recently_aborted`]: NonceManager::recently_aborted
     aborted_at: BTreeMap<u64, Instant>,
+    /// The last transaction broadcast at each nonce not yet seen mined (see [`note_signed`]).
+    ///
+    /// [`note_signed`]: NonceManager::note_signed
+    sent: BTreeMap<u64, SentTx>,
+    /// The first anchor's pending count, while the nonces a previous run left pending below it are
+    /// still to be marked (the mined count could not be read then).
+    inherited_unmarked: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,6 +194,22 @@ impl NonceManager {
         Some(reserve_locked(&mut g))
     }
 
+    /// Anchor `next` to a freshly-fetched chain nonce, as [`Self::anchor_if_unsynced`] does, but
+    /// without reserving: `true` when this call anchored (the caller then marks what a previous run
+    /// left pending below `chain_nonce`, which stays recorded as still to be marked until
+    /// [`Self::take_deferred_inherited`] takes it), `false` when another task anchored first.
+    pub fn sync_if_unsynced(&self, chain_nonce: u64) -> bool {
+        let mut g = self.lock();
+        if g.synced {
+            return false;
+        }
+        g.next = g.next.max(chain_nonce);
+        g.synced = true;
+        g.first_anchor.get_or_insert(chain_nonce);
+        g.inherited_unmarked = Some(chain_nonce);
+        true
+    }
+
     /// Advance `next` to account for an external nonce jump (e.g. a stake/mint tx that
     /// bypassed this allocator), after a "nonce too low"/"too high" error. Only ever
     /// raises `next`; never reissues an in-flight nonce. No-op while unsynced.
@@ -197,6 +234,7 @@ impl NonceManager {
             // trusts that will REFUSE to send at a nonce which is in fact free.
             g.fee_floor.retain(|&n, _| n >= chain_nonce);
             g.undisplaceable.retain(|&n, _| n >= chain_nonce);
+            g.sent.retain(|&n, _| n >= chain_nonce);
             g.consumed_below = g.consumed_below.max(chain_nonce);
         }
     }
@@ -257,6 +295,7 @@ impl NonceManager {
         // the detector would keep offering to heal an already-consumed nonce.
         g.aborted_at.retain(|&n, _| n > used);
         g.unresolved.retain(|&n| n > used);
+        g.sent.retain(|&n, _| n > used);
         g.next = g.next.max(used.saturating_add(1));
         g.consumed_below = g.consumed_below.max(used.saturating_add(1));
     }
@@ -584,10 +623,61 @@ impl NonceManager {
         g.fee_floor.clear();
         g.aborted_at.clear();
         g.unresolved.clear();
+        g.sent.clear();
         // Drop the jam verdict along with the evidence it was derived from; keeping it
         // would gate claiming off state that no longer exists.
         g.undisplaceable.clear();
         g.consumed_below = 0;
+    }
+
+    /// Record the transaction this process just broadcast at `nonce` (the node took it, or may have:
+    /// an answer that came after the signed bytes left): its hash, and its signed bytes when the
+    /// send path has them. It replaces what was recorded at the nonce before (a re-bid supersedes
+    /// the bid it replaced). Dropped once the nonce is seen mined.
+    pub fn note_signed(&self, nonce: u64, hash: B256, raw: Option<Bytes>) {
+        let mut g = self.lock();
+        if nonce < g.consumed_below {
+            return;
+        }
+        g.sent.insert(nonce, SentTx { hash, raw });
+        while g.sent.len() > SENT_TXS_KEPT {
+            let Some(&lowest) = g.sent.keys().next() else {
+                break;
+            };
+            g.sent.remove(&lowest);
+        }
+    }
+
+    /// The transaction this process last broadcast at `nonce`, whatever has happened since.
+    pub fn sent_tx(&self, nonce: u64) -> Option<SentTx> {
+        self.lock().sent.get(&nonce).cloned()
+    }
+
+    /// The transaction this process last broadcast at `nonce`, while nothing says it was given up:
+    /// the nonce is no recycled gap and carries no unresolved or abort record (an accepted broadcast
+    /// clears both). Such a transaction is live, and the gap healer must not replace it: whatever
+    /// a replica's pending count says, a replacement destroys our own work. It is sent again instead.
+    pub fn live_send(&self, nonce: u64) -> Option<SentTx> {
+        let g = self.lock();
+        if g.freed.contains(&nonce)
+            || g.unresolved.contains(&nonce)
+            || g.aborted_at.contains_key(&nonce)
+        {
+            return None;
+        }
+        g.sent.get(&nonce).cloned()
+    }
+
+    /// Forget the transaction recorded at `nonce`: the node refused it outright, so nothing of ours
+    /// is held there on its account.
+    pub fn forget_sent(&self, nonce: u64) {
+        self.lock().sent.remove(&nonce);
+    }
+
+    /// The first anchor's pending count while the nonces a previous run left below it are still to
+    /// be marked ([`Self::sync_if_unsynced`]), once.
+    pub fn take_deferred_inherited(&self) -> Option<u64> {
+        self.lock().inherited_unmarked.take()
     }
 }
 

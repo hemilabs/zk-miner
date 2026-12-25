@@ -548,6 +548,68 @@ pub(crate) fn heal_bid(
     }
 }
 
+/// The self-transfer's bid where the healer knows what it competes with: over a transaction of ours
+/// recorded at the nonce (`state`), 12.5% over its fees at the going quote, which the node's
+/// replacement rule takes and the quote's max fee (2 x the base fee + tip) keeps mineable; at a nonce
+/// with nothing executable, the quote. No 2-gwei floor: that is [`heal_bid`]'s, for a resident this
+/// process cannot price. `(tip, max_fee, seed_max_fee)`, or `None` when no bid inside the limits can
+/// displace what is recorded.
+pub(crate) fn fill_bid(
+    state: Option<crate::nonce::FeeFloorState>,
+    base_tip: u128,
+    base_max_fee: u128,
+    ceiling: u128,
+    affordable: u128,
+) -> Option<(u128, u128, u128)> {
+    use crate::jobs::JobBid;
+    match crate::jobs::job_path_bid(state, base_tip, base_max_fee, ceiling, 0, affordable) {
+        JobBid::Send(tip, max_fee) => Some((tip, max_fee, base_max_fee)),
+        JobBid::Hold(..) | JobBid::Exhausted => None,
+    }
+}
+
+/// What a self-transfer at a nonce is for (see `ChainClient::heal_claimed_gap_at`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// Fill a gap: never over a live transaction of ours.
+    Gap,
+    /// Replace our own transaction on purpose (the DA nonce rule's large fulfil).
+    ReplaceOwn,
+}
+
+/// A transaction of this key, signed here and handed to the endpoint ([`ChainClient::sign_and_send`]).
+pub(crate) struct SignedSend {
+    pub(crate) hash: alloy::primitives::B256,
+    pub(crate) raw: alloy::primitives::Bytes,
+    /// The endpoint's answer. An error can have come after the node took the bytes (a timeout, a
+    /// reset connection, "already known"): see [`Self::refused`].
+    pub(crate) answer: std::result::Result<(), alloy::transports::TransportError>,
+}
+
+impl SignedSend {
+    /// Whether the node refused the transaction for a reason it names, or the endpoint turned the
+    /// request away for load (a 429), so that it was not taken. Anything else (a timeout, a reset
+    /// connection, "already known") may have come after the node took it: the transaction counts as
+    /// sent.
+    pub(crate) fn refused(&self) -> bool {
+        matches!(&self.answer, Err(e) if crate::staking::send_error_is_refusal(e)
+            || crate::rpc_meter::error_is_overload(e))
+    }
+
+    /// The node's refusal when it refused the transaction (see [`Self::refused`]); the send itself
+    /// otherwise: taken, or perhaps taken, which counts as sent.
+    pub(crate) fn unless_refused(
+        self,
+    ) -> std::result::Result<Self, alloy::transports::TransportError> {
+        if self.refused() {
+            return Err(self.answer.err().unwrap_or_else(|| {
+                alloy::transports::TransportErrorKind::custom_str("the node refused it")
+            }));
+        }
+        Ok(self)
+    }
+}
+
 /// The fee rule every zkminer send starts from (the reference daemons'): tip =
 /// `max(2 x eth_maxPriorityFeePerGas, 0.01 gwei)` and maxFee = `2 x baseFee + tip`. Per-attempt
 /// escalation and the per-nonce replacement floor build on these.
@@ -909,11 +971,40 @@ impl ChainClient {
     /// queues behind it unmined, and nothing would ever bid at that nonce. Record the abandonment
     /// evidence the gap watchdog acts on: a tx that mines in the next block or two is pruned before the
     /// watchdog's persistence gate passes, and one that does not is displaced.
-    async fn note_inherited_pending(&self, pending: u64) {
+    ///
+    /// The mined count is read a few times: one failed read (a 429 in the start-up burst) used to
+    /// leave every such transaction unmarked for the whole run, a stuck one then holding every later
+    /// transaction of the key with nothing to displace it. The anchor's count stays recorded as
+    /// still to be marked ([`crate::nonce::NonceManager::sync_if_unsynced`]) until a read succeeds:
+    /// still unread here (or this cut short), the marks are made at the gap watchdog's next look,
+    /// which reads that count anyway.
+    async fn note_inherited_pending(&self) {
+        for attempt in 1..=3u32 {
+            match self.provider.get_transaction_count(self.address).await {
+                Ok(mined) => {
+                    if let Some(pending) = self.nonce_mgr.take_deferred_inherited() {
+                        self.mark_inherited(mined, pending);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    tracing::debug!("mined count for the inherited nonces failed ({e:#})");
+                    if attempt < 3 {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+        tracing::warn!(
+            "the transactions a previous run left pending could not be counted at the first send \
+             (the endpoint did not answer); they are marked at the next nonce check"
+        );
+    }
+
+    /// Mark the nonces `[mined, pending)` a previous run left pending (see
+    /// [`Self::note_inherited_pending`]).
+    fn mark_inherited(&self, mined: u64, pending: u64) {
         const MAX_INHERITED: u64 = 64;
-        let Ok(mined) = self.provider.get_transaction_count(self.address).await else {
-            return;
-        };
         for n in mined..pending.min(mined.saturating_add(MAX_INHERITED)) {
             tracing::warn!(
                 "nonce {n} was left pending by a previous run — displaced if it stays stuck"
@@ -929,18 +1020,22 @@ impl ChainClient {
     /// call exactly one of [`commit_nonce`](Self::commit_nonce) (mined),
     /// [`abort_nonce`](Self::abort_nonce) (definitively did not land — recycle the gap),
     /// or hand it to `release_job` (fulfill→release displacement).
+    ///
+    /// Cancel-safe: the nonce is reserved by the last, synchronous step, so a caller whose future is
+    /// dropped at an await here has reserved nothing (a reservation lost after it was taken would be
+    /// a hole below every later send). The previous run's pending nonces are marked before it, and
+    /// if that is cut short the gap watchdog marks them at its next look.
     pub async fn reserve_nonce(&self) -> Result<u64> {
         // Fast path: already synced.
         if let Some(n) = self.nonce_mgr.try_reserve() {
             return Ok(n);
         }
         // Unsynced → fetch the chain nonce and anchor. Loop to resolve a race where a
-        // concurrent task anchors first (then our anchor returns None → retry try_reserve).
+        // concurrent task anchors first (then our anchor returns false → retry try_reserve).
         loop {
             let chain = self.anchor_count().await?;
-            if let Some(n) = self.nonce_mgr.anchor_if_unsynced(chain) {
-                self.note_inherited_pending(chain).await;
-                return Ok(n);
+            if self.nonce_mgr.sync_if_unsynced(chain) {
+                self.note_inherited_pending().await;
             }
             if let Some(n) = self.nonce_mgr.try_reserve() {
                 return Ok(n);
@@ -1318,6 +1413,10 @@ impl ChainClient {
             .get_transaction_count(self.address)
             .await
             .context("gap-check: mined nonce")?;
+        // The previous run's pending transactions, if the first send could not count them.
+        if let Some(pending) = self.nonce_mgr.take_deferred_inherited() {
+            self.mark_inherited(mined, pending);
+        }
         let next = match self.nonce_mgr.peek_next() {
             Some(n) => n,
             None => return Ok((None, mined)),
@@ -1339,7 +1438,13 @@ impl ChainClient {
         //     A real one-nonce wedge can therefore stay invisible for many minutes.
         //     `recently_aborted` is the same evidence class (we abandoned a tx
         //     there) but sticky, and it is pruned the moment the nonce mines.
-        if self.nonce_mgr.is_freed(mined) || self.nonce_mgr.recently_aborted(mined, ABORT_MEMORY) {
+        // Only with something handed out above it: a lone recycled nonce at the frontier blocks
+        // nothing, and the next reservation takes it first. Filling it would pay a self-transfer
+        // (and the brain's receipt wait) for a signer that is not wedged.
+        if next > mined.saturating_add(1)
+            && (self.nonce_mgr.is_freed(mined)
+                || self.nonce_mgr.recently_aborted(mined, ABORT_MEMORY))
+        {
             return Ok((Some(mined), mined));
         }
         // (A) A hole ANYWHERE at or above the mined frontier — not just AT it.
@@ -1359,7 +1464,16 @@ impl ChainClient {
         //
         // When `pending == mined` this is exactly the old `next > mined + 1` test, so the
         // previous behaviour is preserved verbatim.
+        //
+        // But the count is the answering node's own pool. Behind a load balancer whose replicas
+        // do not share pools, or a provider that relays sends straight to the sequencer, a read
+        // can answer `pending == mined` while our transactions at `mined` and above are live, and
+        // the "hole" is then our own oldest transaction. A nonce that carries a live send of ours
+        // is no hole: it is sent again, never replaced (`vouch_for_own_send`).
         if let Some(h) = self.pending_hole(mined).await? {
+            if self.vouch_for_own_send(h).await {
+                return Ok((None, mined));
+            }
             return Ok((Some(h), mined));
         }
         Ok((None, mined))
@@ -1559,9 +1673,15 @@ impl ChainClient {
             );
             return Ok(OwnedHealOutcome::RefusedNotOurs);
         }
-        // `claim_gap` returned true above, so we definitively own this one.
+        // Ours either way (taken out of `freed`, or unresolved: no second owner), but only a nonce
+        // taken out of `freed` is recycled into it again if the fill is refused. An unresolved one
+        // stays unresolved: recycled, a new owner could reserve it while the shutdown and release
+        // gates still read it as abandoned, and fill it over that owner's send.
         Ok(
-            match self.heal_claimed_gap_at(hole, true, receipt_budget).await? {
+            match self
+                .heal_claimed_gap_at(hole, claimed, receipt_budget, Fill::Gap)
+                .await?
+            {
                 true => OwnedHealOutcome::Filled,
                 false => OwnedHealOutcome::Unconfirmed,
             },
@@ -1572,8 +1692,27 @@ impl ChainClient {
         let owned = self.nonce_mgr.claim_gap(hole);
         // The watchdog runs in a live process with no deadline pressure, so it keeps the
         // original budget and this path is byte-for-byte unchanged.
-        self.heal_claimed_gap_at(hole, owned, HEAL_RECEIPT_BUDGET)
+        self.heal_claimed_gap_at(hole, owned, HEAL_RECEIPT_BUDGET, Fill::Gap)
             .await
+    }
+
+    /// Whether nothing executable sits at `hole` as the endpoint counts it (`pending <= hole`). An
+    /// unreadable count is not "empty".
+    async fn hole_reads_empty(&self, hole: u64) -> bool {
+        self.provider
+            .get_transaction_count(self.address)
+            .pending()
+            .await
+            .is_ok_and(|p| p <= hole)
+    }
+
+    /// Whether the transaction this process last recorded at `nonce` is known to the endpoint by its
+    /// hash (no record: nothing to ask).
+    async fn recorded_resident_known(&self, nonce: u64) -> bool {
+        match self.nonce_mgr.sent_tx(nonce) {
+            Some(sent) => self.transaction_known(sent.hash).await,
+            None => false,
+        }
     }
 
     /// The fill itself. The caller has already claimed `hole` out of the allocator.
@@ -1593,6 +1732,7 @@ impl ChainClient {
         hole: u64,
         owned: bool,
         receipt_budget: std::time::Duration,
+        fill: Fill,
     ) -> Result<bool> {
         // `hole` is the lowest nonce with no executable tx. It is USUALLY the MINED
         // frontier, but need not be: a hole above the frontier blocks everything above it
@@ -1605,6 +1745,13 @@ impl ChainClient {
                 "heal: nonce {hole} was never handed out (the allocator is at {next}); not filling it"
             );
         }
+        // A live transaction of ours at the nonce is never replaced by a gap fill, whatever the
+        // count that nominated it said: it is sent again instead (only the DA rule replaces its
+        // own large fulfil on purpose).
+        if fill == Fill::Gap && self.vouch_for_own_send(hole).await {
+            tracing::info!("nonce {hole} carries a live transaction of ours — not filling it");
+            return Ok(false);
+        }
         tracing::warn!(
             "nonce {hole} wedging the signer (next={next}) — filling/displacing with a self-transfer"
         );
@@ -1613,95 +1760,137 @@ impl ChainClient {
         // the endpoint reports.
         let affordable =
             crate::jobs::affordable_max_fee(self.eth_balance_for_fees().await, SELF_TRANSFER_GAS);
-        let Some((tip, max_fee, seed_max_fee)) = heal_bid(
-            self.nonce_mgr.fee_floor_state(hole),
-            base_tip,
-            base_max_fee,
-            self.fee_ceiling,
-            affordable,
-        ) else {
-            // Before refusing, ASK THE CHAIN whether a resident still exists here.
-            //
-            // The refusal is derived from local memory only (the fees this process recorded at the
-            // nonce), so once it is true it stays true. If our own transactions there were accepted
-            // and then LOST from the mempool (eviction over a multi-hour wedge, an RPC node
-            // restart, a load-balanced replica), the nonce is EMPTY and a plain bid would be
-            // accepted instantly. Refusing there is terminal until a process restart, and the
-            // operator message would say the exact opposite of the truth: eviction is what makes
-            // it permanent, not what resolves it.
-            let pending = self
-                .provider
-                .get_transaction_count(self.address)
-                .pending()
-                .await
-                .unwrap_or(u64::MAX);
-            if pending <= hole {
-                // No executable tx at `hole`: the ladder is stale. Reset it so this heal starts
-                // from the quote again.
-                tracing::warn!(
-                    "heal at nonce {hole}: ceiling reached but the chain shows NO resident \
-                     (pending={pending}) — our earlier heal was evicted. Resetting the fee \
-                     ladder and retrying at base."
-                );
-                self.nonce_mgr.reset_fee_floor(hole);
-                return Box::pin(self.heal_claimed_gap_at(hole, owned, receipt_budget)).await;
-            }
-            let st = self.nonce_fee_floor_state(hole);
-            tracing::error!(
-                "HEAL_CEILING_REACHED at nonce {hole}: cannot out-bid the resident within \
-                 the fee ceiling (broadcast={:?}, ceiling={} wei of tip, pending={pending}) — \
-                 refusing to send rather than spending on a transaction the node will reject. \
-                 Re-arming the claim gate; the resident must mine, or be replaced by an \
-                 operator-sent transaction at this nonce with a higher fee ([chain] \
-                 fee_ceiling_gwei sets how high this key bids).",
-                st.map(|s| s.broadcast),
-                self.fee_ceiling,
-            );
-            self.nonce_mgr.note_undisplaceable(hole);
-            return Err(anyhow::anyhow!("heal: ceiling reached at nonce {hole}"));
-        };
-        tracing::warn!(
-            "heal bid at nonce {hole}: tip={tip} max_fee={max_fee} \
-             (21k self-transfer costs ~{} wei)",
-            max_fee.saturating_mul(21_000)
-        );
-        let tx = alloy::rpc::types::TransactionRequest::default()
-            .to(self.address)
-            .value(alloy::primitives::U256::ZERO)
-            .nonce(hole)
-            .gas_limit(21_000)
-            .max_priority_fee_per_gas(tip)
-            .max_fee_per_gas(max_fee);
-        let send = {
-            let _guard = self.tx_lock.lock().await;
-            self.provider.send_transaction(tx).await
-        };
-        let pending_tx = match send {
-            Ok(p) => p,
-            Err(e) => {
-                // Send failed → the tx never entered the mempool, so the nonce would leak as
-                // a hole. Recycle it ONLY if we actually took it out of `freed`.
+        let state = self.nonce_mgr.fee_floor_state(hole);
+        // The bid. Over a transaction of ours recorded at the nonce, 12.5% over its fees at the
+        // going quote displaces it; a nonce with nothing executable at it (as the endpoint counts)
+        // takes the going fee. Only a resident this process has no record of, and so cannot price,
+        // gets the high opening bid — and a nonce believed empty that turns out occupied (the
+        // replacement is refused as underpriced) gets it at once.
+        let mut open_high = state.is_none() && !self.hole_reads_empty(hole).await;
+        let (signed, tip, max_fee, seed_max_fee) = loop {
+            let bid = if open_high {
+                heal_bid(state, base_tip, base_max_fee, self.fee_ceiling, affordable)
+            } else {
+                fill_bid(state, base_tip, base_max_fee, self.fee_ceiling, affordable)
+            };
+            let Some((tip, max_fee, seed_max_fee)) = bid else {
+                // Before refusing, ASK THE CHAIN whether a resident still exists here.
                 //
-                // Unconditional `abort` here inserted into `freed` a nonce a sibling task may
-                // own — `claim_gap` had already returned false — and `reserve_locked` hands the
-                // lowest freed out FIRST, so the next reserver would be issued a nonce with a
-                // live tx on it and `fees_over_floor` would let it out-bid and evict that tx.
-                // That breaks the allocator's founding invariant (two tasks never share a
-                // nonce), which is what makes same-nonce keep-and-escalate safe everywhere
-                // else. `note_unresolved` keeps the gap VISIBLE to the detector next tick
-                // without offering it to a reserver.
-                if owned {
-                    self.nonce_mgr.abort(hole);
-                } else {
-                    self.nonce_mgr.note_unresolved(hole);
+                // The refusal is derived from local memory only (the fees this process recorded at
+                // the nonce), so once it is true it stays true. If our own transactions there were
+                // accepted and then LOST from the mempool (eviction over a multi-hour wedge, an RPC
+                // node restart, a load-balanced replica), the nonce is EMPTY and a plain bid would
+                // be accepted instantly. Refusing there is terminal until a process restart, and
+                // the operator message would say the exact opposite of the truth: eviction is what
+                // makes it permanent, not what resolves it.
+                let pending = self
+                    .provider
+                    .get_transaction_count(self.address)
+                    .pending()
+                    .await
+                    .unwrap_or(u64::MAX);
+                // The count is one replica's pool, which may not hold our transaction: a reset is
+                // made only when the transaction recorded at the nonce is not known by its hash
+                // either.
+                if pending <= hole && !self.recorded_resident_known(hole).await {
+                    // No executable tx at `hole`: the ladder is stale. Reset it so this heal starts
+                    // from the quote again.
+                    tracing::warn!(
+                        "heal at nonce {hole}: ceiling reached but the chain shows NO resident \
+                         (pending={pending}) — our earlier heal was evicted. Resetting the fee \
+                         ladder and retrying at base."
+                    );
+                    self.nonce_mgr.reset_fee_floor(hole);
+                    return Box::pin(self.heal_claimed_gap_at(hole, owned, receipt_budget, fill))
+                        .await;
                 }
-                return Err(anyhow::anyhow!("heal: send self-transfer failed: {e:#}"));
+                let st = self.nonce_fee_floor_state(hole);
+                tracing::error!(
+                    "HEAL_CEILING_REACHED at nonce {hole}: cannot out-bid the resident within \
+                     the fee ceiling (broadcast={:?}, ceiling={} wei of tip, pending={pending}) — \
+                     refusing to send rather than spending on a transaction the node will reject. \
+                     Re-arming the claim gate; the resident must mine, or be replaced by an \
+                     operator-sent transaction at this nonce with a higher fee ([chain] \
+                     fee_ceiling_gwei sets how high this key bids).",
+                    st.map(|s| s.broadcast),
+                    self.fee_ceiling,
+                );
+                self.nonce_mgr.note_undisplaceable(hole);
+                return Err(anyhow::anyhow!("heal: ceiling reached at nonce {hole}"));
+            };
+            tracing::warn!(
+                "heal bid at nonce {hole}: tip={tip} max_fee={max_fee} \
+                 (21k self-transfer costs ~{} wei)",
+                max_fee.saturating_mul(21_000)
+            );
+            let tx = alloy::rpc::types::TransactionRequest::default()
+                .to(self.address)
+                .value(alloy::primitives::U256::ZERO)
+                .nonce(hole)
+                .gas_limit(21_000)
+                .max_priority_fee_per_gas(tip)
+                .max_fee_per_gas(max_fee);
+            let send = {
+                let _guard = self.tx_lock.lock().await;
+                self.sign_and_send(tx).await
+            };
+            let e = match send {
+                // Taken, or an answer that may have come after the node took it (a timeout,
+                // "already known"): counted as sent, its nonce in use.
+                Ok(s) if !s.refused() => {
+                    if let Err(e) = &s.answer {
+                        tracing::warn!(
+                            "heal at nonce {hole}: the send did not answer cleanly ({}); it may \
+                             have reached the node, so it is treated as sent (tx {:?})",
+                            crate::programs::sanitize_log(&format!("{e:#}")),
+                            s.hash
+                        );
+                    }
+                    break (s, tip, max_fee, seed_max_fee);
+                }
+                Ok(s) => format!(
+                    "{:#}",
+                    s.answer
+                        .err()
+                        .map_or_else(|| anyhow::anyhow!("refused"), anyhow::Error::new)
+                ),
+                Err(e) => format!("{e:#}"),
+            };
+            if !open_high
+                && state.is_none()
+                && e.to_ascii_lowercase()
+                    .contains("replacement transaction underpriced")
+            {
+                // Believed empty, but something is there: open high.
+                open_high = true;
+                continue;
             }
+            // Not sent → the tx never entered the mempool, so the nonce would leak as
+            // a hole. Recycle it ONLY if we actually took it out of `freed`.
+            //
+            // Unconditional `abort` here inserted into `freed` a nonce a sibling task may
+            // own — `claim_gap` had already returned false — and `reserve_locked` hands the
+            // lowest freed out FIRST, so the next reserver would be issued a nonce with a
+            // live tx on it and `fees_over_floor` would let it out-bid and evict that tx.
+            // That breaks the allocator's founding invariant (two tasks never share a
+            // nonce), which is what makes same-nonce keep-and-escalate safe everywhere
+            // else. `note_unresolved` keeps the gap VISIBLE to the detector next tick
+            // without offering it to a reserver.
+            if owned {
+                self.nonce_mgr.abort(hole);
+            } else {
+                self.nonce_mgr.note_unresolved(hole);
+            }
+            return Err(anyhow::anyhow!(
+                "heal: send self-transfer failed: {}",
+                crate::programs::sanitize_log(&e)
+            ));
         };
         // Successive heals must out-bid the previous heal at this nonce, not repeat it.
         self.nonce_mgr
             .note_broadcast(hole, tip, max_fee, seed_max_fee);
-        let tx_hash = *pending_tx.tx_hash();
+        self.note_signed_send(hole, &signed);
+        let tx_hash = signed.hash;
         // A fill ABOVE the mined frontier CANNOT mine until every nonce below it does,
         // so waiting for its receipt is a guaranteed 30s burn for an answer we already know.
         // That matters on the shutdown path, where this now runs (it did not before) and the
@@ -1864,6 +2053,148 @@ impl ChainClient {
         self.nonce_mgr.peek_next() == Some(nonce.saturating_add(1))
     }
 
+    /// Fill (a gas estimate when the request carries no limit), sign and broadcast `request` from
+    /// this key. `Err`: nothing left the process (the fill failed — an estimate that reverted, say —
+    /// or the transaction could not be signed). `Ok`: the signed bytes were handed to the endpoint,
+    /// whatever it answered; the caller decides from [`SignedSend::answer`] what it means.
+    pub(crate) async fn sign_and_send(
+        &self,
+        mut request: alloy::rpc::types::TransactionRequest,
+    ) -> std::result::Result<SignedSend, alloy::contract::Error> {
+        use alloy::eips::eip2718::Encodable2718 as _;
+        use alloy::network::TransactionBuilder as _;
+        if request.from.is_none() {
+            request.set_from(self.address);
+        }
+        let filled = self.provider.fill(request).await?;
+        let envelope = filled.try_into_envelope().map_err(|e| {
+            alloy::contract::Error::TransportError(
+                alloy::transports::TransportErrorKind::custom_str(&format!(
+                    "the transaction could not be signed ({e})"
+                )),
+            )
+        })?;
+        let hash = *envelope.tx_hash();
+        let raw = alloy::primitives::Bytes::from(envelope.encoded_2718());
+        let answer = self.provider.send_raw_transaction(&raw).await.map(|_| ());
+        Ok(SignedSend { hash, raw, answer })
+    }
+
+    /// A job path's send at `nonce` through [`Self::sign_and_send`], answered as a contract call's
+    /// send is: the hash when the node took the transaction (its signed bytes then recorded at the
+    /// nonce, see [`Self::note_signed_send`]), the error otherwise, for the path to classify as it
+    /// always has.
+    pub(crate) async fn send_call(
+        &self,
+        nonce: u64,
+        request: alloy::rpc::types::TransactionRequest,
+    ) -> std::result::Result<alloy::primitives::B256, alloy::contract::Error> {
+        let SignedSend { hash, raw, answer } = self.sign_and_send(request).await?;
+        answer?;
+        self.nonce_mgr.note_signed(nonce, hash, Some(raw));
+        Ok(hash)
+    }
+
+    /// Record a transaction of ours the node took at `nonce` (or may have): what the gap watchdog
+    /// sends again, instead of replacing it, should a replica's pending count not show it.
+    pub(crate) fn note_signed_send(&self, nonce: u64, sent: &SignedSend) {
+        self.nonce_mgr
+            .note_signed(nonce, sent.hash, Some(sent.raw.clone()));
+    }
+
+    /// [`Self::note_signed_send`] for bytes signed elsewhere.
+    pub(crate) fn note_signed_raw(
+        &self,
+        nonce: u64,
+        hash: alloy::primitives::B256,
+        raw: alloy::primitives::Bytes,
+    ) {
+        self.nonce_mgr.note_signed(nonce, hash, Some(raw));
+    }
+
+    /// Record the hash of a transaction of ours at `nonce` whose signed bytes were not kept.
+    pub fn note_sent_hash(&self, nonce: u64, hash: alloy::primitives::B256) {
+        self.nonce_mgr.note_signed(nonce, hash, None);
+    }
+
+    /// The transaction this process last broadcast at `nonce` and has not given up (see
+    /// [`crate::nonce::NonceManager::live_send`]).
+    pub fn live_send(&self, nonce: u64) -> Option<crate::nonce::SentTx> {
+        self.nonce_mgr.live_send(nonce)
+    }
+
+    /// Whether the endpoint knows the transaction `hash` (pooled or mined). Asked twice: behind a
+    /// load balancer one replica may not have it while another does, and any that has it settles it.
+    /// An unreadable answer counts as known: the question is whether there is evidence it is gone.
+    async fn transaction_known(&self, hash: alloy::primitives::B256) -> bool {
+        for _ in 0..2 {
+            match self.provider.get_transaction_by_hash(hash).await {
+                Ok(Some(_)) | Err(_) => return true,
+                Ok(None) => {}
+            }
+        }
+        false
+    }
+
+    /// Whether `nonce` holds a live transaction of ours though the endpoint's pending count shows
+    /// nothing executable there (a replica that never saw it: behind a load balancer each replica
+    /// pools what it was sent, and a relaying provider pools nothing). Such a nonce is no hole: its
+    /// signed bytes are sent again (a node that has it answers "already known"; one that lost it
+    /// takes it back), and it is never replaced. With only its hash kept, a replica that knows it
+    /// settles it. `false` (healable) only on evidence about that transaction itself: the node
+    /// refused it outright, or no replica knows its hash.
+    async fn vouch_for_own_send(&self, nonce: u64) -> bool {
+        let Some(sent) = self.nonce_mgr.live_send(nonce) else {
+            return false;
+        };
+        let Some(raw) = sent.raw else {
+            let known = self.transaction_known(sent.hash).await;
+            if known {
+                tracing::info!(
+                    "nonce {nonce}: our transaction {:?} is known to the endpoint though its \
+                     pending count does not show it — not replacing it",
+                    sent.hash
+                );
+            }
+            return known;
+        };
+        match self.provider.send_raw_transaction(&raw).await {
+            Ok(_) => {
+                tracing::info!(
+                    "nonce {nonce}: the endpoint's pending count did not show our transaction {:?} \
+                     — sent it again instead of replacing it",
+                    sent.hash
+                );
+                true
+            }
+            Err(e) => {
+                let msg = format!("{e:#}").to_ascii_lowercase();
+                // Something at least as high sits at the nonce, or it mined: no hole either way.
+                if msg.contains("replacement transaction underpriced")
+                    || msg.contains("already known")
+                    || msg.contains("known transaction")
+                    || msg.contains("nonce too low")
+                {
+                    return true;
+                }
+                if crate::staking::send_error_is_refusal(&e) {
+                    // The node will not hold it (funds, a base fee above its max fee): it fills
+                    // nothing, and the nonce is a hole only a new transaction can fill.
+                    tracing::warn!(
+                        "nonce {nonce}: our transaction {:?} is refused when sent again ({}); the \
+                         nonce may be filled",
+                        sent.hash,
+                        crate::programs::sanitize_log(&msg)
+                    );
+                    self.nonce_mgr.forget_sent(nonce);
+                    return false;
+                }
+                // No answer: no evidence it is gone.
+                true
+            }
+        }
+    }
+
     /// Use up a nonce this task reserved but must not spend on a large fulfil (siblings already hold
     /// nonces above it, so a large fulfil there would not be the highest pending one): a 0-value,
     /// 21,000-gas self-transfer at the ordinary fees, lifted over anything already broadcast at it.
@@ -1900,18 +2231,37 @@ impl ChainClient {
             .max_fee_per_gas(max_fee);
         let sent = {
             let _guard = self.tx_lock.lock().await;
-            self.provider.send_transaction(tx).await
+            self.sign_and_send(tx).await
         };
         match sent {
-            Ok(p) => {
+            // Taken, or an answer that may have come after the node took it ("already known", a
+            // timeout): the nonce is in use. Recycling it would have the next reservation draw it
+            // again and replace our own filler.
+            Ok(s) if !s.refused() => {
+                if let Err(e) = &s.answer {
+                    tracing::warn!(
+                        "DA nonce rule: the filler send at nonce {nonce} did not answer cleanly \
+                         ({}); it may have reached the node, so it is treated as sent",
+                        crate::programs::sanitize_log(&format!("{e:#}"))
+                    );
+                }
                 self.nonce_mgr
                     .note_broadcast(nonce, tip, max_fee, base_max_fee);
+                self.note_signed_send(nonce, &s);
                 tracing::info!(
                     "DA nonce rule: nonce {nonce} sits below other reserved nonces — spent it on a \
                      self-transfer ({:?}) so the large fulfil goes out as the highest pending nonce",
-                    p.tx_hash()
+                    s.hash
                 );
-                Ok(*p.tx_hash())
+                Ok(s.hash)
+            }
+            Ok(s) => {
+                self.nonce_mgr.abort(nonce);
+                let e = s.answer.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                anyhow::bail!(
+                    "DA nonce rule: filler self-transfer at nonce {nonce} refused: {}",
+                    crate::programs::sanitize_log(&e)
+                )
             }
             Err(e) => {
                 self.nonce_mgr.abort(nonce);
@@ -1933,7 +2283,9 @@ impl ChainClient {
         tracing::warn!(
             "DA nonce rule: replacing our unmined transaction at nonce {nonce} with a self-transfer"
         );
-        self.heal_nonce_gap_at(nonce).await
+        let owned = self.nonce_mgr.claim_gap(nonce);
+        self.heal_claimed_gap_at(nonce, owned, HEAL_RECEIPT_BUDGET, Fill::ReplaceOwn)
+            .await
     }
 
     /// Base EIP-1559 fees used to SEED per-attempt fee escalation on tx re-broadcasts.
@@ -2398,6 +2750,43 @@ mod fee_ceiling_tests {
         );
         // The dearest heal: a 21,000-gas transfer at the ceiling is 0.000084 ETH of tip.
         assert!(last_tip * 21_000 <= 84_000 * GWEI);
+    }
+
+    /// Where the healer knows what it competes with, it pays what replacing it needs: 12.5% over a
+    /// transaction of ours recorded at the nonce, at the going quote (no 2-gwei floor: a DA-rule
+    /// replacement of a large fulfil paid ~155 times that), and the quote alone at an empty nonce.
+    #[test]
+    fn a_fill_over_a_recorded_send_or_into_an_empty_nonce_pays_the_going_fee() {
+        let m = crate::nonce::NonceManager::new();
+        m.anchor_if_unsynced(500);
+        // Our large fulfil, out at a Hemi-typical 0.0115 gwei.
+        m.note_broadcast(500, 11_500_000, 11_500_000, 11_500_000);
+        let (tip, max_fee, _) = fill_bid(
+            m.fee_floor_state(500),
+            10_000_000,
+            10_000_600,
+            4 * GWEI,
+            u128::MAX,
+        )
+        .unwrap();
+        assert!(
+            (11_500_000 + 11_500_000 / 8..20_000_000).contains(&tip),
+            "{tip}: not just over the record"
+        );
+        assert!(max_fee >= 11_500_000 + 11_500_000 / 8 && max_fee >= tip);
+        // An empty nonce: the quote.
+        assert_eq!(
+            fill_bid(None, 10_000_000, 10_000_600, 4 * GWEI, u128::MAX),
+            Some((10_000_000, 10_000_600, 10_000_600))
+        );
+        // Still inside the ceiling and what the balance admits.
+        let (tip, max_fee, _) = fill_bid(None, 9 * GWEI, 50 * GWEI, 4 * GWEI, 30 * GWEI).unwrap();
+        assert_eq!((tip, max_fee), (4 * GWEI, 30 * GWEI));
+        // And the high opening stays for a resident with no record of ours.
+        assert_eq!(
+            heal_bid(None, 10_000_000, 10_000_500, 4 * GWEI, u128::MAX).map(|b| b.0),
+            Some(2 * GWEI)
+        );
     }
 }
 

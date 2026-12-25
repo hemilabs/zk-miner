@@ -9414,13 +9414,15 @@ pub async fn run(
                 // Sent but not confirmed — retrying only re-broadcasts at an escalating fee
                 // while the clock runs down.
                 Ok(zkminer_chain::client::OwnedHealOutcome::Unconfirmed) => break,
-                // The ONLY Err path is `send_transaction` itself, so this means "that one
-                // broadcast did not reach the node" (a 429, or the HTTP timeout) — not that
-                // the hole is unhealable. On the owned path the arm has already restored the
-                // `freed` entry, so the state is clean for an immediate retry, and the loop is
-                // bounded by MAX_SHUTDOWN_HEALS and the deadline. Breaking here threw away the
-                // rest of the budget on a transient failure, during a burst where 429s are the
-                // expected condition.
+                // Not sent: the node refused the fill or turned the request away (a 429), the
+                // fill could not be built, or no bid inside the fee ceiling can out-bid what sits
+                // at the nonce. (An answer that may have come after the node took the fill, a
+                // timeout, counts as sent and ends as `Unconfirmed` above.) None of these says the
+                // hole is unhealable for good: the refused fill restored the nonce's record (its
+                // `freed` entry, or its unresolved mark), so the state is clean for a retry, and
+                // the loop is bounded by MAX_SHUTDOWN_HEALS and the deadline. Breaking here threw
+                // away the rest of the budget on a transient failure, during a burst where 429s
+                // are the expected condition.
                 Err(e) => {
                     tracing::warn!(
                         "post-abandon nonce gap fill at {target} failed to send: {e:#} — \

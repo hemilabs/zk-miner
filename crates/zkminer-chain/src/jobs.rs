@@ -1442,7 +1442,7 @@ impl ChainClient {
             if max_fee > 0 {
                 tx = tx.max_priority_fee_per_gas(tip).max_fee_per_gas(max_fee);
             }
-            tx.send().await
+            self.send_call(nonce, tx.into_transaction_request()).await
         };
         let pending = match sent {
             Ok(p) => {
@@ -1480,7 +1480,7 @@ impl ChainClient {
                 );
             }
         };
-        let tx_hash = *pending.tx_hash();
+        let tx_hash = pending;
         match self.await_own_receipt(tx_hash, RELEASE_RECEIPT_WAIT).await {
             Some(r) if r.status() => {
                 self.commit_nonce(nonce);
@@ -1540,7 +1540,7 @@ impl ChainClient {
             if max_fee > 0 {
                 tx = tx.max_priority_fee_per_gas(tip).max_fee_per_gas(max_fee);
             }
-            tx.send().await
+            self.send_call(nonce, tx.into_transaction_request()).await
         };
         let pending = match sent {
             Ok(p) => {
@@ -1577,7 +1577,7 @@ impl ChainClient {
                 );
             }
         };
-        let tx_hash = *pending.tx_hash();
+        let tx_hash = pending;
         match self.await_own_receipt(tx_hash, RELEASE_RECEIPT_WAIT).await {
             Some(r) if r.status() => {
                 self.commit_nonce(nonce);
@@ -1875,7 +1875,7 @@ impl ChainClient {
                     bid = Some((tip, max_fee, seed_max_fee));
                     tx = tx.max_priority_fee_per_gas(tip).max_fee_per_gas(max_fee);
                 }
-                let r = tx.send().await;
+                let r = self.send_call(nonce, tx.into_transaction_request()).await;
                 // Ratchet ONLY on an accepted broadcast: a rejected send never reached the mempool.
                 if r.is_ok() {
                     broadcast_nonce = Some(broadcast_nonce.map_or(nonce, |b| b.max(nonce)));
@@ -2014,7 +2014,7 @@ impl ChainClient {
                     };
                 }
             };
-            let tx_hash = *pending.tx_hash();
+            let tx_hash = pending;
             tracing::info!(
                 "claimJob tx sent (attempt {attempt}/{MAX_ATTEMPTS}): {tx_hash:?}, waiting for receipt..."
             );
@@ -2908,7 +2908,7 @@ impl ChainClient {
                         bid = Some((tip, max_fee, seed_max_fee));
                         tx = tx.max_priority_fee_per_gas(tip).max_fee_per_gas(max_fee);
                     }
-                    Some(tx.send().await)
+                    Some(self.send_call(nonce, tx.into_transaction_request()).await)
                 }
             };
             let Some(send_result) = send_result else {
@@ -3105,7 +3105,7 @@ impl ChainClient {
                     continue;
                 }
             };
-            let tx_hash = *pending.tx_hash();
+            let tx_hash = pending;
             tracing::info!(
                 "{what} tx sent (attempt {attempt}/{MAX_ATTEMPTS}, gas {gas}): {tx_hash:?}, waiting for receipt..."
             );
@@ -3923,7 +3923,7 @@ impl ChainClient {
                     bid = Some((tip, max_fee, seed_max_fee));
                     tx = tx.max_priority_fee_per_gas(tip).max_fee_per_gas(max_fee);
                 }
-                tx.send().await
+                self.send_call(nonce, tx.into_transaction_request()).await
             };
 
             let pending = match send_result {
@@ -4056,7 +4056,7 @@ impl ChainClient {
                     continue;
                 }
             };
-            let tx_hash = *pending.tx_hash();
+            let tx_hash = pending;
             tracing::info!(
                 "releaseJob tx sent (attempt {attempt}/{MAX_ATTEMPTS}): {tx_hash:?}, waiting for receipt..."
             );

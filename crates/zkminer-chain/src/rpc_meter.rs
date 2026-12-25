@@ -130,11 +130,19 @@ impl RpcMeter {
 /// are handled.
 fn is_rate_limited(result: &Result<ResponsePacket, TransportError>) -> bool {
     match result {
-        Err(RpcError::ErrorResp(payload)) => payload_is_overloaded(payload),
-        Err(RpcError::Transport(kind)) => transport_is_overloaded(kind),
-        Err(_) => false,
+        Err(e) => error_is_overload(e),
         Ok(ResponsePacket::Single(resp)) => resp_is_rate_limit(resp),
         Ok(ResponsePacket::Batch(resps)) => resps.iter().any(resp_is_rate_limit),
+    }
+}
+
+/// Whether a request's error is the endpoint (or the gateway in front of it) turning it away for
+/// load (see [`is_rate_limited`]): the request was not served. A transaction sent so was not taken.
+pub(crate) fn error_is_overload(e: &TransportError) -> bool {
+    match e {
+        RpcError::ErrorResp(payload) => payload_is_overloaded(payload),
+        RpcError::Transport(kind) => transport_is_overloaded(kind),
+        _ => false,
     }
 }
 

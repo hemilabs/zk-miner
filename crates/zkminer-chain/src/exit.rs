@@ -311,15 +311,27 @@ macro_rules! send {
             .max_fee_per_gas(max_fee);
         let sent = {
             let _guard = client.tx_lock.lock().await;
-            tx.send().await
+            client.sign_and_send(tx.into_transaction_request()).await
         };
-        let pending = match sent {
-            Ok(p) => {
+        // As in `stake`: an answer that may have come after the node took the transaction (a
+        // timeout, a reset, "already known") counts as sent. Recycling its nonce would have the next
+        // send draw it and replace this one.
+        let sent = sent.and_then(|s| Ok(s.unless_refused()?));
+        let tx_hash = match sent {
+            Ok(s) => {
+                if let Err(e) = &s.answer {
+                    tracing::warn!(
+                        "{what}: the send did not answer cleanly ({e}); it may have reached the \
+                         node, so it is treated as sent (tx {:?})",
+                        s.hash
+                    );
+                }
                 // As in `stake`: the node took this nonce, so retire any stale abort record and
                 // record our fee for a later same-nonce replacement to lift over.
                 client.note_nonce_in_use(nonce);
                 client.note_broadcast_fee(nonce, tip, max_fee, max_fee);
-                p
+                client.note_signed_send(nonce, &s);
+                s.hash
             }
             Err(e) => {
                 client.abort_nonce(nonce);
@@ -327,7 +339,6 @@ macro_rules! send {
                 return Err(e).with_context(|| format!("failed to send {what}"));
             }
         };
-        let tx_hash = *pending.tx_hash();
         tracing::info!("{what} tx sent: {tx_hash:?}, waiting for receipt...");
         match client.await_own_receipt(tx_hash, TX_RECEIPT_TIMEOUT).await {
             Some(receipt) => {
