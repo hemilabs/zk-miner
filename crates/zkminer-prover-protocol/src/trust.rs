@@ -191,17 +191,67 @@ mod windows {
     /// new entry is not one of them: what is there already is found by its name.
     const MOVE_RIGHTS: u32 = 0x40 | DELETE | 0x4_0000 | 0x8_0000 | 0x1000_0000;
 
+    /// `FILE_WRITE_ATTRIBUTES`.
+    const WRITE_ATTRIBUTES: u32 = 0x100;
+
+    /// The rights in a link's own ACE (a junction's, a symbolic link's, a volume mount point's)
+    /// that let its holder point it somewhere else or put another in its place: those of
+    /// [`REPLACE_RIGHTS`] and `FILE_WRITE_ATTRIBUTES` (0x500D0146 in all). A handle with only
+    /// `FILE_ADD_FILE` (0x2), only `FILE_ADD_SUBDIRECTORY` (0x4) or only `FILE_WRITE_ATTRIBUTES`
+    /// rewrites a junction's target (`FSCTL_SET_REPARSE_POINT`, measured on NTFS); one with
+    /// `READ_CONTROL`, `FILE_READ_ATTRIBUTES` or `FILE_WRITE_EA` alone does not. Deleting the
+    /// link to make another is `DELETE` on it, here too, or `FILE_DELETE_CHILD` on the directory
+    /// it is in, which is held to [`Place::Above`] (or stricter) itself.
+    pub const LINK_RIGHTS: u32 = REPLACE_RIGHTS | WRITE_ATTRIBUTES;
+
     /// Where a path stands to the program that is checked.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Place {
         /// The program itself, or the directory it is in: no one else may write or delete it, or
-        /// put something new there ([`REPLACE_RIGHTS`]).
+        /// put something new there ([`REPLACE_RIGHTS`]). The directory's label must not give what
+        /// is made in it a Low one either: the libraries beside the program are loaded from it.
         Target,
         /// A directory above: no one else may rename or delete it or what is in it.
         Above,
         /// The root of a volume, above: as [`Place::Above`], but a root cannot itself be renamed
         /// or deleted, whoever its access list says may (a data volume's gives every user that).
         Root,
+        /// A link on the way, the program itself or a directory, wherever it stands (a junction,
+        /// a symbolic link, a volume mount point: any reparse point): no one else may point it
+        /// somewhere else or replace it ([`LINK_RIGHTS`]). Where it points is checked as well,
+        /// with the links resolved.
+        Link,
+    }
+
+    impl Place {
+        /// Which of two places a path that stands at both is held to: the stricter.
+        fn stricter(self, other: Place) -> Place {
+            let rank = |place: Place| match place {
+                Place::Root => 0,
+                Place::Above => 1,
+                Place::Target => 2,
+                Place::Link => 3,
+            };
+            if rank(other) > rank(self) {
+                other
+            } else {
+                self
+            }
+        }
+    }
+
+    /// A mandatory label below Medium integrity on a file or directory: every process of this
+    /// account at Low integrity (a worker that ran a requester's guest among them) may change
+    /// what carries it. No label at all is the system's own Medium one.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LowLabel {
+        /// The label entry, as SDDL: `(ML;OICI;NW;;;LW)`.
+        pub ace: String,
+        /// It came from a directory above (`ID`), whose own label is where it is mended.
+        pub inherited: bool,
+        /// It is not the directory's own label but the one what is made in it gets (`IO`): the
+        /// files in it, the libraries beside a program among them.
+        pub for_contents: bool,
     }
 
     /// Who besides [`TRUSTED_WRITERS`] and this account can replace a file or directory.
@@ -213,17 +263,34 @@ mod windows {
         pub writers: Vec<String>,
         /// A directory above what is checked ([`Place::Above`], [`Place::Root`]).
         pub above: bool,
+        /// A link on the way ([`Place::Link`]): the writers can point it somewhere else.
+        pub link: bool,
+        /// Its mandatory label lets a Low-integrity process of this account change it.
+        pub low_label: Option<LowLabel>,
+        /// The root of a network drive: who may change what is there is the server's to say,
+        /// and this computer's integrity labels do not hold there.
+        pub remote: bool,
     }
 
     impl Replacers {
         pub fn is_empty(&self) -> bool {
-            self.owner.is_none() && self.writers.is_empty()
+            self.owner.is_none()
+                && self.writers.is_empty()
+                && self.low_label.is_none()
+                && !self.remote
         }
 
         /// What is wrong, to follow the path in a sentence (`is owned by …`, `can be written by
         /// …`), or `None` if nothing is.
         pub fn describe(&self) -> Option<String> {
             let mut parts = Vec::new();
+            if self.remote {
+                parts.push(
+                    "is a network drive, where the server decides who may change what is on it and \
+                     this computer's integrity labels do not hold"
+                        .to_string(),
+                );
+            }
             if let Some(owner) = &self.owner {
                 parts.push(format!("is owned by {}", principal_name(owner)));
             }
@@ -234,17 +301,37 @@ mod windows {
                     .map(|sid| principal_name(sid))
                     .collect::<Vec<_>>()
                     .join(", ");
-                parts.push(if self.above {
+                parts.push(if self.link {
+                    format!("is a link {names} can point somewhere else or replace")
+                } else if self.above {
                     format!("lets {names} rename or delete it or what is in it")
                 } else {
                     format!("can be written by {names}")
+                });
+            }
+            if let Some(label) = &self.low_label {
+                parts.push(if label.for_contents {
+                    format!(
+                        "gives what is made in it a Low integrity label ({}), so every \
+                         Low-integrity process of this account, a worker that ran a requester's \
+                         guest among them, can change the files in it",
+                        label.ace
+                    )
+                } else {
+                    format!(
+                        "carries a Low integrity label ({}), so every Low-integrity process of \
+                         this account, a worker that ran a requester's guest among them, can \
+                         change it",
+                        label.ace
+                    )
                 });
             }
             (!parts.is_empty()).then(|| parts.join(" and "))
         }
     }
 
-    /// A name for a SID an operator knows, where there is a well-known one.
+    /// A name for a SID an operator knows: a well-known one's, else the account's as the system
+    /// resolves it (`DOMAIN\name`), with the SID; the bare SID when it does not resolve.
     pub fn principal_name(sid: &str) -> String {
         let name = match sid {
             "S-1-1-0" => "Everyone",
@@ -255,9 +342,68 @@ mod windows {
             "S-1-3-0" => "CREATOR OWNER",
             "S-1-3-4" => "OWNER RIGHTS",
             "S-1-15-2-1" => "ALL APPLICATION PACKAGES",
-            _ => return sid.to_string(),
+            _ => {
+                return match account_name(sid) {
+                    Some(name) => format!("{name} ({sid})"),
+                    None => sid.to_string(),
+                }
+            }
         };
         format!("{name} ({sid})")
+    }
+
+    /// The account `sid` (`S-1-…`) names, as `DOMAIN\name` (or `name` with no domain), where
+    /// the system can resolve it.
+    fn account_name(sid: &str) -> Option<String> {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSidToSidW(string: *const u16, sid: *mut *mut c_void) -> i32;
+            fn LookupAccountSidW(
+                system: *const u16,
+                sid: *mut c_void,
+                name: *mut u16,
+                name_len: *mut u32,
+                domain: *mut u16,
+                domain_len: *mut u32,
+                kind: *mut u32,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(mem: *mut c_void) -> *mut c_void;
+        }
+        let text: Vec<u16> = sid.encode_utf16().chain([0]).collect();
+        let mut binary = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated string and an out pointer; the SID is freed below.
+        if unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut binary) } == 0 {
+            return None;
+        }
+        let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
+        let (mut name_len, mut domain_len, mut kind) = (256u32, 256u32, 0u32);
+        // SAFETY: a valid SID and buffers of the lengths given.
+        let found = unsafe {
+            LookupAccountSidW(
+                std::ptr::null(),
+                binary,
+                name.as_mut_ptr(),
+                &mut name_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut kind,
+            )
+        } != 0;
+        // SAFETY: allocated by ConvertStringSidToSidW, freed once.
+        unsafe { LocalFree(binary) };
+        if !found {
+            return None;
+        }
+        let name = String::from_utf16_lossy(&name[..(name_len as usize).min(name.len())]);
+        let domain = String::from_utf16_lossy(&domain[..(domain_len as usize).min(domain.len())]);
+        Some(if domain.is_empty() {
+            name
+        } else {
+            format!("{domain}\\{name}")
+        })
     }
 
     /// `S-1-…` for a binary SID, or `None` if `sid` is not one.
@@ -404,9 +550,93 @@ mod windows {
         sid_string(owner).ok_or("a bad owner SID")
     }
 
+    /// The mandatory label in the SACL of the self-relative security descriptor `descriptor`
+    /// that lets a Low-integrity process change the object: its own label (an entry that is not
+    /// inherit-only) below Medium integrity, or with `contents` also an inheritable one below
+    /// Medium, which what is made in it gets. `None` where there is no such label: no label at
+    /// all is the system's own Medium, and one at Medium or above keeps a Low process from
+    /// writing whatever its policy bits say (measured: `(ML;;;;;ME)`, `(ML;;NR;;;ME)` and
+    /// `(ML;;NX;;;ME)` refuse it as `(ML;;NW;;;ME)` does). `Err` for a SACL that cannot be read.
+    pub fn low_label(descriptor: &[u8], contents: bool) -> Result<Option<LowLabel>, &'static str> {
+        const SE_SACL_PRESENT: u16 = 0x10;
+        const SYSTEM_MANDATORY_LABEL_ACE: u8 = 0x11;
+        const OBJECT_INHERIT_ACE: u8 = 0x1;
+        const CONTAINER_INHERIT_ACE: u8 = 0x2;
+        const NO_PROPAGATE_INHERIT_ACE: u8 = 0x4;
+        const INHERIT_ONLY_ACE: u8 = 0x8;
+        const INHERITED_ACE: u8 = 0x10;
+        /// `SECURITY_MANDATORY_MEDIUM_RID`.
+        const MEDIUM: u32 = 0x2000;
+        let control = u16_at(descriptor, 2).ok_or("too short")?;
+        let sacl_at = u32_at(descriptor, 12).ok_or("too short")? as usize;
+        if control & SE_SACL_PRESENT == 0 || sacl_at == 0 {
+            return Ok(None);
+        }
+        let acl = descriptor.get(sacl_at..).ok_or("SACL out of bounds")?;
+        let count = u16_at(acl, 4).ok_or("SACL too short")?;
+        let mut at = 8;
+        let mut found: Option<LowLabel> = None;
+        for _ in 0..count {
+            let kind = *acl.get(at).ok_or("ACE out of bounds")?;
+            let flags = *acl.get(at + 1).ok_or("ACE out of bounds")?;
+            let size = usize::from(u16_at(acl, at + 2).ok_or("ACE out of bounds")?);
+            if size < 8 || at + size > acl.len() {
+                return Err("ACE out of bounds");
+            }
+            if kind == SYSTEM_MANDATORY_LABEL_ACE {
+                let mask = u32_at(acl, at + 4).ok_or("ACE out of bounds")?;
+                let sid = &acl[at + 8..at + size];
+                // S-1-16-<level>: one sub-authority under the mandatory label authority.
+                let level = match (sid.get(1), sid.get(2..8)) {
+                    (Some(1), Some([0, 0, 0, 0, 0, 16])) => u32_at(sid, 8),
+                    _ => None,
+                }
+                .ok_or("a label with a bad SID")?;
+                let own = flags & INHERIT_ONLY_ACE == 0;
+                let passed_down = flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) != 0;
+                if level < MEDIUM && (own || (contents && passed_down)) {
+                    let mut ace_flags = String::new();
+                    for (bit, text) in [
+                        (OBJECT_INHERIT_ACE, "OI"),
+                        (CONTAINER_INHERIT_ACE, "CI"),
+                        (NO_PROPAGATE_INHERIT_ACE, "NP"),
+                        (INHERIT_ONLY_ACE, "IO"),
+                        (INHERITED_ACE, "ID"),
+                    ] {
+                        if flags & bit != 0 {
+                            ace_flags.push_str(text);
+                        }
+                    }
+                    let policy: String = [(0x1, "NW"), (0x2, "NR"), (0x4, "NX")]
+                        .iter()
+                        .filter(|(bit, _)| mask & bit != 0)
+                        .map(|(_, text)| *text)
+                        .collect();
+                    let who = match level {
+                        0x1000 => "LW".to_string(),
+                        level => format!("S-1-16-{level}"),
+                    };
+                    let label = LowLabel {
+                        ace: format!("(ML;{ace_flags};{policy};;;{who})"),
+                        inherited: flags & INHERITED_ACE != 0,
+                        for_contents: !own,
+                    };
+                    // The object's own label first.
+                    if found.as_ref().is_none_or(|f| f.for_contents && own) {
+                        found = Some(label);
+                    }
+                }
+            }
+            at += size;
+        }
+        Ok(found)
+    }
+
     /// Who besides [`TRUSTED_WRITERS`] and `own` (this account's SID) can replace the file or
-    /// directory with the owner and DACL of `descriptor`, standing at `place`: its owner, and
-    /// those its DACL grants the rights that matter there.
+    /// directory with the owner, DACL and label of `descriptor`, standing at `place`: its owner,
+    /// those its DACL grants the rights that matter there, and every Low-integrity process of
+    /// this account where its label is below Medium ([`low_label`]; for the program's directory,
+    /// the label what is made in it gets counts too).
     pub fn replacers(
         descriptor: &[u8],
         own: &str,
@@ -416,6 +646,7 @@ mod windows {
             Place::Target => REPLACE_RIGHTS,
             Place::Above => MOVE_RIGHTS,
             Place::Root => MOVE_RIGHTS & !DELETE,
+            Place::Link => LINK_RIGHTS,
         };
         let foreign = |sid: &str| !TRUSTED_WRITERS.contains(&sid) && !sid.eq_ignore_ascii_case(own);
         let owner = descriptor_owner(descriptor)?;
@@ -425,13 +656,17 @@ mod windows {
                 .filter(|sid| foreign(sid))
                 .collect(),
             owner: foreign(&owner).then_some(owner),
-            above: place != Place::Target,
+            above: matches!(place, Place::Above | Place::Root),
+            link: place == Place::Link,
+            low_label: low_label(descriptor, place == Place::Target)?,
+            remote: false,
         })
     }
 
-    /// The owner and DACL of `path` itself, as a self-relative security descriptor: a link there
-    /// (a symbolic link or a junction) is read, not followed, as whoever may replace the link
-    /// decides what the path names.
+    /// The owner, DACL and mandatory label of `path` itself, as a self-relative security
+    /// descriptor: a link there (a symbolic link, a junction, a mount point) is read, not
+    /// followed, as whoever may replace the link decides what the path names. Reading the label
+    /// needs no more than the owner and DACL do (`READ_CONTROL`).
     pub(crate) fn owner_and_dacl(path: &Path) -> io::Result<Vec<u8>> {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
@@ -439,7 +674,7 @@ mod windows {
         const FILE_SHARE_ALL: u32 = 0x7;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const OWNER_AND_DACL: u32 = 0x1 | 0x4;
+        const OWNER_AND_DACL: u32 = 0x1 | 0x4 | 0x10;
         #[link(name = "advapi32")]
         extern "system" {
             fn GetKernelObjectSecurity(
@@ -486,9 +721,38 @@ mod windows {
         Ok(buf.iter().flat_map(|word| word.to_ne_bytes()).collect())
     }
 
-    /// [`replacers`] of the file or directory at `path` (itself: a link is not followed).
+    /// [`replacers`] of the file or directory at `path` (itself: a link is not followed), and
+    /// for the root of a volume whether it is a network drive ([`Replacers::remote`]).
     pub fn replacers_of(path: &Path, own: &str, place: Place) -> io::Result<Replacers> {
-        replacers(&owner_and_dacl(path)?, own, place).map_err(io::Error::other)
+        let mut found = replacers(&owner_and_dacl(path)?, own, place).map_err(io::Error::other)?;
+        found.remote = path.parent().is_none() && is_network_root(path);
+        Ok(found)
+    }
+
+    /// Whether the volume root `root` is a network drive's: a share (`\\server\share\`, as named
+    /// or as a mapped drive resolves), or a drive letter the system calls remote.
+    fn is_network_root(root: &Path) -> bool {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDriveTypeW(root: *const u16) -> u32;
+        }
+        const DRIVE_REMOTE: u32 = 4;
+        let text = shown(root).to_string_lossy().into_owned();
+        if text.starts_with(r"\\") {
+            return true;
+        }
+        let name: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated path.
+        unsafe { GetDriveTypeW(name.as_ptr()) == DRIVE_REMOTE }
+    }
+
+    /// Whether `path` itself is a link: a reparse point (a junction, a symbolic link, a volume
+    /// mount point, ...), looked at without following it.
+    fn is_link(path: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
     }
 
     /// `path` as it is shown and compared: without the `\\?\` prefix `canonicalize` adds.
@@ -504,7 +768,8 @@ mod windows {
     /// `target` and every directory above it, as named (made absolute) and with links resolved,
     /// each once: the path as it is opened, and where it stands to `target`. A file is found by
     /// its name in its directory, and loads the libraries beside it, so no one else may add to
-    /// that directory either; a directory that is itself the target is the last one so held.
+    /// that directory either; a directory that is itself the target is the last one so held. A
+    /// link anywhere on the way is held as one ([`Place::Link`]).
     fn chain(target: &Path) -> Vec<(PathBuf, Place)> {
         let named = std::path::absolute(target).unwrap_or_else(|_| target.to_path_buf());
         let resolved = std::fs::canonicalize(target).ok();
@@ -513,6 +778,7 @@ mod windows {
             let is_dir = std::fs::symlink_metadata(start).is_ok_and(|m| m.is_dir());
             for (depth, path) in start.ancestors().enumerate() {
                 let place = match (depth, path.parent()) {
+                    _ if is_link(path) => Place::Link,
                     (0, _) => Place::Target,
                     (1, _) if !is_dir => Place::Target,
                     (_, Some(_)) => Place::Above,
@@ -521,8 +787,7 @@ mod windows {
                 let key = shown(path).to_string_lossy().to_lowercase();
                 match out.iter_mut().find(|(seen, ..)| *seen == key) {
                     // Next to one target and above another: the stricter rule.
-                    Some((_, _, held)) if place == Place::Target => *held = place,
-                    Some(_) => {}
+                    Some((_, _, held)) => *held = held.stricter(place),
                     None => out.push((key, path.to_path_buf(), place)),
                 }
             }
@@ -532,37 +797,219 @@ mod windows {
             .collect()
     }
 
+    /// A path on the way to a program that someone else, or a Low-integrity process of this
+    /// account, could change ([`refusal_with`]), or whose access could not be read.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Refusal {
+        /// As shown (no `\\?\`).
+        pub path: PathBuf,
+        /// What [`replacers_of`] found there, or why it could not be read.
+        pub found: Result<Replacers, String>,
+    }
+
+    impl Refusal {
+        /// `<path> <what is wrong>`, to follow "not running <program>: ".
+        pub fn what(&self) -> String {
+            match &self.found {
+                Ok(found) => format!(
+                    "{} {}",
+                    self.path.display(),
+                    found.describe().unwrap_or_default()
+                ),
+                Err(e) => format!(
+                    "who can write {} could not be read ({e})",
+                    self.path.display()
+                ),
+            }
+        }
+
+        /// What the operator can do about it, as a sentence.
+        pub fn remedy(&self) -> String {
+            let path = self.path.display();
+            let found = match &self.found {
+                Ok(found) => found,
+                Err(_) => {
+                    return "The miner runs nothing it cannot check: let this account read its \
+                            access list, or install the workers elsewhere"
+                        .to_string()
+                }
+            };
+            let dir = std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_dir());
+            let mut steps: Vec<String> = Vec::new();
+            if found.remote {
+                steps.push(
+                    "copy the miner and its workers to a local NTFS drive and run them from there"
+                        .to_string(),
+                );
+            }
+            if found.low_label.is_some() {
+                steps.push(format!(
+                    "reset its label (`icacls \"{path}\" /setintegritylevel {}M`), then replace \
+                     {} from the release: a Low-integrity process may have changed {} while \
+                     the label was there",
+                    if dir { "(OI)(CI)" } else { "" },
+                    if dir { "the programs in it" } else { "it" },
+                    if dir { "them" } else { "it" },
+                ));
+            }
+            if found.owner.is_some() {
+                steps.push(format!(
+                    "an owner can always change who may write it: make Administrators its owner \
+                     from an administrator prompt (`icacls \"{path}\" /setowner *S-1-5-32-544 /T \
+                     /C`), or install the miner and its workers again in a directory this \
+                     account made"
+                ));
+            }
+            if !found.writers.is_empty() {
+                let sids = found
+                    .writers
+                    .iter()
+                    .map(|sid| format!("*{sid}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                steps.push(if found.link {
+                    format!(
+                        "name the directory the link points to instead of the link, or take those \
+                         entries off the link itself (`icacls \"{path}\" /L /remove:g {sids}`)"
+                    )
+                } else {
+                    format!(
+                        "take those entries off (`icacls \"{path}\" /inheritance:d`, then \
+                         `icacls \"{path}\" /remove:g {sids}`), or install the workers where only \
+                         this account and administrators can write (`%USERPROFILE%\\.zkminer\\provers`, \
+                         or `C:\\Program Files\\zkminer` for a service): a folder made at the root \
+                         of a drive inherits the drive's Modify for Authenticated Users"
+                    )
+                });
+            }
+            let text = steps.join("; or ");
+            let mut chars = text.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        }
+    }
+
+    impl std::fmt::Display for Refusal {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}. {}", self.what(), self.remedy())
+        }
+    }
+
+    /// The first of `program`, the directory it is in and every directory above (as named and
+    /// with links resolved) that someone else owns or can replace, that a Low-integrity process
+    /// of this account can change, or that could not be read, with `look` reading each
+    /// ([`replacers_of`]). A Low label one of them inherits is named where it comes from: the
+    /// nearest directory above it that carries that label as its own, where resetting it mends
+    /// everything below. `None` if there is none.
+    pub fn refusal_with(
+        program: &Path,
+        look: impl Fn(&Path, Place) -> io::Result<Replacers>,
+    ) -> Option<Refusal> {
+        let checked: Vec<(PathBuf, io::Result<Replacers>)> = chain(program)
+            .into_iter()
+            .map(|(path, place)| {
+                let found = look(&path, place);
+                (path, found)
+            })
+            .collect();
+        let (path, found) = checked
+            .into_iter()
+            .find(|(_, found)| !matches!(found, Ok(found) if found.is_empty()))?;
+        if let Ok(Replacers {
+            low_label: Some(LowLabel {
+                inherited: true, ..
+            }),
+            ..
+        }) = &found
+        {
+            if let Some((source, label)) = label_source(&path) {
+                return Some(Refusal {
+                    path: shown(&source),
+                    found: Ok(Replacers {
+                        low_label: Some(label),
+                        ..Replacers::default()
+                    }),
+                });
+            }
+        }
+        Some(Refusal {
+            path: shown(&path),
+            found: found.map_err(|e| e.to_string()),
+        })
+    }
+
+    /// The nearest directory above `path` whose Low label (its own, or the one it gives what is
+    /// made in it) it did not inherit itself, with that label: where a Low label `path`
+    /// inherited comes from, and where resetting it mends `path` and the rest below.
+    fn label_source(path: &Path) -> Option<(PathBuf, LowLabel)> {
+        path.ancestors().skip(1).find_map(|dir| {
+            let label = low_label(&owner_and_dacl(dir).ok()?, true).ok()??;
+            (!label.inherited).then(|| (dir.to_path_buf(), label))
+        })
+    }
+
     /// Why `program`, found in a directory of `PATH`, is not to be run, with `look` reading who
-    /// else can replace a path ([`replacers_of`]): the first of the program, the directory it is
-    /// in and every directory above (as named and with links resolved) that someone else owns or
-    /// can replace, or that could not be read. `None` if there is none.
+    /// else can replace a path ([`replacers_of`]): [`refusal_with`]'s path and what is wrong
+    /// there ([`Refusal::what`]). `None` if there is nothing.
     pub fn replace_refusal_with(
         program: &Path,
         look: impl Fn(&Path, Place) -> io::Result<Replacers>,
     ) -> Option<String> {
-        chain(program)
-            .into_iter()
-            .find_map(|(path, place)| match look(&path, place) {
-                Ok(found) => found
-                    .describe()
-                    .map(|what| format!("{} {what}", shown(&path).display())),
-                Err(e) => Some(format!(
-                    "who can write {} could not be read ({e})",
-                    shown(&path).display()
-                )),
-            })
+        refusal_with(program, look).map(|refusal| refusal.what())
+    }
+
+    /// [`refusal_with`] for this account, as the system says who may change each path.
+    pub fn refusal(program: &Path) -> Result<Option<Refusal>, String> {
+        let own = crate::logon::own_user_sid()
+            .map_err(|e| format!("this account could not be read ({e})"))?;
+        Ok(refusal_with(program, |path, place| {
+            replacers_of(path, &own, place)
+        }))
     }
 
     /// Why `program`, found in a directory of `PATH`, is not to be run: a principal other than
     /// this account, SYSTEM, Administrators and TrustedInstaller owns or can write it or the
-    /// directory it is in, or owns a directory above or can rename or delete what is in one
-    /// ([`replace_refusal_with`]), or that could not be read. `None` if no one else can.
+    /// directory it is in, or owns a directory above or can rename or delete what is in one, a
+    /// link on the way can be pointed elsewhere by one, a label lets a Low-integrity process
+    /// change one of them, or one could not be read ([`refusal`], [`Refusal::what`]). `None` if
+    /// no one else can.
     pub fn replace_refusal(program: &Path) -> Option<String> {
-        let own = match crate::logon::own_user_sid() {
-            Ok(sid) => sid,
-            Err(e) => return Some(format!("this account could not be read ({e})")),
+        match refusal(program) {
+            Ok(found) => found.map(|refusal| refusal.what()),
+            Err(why) => Some(why),
+        }
+    }
+
+    /// Why the program at `program`, which this process is about to start or load, is not to be:
+    /// what [`refusal`] finds, with what to do about it ([`Refusal`]'s `Display`). Asked of the
+    /// system once per path in this process, before the first start, and kept: nobody else can
+    /// change a path that passed, and one that did not stays refused until the miner is started
+    /// again. The same rule wherever the program was found (`[prover] worker_binaries`, a
+    /// directory searched for workers, beside the miner, `PATH`, a variable naming one).
+    pub fn start_refusal(program: &Path) -> Option<String> {
+        static CHECKED: std::sync::Mutex<Vec<(String, Option<String>)>> =
+            std::sync::Mutex::new(Vec::new());
+        let named = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
+        let key = shown(&named).to_string_lossy().to_lowercase();
+        if let Some((_, answer)) = CHECKED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(seen, _)| *seen == key)
+        {
+            return answer.clone();
+        }
+        let answer = match refusal(program) {
+            Ok(found) => found.map(|refusal| refusal.to_string()),
+            Err(why) => Some(why),
         };
-        replace_refusal_with(program, |path, place| replacers_of(path, &own, place))
+        CHECKED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((key, answer.clone()));
+        answer
     }
 
     /// For `zkminer doctor`: each of `targets` (what the miner runs or reads its settings from),
@@ -577,8 +1024,7 @@ mod windows {
         for (path, place) in targets.iter().flat_map(|target| chain(target)) {
             let key = shown(&path).to_string_lossy().to_lowercase();
             match all.iter_mut().find(|(seen, ..)| *seen == key) {
-                Some((_, _, held)) if place == Place::Target => *held = place,
-                Some(_) => {}
+                Some((_, _, held)) => *held = held.stricter(place),
                 None => all.push((key, path, place)),
             }
         }
@@ -1074,18 +1520,28 @@ mod tests {
                 "(A;;WO;;;AU)",
                 "(A;;GA;;;AU)",
             ] {
-                for place in [Place::Target, Place::Above, Place::Root] {
+                for place in [Place::Target, Place::Above, Place::Root, Place::Link] {
                     assert_eq!(of(ace, place), au, "{ace} {place:?}");
                 }
             }
-            // Read and run: nowhere. For what is made inside only: not the directory's own.
+            // A link, wherever it stands: also what points it somewhere else (add a file, add a
+            // folder, write its attributes), so what a junction made in `C:\ProgramData`
+            // inherits for Users. Writing attributes is nothing on a directory that is no link.
+            assert_eq!(of("(A;CI;0x116;;;BU)", Place::Link), ["S-1-5-32-545"]);
+            for ace in ["(A;;0x100;;;AU)", "(A;;0x2;;;AU)", "(A;;0x4;;;AU)"] {
+                assert_eq!(of(ace, Place::Link), au, "{ace}");
+            }
             for place in [Place::Target, Place::Above, Place::Root] {
+                assert!(of("(A;;0x100;;;AU)", place).is_empty(), "{place:?}");
+            }
+            // Read and run: nowhere. For what is made inside only: not the directory's own.
+            for place in [Place::Target, Place::Above, Place::Root, Place::Link] {
                 assert!(of("(A;;0x1200a9;;;BU)", place).is_empty());
                 assert!(of("(A;OICIIO;GA;;;AU)", place).is_empty());
                 assert!(of(&format!("(A;;FA;;;{OWN})"), place).is_empty());
             }
             let moved = Replacers {
-                writers: au,
+                writers: au.clone(),
                 above: true,
                 ..Replacers::default()
             };
@@ -1093,7 +1549,292 @@ mod tests {
                 moved.describe().unwrap(),
                 "lets Authenticated Users (S-1-5-11) rename or delete it or what is in it"
             );
+            let repointed = Replacers {
+                writers: au,
+                link: true,
+                ..Replacers::default()
+            };
+            assert_eq!(
+                repointed.describe().unwrap(),
+                "is a link Authenticated Users (S-1-5-11) can point somewhere else or replace"
+            );
             assert_eq!(Replacers::default().describe(), None);
+        }
+
+        /// A label below Medium makes what carries it changeable by every Low-integrity process
+        /// of this account; for the program's directory, so does one what is made in it gets. A
+        /// label at Medium or above, whatever its policy bits, and no label at all, do not.
+        #[test]
+        fn low_labels_are_read_from_the_descriptor() {
+            let label = |sacl: &str, contents| {
+                low_label(&descriptor(&format!("O:BAD:(A;;FA;;;SY){sacl}")), contents).unwrap()
+            };
+            for sacl in [
+                "",
+                "S:(ML;;NW;;;ME)",
+                "S:(ML;;;;;ME)",
+                "S:(ML;;NR;;;ME)",
+                "S:(ML;OINPIO;NW;;;HI)",
+            ] {
+                assert_eq!(label(sacl, true), None, "{sacl}");
+            }
+            assert_eq!(
+                label("S:(ML;OICI;NW;;;LW)", false),
+                Some(LowLabel {
+                    ace: "(ML;OICI;NW;;;LW)".to_string(),
+                    inherited: false,
+                    for_contents: false,
+                })
+            );
+            assert!(label("S:(ML;ID;NW;;;LW)", false).unwrap().inherited);
+            assert_eq!(
+                label("S:(ML;;NW;;;S-1-16-0)", false).unwrap().ace,
+                "(ML;;NW;;;S-1-16-0)"
+            );
+            // Only for what is made in it: the program's directory, not one above.
+            assert_eq!(label("S:(ML;OIIO;NW;;;LW)", false), None);
+            assert!(label("S:(ML;OIIO;NW;;;LW)", true).unwrap().for_contents);
+            let at = |sacl: &str, place| {
+                replacers(
+                    &descriptor(&format!("O:BAD:(A;;FA;;;SY){sacl}")),
+                    OWN,
+                    place,
+                )
+                .unwrap()
+            };
+            assert!(at("S:(ML;OIIO;NW;;;LW)", Place::Target).low_label.is_some());
+            assert!(at("S:(ML;OIIO;NW;;;LW)", Place::Above).is_empty());
+            for place in [Place::Target, Place::Above, Place::Root, Place::Link] {
+                let found = at("S:(ML;OICI;NW;;;LW)", place);
+                assert!(!found.is_empty(), "{place:?}");
+                assert!(
+                    found.describe().unwrap().starts_with(
+                        "carries a Low integrity label ((ML;OICI;NW;;;LW)), so every \
+                         Low-integrity process of this account"
+                    ),
+                    "{found:?}"
+                );
+            }
+            assert!(at("S:(ML;OIIO;NW;;;LW)", Place::Target)
+                .describe()
+                .unwrap()
+                .starts_with("gives what is made in it a Low integrity label"));
+        }
+
+        /// What each refusal tells the operator to do fits what was found: the command that
+        /// resets a label, gives an owner's place to Administrators, or takes an entry off, and
+        /// where else the workers can go.
+        #[test]
+        fn each_refusal_says_what_to_do() {
+            let base = Scratch::new("remedy");
+            let file = base.path().join("worker.exe");
+            std::fs::write(&file, b"").unwrap();
+            let said = |path: &Path, found: Replacers| {
+                Refusal {
+                    path: path.to_path_buf(),
+                    found: Ok(found),
+                }
+                .to_string()
+            };
+            let low = || LowLabel {
+                ace: "(ML;OICI;NW;;;LW)".to_string(),
+                inherited: false,
+                for_contents: false,
+            };
+            let dir = base.path().display();
+            let text = said(
+                base.path(),
+                Replacers {
+                    low_label: Some(low()),
+                    ..Replacers::default()
+                },
+            );
+            assert!(
+                text.contains(&format!(
+                    "Reset its label (`icacls \"{dir}\" /setintegritylevel (OI)(CI)M`), then \
+                     replace the programs in it from the release"
+                )),
+                "{text}"
+            );
+            let text = said(
+                &file,
+                Replacers {
+                    low_label: Some(low()),
+                    ..Replacers::default()
+                },
+            );
+            assert!(
+                text.contains(&format!(
+                    "icacls \"{}\" /setintegritylevel M`), then replace it",
+                    file.display()
+                )),
+                "{text}"
+            );
+            let text = said(
+                base.path(),
+                Replacers {
+                    owner: Some(OTHER.to_string()),
+                    ..Replacers::default()
+                },
+            );
+            assert!(
+                text.starts_with(&format!("{dir} is owned by {OTHER}. An owner can always"))
+                    && text.contains(&format!("icacls \"{dir}\" /setowner *S-1-5-32-544 /T /C")),
+                "{text}"
+            );
+            let text = said(
+                base.path(),
+                Replacers {
+                    writers: vec!["S-1-5-11".to_string()],
+                    ..Replacers::default()
+                },
+            );
+            assert!(
+                text.contains(&format!("icacls \"{dir}\" /inheritance:d"))
+                    && text.contains(&format!("icacls \"{dir}\" /remove:g *S-1-5-11"))
+                    && text.contains(r"%USERPROFILE%\.zkminer\provers")
+                    && text.contains("inherits the drive's Modify for Authenticated Users"),
+                "{text}"
+            );
+            let text = said(
+                base.path(),
+                Replacers {
+                    writers: vec!["S-1-5-32-545".to_string()],
+                    link: true,
+                    ..Replacers::default()
+                },
+            );
+            assert!(
+                text.contains("Name the directory the link points to instead of the link")
+                    && text.contains(&format!("icacls \"{dir}\" /L /remove:g *S-1-5-32-545")),
+                "{text}"
+            );
+            let text = said(
+                Path::new(r"\\server\share\"),
+                Replacers {
+                    remote: true,
+                    ..Replacers::default()
+                },
+            );
+            assert!(text.contains("is a network drive") && text.contains("local NTFS drive"));
+            let text = Refusal {
+                path: file.clone(),
+                found: Err("denied".to_string()),
+            }
+            .to_string();
+            assert!(
+                text.starts_with(&format!(
+                    "who can write {} could not be read (denied). The miner",
+                    file.display()
+                )),
+                "{text}"
+            );
+        }
+
+        /// An owner or writer that is an account of this computer is named by it, with its SID;
+        /// a SID the system cannot resolve stays bare.
+        #[test]
+        fn accounts_are_named() {
+            let own = crate::logon::own_user_sid().unwrap();
+            let name = principal_name(&own);
+            assert!(
+                name.ends_with(&format!(" ({own})")) && name.len() > own.len() + 4,
+                "{name}"
+            );
+            assert!(principal_name("S-1-5-32-544").ends_with(" (S-1-5-32-544)"));
+            assert_eq!(principal_name(OTHER), OTHER);
+            assert_eq!(principal_name("not a SID"), "not a SID");
+        }
+
+        /// On this host's file system: a junction on the way to a program whose own access list
+        /// lets someone else point it somewhere else is refused, as the program's directory and
+        /// above it (one made in a directory that gives Users add-file, add-folder and write
+        /// attributes, as `C:\ProgramData` does, inherits exactly that); what it points at is
+        /// not the problem, and is still checked.
+        #[test]
+        fn a_link_others_can_point_elsewhere_is_refused() {
+            let base = Scratch::new("repoint");
+            let real = base.path().join("real");
+            let bin = real.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let program = bin.join("tool.exe");
+            std::fs::write(&program, b"").unwrap();
+            let junction = |link: &Path, to: &Path| {
+                let made = Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(to)
+                    .output()
+                    .unwrap();
+                assert!(made.status.success(), "{made:?}");
+            };
+            // Whatever stands above the temporary directory on this host is not this test's.
+            let before = replace_refusal(&program);
+            let named = |why: &Option<String>, path: &Path| {
+                before.is_some()
+                    || why.as_deref().is_some_and(|why| {
+                        why.starts_with(&format!("{} is a link ", path.display()))
+                    })
+            };
+            // The program's directory is a junction (`link` -> `real\bin`).
+            let link = base.path().join("link");
+            junction(&link, &bin);
+            assert_eq!(replace_refusal(&link.join("tool.exe")), before);
+            icacls(&link, &["/L", "/grant", "*S-1-5-11:(WA)"]);
+            let why = replace_refusal(&link.join("tool.exe"));
+            assert!(named(&why, &link), "{why:?}");
+            assert!(why
+                .unwrap()
+                .contains("Authenticated Users (S-1-5-11) can point"));
+            // Its target is untouched.
+            assert_eq!(replace_refusal(&program), before);
+            // A junction above, inheriting what `C:\ProgramData` gives Users.
+            let data = base.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            icacls(&data, &["/grant", "*S-1-5-32-545:(CI)(WD,AD,WEA,WA)"]);
+            let above = data.join("zk");
+            junction(&above, &real);
+            let why = replace_refusal(&above.join("bin").join("tool.exe"));
+            let _ = std::fs::remove_dir(&above);
+            assert!(named(&why, &above), "{why:?}");
+            assert!(why.unwrap().contains("Users (S-1-5-32-545)"));
+        }
+
+        /// On this host's file system: a program below a directory with a Low label (what builds
+        /// of the miner put on a directory named for workers to write in) is refused, naming the
+        /// directory the label comes from and the command that resets it; after that command it
+        /// passes again. A file with a Low label of its own is named itself.
+        #[test]
+        fn a_low_label_on_the_way_refuses_and_its_reset_mends_it() {
+            let base = Scratch::new("label");
+            let top = base.path().join("top");
+            let provers = top.join("provers");
+            std::fs::create_dir_all(&provers).unwrap();
+            let program = provers.join("worker.exe");
+            std::fs::write(&program, b"").unwrap();
+            // Whatever stands above the temporary directory on this host is not this test's.
+            let before = refusal(&program).unwrap();
+            icacls(&top, &["/setintegritylevel", "(OI)(CI)L"]);
+            let found = refusal(&program).unwrap().unwrap();
+            let text = found.to_string();
+            if before.is_none() {
+                assert_eq!(found.path, top, "{text}");
+                let label = found.found.as_ref().unwrap().low_label.clone().unwrap();
+                assert_eq!(label.ace, "(ML;OICI;NW;;;LW)");
+                assert!(text.contains(&format!(
+                    "icacls \"{}\" /setintegritylevel (OI)(CI)M",
+                    top.display()
+                )));
+            }
+            assert!(text.contains("Low integrity label"), "{text}");
+            // The reset the message gives.
+            icacls(&top, &["/setintegritylevel", "(OI)(CI)M"]);
+            assert_eq!(refusal(&program).unwrap(), before);
+            icacls(&program, &["/setintegritylevel", "L"]);
+            let found = refusal(&program).unwrap().unwrap();
+            assert!(before.is_some() || found.path == program, "{found}");
+            icacls(&program, &["/setintegritylevel", "M"]);
+            assert_eq!(refusal(&program).unwrap(), before);
         }
 
         /// The program, its directory and every directory above are asked about, each by the rule
