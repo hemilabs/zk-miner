@@ -1921,14 +1921,14 @@ Worth knowing:
   search of stderr, the journal or `service.log`; a rule that does read those must match `PAGE`
   at the start of the message. On Windows each page also
   goes to the Application event log, source `zkminer`, at most once per code every 5 minutes,
-  with a fixed event id per code (`SLASHED` 100, `LOCK-LATE` 101, `JOB-CRASH-LOOP` 106,
-  `SECRETS-UNLABELLED` 110, `PRIVILEGED-ACCOUNT` 111, `PASSWORD-EXPIRES` 117, `STAKE-DROP` 140,
-  `SLEPT-WHILE-HOLDING` 141, `STAKE-REQUEST` 142, `SETUP-FAILING` 156, `CARD-HUNG` 190, others
-  199; see
-  `crates/zkminer-cli/src/logging.rs`): a Task Scheduler task "On an event" (log Application,
-  source zkminer) or a monitoring agent can alert on them. `zkminer status` prints the last ten
+  with a fixed event id per code (every code that has one is in
+  [Page event ids](#page-event-ids-windows); any other code is 199). Alert on every event of
+  source `zkminer` (a Task Scheduler task "On an event", log Application, source zkminer, no event
+  id; or a monitoring agent's rule), not on a list of ids: a new code is not on your list. `zkminer status` prints the last ten
   pages and exits 2 while one is unacknowledged or locks are held with no miner running to drive
-  them (0 otherwise, 1 when it cannot run); `zkminer status --ack` acknowledges the pages shown.
+  them (0 otherwise, 1 when it cannot run); `zkminer status --ack` acknowledges every page up to the latest,
+  and first prints, beside the last ten, each earlier one not acknowledged yet (the latest of each
+  code, with how many more of it there were).
   The dashboard keeps each page of the run as a red line on every tab until `A` acknowledges it,
   in the same `pages.ack` (so `zkminer status` then counts it acknowledged too, and the reverse).
   The NSSM recipe above keeps the service's own stdout and stderr in the account's

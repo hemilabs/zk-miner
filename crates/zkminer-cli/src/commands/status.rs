@@ -288,6 +288,9 @@ fn pages_report_at(dir: &Path, ack: bool, now: i64) -> Pages {
         .map(|(at, line)| (at, logging::clean_line(&line)))
         .collect();
     let mut acked = logging::read_ack(dir);
+    // What was new before this command acknowledged anything: the marks say what the operator
+    // had not seen.
+    let was_acked = acked;
     let mut lines = Vec::new();
     // Up to the latest page read (and shown), as the dashboard's `[A]` does, not to now: a page
     // logged after the read is not acknowledged unseen (unless stamped the very second of the
@@ -326,20 +329,44 @@ fn pages_report_at(dir: &Path, ack: bool, now: i64) -> Pages {
         }
     ));
     let first = pages.len().saturating_sub(PAGES_SHOWN);
+    // `--ack` acknowledges every page up to the latest, so the unacknowledged ones before the last
+    // ten are shown too, the latest of each code with how many more of it there were: none is
+    // acknowledged unseen (a SLASHED page behind ten CHAIN-UNREACHABLE ones).
+    let mut shown: Vec<(i64, String, bool)> = Vec::new();
+    if ack {
+        let mut earlier: Vec<(&str, i64, &str, usize)> = Vec::new();
+        for (at, line) in pages[..first].iter().filter(|(at, _)| *at > was_acked) {
+            let code = logging::page_code(line.split_once(' ').map_or(line.as_str(), |(_, l)| l));
+            match earlier.iter_mut().find(|(c, ..)| *c == code) {
+                Some(e) => *e = (code, *at, line.as_str(), e.3 + 1),
+                None => earlier.push((code, *at, line.as_str(), 0)),
+            }
+        }
+        if !earlier.is_empty() {
+            lines.push("  Before these, unacknowledged until now (the latest of each code):".into());
+        }
+        earlier.sort_by_key(|(_, at, ..)| *at);
+        for (code, at, line, more) in earlier {
+            let more = match more {
+                0 => String::new(),
+                n => format!(" (and {n} earlier {code} page(s))"),
+            };
+            lines.push(format!("  [new] {line}{more}"));
+            shown.push((at, line.to_string(), true));
+        }
+    }
     for (at, line) in &pages[first..] {
         lines.push(format!(
             "  {} {line}",
-            if *at > acked { "[new]" } else { "     " }
+            if *at > was_acked { "[new]" } else { "     " }
         ));
+        shown.push((*at, line.clone(), *at > was_acked));
     }
     Pages {
         lines,
         unacked,
         total: pages.len(),
-        shown: pages[first..]
-            .iter()
-            .map(|(at, line)| (*at, line.clone(), *at > acked))
-            .collect(),
+        shown,
         path,
     }
 }
@@ -1064,6 +1091,45 @@ mod tests {
         assert_eq!(ack_upto(&[(5, String::new()), (9, String::new())], 7), 7);
         assert_eq!(ack_upto(&[(5, String::new())], 7), 5);
         assert_eq!(ack_upto(&[], 7), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--ack` shows every page it acknowledges: an unacknowledged page before the last ten (a
+    /// SLASHED page behind a run of CHAIN-UNREACHABLE ones) is printed, the latest of each code
+    /// with a count of the others, and the marks say what was new before the acknowledgement.
+    #[test]
+    fn ack_shows_every_page_it_acknowledges() {
+        let dir = std::env::temp_dir().join(format!("zkminer-status-ackall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = String::from(
+            "2026-11-21T09:00:00Z PAGE: SLASHED — job 0x01 was slashed\n\
+             2026-11-21T09:01:00Z PAGE: FUNDS-SHORT — first\n\
+             2026-11-21T09:02:00Z PAGE: FUNDS-SHORT — second\n",
+        );
+        for n in 0..12 {
+            log.push_str(&format!("2026-11-21T10:{n:02}:00Z PAGE: CHAIN-UNREACHABLE — {n}\n"));
+        }
+        std::fs::write(dir.join("pages.log"), &log).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-21T11:00:00Z")
+            .unwrap()
+            .timestamp();
+        // Without --ack: the last ten, as before.
+        assert_eq!(pages_report_at(&dir, false, now).shown.len(), PAGES_SHOWN);
+        let acked = pages_report_at(&dir, true, now);
+        let text = acked.lines.join("\n");
+        assert!(text.contains("[new] 2026-11-21T09:00:00Z PAGE: SLASHED"), "{text}");
+        assert!(
+            text.contains("FUNDS-SHORT — second (and 1 earlier FUNDS-SHORT page(s))")
+                && !text.contains("FUNDS-SHORT — first"),
+            "{text}"
+        );
+        // Two CHAIN-UNREACHABLE pages before the last ten: one line for them.
+        assert!(text.contains("— 1 (and 1 earlier CHAIN-UNREACHABLE page(s))"), "{text}");
+        assert_eq!(acked.unacked, 0);
+        assert!(acked.shown.iter().all(|(_, _, new)| *new), "{:?}", acked.shown);
+        // Once acknowledged, nothing older is shown again.
+        assert_eq!(pages_report_at(&dir, true, now).shown.len(), PAGES_SHOWN);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
