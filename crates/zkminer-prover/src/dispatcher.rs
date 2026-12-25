@@ -10987,16 +10987,17 @@ impl WorkerPool {
         succinct: &[u8],
         pow_start: u64,
         stage: crate::slept::Deadline,
+        need: Duration,
         limit: Duration,
     ) -> anyhow::Result<crate::pq_unit::Rewrapped> {
         const KEY: &str = "risc0:pq-unit";
         // The charge, once the unit is this job's: waited for (to the stage's deadline, as a
         // proof's admission waits for the host) rather than over-commit the host's RAM.
-        let charge = |stage: &crate::slept::Deadline| loop {
+        let charge = |stage: &crate::slept::Deadline, need: Duration| loop {
             if let Some(r) = self.reserve_host_memory(crate::pq_unit::UNIT_RSS_BYTES, KEY) {
                 break Ok(r);
             }
-            if stage.remaining() <= crate::pq_unit::MIN_REWRAP_RUN + Duration::from_secs(2) {
+            if stage.remaining() <= need + Duration::from_secs(2) {
                 break Err(anyhow::Error::new(
                     zkminer_prover_protocol::types::HostMemoryShortage {
                         kind: zkminer_prover_protocol::types::HostMemoryKind::Ram,
@@ -11013,8 +11014,9 @@ impl WorkerPool {
         let relay = |state: [u8; 32], bits: u32, start: u64, run: &crate::slept::Deadline| {
             self.grind_on_idle_card(state, bits, start, run)
         };
-        self.pq_unit
-            .rewrap(expected, succinct, pow_start, stage, limit, charge, &relay)
+        self.pq_unit.rewrap(
+            expected, succinct, pow_start, stage, need, limit, charge, &relay,
+        )
     }
 
     /// The Keccak STARK stage's query proof of work on a card (risc0-full §3.4, App. B.5,

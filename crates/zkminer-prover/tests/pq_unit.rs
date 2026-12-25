@@ -96,7 +96,16 @@ fn a_rewrap_waiting_for_the_unit_spends_none_of_its_own_time() {
         .map(|_| {
             let unit = unit.clone();
             std::thread::spawn(move || {
-                unit.rewrap(PARAMS, b"succinct", 0, stage, limit, |_| Ok(()), &no_card)
+                unit.rewrap(
+                    PARAMS,
+                    b"succinct",
+                    0,
+                    stage,
+                    Duration::ZERO,
+                    limit,
+                    |_, _| Ok(()),
+                    &no_card,
+                )
             })
         })
         .collect();
@@ -128,8 +137,9 @@ fn a_rewrap_that_never_ran_says_so_and_holds_nothing() {
                 b"succinct",
                 0,
                 Deadline::after(Duration::from_secs(120)),
+                Duration::ZERO,
                 Duration::from_secs(10),
-                |_| Ok(()),
+                |_, _| Ok(()),
                 &no_card,
             )
         })
@@ -144,8 +154,9 @@ fn a_rewrap_that_never_ran_says_so_and_holds_nothing() {
             b"succinct",
             0,
             Deadline::after(Duration::from_secs(62)),
+            Duration::ZERO,
             Duration::from_secs(10),
-            |_| {
+            |_, _| {
                 charged.store(true, Ordering::SeqCst);
                 Ok(())
             },
@@ -168,8 +179,9 @@ fn a_rewrap_that_never_ran_says_so_and_holds_nothing() {
             b"succinct",
             0,
             Deadline::after(Duration::from_secs(120)),
+            Duration::ZERO,
             Duration::from_secs(10),
-            |_| -> anyhow::Result<()> { anyhow::bail!("short of host memory") },
+            |_, _| -> anyhow::Result<()> { anyhow::bail!("short of host memory") },
             &no_card,
         )
         .expect_err("refused");
@@ -184,8 +196,9 @@ fn a_rewrap_that_never_ran_says_so_and_holds_nothing() {
         b"succinct",
         0,
         Deadline::after(Duration::from_secs(120)),
+        Duration::ZERO,
         Duration::from_secs(10),
-        |_| Ok(()),
+        |_, _| Ok(()),
         &no_card,
     )
     .expect("the next in line runs");
@@ -216,6 +229,7 @@ fn a_hung_card_grind_ends_at_the_rewraps_deadline() {
         b"succinct",
         0,
         Deadline::after(Duration::from_secs(120)),
+        Duration::ZERO,
         Duration::from_secs(15),
     );
     let took = asked.elapsed();
@@ -237,8 +251,9 @@ fn a_unit_that_refuses_a_receipt_is_replaced() {
                 b"succinct",
                 0,
                 Deadline::after(Duration::from_secs(120)),
+                Duration::ZERO,
                 Duration::from_secs(30),
-                |_| Ok(()),
+                |_, _| Ok(()),
                 &no_card,
             )
             .expect_err("refused");
@@ -256,8 +271,9 @@ fn a_unit_that_refuses_a_receipt_is_replaced() {
             b"succinct",
             0,
             Deadline::after(Duration::from_secs(120)),
+            Duration::ZERO,
             Duration::from_secs(30),
-            |_| Ok(()),
+            |_, _| Ok(()),
             &no_card,
         )
         .expect("answered")

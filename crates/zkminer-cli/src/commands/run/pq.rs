@@ -828,6 +828,12 @@ fn rewrap_sample(r: &zkminer_prover::pq_unit::Rewrapped) -> Option<(f64, f64)> {
     (r.slept_secs < 1.0).then(|| ((r.stage_secs - r.grind_secs).max(0.0), r.wall_secs))
 }
 
+/// The least of the stage's time a Rewrap is started with: its own shortest run and the upload
+/// budget of the session after it.
+fn rewrap_need(session_budget_secs: u64) -> Duration {
+    zkminer_prover::pq_unit::MIN_REWRAP_RUN + Duration::from_secs(session_budget_secs)
+}
+
 /// How often a stage waiting out a pause looks again (the upload itself waits 300 s first).
 const PAUSE_LOOK: Duration = Duration::from_secs(30);
 
@@ -954,13 +960,16 @@ pub(super) async fn keccak_stark_stage(
                 short(job_id)
             ))));
         }
+        // Started only with time for its session after it: one that waited in line until less
+        // was left would hold the unit from the claims behind it to no end.
+        let need = rewrap_need(super::pq_gate::session_budget_secs(bound));
         ensure!(
-            deadline.remaining() > zkminer_prover::pq_unit::MIN_REWRAP_RUN,
-            "too little time left for the Keccak stage"
+            deadline.remaining() > need,
+            "too little time left for the Keccak stage and its session"
         );
         let s = succinct.clone();
         let rewrap = tokio::task::spawn_blocking(move || {
-            pool.rewrap_keccak(expected, &s, pow_start, deadline, limit)
+            pool.rewrap_keccak(expected, &s, pow_start, deadline, need, limit)
         })
         .await
         .map_err(|e| anyhow::anyhow!("the Rewrap task panicked: {e}"))?;
@@ -1260,6 +1269,12 @@ mod tests {
         record_for_resume(job, &[(blocked.join("seal.bin"), vec![1])]).await;
         assert!(started.elapsed() >= Duration::from_secs(2), "tried again");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A Rewrap is started only with time for its shortest run and its session's upload after it.
+    #[test]
+    fn a_rewrap_needs_time_for_its_session() {
+        assert_eq!(rewrap_need(396), Duration::from_secs(60 + 396));
     }
 
     /// A session held back by a pause waits for it in the stage, the finished proof kept; a

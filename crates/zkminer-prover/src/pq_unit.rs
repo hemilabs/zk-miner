@@ -203,19 +203,16 @@ impl PqUnit {
     /// Wait for this `Rewrap`'s turn on the unit, in arrival order, until less than
     /// [`MIN_REWRAP_RUN`] is left before `stage`: then [`UnitBusy`]. The wait is none of this
     /// `Rewrap`'s own time.
-    fn take_turn(&self, stage: &Deadline) -> Result<Turn<'_>> {
+    fn take_turn(&self, stage: &Deadline, need: Duration) -> Result<Turn<'_>> {
         let asked = Instant::now();
         let mut t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let me = t.next;
         t.next += 1;
         t.waiting.push_back(me);
         loop {
-            if !t.taken && t.waiting.front() == Some(&me) {
-                t.waiting.pop_front();
-                t.taken = true;
-                return Ok(Turn { unit: self });
-            }
-            let left = stage.remaining().saturating_sub(MIN_REWRAP_RUN);
+            // Too little left for this Rewrap and its session: out of the line, whether or not the
+            // unit is free, so it goes to one that has the time.
+            let left = stage.remaining().saturating_sub(need);
             if left.is_zero() {
                 t.waiting.retain(|w| *w != me);
                 // The one behind it may be first in line now.
@@ -224,6 +221,11 @@ impl PqUnit {
                     waited: asked.elapsed(),
                 }
                 .into());
+            }
+            if !t.taken && t.waiting.front() == Some(&me) {
+                t.waiting.pop_front();
+                t.taken = true;
+                return Ok(Turn { unit: self });
             }
             // Woken at least every second, so a sleep of the machine (which the deadline counts)
             // is noticed.
@@ -329,10 +331,12 @@ impl PqUnit {
 
     /// Re-prove `succinct` with the Keccak identity stage on the unit, its query proof of work
     /// searched from `pow_start`. One at a time, in arrival order: a caller waits for those before
-    /// it, then takes its host charge (`charge`, which may wait for it too, until `stage` leaves
-    /// [`MIN_REWRAP_RUN`]), and only then does its own time start: the unit gets `limit`, never past
-    /// `stage` (a watchdog kills it past that). A wait that reaches `stage` is [`UnitBusy`] (or
-    /// `charge`'s error): nothing ran. The answer is unverified: the caller checks it.
+    /// it, then takes its host charge (`charge`, which may wait for it too), and only then does its
+    /// own time start: the unit gets `limit`, never past `stage` (a watchdog kills it past that).
+    /// It is started only with `need` (at least [`MIN_REWRAP_RUN`]) of `stage` left: what the
+    /// Rewrap and the session after it need. A wait that leaves less is [`UnitBusy`] (or
+    /// `charge`'s error): nothing ran, and the unit goes to the next in line, which may have more
+    /// time. The answer is unverified: the caller checks it.
     #[allow(clippy::too_many_arguments)]
     pub fn rewrap<C>(
         &self,
@@ -340,20 +344,22 @@ impl PqUnit {
         succinct: &[u8],
         pow_start: u64,
         stage: Deadline,
+        need: Duration,
         limit: Duration,
-        charge: impl FnOnce(&Deadline) -> Result<C>,
+        charge: impl FnOnce(&Deadline, Duration) -> Result<C>,
         relay: GrindRelay<'_>,
     ) -> Result<Rewrapped> {
         let asked = Instant::now();
-        let _turn = self.take_turn(&stage)?;
+        let need = need.max(MIN_REWRAP_RUN);
+        let _turn = self.take_turn(&stage, need)?;
         // Taken once the unit is this job's: a Rewrap waiting in line holds no host memory.
-        let _charge = charge(&stage)?;
+        let _charge = charge(&stage, need)?;
         // Awake time: what the claim gate learns of this machine's Rewrap must not hold a sleep.
         let started = crate::slept::AwakeMark::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let handle = self.live(&mut st, expected)?;
         // A unit start may have taken what was left.
-        if stage.remaining() < MIN_REWRAP_RUN {
+        if stage.remaining() < need {
             return Err(UnitBusy {
                 waited: asked.elapsed(),
             }
@@ -681,12 +687,12 @@ mod tests {
         let unit = Arc::new(PqUnit::new(None));
         let order = Arc::new(Mutex::new(Vec::new()));
         let first = unit
-            .take_turn(&Deadline::after(Duration::from_secs(120)))
+            .take_turn(&Deadline::after(Duration::from_secs(120)), MIN_REWRAP_RUN)
             .unwrap();
         let ask = |name: &'static str, stage: u64, hold: Duration| {
             let (unit, order) = (unit.clone(), order.clone());
             let t = std::thread::spawn(move || {
-                match unit.take_turn(&Deadline::after(Duration::from_secs(stage))) {
+                match unit.take_turn(&Deadline::after(Duration::from_secs(stage)), MIN_REWRAP_RUN) {
                     Ok(_turn) => {
                         order.lock().unwrap().push(name);
                         std::thread::sleep(hold);
@@ -715,6 +721,19 @@ mod tests {
 
     /// Without a binary the unit cannot start, and a Rewrap says so after its turn and its charge;
     /// a refused charge ends it first, the unit never asked.
+    /// A Rewrap with too little of its stage left for itself and the session after it does not
+    /// take the unit, free or not: it leaves the line, and the next one, with more time, runs.
+    #[test]
+    fn a_rewrap_without_time_for_its_session_leaves_the_line() {
+        let unit = PqUnit::new(None);
+        let short = Deadline::after(Duration::from_secs(70));
+        let need = Duration::from_secs(90);
+        let e = unit.take_turn(&short, need).err().expect("not started");
+        assert!(e.downcast_ref::<UnitBusy>().is_some(), "{e:#}");
+        // The unit stays free for the next.
+        assert!(unit.take_turn(&short, MIN_REWRAP_RUN).is_ok());
+    }
+
     #[test]
     fn a_rewrap_takes_its_turn_then_its_charge_then_the_unit() {
         let unit = PqUnit::new(None);
@@ -726,8 +745,9 @@ mod tests {
                 b"x",
                 0,
                 stage,
+                Duration::ZERO,
                 Duration::from_secs(600),
-                |_| -> Result<()> { bail!("short of host memory") },
+                |_, _| -> Result<()> { bail!("short of host memory") },
                 &relay,
             )
             .unwrap_err();
@@ -738,8 +758,9 @@ mod tests {
                 b"x",
                 0,
                 stage,
+                Duration::ZERO,
                 Duration::from_secs(600),
-                |_| Ok(()),
+                |_, _| Ok(()),
                 &relay,
             )
             .unwrap_err();
@@ -748,7 +769,7 @@ mod tests {
             "{e:#}"
         );
         // Neither kept the turn.
-        assert!(unit.take_turn(&stage).is_ok());
+        assert!(unit.take_turn(&stage, MIN_REWRAP_RUN).is_ok());
     }
 
     #[test]

@@ -1163,6 +1163,11 @@ pub(super) fn prove_reserve_secs(bound: bool, ahead: usize, cores: usize) -> u64
     post_proof_reserve_secs(wrap, ahead, budget)
 }
 
+/// The upload budget of the session a hash job would send now ([`reserve_band_now`]'s band).
+pub(super) fn session_budget_secs(bound: bool) -> u64 {
+    upload_budget_secs(session_txs(reserve_band_now(), bound).len(), seen().p95_tx)
+}
+
 /// How long the last band read stands for when there is none to go by now.
 const LAST_BAND_MAX_AGE: Duration = Duration::from_secs(600);
 
