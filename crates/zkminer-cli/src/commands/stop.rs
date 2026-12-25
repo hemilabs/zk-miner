@@ -172,7 +172,9 @@ pub fn run(
     write_request(mode)?;
     let path = stop_request_path();
     let started = Instant::now();
-    let deadline = timeout.map(|s| started + Duration::from_secs(s));
+    // A `--timeout` too large to add to the clock is no deadline (it panicked after the request
+    // was written).
+    let deadline = timeout.and_then(|s| started.checked_add(Duration::from_secs(s)));
     let past_deadline = || deadline.is_some_and(|d| Instant::now() >= d);
     // The miner removes the file when it takes the request.
     let mut last_lock_check = Instant::now();
@@ -296,6 +298,19 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `zkminer stop --wait --timeout` with a value too large for the clock is no deadline rather
+    /// than a panic after the request was written.
+    #[test]
+    fn a_huge_stop_timeout_is_no_deadline() {
+        let f = include_str!("stop.rs");
+        assert!(f.contains(
+            "let deadline = timeout.and_then(|s| started.checked_add(Duration::from_secs(s)));"
+        ));
+        assert!(Instant::now()
+            .checked_add(Duration::from_secs(u64::MAX))
+            .is_none());
+    }
 
     /// The words the miner parses are the ones `zkminer stop` writes, for every mode.
     #[test]
