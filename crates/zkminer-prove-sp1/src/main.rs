@@ -5024,7 +5024,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     Ok(Err(e)) => WorkerResponse::Error {
                         request_id,
                         kind: ErrorKind::InvalidInput,
-                        message: format!("{e:#}"),
+                        message: zkminer_prover_protocol::bounded_error_message(format_args!(
+                            "{e:#}"
+                        )),
                     },
                     Err(_) => WorkerResponse::Error {
                         request_id,

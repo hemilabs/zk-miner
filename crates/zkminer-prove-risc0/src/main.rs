@@ -765,7 +765,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         Some(refusal) => WorkerResponse::Error {
                             request_id,
                             kind: refusal.kind(),
-                            message: format!("{e:#}"),
+                            message: zkminer_prover_protocol::bounded_error_message(format_args!(
+                                "{e:#}"
+                            )),
                         },
                         None => prove_error_response(request_id, e),
                     },
@@ -1015,7 +1017,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         } else {
                             ErrorKind::ProofFailed
                         },
-                        message: format!("{e:#}"),
+                        message: zkminer_prover_protocol::bounded_error_message(format_args!(
+                            "{e:#}"
+                        )),
                     },
                     Err(panic) => prove_panic_response(request_id, panic),
                 };
@@ -1137,7 +1141,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     Ok(Err(e)) => WorkerResponse::Error {
                         request_id,
                         kind: ErrorKind::InvalidInput,
-                        message: format!("{e:#}"),
+                        message: zkminer_prover_protocol::bounded_error_message(format_args!(
+                            "{e:#}"
+                        )),
                     },
                     Err(_) => WorkerResponse::Error {
                         request_id,
@@ -1268,8 +1274,8 @@ fn devices_seen() -> Result<Vec<String>, String> {
 
 /// The answer to a Prove that failed with an error (inline and witness proofs alike).
 fn prove_error_response(request_id: u64, e: anyhow::Error) -> WorkerResponse {
-    // Bounded as it is formatted (`bounded_error_message`): a guest's text can be in the chain.
-    let msg = zkminer_prover_protocol::bounded_error_message(format_args!("{e:#}"));
+    // Bounded as it is formatted (`cut_error_message`): a guest's text can be in the chain.
+    let (msg, cut) = zkminer_prover_protocol::cut_error_message(format_args!("{e:#}"));
     // A full segment filesystem (or quota) is this host's, not the job's: known by the error's type
     // (an ENOSPC or EDQUOT in its chain, or the room check's refusal), never by its text.
     if segments::storage_exhausted(&e) {
@@ -1289,8 +1295,11 @@ fn prove_error_response(request_id: u64, e: anyhow::Error) -> WorkerResponse {
     // worker: classify InvalidInput and never let its text reach is_gpu_oom.
     // (Session-/cycle-limit are too-heavy bad jobs; their text is host-generated.)
     // "Unknown syscall: <name>" quotes a GUEST-chosen string (and has no panic
-    // prefix), so it is matched here, before any classifier reads the text.
-    let kind = if lower.contains("guest panicked")
+    // prefix), so it is matched here, before any classifier reads the text. A message
+    // too long to send whole carries a guest's text, and the cut may have taken the
+    // words that say so: the guest's as well.
+    let kind = if cut
+        || lower.contains("guest panicked")
         || lower.starts_with("unknown syscall")
         || lower.contains(": unknown syscall")
         || lower.contains("session limit")
@@ -2096,7 +2105,13 @@ fn run_execute(
         // The in-process executor, never one chosen by RISC0_EXECUTOR (an external r0vm).
         risc0_zkvm::local_executor().execute(env, elf)
     })
-    .map_err(|e| anyhow::anyhow!("execute: {e}"))?;
+    // Bounded (`bounded_error_message`): the executor quotes a syscall name the guest chose whole.
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "execute: {}",
+            zkminer_prover_protocol::bounded_error_message(&e)
+        )
+    })?;
     let host_entropy_reads = sys_rand_draws::host_entropy_reads(sys_rand_draws::take());
 
     // A guest that does not halt with exit code 0 can NEVER produce a receipt that
@@ -4810,6 +4825,32 @@ mod storage_tests {
             WorkerResponse::Error { kind, message, .. } => (kind, message),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A failed proof's message is sent at most `MAX_ERROR_MESSAGE_BYTES` long, its start and end
+    /// kept, however long the error (a guest's text in its chain) was: the kind is unchanged.
+    #[test]
+    fn a_long_error_is_sent_bounded() {
+        let name = "\u{7f}".repeat(4 << 20);
+        let e = anyhow::anyhow!("Unknown syscall: {name:?}").context("execute");
+        let (got, message) = kind(e);
+        assert!(matches!(got, ErrorKind::InvalidInput), "{got:?}");
+        assert!(
+            message.len() <= zkminer_prover_protocol::MAX_ERROR_MESSAGE_BYTES,
+            "{}",
+            message.len()
+        );
+        assert!(
+            message.starts_with("execute: Unknown syscall: "),
+            "{message}"
+        );
+        // A long text whose guest marker the cut takes, and whose end reads like a card out of
+        // memory, is still the guest's: the cut itself says so.
+        let padding = "x".repeat(1 << 20);
+        let e = anyhow::anyhow!("CUDA_ERROR_OUT_OF_MEMORY: out of memory")
+            .context(format!("Guest panicked: {padding}"))
+            .context(padding.clone());
+        assert!(matches!(kind(e).0, ErrorKind::InvalidInput));
     }
 
     /// A proof that failed because the segment filesystem (or this user's quota) is full is this

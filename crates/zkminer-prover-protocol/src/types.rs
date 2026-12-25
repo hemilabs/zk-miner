@@ -463,6 +463,13 @@ pub const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
 /// boundaries, with how much was left out between them. Formats through a bounded buffer, so a long
 /// message is never held whole here.
 pub fn bounded_error_message(message: impl std::fmt::Display) -> String {
+    cut_error_message(message).0
+}
+
+/// [`bounded_error_message`], and whether it had to cut: a message that long holds text no error of
+/// a worker's own does (a guest's), so a worker that sorts errors by their text treats it as the
+/// guest's, as the cut may have taken the words that say so.
+pub fn cut_error_message(message: impl std::fmt::Display) -> (String, bool) {
     use std::fmt::Write as _;
     const MAX: usize = MAX_ERROR_MESSAGE_BYTES;
     // What is kept of each end of a message that is cut, leaving room for the note between.
@@ -515,11 +522,11 @@ pub fn bounded_error_message(message: impl std::fmt::Display) -> String {
     if out.total <= MAX {
         // Nothing was let go of: the window holds all that is not in the head.
         out.head.push_str(&out.tail);
-        return out.head;
+        return (out.head, false);
     }
     let tail = last(&out.tail, KEEP);
     let cut = out.total - out.head.len() - tail.len();
-    format!("{} …[{cut} bytes cut]… {tail}", out.head)
+    (format!("{} …[{cut} bytes cut]… {tail}", out.head), true)
 }
 
 fn serialize_bounded_message<S: serde::Serializer>(
@@ -4749,7 +4756,8 @@ mod bounded_message_tests {
     #[test]
     fn an_error_message_is_kept_whole_or_cut_to_its_ends() {
         let fits = "x".repeat(MAX_ERROR_MESSAGE_BYTES);
-        assert_eq!(bounded_error_message(&fits), fits);
+        assert_eq!(cut_error_message(&fits), (fits.clone(), false));
+        assert!(cut_error_message(format!("{fits}y")).1);
         assert_eq!(bounded_error_message("execute: no"), "execute: no");
 
         let long = format!(
