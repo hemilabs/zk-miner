@@ -825,6 +825,26 @@ fn rewrap_sample(r: &zkminer_prover::pq_unit::Rewrapped) -> Option<(f64, f64)> {
     (r.slept_secs < 1.0).then(|| ((r.stage_secs - r.grind_secs).max(0.0), r.wall_secs))
 }
 
+/// How often a stage waiting out a pause looks again (the upload itself waits 300 s first).
+const PAUSE_LOOK: Duration = Duration::from_secs(30);
+
+/// Whether a session the job's stopped clock held back waits in the stage: while a router or
+/// Registry pause, or the resume grace after one, holds the clock (`state`), unless the miner is
+/// stopping. Not for a Disabled adapter (its lock is released free of penalty on the next drive),
+/// nor when the clock cannot be read: those hand the lock back as before.
+fn wait_out_pause(state: Option<&zkminer_chain::jobs::JobClockState>, stopping: bool) -> bool {
+    use zkminer_chain::jobs::GovernanceHold;
+    let Some(s) = state else {
+        return false;
+    };
+    !stopping
+        && match s.hold {
+            Some(GovernanceHold::Paused) => true,
+            Some(GovernanceHold::AdapterDisabled) => false,
+            None => s.tail > 0,
+        }
+}
+
 /// Timings and evidence of one job's Keccak STARK stage, for the log.
 #[derive(Debug, Default, Clone)]
 pub(super) struct StageReport {
@@ -1080,11 +1100,39 @@ pub(super) async fn keccak_stark_stage(
                 .map_err(|e| anyhow::anyhow!("{e}"))
         }))),
     };
-    let uploaded = zkminer_chain::rpc_meter::with_lane(
-        zkminer_chain::rpc_meter::Lane::HeldLock,
-        uploader.upload(&session),
-    )
-    .await
+    let mut paused_said = false;
+    let uploaded = loop {
+        let r = zkminer_chain::rpc_meter::with_lane(
+            zkminer_chain::rpc_meter::Lane::HeldLock,
+            uploader.upload(&session),
+        )
+        .await;
+        // The job's clock stopped by a pause: the proof is done and every deadline is credited
+        // while it lasts, so the stage waits it out here and uploads on. Handed back, the lock was
+        // proven again by the next recovery pass, once per proof and the upload's wait, for as
+        // long as the pause lasted.
+        if matches!(
+            r.as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<UploadStop>()),
+            Some(UploadStop::ClockStopped)
+        ) {
+            let state = client.job_clock_state(ps.id()).await.ok();
+            let stopping = super::SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst);
+            if wait_out_pause(state.as_ref(), stopping) {
+                if !std::mem::replace(&mut paused_said, true) {
+                    tracing::warn!(
+                        "{}: Keccak STARK session: the protocol is paused; keeping the finished \
+                         proof and waiting for the pause to end",
+                        short(job_id)
+                    );
+                }
+                tokio::time::sleep(PAUSE_LOOK).await;
+                continue;
+            }
+        }
+        break r;
+    }
     .map_err(|e| {
         // Keep the lock (no release) while its clock is stopped or its state is unreadable.
         match e.downcast_ref::<UploadStop>() {
@@ -1209,6 +1257,29 @@ mod tests {
         record_for_resume(job, &[(blocked.join("seal.bin"), vec![1])]).await;
         assert!(started.elapsed() >= Duration::from_secs(2), "tried again");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A session held back by a pause waits for it in the stage, the finished proof kept; a
+    /// Disabled adapter, an unreadable clock or a stop hand the lock back as before.
+    #[test]
+    fn a_pause_is_waited_out_with_the_proof_kept() {
+        use zkminer_chain::jobs::{GovernanceHold, JobClockState};
+        let st = |hold, tail| JobClockState { hold, tail };
+        assert!(wait_out_pause(
+            Some(&st(Some(GovernanceHold::Paused), 0)),
+            false
+        ));
+        assert!(wait_out_pause(Some(&st(None, 120)), false));
+        assert!(!wait_out_pause(
+            Some(&st(Some(GovernanceHold::Paused), 0)),
+            true
+        ));
+        assert!(!wait_out_pause(
+            Some(&st(Some(GovernanceHold::AdapterDisabled), 0)),
+            false
+        ));
+        assert!(!wait_out_pause(Some(&st(None, 0)), false));
+        assert!(!wait_out_pause(None, false));
     }
 
     /// A `Rewrap` the machine slept through teaches the claim gate nothing: its unit's seconds hold
