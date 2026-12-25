@@ -5068,6 +5068,7 @@ impl MeasureSetupError {
         if self.declined {
             anyhow::Error::new(zkminer_prover_protocol::types::WorkerDeclined {
                 slot_key: slot_key.to_string(),
+                every_candidate: false,
             })
         } else if self.gone {
             anyhow::Error::new(zkminer_prover_protocol::types::MeasureWorkerGone {
@@ -12973,6 +12974,7 @@ impl WorkerPool {
                 return Err(anyhow::Error::new(
                     zkminer_prover_protocol::types::WorkerDeclined {
                         slot_key: first.clone(),
+                        every_candidate: true,
                     },
                 ));
             }
@@ -19034,6 +19036,7 @@ impl WorkerPool {
         (!respawned && slot.declined.is_some()).then(|| {
             anyhow::Error::new(zkminer_prover_protocol::types::WorkerDeclined {
                 slot_key: key.to_string(),
+                every_candidate: false,
             })
         })
     }
@@ -19605,7 +19608,10 @@ impl WorkerPool {
             let key = format!("{}:{}", slot.backend, slot.gpu_tag);
             Self::decline_slot(slot, pid, &key);
             return Err(anyhow::Error::new(
-                zkminer_prover_protocol::types::WorkerDeclined { slot_key: key },
+                zkminer_prover_protocol::types::WorkerDeclined {
+                    slot_key: key,
+                    every_candidate: false,
+                },
             ));
         } else if slot.handle.is_some() {
             let reason = slot
@@ -19674,6 +19680,7 @@ impl WorkerPool {
                 return Err(anyhow::Error::new(
                     zkminer_prover_protocol::types::WorkerDeclined {
                         slot_key: format!("{}:{}", slot.backend, slot.gpu_tag),
+                        every_candidate: false,
                     },
                 ));
             }
@@ -26245,7 +26252,7 @@ mod declined_backend_tests {
             .unwrap_err();
         assert!(
             err.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
-                .is_some(),
+                .is_some_and(|d| d.every_candidate),
             "{err:#}"
         );
         assert!(started.elapsed() < Duration::from_secs(10), "not polled");

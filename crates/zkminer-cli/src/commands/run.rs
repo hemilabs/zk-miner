@@ -19668,12 +19668,13 @@ async fn process_job_lifecycle(
                             short_id(job_id),
                             used_slot.as_deref().unwrap_or("a card")
                         );
-                        // No card of the backend can take it now (every worker of it declined, by
-                        // the dispatcher's own record): the attempt does not count, and the lock is
-                        // held for one to come back (a declined card is tried again after ten
-                        // minutes), or released at its release point by the budget check above.
-                        // Nothing of the job ran, so a guest cannot get itself waits this way.
-                        if !pool.is_backend_healthy(backend) {
+                        // No card can take it now (every card this job may be proved on declined,
+                        // or every worker of the backend, by the dispatcher's own record): the
+                        // attempt does not count, and the lock is held for one to come back (a
+                        // declined card is tried again after ten minutes), or released at its
+                        // release point by the budget check above. Nothing of the job ran, so a
+                        // guest cannot get itself waits this way.
+                        if declined.every_candidate || !pool.is_backend_healthy(backend) {
                             if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
                                 return Err(HandBack(format!(
                                     "no {backend} worker can run here now ({declined})"
@@ -24814,7 +24815,7 @@ mod host_release_tests {
             .find("e.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()")
             .unwrap();
         let held = job[declined..]
-            .find("if !pool.is_backend_healthy(backend) {")
+            .find("if declined.every_candidate || !pool.is_backend_healthy(backend) {")
             .expect("a declined backend is waited for")
             + declined;
         let counted = job[declined..]

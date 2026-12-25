@@ -6081,13 +6081,17 @@ impl WitnessRuntime {
                     // dispatcher's own record, or none registered) the attempt does not count
                     // either: the lock is held for one to come back, or released at its release
                     // point by the budget check above as the host's, as in the inline loop.
-                    let declined = e
-                        .downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
-                        .map(|d| d.to_string());
+                    let declined_by =
+                        e.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>();
+                    // Every card this job may be proved on declined, though another card of the
+                    // backend may be healthy.
+                    let every_candidate = declined_by.is_some_and(|d| d.every_candidate);
+                    let declined = declined_by.map(|d| d.to_string());
                     if declined.is_some() {
                         guest_failure = earlier_failure.clone();
                     }
-                    if (declined.is_some() && !pool.is_backend_healthy(backend))
+                    if (declined.is_some()
+                        && (every_candidate || !pool.is_backend_healthy(backend)))
                         || !pool.has_slots(backend)
                     {
                         if shutting_down() {

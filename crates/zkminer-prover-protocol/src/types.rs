@@ -1179,6 +1179,10 @@ pub const WORKER_EXIT_DECLINED: i32 = 78;
 pub struct WorkerDeclined {
     /// The declined slot, e.g. `sp1:cuda:0` or `sp1:measure:1`.
     pub slot_key: String,
+    /// Every card the job could be proved on (after its own filters: the cards it was admitted
+    /// on, the sizes it was measured at) has a declined worker: no card can take this job now,
+    /// though another card of the backend may be healthy.
+    pub every_candidate: bool,
 }
 
 impl std::fmt::Display for WorkerDeclined {

@@ -448,6 +448,16 @@ pub(super) fn encode_and_model(
     })
 }
 
+/// The file beside a recorded seal that names its journal: the journal's SHA-256, never the journal
+/// itself, whose bytes the guest chose (up to 32 KiB of a pattern an antivirus scanner may act on,
+/// failing the write after the proof).
+const JOURNAL_DIGEST: &str = "journal.sha256";
+
+fn journal_digest(journal: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    sha2::Sha256::digest(journal).to_vec()
+}
+
 /// The seal recorded under `dir` before a session's first send, if it is this job's: same journal
 /// (so the same claim), and the encoding and the verifier model accept it again. A restart then
 /// resumes that session (same session id) instead of starting another.
@@ -459,7 +469,9 @@ fn resume_from_disk(
     bound: bool,
 ) -> Option<(HostChecked, Encoded)> {
     let seal = std::fs::read(dir.join("seal.bin")).ok()?;
-    if std::fs::read(dir.join("journal.bin")).ok()? != journal || seal.len() != SEAL_BYTES {
+    if std::fs::read(dir.join(JOURNAL_DIGEST)).ok()? != journal_digest(journal)
+        || seal.len() != SEAL_BYTES
+    {
         return None;
     }
     let words: Vec<u32> = seal
@@ -812,7 +824,10 @@ pub(super) async fn keccak_stark_stage(
                     let seal: Vec<u8> =
                         checked.words.iter().flat_map(|w| w.to_le_bytes()).collect();
                     zkminer_chain::pq_session::write_synced(&d.join("seal.bin"), &seal)?;
-                    zkminer_chain::pq_session::write_synced(&d.join("journal.bin"), journal)?;
+                    zkminer_chain::pq_session::write_synced(
+                        &d.join(JOURNAL_DIGEST),
+                        &journal_digest(journal),
+                    )?;
                     if !groth16_seal.is_empty() {
                         zkminer_chain::pq_session::write_synced(
                             &d.join("groth16.bin"),
@@ -954,6 +969,19 @@ fn short(id: B256) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The journal beside a recorded seal is named by its digest: none of its bytes are written.
+    #[test]
+    fn a_recorded_seal_names_its_journal_by_digest_only() {
+        let journal = b"guest-chosen bytes".repeat(100);
+        let digest = journal_digest(&journal);
+        assert_eq!(digest.len(), 32);
+        assert!(!digest
+            .windows(8)
+            .any(|w| journal.windows(8).any(|j| j == w)));
+        let src = include_str!("pq.rs");
+        assert!(!src.contains(concat!("d.join(\"journal", ".bin\")")));
+    }
+
     use super::*;
 
     /// A stage that failed on its receipt (refused by the unit, or failing the host check twice)
@@ -1250,7 +1278,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let seal: Vec<u8> = checked.words.iter().flat_map(|w| w.to_le_bytes()).collect();
         std::fs::write(dir.join("seal.bin"), &seal).unwrap();
-        std::fs::write(dir.join("journal.bin"), b"").unwrap();
+        std::fs::write(dir.join(JOURNAL_DIGEST), journal_digest(b"")).unwrap();
 
         let (again, enc) = resume_from_disk(&dir, b"", &table, claim, true).expect("resumed");
         assert_eq!(again.words, checked.words);
@@ -1273,7 +1301,7 @@ mod tests {
         let a_dir = root.join(format!("{a:x}"));
         std::fs::create_dir_all(&a_dir).unwrap();
         std::fs::write(a_dir.join("seal.bin"), &seal).unwrap();
-        std::fs::write(a_dir.join("journal.bin"), b"").unwrap();
+        std::fs::write(a_dir.join(JOURNAL_DIGEST), journal_digest(b"")).unwrap();
         assert!(
             recorded_seal(&root, b, b"", &table, claim, true).is_none(),
             "no index yet"
