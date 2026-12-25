@@ -1246,6 +1246,10 @@ Worth knowing:
   **To change the config**, edit it, then `zkminer stop --keep-locks` and start the miner again
   (a supervisor with `Restart=on-failure` does that for you): the miner reads its config at start
   (only `[witness] enabled` is read again while it runs), and a keep-locks stop hands the held jobs to the next start instead of releasing them.
+  On Windows save it in place (Notepad does): an editor that saves by writing a new file and
+  renaming it over the old one (Vim by default) leaves the new file without the label that keeps
+  the Low-integrity workers out until the miner finds it (before its next worker, within 2
+  minutes, `PAGE: SECRET-WAS-OPEN`).
   At start it first drives on the locks its journal names. Then it reads the chain for jobs it
   locked that the journal does not know, newest blocks first and a part every half minute while
   it mines (`recovery scan: blocks A..=B` in the log, progress every few chunks, and `Recovering
@@ -1495,7 +1499,15 @@ Worth knowing:
   broker's config and key files (given a DACL that grants them to the miner and the broker's
   AppContainer only: the broker runs at Low too, so a label would keep it out); an `env` key's variable kept in your registry environment (`setx`),
   which they could read, keeps them from starting (`PAGE: SECRETS-UNLABELLED`, with the command
-  that deletes it). They cannot open or end the miner, nor open each other or the threads each starts; and
+  that deletes it). `~/.zkminer` itself is labelled too: a worker can neither list it nor hold it
+  open (which would keep the miner from saving its journal), and every file made directly in it
+  later (a `.env`, a config an editor rewrote, a restored key file) is born closed to them; its
+  `provers` keeps a label of its own that lets the workers load their libraries, so keep no
+  program directly in `~/.zkminer`. The miner looks at these labels again before every Low worker
+  and every 2 minutes: one lost since (a save that writes a new file and renames it, a restore, an
+  unpack) is put back and paged (`PAGE: SECRET-WAS-OPEN`), as a worker that ran meanwhile could
+  have read the file; rotate a key it held. `zkminer doctor` fails while any of them is
+  unlabelled. They cannot open or end the miner, nor open each other or the threads each starts; and
   they write only where Low processes may (their temporary, cache and segment directories, which
   the miner repairs before each Low worker it starts). What their first warm-up downloads or builds
   in your profile (the SP1 server in `~/.sp1/bin`, the Groth16 artifacts in `~/.risc0` and

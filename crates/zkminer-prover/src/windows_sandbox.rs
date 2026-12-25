@@ -1516,21 +1516,31 @@ fn label_secrets(
     journal: &Path,
     config: Option<&Path>,
 ) -> Result<(), String> {
+    let state = home.map(|h| h.join(".zkminer")).filter(|s| s.is_dir());
     let env_file = home.map(|h| h.join(".zkminer").join(".env"));
-    let failed: Vec<String> = key_file
-        .into_iter()
-        .chain(env_file.as_deref())
-        .chain([journal])
-        .chain(config)
-        .filter_map(|path| {
-            secret_present(path)
-                .and_then(|present| if present { label_secret(path) } else { Ok(()) })
-                .err()
-                .map(|e| format!("{} ({e})", path.display()))
+    // The directory first: what is written in it from then on is born labelled.
+    let mut failed: Vec<String> = state
+        .iter()
+        .filter_map(|state| {
+            let e = label_state_dir(state).err()?;
+            Some(format!("{} ({e})", state.display()))
         })
         .collect();
-    if let Some(home) = home {
-        label_state(&home.join(".zkminer"));
+    failed.extend(
+        key_file
+            .into_iter()
+            .chain(env_file.as_deref())
+            .chain([journal])
+            .chain(config)
+            .filter_map(|path| {
+                secret_present(path)
+                    .and_then(|present| if present { label_secret(path) } else { Ok(()) })
+                    .err()
+                    .map(|e| format!("{} ({e})", path.display()))
+            }),
+    );
+    if let Some(state) = &state {
+        label_state(state);
     }
     if failed.is_empty() {
         return Ok(());
@@ -1549,14 +1559,68 @@ fn label_secrets(
     ))
 }
 
+/// The label of `~/.zkminer` itself ([`label_state_dir`]): Medium, no write, read or execute up, on
+/// the directory object, so a Low process can neither list it nor hold it open (a handle on the
+/// directory with list or traverse access and no write sharing makes every rename into it fail, and
+/// a journal that cannot be saved stops every claim); and inherited by the files made directly in
+/// it from then on (`OI`), not by its subdirectories (`NP`, and no `CI`: their labels are their
+/// own), so a file an editor, a restore or an unpack writes there is born closed. A Low process
+/// still reaches what is below by its full path (every token bypasses traverse checking) and still
+/// reads the directory's attributes: the risc0 worker's `create_dir_all` of `risc0-segments` works.
+const STATE_DIR_LABEL: &str = "S:(ML;OINP;NWNRNX;;;ME)";
+
+/// The label of the directories below `~/.zkminer` a Low worker loads or reads programs from
+/// ([`PROGRAM_DIRS`]): no write up only, what a directory has without a label, but explicit and
+/// inherited by what is made in them, so nothing there can ever inherit one that keeps a worker
+/// from loading its own libraries.
+const PROGRAM_DIR_LABEL: &str = "S:(ML;OICI;NW;;;ME)";
+
+/// The directories below `~/.zkminer` a Low worker loads or reads programs from: the GPU workers'
+/// (`provers`) and, as the Linux layout has it, the others' (`bin`).
+const PROGRAM_DIRS: &[&str] = &["provers", "bin"];
+
+/// Label the state directory `state` ([`STATE_DIR_LABEL`]) through a handle to it (a link the
+/// operator made there is followed: the label then lands on the directory the state is in) and
+/// alone: what is already in it is not walked (the files that matter are labelled by name), and
+/// read the label back. The program directories in it ([`PROGRAM_DIRS`]) are labelled first, best
+/// effort ([`label_state`] says what failed). One that has the label already is left as it is.
+fn label_state_dir(state: &Path) -> Result<(), String> {
+    const READ_CONTROL: u32 = 0x0002_0000;
+    for name in PROGRAM_DIRS {
+        let dir = state.join(name);
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m)) {
+            let _ = set_dir_label(&dir, PROGRAM_DIR_LABEL);
+        }
+    }
+    let handle = open_for(state, READ_CONTROL | WRITE_OWNER).map_err(|e| e.to_string())?;
+    let have = label_of_handle(handle.as_raw_handle()).map_err(|e| e.to_string())?;
+    if same_label(&have, STATE_DIR_LABEL) {
+        return Ok(());
+    }
+    let label = Descriptor::from_sddl(STATE_DIR_LABEL).map_err(|e| e.to_string())?;
+    set_security(handle.as_raw_handle(), LABEL_SECURITY_INFORMATION, label.0)
+        .map_err(|e| e.to_string())?;
+    let have = label_of_handle(handle.as_raw_handle()).map_err(|e| e.to_string())?;
+    if same_label(&have, STATE_DIR_LABEL) {
+        Ok(())
+    } else {
+        Err("the label did not take".to_string())
+    }
+}
+
 /// The miner's state in `state` (`~/.zkminer`) that holds no secret but that a Low worker must not
-/// be able to hold open, labelled like the journal ([`label_secret`]): the slash latch, a stop or
-/// stake request waiting there (each is written labelled; one from an older version is not), and
-/// the Keccak STARK stage's directories (`pq-seals`, `pq`), made if missing so that what is
-/// written there later inherits the label. A file held open with no sharing cannot be replaced: a
-/// stop request the miner cannot read is not obeyed, a seal record it cannot rewrite stops a fee
-/// bump. Best effort, with a warning: these are no secrets, and a worker is not kept from
-/// starting for one.
+/// be able to hold open or lock, labelled like the journal ([`label_secret`]): the slash latch, a
+/// stop or stake request waiting there (each is written labelled; one from an older version is
+/// not), the instance lock and its holder (a Low process that outlived the miner and took the lock
+/// would refuse every later start), and what the miner rewrites there and reads again while
+/// workers run (born labelled now, [`STATE_DIR_LABEL`]; one an older version wrote is not); the
+/// directories whose files only the miner reads (the Keccak STARK stage's `pq-seals` and `pq`, the
+/// logs, the ELF cache, and a watch-only run's), made if missing so that what is written there
+/// later inherits the label; and the program directories' own label ([`PROGRAM_DIRS`]), read back.
+/// A file held open with no sharing cannot be replaced, and one a Low process locks a byte of
+/// cannot be read: a stop request the miner cannot read is not obeyed, a seal record it cannot
+/// rewrite stops a fee bump, an ELF it cannot read again stops every claim of that program. Best
+/// effort, with a warning: these are no secrets, and a worker is not kept from starting for one.
 fn label_state(state: &Path) {
     if !state.is_dir() {
         return;
@@ -1566,19 +1630,47 @@ fn label_state(state: &Path) {
         "stop-request",
         "stake-request",
         "stake-request.taken",
+        "miner.lock",
+        "miner.lock.holder",
+        "stop-response",
+        "devices.toml",
+        "benchmarks.json",
+        "sp1_vkeys.json",
+        "host_peaks.json",
+        "sp1_shard_caps.json",
     ];
+    let present_dirs = ["watch"]
+        .into_iter()
+        .filter(|name| state.join(name).is_dir());
     let failed = files
         .iter()
         .map(|name| state.join(name))
-        .filter(|path| path.is_file())
+        .filter(|path| path.is_file() && !has_no_read_up_label(path).unwrap_or(false))
         .filter_map(|path| {
             let e = label_secret(&path).err()?;
             Some(format!("{} ({e})", path.display()))
         })
-        .chain(["pq-seals", "pq"].iter().filter_map(|name| {
+        .chain(
+            ["pq-seals", "pq", "logs", "elfs"]
+                .into_iter()
+                .chain(present_dirs)
+                .filter_map(|name| {
+                    let dir = state.join(name);
+                    let e = make_no_read_up_dir(&dir).err()?;
+                    Some(format!("{} ({e})", dir.display()))
+                }),
+        )
+        .chain(PROGRAM_DIRS.iter().filter_map(|name| {
             let dir = state.join(name);
-            let e = make_no_read_up_dir(&dir).err()?;
-            Some(format!("{} ({e})", dir.display()))
+            let m = std::fs::symlink_metadata(&dir).ok()?;
+            if !m.is_dir() || is_reparse_point(&m) {
+                return None;
+            }
+            let have = open_for(&dir, READ_CONTROL_RIGHT)
+                .and_then(|h| label_of_handle(h.as_raw_handle()))
+                .ok();
+            (!have.is_some_and(|have| same_label(&have, PROGRAM_DIR_LABEL)))
+                .then(|| format!("{} (its no-write-up label did not take)", dir.display()))
         }))
         .collect::<Vec<_>>();
     if !failed.is_empty() {
@@ -1592,16 +1684,21 @@ fn label_state(state: &Path) {
     }
 }
 
+/// PSReadLine's directory below `appdata` (the roaming application data directory), where
+/// PowerShell keeps a command history per host.
+fn history_dir(appdata: &Path) -> PathBuf {
+    appdata
+        .join("Microsoft")
+        .join("Windows")
+        .join("PowerShell")
+        .join("PSReadLine")
+}
+
 /// PowerShell's command histories (PSReadLine's `*_history.txt`) below `appdata` (the roaming
 /// application data directory): where `$env:ZKMINER_PRIVATE_KEY = "0x..."`, typed at a prompt, is
 /// kept for good. PSReadLine's filter for secrets does not match that variable's name.
 fn command_histories(appdata: &Path) -> Vec<PathBuf> {
-    let dir = appdata
-        .join("Microsoft")
-        .join("Windows")
-        .join("PowerShell")
-        .join("PSReadLine");
-    let Ok(read) = std::fs::read_dir(dir) else {
+    let Ok(read) = std::fs::read_dir(history_dir(appdata)) else {
         return Vec::new();
     };
     let mut files: Vec<PathBuf> = read
@@ -1631,6 +1728,11 @@ fn other_key_copies(
     copies: impl Fn(&str) -> Vec<zkminer_config::wallet_win::KeyEnvCopy>,
 ) -> Result<(), String> {
     let mut wrong = Vec::new();
+    // The directory too, so that a history PowerShell starts later (each host keeps its own file)
+    // is born labelled. Best effort: each file is labelled by name below and looked at again.
+    if let Some(dir) = appdata.map(history_dir).filter(|d| d.is_dir()) {
+        let _ = make_no_read_up_dir(&dir);
+    }
     let unlabelled: Vec<String> = appdata
         .map(command_histories)
         .unwrap_or_default()
@@ -1675,8 +1777,170 @@ fn both(a: Result<(), String>, b: Result<(), String>) -> Result<(), String> {
     }
 }
 
-/// What [`protect_secrets`] found: `None` until it ran, then whether every secret is labelled.
+/// What [`protect_secrets`] found: `None` until it ran, then whether every secret is labelled (as
+/// [`recheck_secrets`] last found it).
 static SECRETS: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+
+/// How often [`recheck_secrets`] looks again while the miner runs, besides before every Low worker.
+const RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What [`protect_secrets`] protected, for [`recheck_secrets`].
+#[derive(Debug, Clone)]
+struct Protected {
+    key_file: Option<PathBuf>,
+    key_env_var: Option<String>,
+    journal: PathBuf,
+    config: Option<PathBuf>,
+    broker_files: Vec<PathBuf>,
+    /// The restore points' verdict at start, which is not looked at again (it reads every
+    /// snapshot of the drive).
+    snapshots: Result<(), String>,
+    /// Whether the last look found everything protected: a change either way is said once.
+    live_ok: bool,
+    /// Whether the key file was open to other accounts at the last look: paged when it becomes so.
+    key_file_open: bool,
+}
+
+static PROTECTED: Mutex<Option<Protected>> = Mutex::new(None);
+
+/// Look again at what [`protect_secrets`] protected, while the miner runs: before every Low worker
+/// ([`secrets_labelled`]) and every [`RECHECK_EVERY`]. A label lost since the last look (the key
+/// file, `.env`, the config or the journal replaced by an editor that saves by writing a new file
+/// and renaming it, by a restore or an unpack; a command history PowerShell started since; the
+/// state directory made again), or a broker file's DACL, is put back at once and paged
+/// (`SECRET-WAS-OPEN`): Low workers that ran meanwhile could have read the file. One that cannot be
+/// put back, or a copy of the key's variable in this user's registry environment, refuses Low
+/// workers until a later look finds it fixed (paged when it starts, `SECRETS-UNLABELLED`). A key
+/// file other accounts may open since the last look is paged (`KEY-FILE-READABLE`). Nothing before
+/// [`protect_secrets`] ran, nor with the workers at Medium.
+fn recheck_secrets() {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(mut protected) = PROTECTED.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+        return;
+    };
+    let (reopened, live) = recheck(
+        &protected,
+        dirs::home_dir().as_deref(),
+        dirs::config_dir().as_deref(),
+        zkminer_config::wallet_win::user_key_env_copies,
+    );
+    for path in &reopened {
+        tracing::error!("PAGE: SECRET-WAS-OPEN — {}", secret_was_open(path));
+    }
+    match &live {
+        Err(why) if protected.live_ok => tracing::error!("PAGE: SECRETS-UNLABELLED — {why}"),
+        Ok(()) if !protected.live_ok => {
+            tracing::warn!(
+                "every secret is closed to Low-integrity workers again: they start again"
+            )
+        }
+        _ => {}
+    }
+    protected.live_ok = live.is_ok();
+    let open = protected
+        .key_file
+        .as_deref()
+        .and_then(zkminer_config::wallet::key_file_readable_page_at);
+    if let Some(page) = open.as_ref().filter(|_| !protected.key_file_open) {
+        tracing::error!("{page}");
+    }
+    protected.key_file_open = open.is_some();
+    let verdict = both(live, protected.snapshots.clone());
+    *PROTECTED.lock().unwrap_or_else(|p| p.into_inner()) = Some(protected);
+    *SECRETS.lock().unwrap_or_else(|p| p.into_inner()) = Some(verdict);
+}
+
+/// [`recheck_secrets`]' look, for the home `home` and the roaming application data `appdata`, with
+/// `user_copies` the key's variable's copies in this user's registry environment
+/// (`wallet_win::user_key_env_copies`): what had lost its protection and was given it again, and
+/// whether everything is protected now.
+fn recheck(
+    protected: &Protected,
+    home: Option<&Path>,
+    appdata: Option<&Path>,
+    user_copies: impl Fn(&str) -> Vec<zkminer_config::wallet_win::KeyEnvCopy>,
+) -> (Vec<PathBuf>, Result<(), String>) {
+    let mut reopened = Vec::new();
+    let mut failed = Vec::new();
+    let state = home.map(|h| h.join(".zkminer")).filter(|s| s.is_dir());
+    if let Some(state) = &state {
+        let lost = !has_no_read_up_label(state).unwrap_or(false);
+        match label_state_dir(state) {
+            Ok(()) if lost => reopened.push(state.clone()),
+            Ok(()) => {}
+            Err(e) => failed.push(format!("{} ({e})", state.display())),
+        }
+    }
+    let env_file = home.map(|h| h.join(".zkminer").join(".env"));
+    let histories = appdata.map(command_histories).unwrap_or_default();
+    for path in protected
+        .key_file
+        .iter()
+        .chain(env_file.iter())
+        .chain([&protected.journal])
+        .chain(protected.config.iter())
+        .chain(histories.iter())
+    {
+        match secret_present(path) {
+            Ok(false) => continue,
+            Ok(true) if has_no_read_up_label(path).unwrap_or(false) => continue,
+            Ok(true) => match label_secret(path) {
+                Ok(()) => reopened.push(path.clone()),
+                Err(e) => failed.push(format!("{} ({e})", path.display())),
+            },
+            Err(e) => failed.push(format!("{} ({e})", path.display())),
+        }
+    }
+    let files = if failed.is_empty() {
+        Ok(())
+    } else {
+        let one = failed.len() == 1;
+        Err(format!(
+            "{} could not be closed to Low-integrity workers again: no Low worker is started until \
+             {} fixed",
+            failed.join(", "),
+            if one { "it is" } else { "they are" }
+        ))
+    };
+    let exposed: Vec<PathBuf> = broker_files_exposed(&protected.broker_files)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    let brokers = if exposed.is_empty() {
+        Ok(())
+    } else {
+        let protected = protect_broker_files(&exposed);
+        if protected.is_ok() {
+            reopened.extend(exposed);
+        }
+        protected
+    };
+    // This user's registry environment only: one value per name, and the copy Low workers read.
+    let copies = other_key_copies(protected.key_env_var.as_deref(), None, user_copies);
+    (reopened, both(both(files, brokers), copies))
+}
+
+/// What [`recheck_secrets`] pages of `path`, which had lost its label (or DACL) and has it again.
+fn secret_was_open(path: &Path) -> String {
+    let made = std::fs::metadata(path)
+        .and_then(|m| m.created())
+        .map(|t| {
+            chrono::DateTime::<chrono::Utc>::from(t)
+                .format("made %Y-%m-%d %H:%M:%S UTC")
+                .to_string()
+        })
+        .unwrap_or_else(|_| "made at a time that cannot be read".to_string());
+    format!(
+        "{} had lost what keeps Low-integrity workers from reading it ({made}: a save that writes a \
+         new file and renames it, as some editors do, a restore or an unpack) and is closed to them \
+         again. A worker that ran since then could have read it: if it holds the key, consider the \
+         key exposed and rotate it; if it holds a provider's key (an RPC URL's, a broker key \
+         file's), replace that key at the provider. Change these files in place (Notepad does) or \
+         with the miner stopped",
+        path.display()
+    )
+}
 
 /// With Low workers, label the key file (if the key comes from one), `~/.zkminer/.env` and the lock
 /// journal so no Low process can read them; a file that does not exist is skipped. Labels, never
@@ -1723,16 +1987,44 @@ pub fn protect_secrets(
         tracing::error!("PAGE: SECRETS-UNLABELLED — {why}");
     }
     // Old unlabelled copies in restore points refuse Low workers too (pages its own).
-    let labelled = both(
-        labelled,
-        crate::windows_snapshots::protect(key_file, key_env_var),
-    );
-    *SECRETS.lock().unwrap_or_else(|p| p.into_inner()) = Some(labelled);
+    let snapshots = crate::windows_snapshots::protect(key_file, key_env_var);
+    *PROTECTED.lock().unwrap_or_else(|p| p.into_inner()) = Some(Protected {
+        key_file: key_file.map(Path::to_path_buf),
+        key_env_var: key_env_var.map(str::to_string),
+        journal: journal.to_path_buf(),
+        config: config.map(Path::to_path_buf),
+        broker_files: broker_files.to_vec(),
+        snapshots: snapshots.clone(),
+        live_ok: labelled.is_ok(),
+        key_file_open: key_file
+            .and_then(zkminer_config::wallet::key_file_readable_page_at)
+            .is_some(),
+    });
+    *SECRETS.lock().unwrap_or_else(|p| p.into_inner()) = Some(both(labelled, snapshots));
+    // And again while the miner runs: a file replaced since is open until it is labelled again.
+    static RECHECKS: std::sync::Once = std::sync::Once::new();
+    RECHECKS.call_once(|| {
+        let started = std::thread::Builder::new()
+            .name("zkminer-secrets".into())
+            .spawn(|| loop {
+                std::thread::sleep(RECHECK_EVERY);
+                recheck_secrets();
+            });
+        if let Err(e) = started {
+            tracing::warn!(
+                "the secrets' labels are looked at again only before each Low worker, not every \
+                 {} s as well: {e}",
+                RECHECK_EVERY.as_secs()
+            );
+        }
+    });
 }
 
-/// Before a Low worker: whether the secrets are labelled ([`protect_secrets`]), labelling `.env`,
-/// the default journal and the default config first if nothing did.
+/// Before a Low worker: whether the secrets are labelled ([`protect_secrets`], looked at again
+/// first: [`recheck_secrets`]), labelling `.env`, the default journal and the default config first
+/// if nothing did.
 fn secrets_labelled() -> Result<(), String> {
+    recheck_secrets();
     let mut state = SECRETS.lock().unwrap_or_else(|p| p.into_inner());
     if state.is_none() {
         let home = dirs::home_dir();
@@ -1771,9 +2063,14 @@ pub fn secrets_unlabelled(
     config: Option<&Path>,
 ) -> Vec<(PathBuf, Result<bool, String>)> {
     const READ_CONTROL: u32 = 0x0002_0000;
-    let env_file = home.join(".zkminer").join(".env");
-    key_file
+    let state = home.join(".zkminer");
+    let env_file = state.join(".env");
+    // The state directory itself (its label keeps Low processes from holding it open).
+    let state = state.is_dir().then_some(state);
+    state
+        .as_deref()
         .into_iter()
+        .chain(key_file)
         .chain([env_file.as_path(), journal])
         .chain(config)
         .filter_map(|path| {
@@ -3569,16 +3866,30 @@ mod tests {
             std::fs::write(file, b"x").unwrap();
             assert!(!has_no_read_up_label(file).unwrap(), "{}", file.display());
         }
-        let other = state.join("benchmarks.json");
+        // Held or rewritten by the miner and read again while workers run, from an older version:
+        // labelled too (a Low process that locked a byte of one would make its reads fail).
+        let rewritten = [
+            state.join("miner.lock"),
+            state.join("benchmarks.json"),
+            state.join("sp1_vkeys.json"),
+        ];
+        for file in &rewritten {
+            std::fs::write(file, b"{}").unwrap();
+        }
+        let other = state.join("notes.txt");
         std::fs::write(&other, b"{}").unwrap();
         label_state(&state);
-        for file in &existing {
+        for file in existing.iter().chain(&rewritten) {
             assert!(has_no_read_up_label(file).unwrap(), "{}", file.display());
+        }
+        for file in &existing {
             assert_eq!(std::fs::read(file).unwrap(), b"x");
         }
         let later = [
             record.join("groth16.bin"),
             state.join("pq").join("code-level16-1.bin"),
+            state.join("logs").join("pages.log"),
+            state.join("elfs").join("0xab.elf"),
         ];
         for file in &later {
             std::fs::write(file, b"y").unwrap();
@@ -3586,6 +3897,243 @@ mod tests {
         }
         // Only what is named: the rest of the directory is as it was.
         assert!(!has_no_read_up_label(&other).unwrap());
+    }
+
+    /// At Low, on a state directory: its attributes, `create_dir_all` of the Low-writable
+    /// `risc0-segments` and a file written there (what a risc0 worker does), listing it, reading a
+    /// file made in it, loading a library from `provers` and one beside the state, and holding the
+    /// directory with list access and no sharing (what would keep the miner from renaming into it):
+    /// holding it, it says `HOLDING` and waits for its stdin to close.
+    #[test]
+    #[ignore = "run by the_state_directory_is_closed_and_new_files_are_born_closed"]
+    fn low_state_helper() {
+        use std::os::windows::fs::OpenOptionsExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            // As `windows_crash` and `windows_telemetry` declare them.
+            fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
+            fn FreeLibrary(module: isize) -> i32;
+        }
+        if std::env::var(HELPER).as_deref() != Ok("state") {
+            return;
+        }
+        let state = PathBuf::from(std::env::var("ZKMINER_TEST_STATE").unwrap());
+        let code = |r: io::Result<()>| r.map_err(|e| e.raw_os_error());
+        let load = |path: PathBuf| {
+            let name = wide(path.as_os_str());
+            // SAFETY: a NUL-terminated path; a module loaded is freed at once.
+            unsafe {
+                let module = LoadLibraryExW(name.as_ptr(), 0, 0);
+                if module == 0 {
+                    return Err(GetLastError());
+                }
+                FreeLibrary(module);
+                Ok(())
+            }
+        };
+        println!("LEVEL {:#x}", integrity_level());
+        println!("META {:?}", code(std::fs::metadata(&state).map(drop)));
+        let segments = state.join("risc0-segments");
+        println!("MKDIR {:?}", code(std::fs::create_dir_all(&segments)));
+        println!(
+            "WRITE_SEGMENTS {:?}",
+            code(std::fs::write(segments.join("seg"), b"x"))
+        );
+        println!("LIST {:?}", code(std::fs::read_dir(&state).map(drop)));
+        println!(
+            "READ_FRESH {:?}",
+            code(std::fs::read(state.join("fresh.env")).map(drop))
+        );
+        println!(
+            "LOAD_PROVERS {:?}",
+            load(state.join("provers").join("zk-test-lib.dll"))
+        );
+        println!("LOAD_BESIDE {:?}", load(state.join("zk-test-lib.dll")));
+        const FILE_LIST_DIRECTORY: u32 = 0x1;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let held = std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&state);
+        println!(
+            "PIN {:?}",
+            held.as_ref().map(drop).map_err(|e| e.raw_os_error())
+        );
+        if held.is_ok() {
+            println!("HOLDING");
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+        }
+        println!("DONE");
+    }
+
+    /// Runs [`low_state_helper`] at Low on `state`; while it holds the directory, tries a save into
+    /// it as the journal's (a labelled temporary file renamed over the journal). Its output, and the
+    /// save's error code if it had to wait.
+    fn low_state_run(state: &Path) -> (String, Option<Result<(), Option<i32>>>) {
+        let mut child = low_helper_child(
+            "windows_sandbox::tests::low_state_helper",
+            &[
+                (HELPER, "state".into()),
+                ("ZKMINER_TEST_STATE", state.display().to_string()),
+            ],
+        );
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut out = String::new();
+        let mut saved = None;
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            out.push_str(&line);
+            out.push('\n');
+            if line == "HOLDING" {
+                let (journal, tmp) = (state.join("job_journal.json"), state.join("journal.tmp"));
+                saved = Some(
+                    write_labelled_file(&tmp, b"{}")
+                        .and_then(|()| std::fs::rename(&tmp, &journal))
+                        .map_err(|e| e.raw_os_error()),
+                );
+                let _ = std::fs::remove_file(&tmp);
+                drop(child.stdin.take());
+            }
+        }
+        assert!(child.wait().unwrap().success(), "{out}");
+        (out, saved)
+    }
+
+    /// `~/.zkminer` itself is closed to Low processes (no listing, no handle that would keep the
+    /// miner from saving its journal: today's pin, shown first) and hands its label to the files
+    /// made in it later, while a Low worker still makes and writes its `risc0-segments` there and
+    /// loads its libraries from `provers`, which keeps a no-write-up label of its own; a library
+    /// beside the state is born closed (the price of putting programs there).
+    #[test]
+    fn the_state_directory_is_closed_and_new_files_are_born_closed() {
+        let home = tempfile::tempdir().unwrap();
+        let state = home.path().join(".zkminer");
+        let provers = state.join("provers");
+        std::fs::create_dir_all(&provers).unwrap();
+        label_low_writable(&state.join("risc0-segments")).unwrap();
+        let journal = state.join("job_journal.json");
+        write_labelled_file(&journal, b"{}").unwrap();
+        // Unlabelled, a Low process holds the directory and the save into it fails.
+        let (before, saved) = low_state_run(&state);
+        assert!(before.contains("PIN Ok(())"), "{before}");
+        assert_eq!(saved, Some(Err(Some(32))), "{before}");
+
+        assert_eq!(
+            label_secrets(None, Some(home.path()), &journal, None),
+            Ok(())
+        );
+        // Made after the label: beside the state (closed) and in `provers` (open to Low reading).
+        let library = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("version.dll");
+        std::fs::copy(&library, provers.join("zk-test-lib.dll")).unwrap();
+        std::fs::copy(&library, state.join("zk-test-lib.dll")).unwrap();
+        std::fs::write(state.join("fresh.env"), b"RPC_URL=x").unwrap();
+        assert!(has_no_read_up_label(&state.join("fresh.env")).unwrap());
+        assert!(!has_no_read_up_label(&provers.join("zk-test-lib.dll")).unwrap());
+        // A subdirectory made later gets nothing of it.
+        let later = state.join("later");
+        std::fs::create_dir(&later).unwrap();
+        std::fs::write(later.join("f"), b"x").unwrap();
+        assert!(!has_no_read_up_label(&later.join("f")).unwrap());
+        assert!(secrets_unlabelled(None, home.path(), &journal, None).is_empty());
+
+        let (after, saved) = low_state_run(&state);
+        assert!(after.contains("LEVEL 0x1000"), "not at Low:\n{after}");
+        assert_eq!(saved, None, "{after}");
+        for line in [
+            "META Ok(())",
+            "MKDIR Ok(())",
+            "WRITE_SEGMENTS Ok(())",
+            "LIST Err(Some(5))",
+            "READ_FRESH Err(Some(5))",
+            "LOAD_PROVERS Ok(())",
+            "LOAD_BESIDE Err(5)",
+            "PIN Err(Some(5))",
+        ] {
+            assert!(after.contains(line), "{line}:\n{after}");
+        }
+        // And the journal is saved.
+        write_labelled_file(&state.join("journal.tmp"), b"{}").unwrap();
+        std::fs::rename(state.join("journal.tmp"), &journal).unwrap();
+    }
+
+    /// While the miner runs, a secret replaced by a save that writes a new file and renames it
+    /// (which leaves it without the label), a broker file that lost its DACL and a command history
+    /// made since are found at the next look, closed again and named; a copy of the key's variable
+    /// in this user's registry environment refuses Low workers until it is gone.
+    #[test]
+    fn a_secret_replaced_while_the_miner_runs_is_closed_again() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let appdata = root.path().join("appdata");
+        let state = home.join(".zkminer");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(history_dir(&appdata)).unwrap();
+        let (key, config, journal) = (
+            state.join("key"),
+            state.join("config.toml"),
+            state.join("job_journal.json"),
+        );
+        for f in [&key, &config, &journal] {
+            write_labelled_file(f, b"not a key").unwrap();
+        }
+        let protected = Protected {
+            key_file: Some(key.clone()),
+            key_env_var: Some("ZKMINER_PRIVATE_KEY".into()),
+            journal: journal.clone(),
+            config: Some(config.clone()),
+            broker_files: Vec::new(),
+            snapshots: Ok(()),
+            live_ok: true,
+            key_file_open: false,
+        };
+        let none = |_: &str| Vec::new();
+        assert_eq!(
+            recheck(&protected, Some(&home), Some(&appdata), none),
+            (vec![state.clone()], Ok(())),
+            "the directory is labelled at the first look"
+        );
+        assert_eq!(
+            recheck(&protected, Some(&home), Some(&appdata), none),
+            (Vec::new(), Ok(()))
+        );
+        // An editor's save: a new file written elsewhere, renamed over the config.
+        let elsewhere = root.path().join("config.toml.new");
+        std::fs::write(&elsewhere, b"[chain]").unwrap();
+        std::fs::rename(&elsewhere, &config).unwrap();
+        assert!(!has_no_read_up_label(&config).unwrap());
+        let history = history_dir(&appdata).join("ConsoleHost_history.txt");
+        let elsewhere = root.path().join("history.txt");
+        std::fs::write(&elsewhere, b"ls\r\n").unwrap();
+        std::fs::rename(&elsewhere, &history).unwrap();
+        let (reopened, live) = recheck(&protected, Some(&home), Some(&appdata), none);
+        assert_eq!(reopened, vec![config.clone(), history.clone()]);
+        assert_eq!(live, Ok(()));
+        assert!(has_no_read_up_label(&config).unwrap() && has_no_read_up_label(&history).unwrap());
+        let page = secret_was_open(&config);
+        assert!(
+            page.contains("config.toml") && page.contains("rotate"),
+            "{page}"
+        );
+        // A copy of the key's variable in the user's environment: refused until it is gone.
+        let user = |name: &str| {
+            vec![zkminer_config::wallet_win::KeyEnvCopy {
+                location: format!(r"HKCU\Environment ({name})"),
+                machine_wide: false,
+            }]
+        };
+        let (_, live) = recheck(&protected, Some(&home), Some(&appdata), user);
+        assert!(
+            live.as_ref()
+                .is_err_and(|why| why.contains(r"HKCU\Environment")),
+            "{live:?}"
+        );
+        assert_eq!(
+            recheck(&protected, Some(&home), Some(&appdata), none).1,
+            Ok(())
+        );
     }
 
     /// `icacls <path> <args>`, which must succeed.
@@ -3878,6 +4426,10 @@ mod tests {
         );
         let labelled = [&console, &code].map(|f| has_no_read_up_label(f).unwrap());
         let other_labelled = has_no_read_up_label(&other).unwrap();
+        // A history PowerShell starts later is born labelled: the directory hands it its label.
+        let later = histories.join("Later Host_history.txt");
+        std::fs::write(&later, b"Get-Date\r\n").unwrap();
+        let later_labelled = has_no_read_up_label(&later).unwrap();
 
         let user = |name: &str| {
             vec![
@@ -3902,7 +4454,9 @@ mod tests {
         let file_key = other_key_copies(None, None, user);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(labelled, [true, true]);
-        assert!(!other_labelled, "a file not a history was labelled");
+        assert!(later_labelled, "a history made later is born labelled");
+        // The directory's label reaches what else is in it, which nothing at Low reads.
+        assert!(other_labelled);
         assert!(
             refused.contains(r"HKCU\Environment (ZKMINER_PRIVATE_KEY)")
                 && refused.contains("SetEnvironmentVariable('ZKMINER_PRIVATE_KEY', $null, 'User')")

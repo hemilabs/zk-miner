@@ -920,9 +920,21 @@ escape its executor:
   labelled) carry a Medium label with no-write-up, no-read-up and no-execute-up, read back after
   it is set: a Low worker gets no access to them at all, so it can neither read them nor hold one
   open with no sharing, which would keep the miner from replacing it (a journal that cannot be
-  saved stops every claim). The slash latch, a waiting `zkminer stop` or `zkminer stake` request
-  and the Keccak STARK stage's `pq-seals` and `pq` directories are labelled the same way (best
-  effort: they hold no secret, and no worker is kept from starting for them). A file the account can
+  saved stops every claim). `~/.zkminer` carries it too, on the directory itself and inherited by
+  every file made directly in it later, not by its subdirectories: a Low worker can neither list
+  it nor hold it open (a handle on the directory with no sharing made every save into it fail),
+  and a file an editor, a restore or an unpack writes there is born closed. Its `provers` and
+  `bin` carry a no-write-up label of their own (their workers load their libraries from there at
+  Low), `risc0-segments` and `locks` are Low-writable, and `logs`, `elfs`, `pq-seals`, `pq` and
+  `crashes` hand the closing label to every file made in them. The slash latch, a waiting
+  `zkminer stop` or `zkminer stake` request, the instance lock and the files the miner rewrites
+  there are labelled the same way (best effort: they hold no secret, and no worker is kept from
+  starting for them). The labels are looked at again before every Low worker and every 2 minutes:
+  one lost since (a save that writes a new file and renames it, as some editors do, a restore, an
+  unpack, a command history PowerShell started since) is put back and paged (`PAGE:
+  SECRET-WAS-OPEN`), as a worker that ran meanwhile could have read the file; `zkminer doctor`
+  fails while one is unlabelled. A copy elsewhere (an editor's backup beside it, a copy made for a
+  backup) carries no label. A file the account can
   neither label nor, as its owner, open to labelling (one another account owns and made private to
   it without `WO`) is paged (`PAGE: SECRETS-UNLABELLED`), and no Low worker starts until it is
   fixed. The label keeps out this user's Low-integrity processes only: what another account of

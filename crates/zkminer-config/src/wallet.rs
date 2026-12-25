@@ -390,8 +390,14 @@ pub fn key_file_readable_page(wallet: &WalletConfig) -> Option<String> {
         .key_file_path
         .as_deref()
         .filter(|_| wallet.key_source == "file")?;
-    let exposure = windows_key_file_exposure(std::path::Path::new(path))?;
-    Some(key_file_readable_text(path, &exposure))
+    key_file_readable_page_at(std::path::Path::new(path))
+}
+
+/// [`key_file_readable_page`] for the key file at `path`.
+#[cfg(windows)]
+pub fn key_file_readable_page_at(path: &std::path::Path) -> Option<String> {
+    let exposure = windows_key_file_exposure(path)?;
+    Some(key_file_readable_text(&path.to_string_lossy(), &exposure))
 }
 
 /// The text of [`key_file_readable_page`].

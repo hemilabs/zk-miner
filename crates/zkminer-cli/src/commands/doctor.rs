@@ -220,11 +220,17 @@ fn secret_label_findings(unlabelled: &[(PathBuf, Result<bool, String>)]) -> Vec<
     unlabelled
         .iter()
         .map(|(file, labellable)| match labellable {
+            // A failure, not a note: a miner running now has workers that can read it until it
+            // labels it again (before its next worker, and every 2 minutes).
             Ok(true) => (
-                Level::Info,
+                Level::Fail,
                 format!(
-                    "{} is not labelled yet, or carries an older label: the miner labels it \
-                     closed to its Low-integrity workers when it starts",
+                    "{} is not labelled closed to Low-integrity workers (never yet, by an older \
+                     label, or it was replaced since: an editor's save by renaming, a restore, an \
+                     unpack). A running miner's workers can read it until the miner labels it \
+                     again, before its next worker and within 2 minutes (PAGE: SECRET-WAS-OPEN); a \
+                     stopped miner labels it when it starts. If it holds the key and a miner ran \
+                     beside it unlabelled, consider the key exposed",
                     file.display()
                 ),
             ),
@@ -253,10 +259,12 @@ fn broker_file_findings(exposed: &[(PathBuf, Result<bool, String>)]) -> Vec<(Lev
         .iter()
         .map(|(file, fixable)| match fixable {
             Ok(true) => (
-                Level::Info,
+                Level::Fail,
                 format!(
-                    "{} is readable to Low-integrity workers yet: the miner gives it a DACL that \
-                     grants it to itself and the broker only when it starts",
+                    "{} is readable to Low-integrity workers: a running miner's workers can read it \
+                     until the miner gives it back the DACL that grants it to itself and the broker \
+                     only (before its next worker, and within 2 minutes: PAGE: SECRET-WAS-OPEN); a \
+                     stopped miner gives it that DACL when it starts",
                     file.display()
                 ),
             ),
@@ -2300,8 +2308,8 @@ mod tests {
         assert!(w.contains(".env, if it holds the key,"), "{w}");
     }
 
-    /// Windows, Low-integrity workers: an unlabelled secret the miner can label is only noted; one
-    /// it cannot fails, with the icacls remedy naming the file.
+    /// Windows, Low-integrity workers: an unlabelled secret fails, whether the miner can label it
+    /// (its running workers read it until it does) or not (with the icacls remedy naming the file).
     #[test]
     fn doctor_fails_a_secret_the_miner_cannot_label() {
         assert!(secret_label_findings(&[]).is_empty());
@@ -2322,8 +2330,13 @@ mod tests {
             "{}",
             found[0].1
         );
-        assert_eq!(found[1].0, Level::Info);
-        assert!(found[1].1.contains("labels it"), "{}", found[1].1);
+        // Labellable but unlabelled: a failure too (a running miner's workers read it meanwhile).
+        assert_eq!(found[1].0, Level::Fail);
+        assert!(
+            found[1].1.contains("labels it again") && found[1].1.contains("SECRET-WAS-OPEN"),
+            "{}",
+            found[1].1
+        );
         // One whose presence could not be told is no missing file: a failure.
         assert_eq!(found[2].0, Level::Fail);
         assert!(
@@ -2353,8 +2366,8 @@ mod tests {
         );
     }
 
-    /// Windows, Low-integrity workers: a broker file a Low worker could read is only noted when the
-    /// miner can close it at start; one it cannot fails, with the remedy naming the file.
+    /// Windows, Low-integrity workers: a broker file a Low worker could read fails, whether the miner
+    /// can close it (at start and while it runs) or not (with the remedy naming the file).
     #[test]
     fn doctor_fails_a_broker_file_the_miner_cannot_close() {
         assert!(broker_file_findings(&[]).is_empty());
@@ -2376,7 +2389,7 @@ mod tests {
             "{}",
             found[0].1
         );
-        assert_eq!(found[1].0, Level::Info);
+        assert_eq!(found[1].0, Level::Fail);
         assert!(found[1].1.contains("when it starts"), "{}", found[1].1);
     }
 
