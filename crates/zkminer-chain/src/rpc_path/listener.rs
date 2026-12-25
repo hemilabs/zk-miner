@@ -38,9 +38,10 @@
 //! same way (so a process that binds the port just after a look cannot get it either), unpaged.
 //!
 //! What is left: a look is a moment before the connection is made, and a process that took the port
-//! in between would get that connection. It cannot take a port a running node holds (Windows
-//! refuses a second bind of a held address, with or without `SO_REUSEADDR`), so it would have to
-//! end the node in that moment. Linux and macOS are not checked: Linux workers have no sockets,
+//! in between would get that connection. It cannot take a port a running node holds alone (Windows
+//! refuses a second bind of a held address whatever the second binder sets, unless the holder
+//! itself set `SO_REUSEADDR`, as WSL2's localhost relay does: then both are seen and refused), so
+//! it would have to end the node in that moment. Linux and macOS are not checked: Linux workers have no sockets,
 //! macOS workers are not confined at all (SECURITY.md, "Known limits"), and there any account can
 //! still listen at a loopback port the node does not hold.
 

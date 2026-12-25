@@ -1452,8 +1452,10 @@ no second one):
 - **A node on this host is whoever listens at its port.** An `rpc_url` on loopback is answered by
   the process listening at that address and port, and any process may listen at a loopback port
   the node does not hold: while it is stopped, restarting or not yet started, and at an address it
-  does not listen on (a running node's own address and port are safe: Windows refuses a second bind
-  of a held address, with or without `SO_REUSEADDR`). Such a process holds the position of the
+  does not listen on (a running node's own address and port are safe while the node holds them
+  alone: Windows refuses a second bind of a held address, whatever the second binder sets, unless
+  the node itself set `SO_REUSEADDR`, as WSL2's localhost relay does; the miner then refuses both,
+  below). Such a process holds the position of the
   endpoint above. `localhost` is connected to as `127.0.0.1`, never resolved: the resolver names
   `::1` first, which a node bound to IPv4 leaves free for any account. On Windows a Low-integrity
   worker keeps the network and can end a node run as an ordinary program of the user's, so before
