@@ -95,8 +95,11 @@ pub struct Rewrapped {
 }
 
 /// Searches a `GrindNeeded`'s proof of work on a card: `(state, bits, start)` to the nonce and the
-/// card's slot key, or `None` when no card is free or none found one.
-pub type GrindRelay<'a> = &'a (dyn Fn([u8; 32], u32, u64) -> Option<(u64, String)> + Sync);
+/// card's slot key, or `None` when no card is free or none found one. The last argument is the
+/// deadline of the `Rewrap` it serves (the unit's watchdog's): the whole search, over every card it
+/// tries, ends by it, since the unit is killed then and the job's release must not wait for a card.
+pub type GrindRelay<'a> =
+    &'a (dyn Fn([u8; 32], u32, u64, &Deadline) -> Option<(u64, String)> + Sync);
 
 /// The query proof-of-work check (risc0-full R1.1): both nonce words below P and
 /// `keccak256(0x04 ‖ state ‖ BE64(nonce))` beginning with `bits` zero bits.
@@ -333,6 +336,8 @@ impl PqUnit {
         }
         // From here the unit works on this job, and only this counts against it.
         let remaining = limit.min(stage.remaining());
+        // What the card search for its proof of work is bounded by too.
+        let run = Deadline::after(remaining);
         let request_id = next_id();
         // Armed before the command is written: a unit that does not read its pipe (the receipt is
         // more than a pipe holds) would otherwise hold that write, and every Rewrap queued behind
@@ -355,7 +360,7 @@ impl PqUnit {
             return Err(e.context("sending the Rewrap to the CPU unit"));
         }
         let mut grind_card = None;
-        let answer = recv_rewrap(handle, request_id, relay, &mut grind_card);
+        let answer = recv_rewrap(handle, request_id, relay, &run, &mut grind_card);
         let fired = watchdog.disarm();
         match answer {
             Ok(WorkerResponse::RewrapResult {
@@ -431,12 +436,14 @@ fn ask_params(handle: &mut WorkerHandle) -> Result<[u8; 32]> {
     }
 }
 
-/// The unit's answer to the `Rewrap` `request_id`, relaying its `GrindNeeded` meanwhile: the card's
-/// nonce, checked here, goes back as `GrindNonce` (`None` when there is none or it fails).
+/// The unit's answer to the `Rewrap` `request_id`, relaying its `GrindNeeded` meanwhile (a card
+/// search bounded by the `Rewrap`'s deadline `run`): the card's nonce, checked here, goes back as
+/// `GrindNonce` (`None` when there is none or it fails).
 fn recv_rewrap(
     handle: &mut WorkerHandle,
     request_id: u64,
     relay: GrindRelay<'_>,
+    run: &Deadline,
     grind_card: &mut Option<String>,
 ) -> Result<WorkerResponse> {
     let mut stale = 0u32;
@@ -449,7 +456,7 @@ fn recv_rewrap(
                 bits,
                 start,
             } if id == request_id => {
-                let nonce = relay(state, bits, start).and_then(|(n, card)| {
+                let nonce = relay(state, bits, start, run).and_then(|(n, card)| {
                     if pow_valid(&state, bits, n) {
                         *grind_card = Some(card);
                         Some(n)
@@ -682,7 +689,7 @@ mod tests {
     fn a_rewrap_takes_its_turn_then_its_charge_then_the_unit() {
         let unit = PqUnit::new(None);
         let stage = Deadline::after(Duration::from_secs(120));
-        let relay = |_: [u8; 32], _: u32, _: u64| -> Option<(u64, String)> { None };
+        let relay = |_: [u8; 32], _: u32, _: u64, _: &Deadline| -> Option<(u64, String)> { None };
         let e = unit
             .rewrap(
                 [0; 32],

@@ -11003,8 +11003,9 @@ impl WorkerPool {
             }
             std::thread::sleep(Duration::from_secs(2));
         };
-        let relay =
-            |state: [u8; 32], bits: u32, start: u64| self.grind_on_idle_card(state, bits, start);
+        let relay = |state: [u8; 32], bits: u32, start: u64, run: &crate::slept::Deadline| {
+            self.grind_on_idle_card(state, bits, start, run)
+        };
         self.pq_unit
             .rewrap(expected, succinct, pow_start, stage, limit, charge, &relay)
     }
@@ -11015,8 +11016,19 @@ impl WorkerPool {
     /// 2^36-nonce limit and a 90 s watchdog. A worker without a kernel (an older build, Intel on
     /// Windows, or one outside Linux and Windows) refuses and is not asked again. `None` when every card is busy or none answers: the unit then grinds on its CPU. A
     /// card that fails is skipped for the rest of the miner's run. `ZKMINER_PQ_GPU_GRIND=0` turns the
-    /// relay off.
-    fn grind_on_idle_card(&self, state: [u8; 32], bits: u32, start: u64) -> Option<(u64, String)> {
+    /// relay off. The whole search, over every card it tries, ends by `run` (the Rewrap's
+    /// deadline, when the unit's watchdog kills it): a card's watchdog fires there at the latest,
+    /// and no card is tried with less than `MIN_CARD_GRIND` of it left, so a hung card holds
+    /// the job's stage, and the release behind it, no longer than the stage allows.
+    fn grind_on_idle_card(
+        &self,
+        state: [u8; 32],
+        bits: u32,
+        start: u64,
+        run: &crate::slept::Deadline,
+    ) -> Option<(u64, String)> {
+        /// The least of the Rewrap's time a card search is started with (a search takes 1–50 s).
+        const MIN_CARD_GRIND: Duration = Duration::from_secs(10);
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         static DEMOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
         if std::env::var("ZKMINER_PQ_GPU_GRIND").as_deref() == Ok("0") {
@@ -11031,6 +11043,12 @@ impl WorkerPool {
             .collect();
         keys.sort();
         for key in keys {
+            // Too little of the Rewrap's time left for a card: the unit grinds on its CPU (or is
+            // about to be killed), and no card's worker is killed for nothing.
+            let left = run.remaining();
+            if left < MIN_CARD_GRIND {
+                return None;
+            }
             if DEMOTED
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -11047,13 +11065,15 @@ impl WorkerPool {
             };
             let request_id = 0x2000_0000_0000_0000 | NEXT.fetch_add(1, Ordering::Relaxed);
             entry.intentional_kill.store(false, Ordering::Release);
-            // Armed before the command is written, as every request's is.
-            let _watchdog = ProvingWatchdog::new(
+            // Armed before the command is written, as every request's is: 90 s for a wedged
+            // kernel, and the Rewrap's own deadline at the latest.
+            let _watchdog = ProvingWatchdog::with_deadline(
                 entry.pid.clone(),
                 entry.pid_starttime.clone(),
                 Duration::from_secs(90),
                 key.clone(),
                 entry.intentional_kill.clone(),
+                Some((Instant::now() + left, crate::slept::SleepMark::now())),
             );
             if let Err(e) = handle.send(&WorkerCommand::Grind {
                 request_id,
@@ -11097,6 +11117,16 @@ impl WorkerPool {
                         break;
                     }
                     Ok(_) => continue,
+                    // Ended at the Rewrap's deadline: the search took longer than the job had,
+                    // which says nothing of the card. No card is left time for.
+                    Err(_) if run.remaining() <= Duration::from_secs(1) => {
+                        tracing::warn!(
+                            "Keccak STARK: {key}'s proof-of-work search was stopped at the Keccak \
+                             stage's deadline"
+                        );
+                        Self::mark_slot_dead(&mut slot, entry);
+                        return None;
+                    }
                     Err(e) => {
                         tracing::warn!("Keccak STARK: {key} died during the proof of work: {e:#}");
                         DEMOTED

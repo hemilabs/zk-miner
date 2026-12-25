@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use zkminer_prover::dispatcher::WorkerPool;
 use zkminer_prover::pq_unit::{PqUnit, UnitBusy};
 use zkminer_prover::slept::Deadline;
 
@@ -52,7 +53,7 @@ fn unit(mode: &str, ms: u64, record: Option<&std::path::Path>) -> Arc<PqUnit> {
     unit
 }
 
-fn no_card(_: [u8; 32], _: u32, _: u64) -> Option<(u64, String)> {
+fn no_card(_: [u8; 32], _: u32, _: u64, _: &Deadline) -> Option<(u64, String)> {
     None
 }
 
@@ -189,4 +190,35 @@ fn a_rewrap_that_never_ran_says_so_and_holds_nothing() {
     )
     .expect("the next in line runs");
     remove_record(&record);
+}
+
+/// A card whose proof-of-work kernel hangs holds the Rewrap no longer than the Rewrap's own time:
+/// the card's watchdog fires at the Rewrap's deadline at the latest, and no other card is tried
+/// after it. With a fixed 90 s per card, two hung cards held the job's stage, and the release
+/// behind it, three minutes past its time.
+#[test]
+fn a_hung_card_grind_ends_at_the_rewraps_deadline() {
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    for i in 0..2 {
+        let mut env = risc0_env();
+        env.insert("MOCK_HANG_ON".to_string(), "grind".to_string());
+        pool.insert_test_worker(&format!("risc0:cuda:{i}"), "risc0", mock_worker_path(), env)
+            .expect("a mock card worker starts");
+    }
+    pool.pq_unit().set_path(Some(mock_worker_path()));
+    pool.pq_unit().set_test_env(unit_env("grind", 0, None));
+    pool.pq_unit()
+        .ensure_ready(PARAMS)
+        .expect("the mock unit starts");
+    let asked = Instant::now();
+    let r = pool.rewrap_keccak(
+        PARAMS,
+        b"succinct",
+        0,
+        Deadline::after(Duration::from_secs(120)),
+        Duration::from_secs(15),
+    );
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(30), "{took:?}: {r:?}");
+    assert!(r.is_err(), "the unit's own watchdog ended it: {r:?}");
 }
