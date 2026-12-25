@@ -1953,10 +1953,17 @@ thread_local! {
 /// `~/.sp1/bin`, which a Low process cannot write (and must not: a Medium worker runs what is
 /// there). So the miner, at Medium, has the worker binary do just that (`--install-bundled-server`:
 /// no GPU, network or guest) once per worker binary and server build, before the first Low worker
-/// of it. A failure is logged and tried again before the next one; the Low worker then declines
-/// SP1 for want of its server, as one does at Medium.
+/// of it. A failure is logged, and tried again before a later Low worker once its back-off has
+/// passed ([`sp1_server_install_due`]: doubling from a minute to an hour, rather than at every
+/// spawn, a Medium process start each, while what fails it lasts: an older build of the server
+/// still running from `~/.sp1/bin` for another card, say); the second failure in a row is paged
+/// with its reason. Meanwhile the Low worker declines SP1 for want of its server, as one does at
+/// Medium.
 fn install_sp1_server(program: &Path, env: &[(OsString, OsString)]) {
     static DONE: Mutex<BTreeSet<(PathBuf, OsString)>> = Mutex::new(BTreeSet::new());
+    /// When each install last failed, and how many times in a row.
+    static FAILED: Mutex<BTreeMap<(PathBuf, OsString), (std::time::Instant, u32)>> =
+        Mutex::new(BTreeMap::new());
     let server = env
         .iter()
         .rev()
@@ -1968,6 +1975,10 @@ fn install_sp1_server(program: &Path, env: &[(OsString, OsString)]) {
     if done.contains(&key) {
         return;
     }
+    let mut failed = FAILED.lock().unwrap_or_else(|p| p.into_inner());
+    if !sp1_server_install_due(failed.get(&key).copied(), std::time::Instant::now()) {
+        return;
+    }
     let ran = medium_command(program)
         .arg(zkminer_prover_protocol::types::INSTALL_BUNDLED_SERVER_ARG)
         .env_clear()
@@ -1976,13 +1987,14 @@ fn install_sp1_server(program: &Path, env: &[(OsString, OsString)]) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .output();
-    match ran {
+    let why = match ran {
         Ok(out) if out.status.success() => {
+            failed.remove(&key);
             done.insert(key);
+            return;
         }
-        Ok(out) => tracing::warn!(
-            "{} could not install the SP1 server it ships ({}): its Low-integrity workers \
-             decline SP1 until it is installed",
+        Ok(out) => format!(
+            "{} could not install the SP1 server it ships ({})",
             program.display(),
             String::from_utf8_lossy(&out.stderr)
                 .lines()
@@ -1990,12 +2002,46 @@ fn install_sp1_server(program: &Path, env: &[(OsString, OsString)]) {
                 .unwrap_or_default()
                 .trim()
         ),
-        Err(e) => tracing::warn!(
-            "{} could not be run to install the SP1 server it ships ({e}): its Low-integrity \
-             workers decline SP1 until it is installed",
+        Err(e) => format!(
+            "{} could not be run to install the SP1 server it ships ({e})",
             program.display()
         ),
+    };
+    let times = failed.get(&key).map_or(0, |&(_, times)| times) + 1;
+    failed.insert(key, (std::time::Instant::now(), times));
+    let wait = sp1_server_install_wait(times);
+    if times == 2 {
+        tracing::error!(
+            "PAGE: SETUP-FAILING (SP1 server, {}) — {why}, twice in a row: its Low-integrity \
+             workers decline SP1 until it is installed. If an older sp1-gpu-server is still \
+             running from ~/.sp1/bin for another card, it is replaced once that one stops. Tried \
+             again in {} min",
+            worker_name(program),
+            wait.as_secs() / 60
+        );
+    } else {
+        tracing::warn!(
+            "{why}: its Low-integrity workers decline SP1 until it is installed; tried again in \
+             {} min",
+            wait.as_secs() / 60
+        );
     }
+}
+
+/// How long after its `times`-th failure in a row an SP1 server install waits before it is tried
+/// again: a minute, doubling, at most an hour.
+fn sp1_server_install_wait(times: u32) -> std::time::Duration {
+    let minutes = 1u64 << times.saturating_sub(1).min(6);
+    std::time::Duration::from_secs(minutes.min(60) * 60)
+}
+
+/// Whether an SP1 server install whose last failure, if any, was `failed` (when, and how many in a
+/// row) is due again at `now`.
+fn sp1_server_install_due(
+    failed: Option<(std::time::Instant, u32)>,
+    now: std::time::Instant,
+) -> bool {
+    failed.is_none_or(|(at, times)| now.duration_since(at) >= sp1_server_install_wait(times))
 }
 
 /// Quote `arg` for a command line as the C runtime parses it back.
@@ -4066,6 +4112,32 @@ mod tests {
             Path::new(relative.get_program()),
             here.join("zkminer-prove-sp1.exe")
         );
+    }
+
+    /// A failed SP1 server install is not run again at every Low SP1 spawn: a minute after the first
+    /// failure, then twice as long after each, at most an hour.
+    #[test]
+    fn a_failed_sp1_server_install_backs_off() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        assert!(sp1_server_install_due(None, now));
+        assert!(!sp1_server_install_due(
+            Some((now, 1)),
+            now + Duration::from_secs(59)
+        ));
+        assert!(sp1_server_install_due(
+            Some((now, 1)),
+            now + Duration::from_secs(60)
+        ));
+        assert!(!sp1_server_install_due(
+            Some((now, 3)),
+            now + Duration::from_secs(3 * 60)
+        ));
+        let minutes: Vec<u64> = (1..=8)
+            .map(|times| sp1_server_install_wait(times).as_secs() / 60)
+            .collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(sp1_server_install_wait(u32::MAX), Duration::from_secs(3600));
     }
 
     /// X-B: workers run at Low unless the operator opts out with exactly `0`; nothing else (unset,
