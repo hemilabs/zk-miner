@@ -11899,11 +11899,17 @@ impl WorkerPool {
                     // verdict that ends, not the permanent one. Sound here because the job limit
                     // bounds each measurement's own growth and its charge was set aside for it: a
                     // storm of such deaths needs the host itself short, and then new measurements
-                    // are refused their charge before they start.
+                    // are refused their charge before they start. Its job's reading counts the
+                    // pagefile-backed sections its processes hold (no job limit does), and the
+                    // shortage must be one the miner's own processes, this measurement's sections
+                    // among them, do not explain (`LowWater::foreign_shortage`): a guest that takes
+                    // the host's commit through sections fails by its own doing. The slot still
+                    // counts the death (`mark_slot_failed`), which throttles a storm of them.
                     #[cfg(windows)]
                     if let Some((held_at_start, low_water)) = &low_water {
                         let code = handle.exit_code(Duration::from_secs(1));
                         if limit_hit.is_none()
+                            && low_water.foreign_shortage()
                             && crate::memory::measure_death_is_the_hosts(
                                 code,
                                 low_water.started_at(),
@@ -11920,7 +11926,7 @@ impl WorkerPool {
                                  the host's shortage, not the job's",
                                 low_water.lowest().unwrap_or(0) >> 20
                             );
-                            Self::mark_slot_dead(&mut slot, entry);
+                            Self::mark_slot_failed(&mut slot, entry);
                             return Err(anyhow::Error::new(
                                 zkminer_prover_protocol::types::HostMemoryShortage {
                                     kind: zkminer_prover_protocol::types::HostMemoryKind::of_worker_death(),
@@ -12011,7 +12017,10 @@ impl WorkerPool {
                 // commit at the low-water mark while the measurement ran, its job never past what
                 // it held at the start plus its charge (`memory::measure_answer_is_the_hosts`).
                 // Then it is struck with the verdict that ends, as such a death is; the worker's
-                // word alone changes nothing.
+                // word alone changes nothing. Not also a fall during it, as for a death: a host
+                // already at its limit refuses the thread at once. The job's reading counts the
+                // sections its processes hold, so a guest that took commit that way is past its
+                // charge, and fails by its own doing.
                 #[cfg(windows)]
                 if let Some((held_at_start, low_water)) = &low_water {
                     low_water.sample();
