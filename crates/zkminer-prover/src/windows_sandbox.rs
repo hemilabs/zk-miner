@@ -3856,12 +3856,15 @@ fn install_sp1_server(program: &Path, env: &[(OsString, OsString)]) {
     );
     let last_line = |stderr: &str| stderr.lines().last().unwrap_or_default().trim().to_string();
     let why = match ran {
-        zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. } => {
+        // Its exit status is the answer, whether or not all it wrote was read.
+        zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
+        | zkminer_prover_protocol::proc::Outcome::Incomplete { success: true, .. } => {
             failed.remove(&key);
             done.insert(key);
             return;
         }
-        zkminer_prover_protocol::proc::Outcome::Ran { stderr, .. } => format!(
+        zkminer_prover_protocol::proc::Outcome::Ran { stderr, .. }
+        | zkminer_prover_protocol::proc::Outcome::Incomplete { stderr, .. } => format!(
             "{} could not install the SP1 server it ships ({})",
             program.display(),
             last_line(&stderr)
@@ -3876,9 +3879,11 @@ fn install_sp1_server(program: &Path, env: &[(OsString, OsString)]) {
             "{} could not be run to install the SP1 server it ships ({err})",
             program.display()
         ),
-        zkminer_prover_protocol::proc::Outcome::Unsettled(err) => format!(
-            "{} was run to install the SP1 server it ships, and how it ended is not known ({err})",
-            program.display()
+        zkminer_prover_protocol::proc::Outcome::Unsettled { err, stderr } => format!(
+            "{} was run to install the SP1 server it ships, and how it ended is not known ({err}; \
+             {})",
+            program.display(),
+            last_line(&stderr)
         ),
     };
     let times = failed.get(&key).map_or(0, |&(_, times)| times) + 1;

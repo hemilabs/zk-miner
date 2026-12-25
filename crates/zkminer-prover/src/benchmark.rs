@@ -1607,13 +1607,36 @@ fn short_outcome(o: &zkminer_prover_protocol::proc::Outcome) -> &'static str {
     use zkminer_prover_protocol::proc::Outcome;
     match o {
         Outcome::TimedOut { .. } => "query-timed-out",
-        Outcome::Unsettled(_) => "query-unsettled",
+        // Its output never finished arriving: not the GPU-less marker an empty answer would give.
+        Outcome::Incomplete { .. } => "query-incomplete",
+        Outcome::Unsettled { .. } => "query-unsettled",
         Outcome::SpawnFailed {
             transient: true, ..
         } => "query-spawn-transient",
         Outcome::SpawnFailed { .. } => "query-spawn-failed",
         Outcome::Ran { .. } => "query-nonzero-exit",
     }
+}
+
+/// The NVIDIA part of the hardware fingerprint, from `nvidia-smi --query-gpu=name,driver_version`'s
+/// `outcome` and `stdout`: an `nv:` entry per card when it answered whole, `nv:unknown(<why>)` when it
+/// did not. A non-answer is not a GPU-less host, whose fingerprint has no `nv:` entry at all.
+fn nvidia_fingerprint(
+    outcome: &zkminer_prover_protocol::proc::Outcome,
+    stdout: &str,
+) -> Vec<String> {
+    if !matches!(
+        outcome,
+        zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
+    ) {
+        return vec![format!("nv:unknown({})", short_outcome(outcome))];
+    }
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("nv:{line}"))
+        .collect()
 }
 
 /// Budget for the fingerprint query. Longer than the sampler's, because a slow answer here only
@@ -3746,22 +3769,7 @@ fn gpu_fingerprint() -> String {
         // all previously fell through to the GPU-less marker. Both directions of the original
         // defect were still open: a pressured start discarded a valid cache, and a suite saved
         // under that marker later MATCHED a box with no GPU at all.
-        if !matches!(
-            outcome,
-            zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
-        ) {
-            parts.push(format!("nv:unknown({})", short_outcome(&outcome)));
-        } else if matches!(
-            outcome,
-            zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
-        ) {
-            for line in text.lines() {
-                let line = line.trim();
-                if !line.is_empty() {
-                    parts.push(format!("nv:{line}"));
-                }
-            }
-        }
+        parts.extend(nvidia_fingerprint(&outcome, &text));
     }
 
     // AMD: enumerate discrete GPUs with model names and driver version. From sysfs, so not on
@@ -3953,6 +3961,33 @@ mod fingerprint_ram_tests {
             "Ryzen|16|32GiB|RTX 5090,RTX 4070|580.1",
             now
         ));
+    }
+
+    /// An `nvidia-smi` answer whose output did not all arrive gives the fingerprint an unknown
+    /// NVIDIA part, never the GPU-less one an empty answer gives: a suite saved under that would
+    /// match a host with no GPU.
+    #[test]
+    fn an_unfinished_nvidia_smi_answer_is_unknown_not_none() {
+        use super::nvidia_fingerprint;
+        use zkminer_prover_protocol::proc::Outcome;
+        let cut = Outcome::Incomplete {
+            success: true,
+            stderr: String::new(),
+        };
+        assert_eq!(
+            nvidia_fingerprint(&cut, ""),
+            ["nv:unknown(query-incomplete)"]
+        );
+        let whole = Outcome::Ran {
+            success: true,
+            code: Some(0),
+            stderr: String::new(),
+        };
+        assert!(nvidia_fingerprint(&whole, "").is_empty());
+        assert_eq!(
+            nvidia_fingerprint(&whole, "NVIDIA GeForce RTX 5090, 591.44\n\n"),
+            ["nv:NVIDIA GeForce RTX 5090, 591.44"]
+        );
     }
 }
 

@@ -3068,11 +3068,34 @@ fn server_runs_here(server: &std::path::Path) -> Result<(), String> {
         // every child and makes every waitpid return ECHILD). That says nothing about the
         // binary, so it must not reach the decline: `WORKER_DECLINED` is permanent for the
         // process, and `slot_eligible` never re-enables a declined slot.
-        Outcome::Unsettled(e) => {
+        Outcome::Unsettled { err: e, stderr } => {
             tracing::warn!(
                 "could not determine the outcome of {} --version ({e}); leaving SP1 \
-                 advertised rather than declining on a verdict we do not have",
-                server.display()
+                 advertised rather than declining on a verdict we do not have. Anything it said: \
+                 {}",
+                server.display(),
+                if stderr.trim().is_empty() {
+                    "(nothing)"
+                } else {
+                    stderr.trim()
+                },
+            );
+            Ok(())
+        }
+        // It exited, but its output was still open when the budget ran out (a process it started
+        // holds it, or this worker's reader did not get to run): its version cannot be read, so
+        // no verdict, as for a timeout, and the server is checked again before it starts.
+        Outcome::Incomplete { stderr, .. } => {
+            tracing::warn!(
+                "{} --version exited, but its output was still open after {:?}; leaving SP1 \
+                 advertised, and checking the server again before it starts. Anything it said: {}",
+                server.display(),
+                PROBE_TIMEOUT,
+                if stderr.trim().is_empty() {
+                    "(nothing)"
+                } else {
+                    stderr.trim()
+                },
             );
             Ok(())
         }
@@ -3220,7 +3243,11 @@ fn capability_of(
         } => lacks(&needs[0], format!("it cannot be run ({err})")),
         Outcome::SpawnFailed { err, .. } => Capability::Unknown(err.to_string()),
         Outcome::TimedOut { .. } => Capability::Unknown("--capabilities timed out".to_string()),
-        Outcome::Unsettled(e) => Capability::Unknown(e.to_string()),
+        // What it listed may be cut short: no verdict either way.
+        Outcome::Incomplete { .. } => {
+            Capability::Unknown("the --capabilities output did not all arrive".to_string())
+        }
+        Outcome::Unsettled { err, .. } => Capability::Unknown(err.to_string()),
     }
 }
 
@@ -3269,7 +3296,10 @@ fn metal_capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str)
         } => lacks(format!("it cannot be run ({err})")),
         Outcome::SpawnFailed { err, .. } => Capability::Unknown(err.to_string()),
         Outcome::TimedOut { .. } => Capability::Unknown("--capabilities timed out".to_string()),
-        Outcome::Unsettled(e) => Capability::Unknown(e.to_string()),
+        Outcome::Incomplete { .. } => {
+            Capability::Unknown("the --capabilities output did not all arrive".to_string())
+        }
+        Outcome::Unsettled { err, .. } => Capability::Unknown(err.to_string()),
     }
 }
 
@@ -7889,6 +7919,24 @@ mod server_need_tests {
                 ),
                 Capability::Unknown(_)
             ));
+            // Output that did not all arrive is no verdict: a cut-short listing read as a whole
+            // one declined SP1 for good on a server that lists everything.
+            for stdout in ["", "socket-from-env\n", listed] {
+                for success in [true, false] {
+                    assert!(matches!(
+                        capability_of(
+                            server,
+                            Outcome::Incomplete {
+                                success,
+                                stderr: String::new()
+                            },
+                            stdout,
+                            needs
+                        ),
+                        Capability::Unknown(_)
+                    ));
+                }
+            }
         }
         // The Windows worker asks for nothing of the executor's.
         assert_eq!(

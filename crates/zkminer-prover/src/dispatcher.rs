@@ -2832,7 +2832,9 @@ fn nvidia_smi_query_outcome(query: &str, device_index: u32) -> Result<String, bo
     );
     match outcome {
         zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. } => Ok(stdout),
-        zkminer_prover_protocol::proc::Outcome::TimedOut { .. } => Err(true),
+        // Output that did not all arrive took the whole timeout too: the same stall.
+        zkminer_prover_protocol::proc::Outcome::TimedOut { .. }
+        | zkminer_prover_protocol::proc::Outcome::Incomplete { .. } => Err(true),
         _ => Err(false),
     }
 }

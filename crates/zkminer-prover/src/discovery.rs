@@ -635,6 +635,17 @@ fn detect_nvidia_via_smi() -> Option<Vec<DetectedGpu>> {
         GPU_TOOL_TIMEOUT,
         256 * 1024,
     );
+    nvidia_gpus_from_smi(&outcome, &stdout)
+}
+
+/// The NVIDIA GPUs in `nvidia-smi --query-gpu=index,name,pci.bus_id,compute_cap`'s answer
+/// (`outcome`, `stdout`), or `None` when it gave none to read (the caller falls back). Only a
+/// whole answer (`Ran`) is read: one whose output did not all arrive (`Incomplete`) is no answer,
+/// never an empty listing.
+fn nvidia_gpus_from_smi(
+    outcome: &zkminer_prover_protocol::proc::Outcome,
+    stdout: &str,
+) -> Option<Vec<DetectedGpu>> {
     if !matches!(
         outcome,
         zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
@@ -4859,6 +4870,31 @@ mod tests {
         assert!(is_discrete_intel_device_id(0x0bd5));
         assert!(!is_discrete_intel_device_id(0x7d55));
         assert!(!is_discrete_intel_device_id(0xa7a0));
+    }
+
+    /// An `nvidia-smi` listing whose output did not all arrive is no answer (the caller falls
+    /// back), never an empty listing: read as one, a host with NVIDIA cards started no CUDA worker
+    /// for the whole run. A whole answer is read as it stands, an empty one included.
+    #[test]
+    fn an_unfinished_nvidia_smi_listing_is_no_answer() {
+        use zkminer_prover_protocol::proc::Outcome;
+        let line = "0, NVIDIA GeForce RTX 5090, 00000000:01:00.0, 12.0\n";
+        let cut = || Outcome::Incomplete {
+            success: true,
+            stderr: String::new(),
+        };
+        let whole = || Outcome::Ran {
+            success: true,
+            code: Some(0),
+            stderr: String::new(),
+        };
+        assert!(nvidia_gpus_from_smi(&cut(), "").is_none());
+        assert!(nvidia_gpus_from_smi(&cut(), line).is_none());
+        assert_eq!(nvidia_gpus_from_smi(&whole(), "").map(|g| g.len()), Some(0));
+        let gpus = nvidia_gpus_from_smi(&whole(), line).unwrap();
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].pci_bus_id, "0000:01:00.0");
+        assert_eq!(gpus[0].compute_cap, Some((12, 0)));
     }
 
     /// `PATH`'s empty and relative entries (below the miner's current directory) are not searched

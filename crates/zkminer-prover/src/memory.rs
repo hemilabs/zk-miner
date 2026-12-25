@@ -1044,7 +1044,9 @@ pub fn cap_process_memory(pid: u32, unit_hint: &str, max_bytes: u64) -> Result<S
         "0",
     ]);
     match zkminer_prover_protocol::proc::output_with_timeout(&mut cmd, CAP_TIMEOUT, 16 * 1024) {
-        zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. } => Ok(unit),
+        // The exit status is the answer: nothing reads busctl's output, whole or not.
+        zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. }
+        | zkminer_prover_protocol::proc::Outcome::Incomplete { success: true, .. } => Ok(unit),
         other => Err(other.describe()),
     }
 }
