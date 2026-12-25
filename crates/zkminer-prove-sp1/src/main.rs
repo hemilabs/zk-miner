@@ -3348,13 +3348,14 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// uninterruptible sleep, on exactly the sick host this check exists to characterise.
 const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// When this worker started. The host starts its clock on the Hello handshake once it has started
-/// the worker, so the handshake's probes count their time from here
-/// ([`handshake_probe_timeout`]).
+/// When this worker's `main` began. The host starts its clock (`HANDSHAKE_TIMEOUT`) as it sends the
+/// Hello, once it has started the worker, so the handshake's probes count their time from here
+/// ([`handshake_probe_timeout`]), what `main` does before it reads the Hello included.
 static WORKER_STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// Kept from the handshake's budget for the answer: writing it, the host reading it, and the
-/// moments between this worker's start and the host's Hello.
+/// Kept from the handshake's budget for what this worker's clock does not see: writing the answer
+/// and the host reading it, and the time the host's clock ran before `main` began (the loader's,
+/// after the host started the worker and sent the Hello).
 const HANDSHAKE_ANSWER_RESERVE: Duration = Duration::from_millis(500);
 
 /// Kept from the handshake's budget for each probe's own spawn, which the runner does not bound
