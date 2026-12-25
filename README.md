@@ -1112,7 +1112,7 @@ Worth knowing:
   copy nssm.exe "C:\Program Files\zkminer\"
   cd "C:\Program Files\zkminer"
   .\nssm install zkminer "C:\Program Files\zkminer\zkminer.exe" run --headless
-  .\nssm set zkminer ObjectName .\zkminer <password>
+  .\nssm edit zkminer
   .\nssm set zkminer AppStopMethodConsole 3900000
   .\nssm set zkminer AppExit Default Restart
   .\nssm set zkminer AppExit 0 Exit
@@ -1126,6 +1126,17 @@ Worth knowing:
   New-EventLog -LogName Application -Source zkminer
   sc.exe privs zkminer SeChangeNotifyPrivilege/SeCreateGlobalPrivilege/SeIncreaseWorkingSetPrivilege
   ```
+
+  `net user zkminer * /add` asks for the new account's password at a prompt, and `nssm edit
+  zkminer` opens NSSM's dialog: on its Log on tab choose "This account", enter `.\zkminer` and
+  that password twice, and press "Edit service" (NSSM then also grants the account "Log on as a
+  service"). Do not give the password as an argument (`nssm set zkminer ObjectName .\zkminer
+  <password>`): PowerShell keeps every line typed in the administrator's history file
+  (`ConsoleHost_history.txt`), where any program the administrator runs can read it, and that
+  password is all that stands between those programs and the miner's key file. Where there is no
+  desktop for the dialog (PowerShell remoting), ask for it at a prompt instead: `$c =
+  Get-Credential .\zkminer`, then `.\nssm set zkminer ObjectName .\zkminer
+  ($c.GetNetworkCredential().Password)`, which keeps it out of the history.
 
   A local account's password expires after 42 days by default, and a service whose password has
   expired fails to log on at its next start: nothing runs, and every lock kept for that start is
@@ -1254,8 +1265,8 @@ Worth knowing:
      - **Rotate.** While still LocalSystem, `psexec -s ... unstake --all`, `withdraw` 7 days on,
        move the HEMI, and only then delete the old copy; give the new account a new key
        (`zkminer init --generate-key` as the account).
-  5. Only then change the account (`nssm set zkminer ObjectName .\zkminer <password>`) and
-     `nssm start zkminer`.
+  5. Only then change the account (`nssm edit zkminer`, Log on tab, as above: the password is
+     typed into the dialog, not on a command line) and `nssm start zkminer`.
 
   A LocalSystem service upgraded in place to this build while it holds locks does not prove
   them: it holds them and releases each one near its cutoff (above), then exits with the refusal

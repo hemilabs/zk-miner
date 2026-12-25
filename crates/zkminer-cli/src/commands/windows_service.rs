@@ -175,10 +175,15 @@ pub(crate) fn password_finding(account: &str, state: Password, now: u64) -> Opti
         "As an administrator: `Set-LocalUser -Name {account} -PasswordNeverExpires $true` (or \
          `wmic useraccount where name='{account}' set PasswordExpires=false`)"
     );
+    // The new password goes into NSSM's dialog, never onto a command line: PowerShell keeps
+    // every line typed in the administrator's history file, and that password is what stands
+    // between the administrator's other programs and the miner's key file.
     let reset = format!(
         "Reset it (`net user {account} *`), set it never to expire \
          (`Set-LocalUser -Name {account} -PasswordNeverExpires $true`), and give the service the \
-         new password (`nssm set <service> ObjectName .\\{account} <password>`)"
+         new password in NSSM's dialog (`nssm edit <service>`, Log on tab, This account \
+         .\\{account}); do not type the password on a command line, which the shell's history \
+         keeps"
     );
     match state {
         Password::NeverExpires => None,
