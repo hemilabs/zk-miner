@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::cgroup::{cgroup2_mount, parse_keyed};
 use crate::probe::{expected_checks, ProbeArgs, ProfileKind};
 use crate::{
-    delegated_root, prepare_command, Cgroup, CgroupSpec, Check, Profile, SandboxMode,
+    delegated_root, foreign, prepare_command, Cgroup, CgroupSpec, Check, Profile, SandboxMode,
     SelfTestReport,
 };
 
@@ -34,9 +34,32 @@ const READY_TIMEOUT: Duration = Duration::from_secs(20);
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// A name for what only this user can make (a cgroup below the miner's delegated root, a file in
+/// a private directory): unique, and no secret. Names in places other users share are
+/// [`foreign::random_name`]'s.
 fn unique(purpose: &str) -> String {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("selftest-{}-{n}-{purpose}", std::process::id())
+}
+
+/// A new directory of this user's alone (mode 0700) in the system's temporary directory, which
+/// every local user can write to: under a name none of them can know beforehand, and if one is
+/// taken all the same (`EEXIST`), under another. With a predictable name, another user who made it
+/// first failed the self-test for as long as the name stayed.
+fn private_dir(purpose: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::temp_dir();
+    foreign::with_fresh_name(
+        || foreign::random_name(&format!("zkminer-selftest-{purpose}")),
+        |name| {
+            let dir = base.join(name);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map(|()| dir)
+        },
+    )
+    .into_result("a private directory for the sandbox self-test")
 }
 
 struct Recorder {
@@ -111,9 +134,7 @@ struct BrokerFixture {
 
 impl BrokerFixture {
     fn new() -> std::io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        let dir = std::env::temp_dir().join(unique("broker"));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let dir = private_dir("broker")?;
         let fx = BrokerFixture {
             endpoints: dir.join("endpoints.toml"),
             spool: dir.join("spool"),
@@ -141,9 +162,8 @@ struct MetaFixture {
 
 impl MetaFixture {
     fn new() -> std::io::Result<Self> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let dir = std::env::temp_dir().join(unique("inherited"));
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir("inherited")?;
         let file = dir.join("w");
         std::fs::write(
             &file,
@@ -469,10 +489,22 @@ fn checks_probe(
     let deny = TcpListener::bind("127.0.0.1:0").map_err(s)?;
     let deny_port = deny.local_addr().map_err(s)?.port();
 
-    // An abstract Unix socket the parent listens on, reachable from outside the sandbox.
-    let abstract_name = unique("abstract");
+    // An abstract Unix socket the parent listens on, reachable from outside the sandbox. The
+    // abstract namespace is every local user's: the name is one no other user can know before it
+    // is bound, and one that is taken all the same (`EADDRINUSE`) is passed over for another.
+    let mut abstract_name = String::new();
+    let unix = foreign::with_fresh_name(
+        || foreign::random_name("zkminer-selftest"),
+        |name| {
+            let addr = SocketAddr::from_abstract_name(name.as_bytes())?;
+            let listener = UnixListener::bind_addr(&addr)?;
+            abstract_name = name.to_string();
+            Ok(listener)
+        },
+    )
+    .into_result("an abstract socket for the sandbox self-test")
+    .map_err(s)?;
     let addr = SocketAddr::from_abstract_name(abstract_name.as_bytes()).map_err(s)?;
-    let unix = UnixListener::bind_addr(&addr).map_err(s)?;
     let control = UnixStream::connect_addr(&addr);
     r.check(
         "abstract_socket_reachable_unsandboxed",
@@ -604,12 +636,17 @@ fn checks_probe(
     };
     let (on_deny, on_listen) = (pending(&deny), pending(&listen));
     let want_listen = usize::from(is_broker);
+    // The ports are open to every local user: a connection too many is held against the sandbox
+    // only where the probe did not itself see each of its attempts refused (`foreign`).
+    let probe_clean = foreign::probe_passed_everything(status.is_some_and(|s| s.success()), &out);
+    let (untouched, note) =
+        foreign::listeners_untouched(on_deny, on_listen, want_listen, probe_clean);
     r.check(
         "listeners_untouched",
-        on_deny == 0 && on_listen == want_listen,
+        untouched,
         format!(
             "127.0.0.1:{deny_port} accepted {on_deny} connections (want 0), 127.0.0.1:{listen_port} \
-             accepted {on_listen} (want {want_listen})"
+             accepted {on_listen} (want {want_listen}){note}"
         ),
     );
     drop((listen, deny, unix));
