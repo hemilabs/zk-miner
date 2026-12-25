@@ -1480,8 +1480,8 @@ Worth knowing:
   `zkminer stop --wait` (as the service account) first. Under a service logon a Ctrl+C is only
   ever a drain request: one that comes while a stop is already under way (`nssm stop` after
   `zkminer stop`, a restart of Windows during a drain) changes nothing, where an interactive
-  miner's second Ctrl+C abandons; `zkminer stop --abandon` still releases everything. To upgrade: `nssm stop zkminer` (it
-  waits for the drain), replace the files, `nssm start zkminer`.
+  miner's second Ctrl+C abandons; `zkminer stop --abandon` still releases everything. To
+  upgrade: `nssm stop zkminer` (it waits for the drain), replace the files, `nssm start zkminer`.
 - **Back the key up, but not as a plain file in a synced folder.** The key file is the only
   copy: stake and payouts belong to it. Put the key in a password manager, or copy the file to a
   removable drive you keep offline, and label that copy (a bare key file says nothing of what it
