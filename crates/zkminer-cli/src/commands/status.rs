@@ -79,12 +79,20 @@ pub(crate) fn held_locks(
             String::new()
         }
     ));
-    let harmful = running == Some(false) && !live.is_empty();
+    // Past its cutoff with no miner here, a lock is being slashed unless it was settled first: as
+    // much a reason to look as one still ahead (the alert must not go quiet exactly then).
+    let harmful = running == Some(false) && (!live.is_empty() || past > 0);
     match running {
         Some(true) => lines.push("Miner:          running here, driving them".to_string()),
-        Some(false) if live.is_empty() => {
+        Some(false) if live.is_empty() && past == 0 => {
             lines.push("Miner:          not running here".to_string())
         }
+        Some(false) if live.is_empty() => lines.push(format!(
+            "Miner:          [!] NOT running here, and {past} lock(s) passed their cutoff with none \
+             running: each is slashed unless it was fulfilled or released in time. Start the \
+             miner to settle them (it clears what was settled), and check `zkminer status \
+             --locks`"
+        )),
         Some(false) => lines.push(format!(
             "Miner:          [!] NOT running here: nothing drives them{by}, or they are slashed"
         )),
@@ -965,6 +973,22 @@ mod tests {
         );
         let unread = held_locks(&Err("denied".into()), now, Some(false));
         assert!(unread.lines[0].contains("unknown") && !unread.harmful);
+        // Every lock past its cutoff and no miner: still harmful (they are being slashed unless
+        // they were settled), not "none" and exit 0.
+        let mut j = JobJournal::default();
+        j.record_claim_intent(B256::repeat_byte(3), now - 600, None);
+        let past = held_locks(&Ok(j), now, Some(false));
+        assert!(past.harmful, "{:?}", past.lines);
+        assert!(
+            past.lines[1].contains("1 lock(s) passed their cutoff") && past.lines[1].contains("Start the"),
+            "{:?}",
+            past.lines
+        );
+        assert_eq!(exit_code(&past, &pages_report(&std::env::temp_dir().join("zkminer-sl1-none"), false)), 2);
+        // With a miner running, it settles them: not harmful.
+        let mut j = JobJournal::default();
+        j.record_claim_intent(B256::repeat_byte(3), now - 600, None);
+        assert!(!held_locks(&Ok(j), now, Some(true)).harmful);
     }
 
     /// W6-XS-3: `status` reads the side file a held-locks-only miner writes and says so, counts

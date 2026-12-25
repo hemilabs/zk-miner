@@ -284,9 +284,12 @@ pub(crate) fn describe(a: &Action, margin: u64) -> String {
             earliest,
         } => format!(
             "PAGE: CHAIN-UNREACHABLE — no successful chain read for {secs}s while holding {locks} \
-             lock(s) (earliest cutoff {}); they can be neither fulfilled nor released until it \
-             returns, and each is slashed in full at its cutoff plus grace. Check this host's link \
-             and the RPC endpoint ([chain] rpc_url)",
+             lock(s) (earliest cutoff {}: its slash opens then; the grace is already in it); they \
+             can be neither fulfilled nor released until the chain answers, and each still held at \
+             its cutoff is slashed in full. Check this host's link and the RPC endpoint ([chain] \
+             rpc_url). A restart with the same endpoint gains nothing. If the endpoint stays down, \
+             move to a working one early: `zkminer stop --keep-locks`, change [chain] rpc_url, \
+             start again (a start may prove the held locks again, which takes their proving time)",
             if *earliest == 0 {
                 "unknown".to_string()
             } else {
@@ -1209,6 +1212,10 @@ mod tests {
         );
         assert!(u.starts_with("PAGE: CHAIN-UNREACHABLE — no successful chain read for 90s"));
         assert!(u.contains("neither fulfilled nor released"));
+        // The cutoff is the slash time (the journal's cutoff has the grace in it), and the page
+        // says what to do and what a restart buys.
+        assert!(!u.contains("cutoff plus grace") && u.contains("slash opens then"), "{u}");
+        assert!(u.contains("stop --keep-locks") && u.contains("same endpoint gains nothing"), "{u}");
         let r = describe(
             &Action::AtRisk {
                 job: B256::repeat_byte(1),

@@ -203,7 +203,7 @@ pub(super) fn unreachable_page(record: &OnRecord, secs: u64, why: &str) -> Strin
     format!(
         "PAGE: CHAIN-UNREACHABLE — the miner has not reached the chain for {secs}s since it \
          started ({why}), with {}: nothing can be fulfilled or released until it answers, and a \
-         lock still held at its cutoff plus grace is slashed in full. Still trying, every {}s at \
+         lock still held at its cutoff (the grace is in it) is slashed in full. Still trying, every {}s at \
          most. Check this host's link and the RPC endpoint ([chain] rpc_url); `zkminer stop \
          --keep-locks` (or Ctrl+C) exits keeping the locks",
         what(record),
