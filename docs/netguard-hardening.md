@@ -735,9 +735,12 @@ Exceeded only for packets they forward (RFC 1812 5.3.1), not for their own addre
 through policy routing or a VRF leak; (3) the real connection follows the probe's path (the pin;
 a stateless per-packet balancer, a transient loop or a route change can still break it); (4) the
 kernel's matching of the ICMP error to the probe (on macOS through a private `TCP_INFO` layout).
-"Within `N` hops" means `N - 1` TTL-decrementing routers before the destination. Boxes that hide
-hops (a double NAT behind the ISP's router, a VM's NAT, a VPN, a userspace NAT64) move the limit:
-`near_hop_limit` 2 then does not reach the ISP's first box. The default stays 2 (raising it
+"Within `N` hops" means `N - 1` TTL-decrementing routers before the destination. Boxes that route
+and hide hops (a double NAT behind the ISP's router, a VM's NAT that routes, a VPN, a userspace
+NAT64) move the limit: `near_hop_limit` 2 then does not reach the ISP's first box. A VM's NAT that
+re-creates each connection from the host (desktop hypervisors' NAT mode: VirtualBox, VMware
+Workstation or Fusion, Parallels Desktop) answers every probe itself: every destination is near
+there, at any limit (`zkminer doctor` asks a real path). The default stays 2 (raising it
 refuses more far destinations on paths with silent hops). Paths whose first hops send no Time
 Exceeded refuse every destination.
 

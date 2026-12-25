@@ -64,10 +64,14 @@
 //! own addresses reached through policy routing or a VRF leak; (3) the real connection follows
 //! the probe's path (the pin above; a stateless per-packet balancer, a transient loop or a route
 //! change in between can still break it); (4) the kernel's matching of the ICMP error to the probe
-//! (on macOS through a private `TCP_INFO` layout). A box that hides hops (double NAT behind the
-//! ISP's router, a VM's NAT, a VPN, a userspace NAT64) moves the limit: `near_hop_limit` 2 then
-//! does not reach the ISP's first box. Paths whose first hops send no Time Exceeded are refused,
-//! every destination on them.
+//! (on macOS through a private `TCP_INFO` layout). A box that routes and hides hops (double NAT
+//! behind the ISP's router, a VPN, a userspace NAT64, a hypervisor's NAT that routes the guest's
+//! packets) moves the limit: `near_hop_limit` 2 then does not reach the ISP's first box. A NAT
+//! that re-creates each connection from the host instead (the NAT mode of desktop hypervisors
+//! such as VirtualBox, VMware Workstation or Fusion and Parallels Desktop) answers every probe
+//! itself, at any hop limit: every destination is near and refused, whatever the limit
+//! (`zkminer doctor` runs the decision on the real path and says so). Paths whose first hops send
+//! no Time Exceeded are refused, every destination on them.
 //!
 //! **macOS.** A process that Local Network privacy has not been granted to gets `EHOSTUNREACH` at
 //! once for a connection into a directly attached network, before any packet is sent (as does a

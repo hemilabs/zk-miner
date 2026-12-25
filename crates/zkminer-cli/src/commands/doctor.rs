@@ -3,7 +3,9 @@
 //! Each check the miner makes before it claims, run once and printed with a verdict: the config and
 //! key, the chain and the deployment, gas and stake, and card by card what this host can prove (the
 //! same table `zkminer run` prints at startup). Signs and sends nothing, and starts no worker, so it
-//! is safe beside a running miner.
+//! is safe beside a running miner: what goes out is read-only RPC calls and, in public mode, the
+//! near-hop probes the miner sends before every requester connection, to Cloudflare's and
+//! Google's public resolvers (port 443; no data is written).
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -1452,11 +1454,17 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
              nothing)",
         );
     }
-    if let Some((level, detail)) = near_hop_finding(
-        config.dev.private_network,
-        zkminer_chain::programs::near_hop_supported(),
-    ) {
+    let supported = zkminer_chain::programs::near_hop_supported();
+    let can_probe = supported.is_ok();
+    if let Some((level, detail)) = near_hop_finding(config.dev.private_network, supported) {
         report.say(level, "network guard", detail);
+    }
+    // Public mode, and the check can run here: what it finds on this host's real paths (an
+    // `[egress]` the miner would refuse is the config's own finding).
+    if can_probe && !config.dev.private_network {
+        if let Ok(options) = config.egress_facts_options() {
+            near_hop_path_checks(report, options.near_hop_limit);
+        }
     }
 }
 
@@ -1499,6 +1507,131 @@ fn near_hop_finding(
                  Arweave downloads, artifact publish): {why}"
             ),
         )),
+    }
+}
+
+/// The far addresses the near-hop path check asks about, per family: Cloudflare's and Google's
+/// public resolvers on port 443, which the miner reaches anyway (the public-address reflector and
+/// the DNS-over-HTTPS resolvers). The second is asked only when the first looks near, to tell one
+/// address that something on the network answers for from every destination looking near.
+const NEAR_HOP_TARGETS: [(&str, [&str; 2]); 2] = [
+    ("IPv4", ["1.1.1.1:443", "8.8.8.8:443"]),
+    (
+        "IPv6",
+        ["[2606:4700:4700::1111]:443", "[2001:4860:4860::8888]:443"],
+    ),
+];
+
+/// The network guard's near-hop decision, as it runs before every requester connection, on this
+/// host's real path to a far address of each family it routes ([`NEAR_HOP_TARGETS`]), and what
+/// it means ([`near_hop_path_finding`]): that the platform can run the probes says nothing of
+/// what they find on the way out (a virtual machine's NAT adapter answers every one of them).
+/// Blocking: a few seconds, both families at once.
+fn near_hop_path_checks(report: &mut Report, hops: u8) {
+    use zkminer_netguard::nearhop::{decide, TtlProbe, Verdict};
+    let found: Vec<(String, (Level, String))> = std::thread::scope(|s| {
+        let runs: Vec<_> = NEAR_HOP_TARGETS
+            .iter()
+            .map(|(family, [first, second])| {
+                s.spawn(move || {
+                    let first: std::net::SocketAddr = first.parse().ok()?;
+                    let second: std::net::SocketAddr = second.parse().ok()?;
+                    if !routed(first) {
+                        return None;
+                    }
+                    let verdict = decide(&TtlProbe, first, hops);
+                    let then = matches!(verdict, Verdict::Near(_))
+                        .then(|| decide(&TtlProbe, second, hops));
+                    let finding =
+                        near_hop_path_finding(hops, first, &verdict, second, then.as_ref());
+                    Some((format!("near-hop path ({family})"), finding))
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|r| r.join().ok().flatten())
+            .collect()
+    });
+    for (what, (level, detail)) in found {
+        report.say(level, &what, detail);
+    }
+}
+
+/// Whether this host routes `addr`'s family toward it: a UDP socket connected to it (nothing is
+/// sent).
+fn routed(addr: std::net::SocketAddr) -> bool {
+    let any: std::net::SocketAddr = if addr.is_ipv6() {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    std::net::UdpSocket::bind(any)
+        .and_then(|s| s.connect(addr))
+        .is_ok()
+}
+
+/// What the near-hop decision found on the path to `first` (`verdict`), and to `second` (`then`,
+/// asked only when `first` looked near), for the operator. Every destination looks near behind a
+/// NAT that re-creates each connection from the host (a desktop hypervisor's NAT adapter, a proxy
+/// VPN): every requester connection is then refused, at any `near_hop_limit`. A path whose
+/// routers send no "time exceeded" refuses every destination too. Pure.
+fn near_hop_path_finding(
+    hops: u8,
+    first: std::net::SocketAddr,
+    verdict: &zkminer_netguard::nearhop::Verdict,
+    second: std::net::SocketAddr,
+    then: Option<&zkminer_netguard::nearhop::Verdict>,
+) -> (Level, String) {
+    use zkminer_netguard::nearhop::{only_silence, Verdict};
+    let (a, b) = (first.ip(), second.ip());
+    match (verdict, then) {
+        (Verdict::Far(e), _) => (
+            Level::Pass,
+            format!(
+                "{a} is farther than {hops} hops (a router at hop {} said a probe ran out of \
+                 hops): requester connections pass the near-hop check on this path",
+                e.ttl
+            ),
+        ),
+        (Verdict::Near(how), Some(Verdict::Near(_))) => (
+            Level::Warn,
+            format!(
+                "every requester connection will be refused as near (ELF, IPFS and Arweave \
+                 downloads, artifact publish), so the miner claims no job whose ELF it must \
+                 download: {a} and {b} both answered a probe limited to {hops} hops ({how}). \
+                 Every destination looks that near behind a NAT that re-creates each connection \
+                 from the host: a virtual machine whose network adapter is in NAT mode \
+                 (VirtualBox, VMware Workstation or Fusion, Parallels Desktop), a proxy VPN, a \
+                 transparent proxy. Give the virtual machine a bridged network adapter, or run \
+                 the miner on the host itself; no setting helps (a higher [egress] \
+                 near_hop_limit refuses more, not less)"
+            ),
+        ),
+        (Verdict::Near(how), _) => (
+            Level::Warn,
+            format!(
+                "{a} answered a probe limited to {hops} hops ({how}), and {b} did not: something \
+                 on this network answers for {a}, and requester connections to it are refused; \
+                 other destinations are judged one by one"
+            ),
+        ),
+        (Verdict::NoEvidence(why), _) if only_silence(why) => (
+            Level::Warn,
+            format!(
+                "no router past {hops} hops on the path to {a} said a probe ran out of hops (an \
+                 ICMP \"time exceeded\"), and silence is not taken as far: where that is so \
+                 every time, every requester connection is refused (paths whose routers send \
+                 none, as cloud servers such as EC2 have, are not supported for now). Run doctor \
+                 again to tell a rate-limited router from one that never answers"
+            ),
+        ),
+        (Verdict::NoEvidence(why) | Verdict::Failed(why), _) => (
+            Level::Warn,
+            format!(
+                "the near-hop check could not tell how near {a} is ({why}): requester \
+                 connections whose path looks the same are refused"
+            ),
+        ),
     }
 }
 
@@ -2223,6 +2356,81 @@ mod tests {
         // This host's own answer: Linux, macOS and Windows run public mode.
         let here = near_hop_finding(false, zkminer_chain::programs::near_hop_supported());
         assert!(here.is_none(), "{here:?}");
+    }
+
+    /// What doctor says of the near-hop decision on a real path. Far passes. Both far addresses
+    /// near (a virtual machine's NAT adapter, which answers every probe itself) says every
+    /// requester connection is refused, why, and what to change; one near address alone is that
+    /// address's; silence says what it means; a failure says it could not tell.
+    #[test]
+    fn doctor_says_what_the_near_hop_check_finds_on_a_real_path() {
+        use zkminer_netguard::nearhop::{rule, FarEvidence, Obs, ProbeOutcome, Verdict};
+        let a: std::net::SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let b: std::net::SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let far = Verdict::Far(FarEvidence {
+            ttl: 3,
+            from: "100.64.0.1".parse().unwrap(),
+            local: None,
+        });
+        let near = Verdict::Near("accepted a connection");
+        let (level, text) = near_hop_path_finding(2, a, &far, b, None);
+        assert_eq!(level, Level::Pass, "{text}");
+        let (level, text) = near_hop_path_finding(2, a, &near, b, Some(&near));
+        assert_eq!(level, Level::Warn);
+        for part in [
+            "every requester connection will be refused",
+            "1.1.1.1 and 8.8.8.8 both answered a probe limited to 2 hops",
+            "VirtualBox",
+            "bridged network adapter",
+            "near_hop_limit refuses more",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let (level, text) = near_hop_path_finding(2, a, &near, b, Some(&far));
+        assert_eq!(level, Level::Warn);
+        assert!(!text.contains("every requester connection"), "{text}");
+        assert!(text.contains("answers for 1.1.1.1"), "{text}");
+        // Silence, worded as the rule words it.
+        let silent: Vec<Obs> = (2..=4)
+            .map(|ttl| Obs {
+                ttl,
+                outcome: ProbeOutcome::TimedOut,
+                local: None,
+            })
+            .collect();
+        let (level, text) = near_hop_path_finding(2, a, &rule(a.ip(), 2, &silent), b, None);
+        assert_eq!(level, Level::Warn);
+        assert!(
+            text.contains("time exceeded") && text.contains("EC2"),
+            "{text}"
+        );
+        let failed = Verdict::Failed("a probe failed: no buffer".into());
+        let (level, text) = near_hop_path_finding(2, a, &failed, b, None);
+        assert_eq!(level, Level::Warn);
+        assert!(text.contains("could not tell how near 1.1.1.1"), "{text}");
+    }
+
+    /// This host's real paths (sends the near-hop probes to Cloudflare's and Google's resolvers,
+    /// as the miner does before a requester connection; run by hand): one line per family it
+    /// routes, whatever the path is like.
+    /// `cargo test -p zkminer-cli --lib -- --ignored doctor_asks_the_near_hop_check`
+    #[test]
+    #[ignore = "sends probes to public addresses"]
+    fn doctor_asks_the_near_hop_check_about_this_hosts_paths() {
+        let mut report = Report::default();
+        near_hop_path_checks(&mut report, 2);
+        for line in &report.lines {
+            eprintln!("{line:?}");
+        }
+        let routed_families = NEAR_HOP_TARGETS
+            .iter()
+            .filter(|(_, [first, _])| routed(first.parse().unwrap()))
+            .count();
+        assert_eq!(report.lines.len(), routed_families, "{:?}", report.lines);
+        assert!(report
+            .lines
+            .iter()
+            .all(|l| l.1.starts_with("near-hop path (")));
     }
 
     /// A report line prints nothing a terminal would act on, whatever its source: an RPC's error

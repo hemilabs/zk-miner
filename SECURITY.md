@@ -244,9 +244,16 @@ Every connection a requester can cause goes through one guard
   leak; (3) the real connection follows the probe's path (the pin above; a stateless per-packet
   balancer, a transient loop or a route change in between can still break it); (4) the
   kernel's matching of the ICMP error to the probe (on macOS through a private `TCP_INFO`
-  layout). A box that hides hops (a second NAT router behind the ISP's, a VM's NAT, a VPN, a
-  userspace NAT64) moves the limit: at `near_hop_limit` 2 it then does not reach the ISP's first
-  box. Paths whose first hops send no "time exceeded" refuse every destination. **On Windows**
+  layout). A box that routes and hides a hop (a second NAT router behind the ISP's, a VPN, a
+  userspace NAT64, a hypervisor's NAT that routes the guest's packets) moves the limit: at
+  `near_hop_limit` 2 it then does not reach the ISP's first box. A NAT that re-creates each
+  connection from the host instead (the NAT mode of desktop hypervisors such as VirtualBox,
+  VMware Workstation or Fusion and Parallels Desktop) answers every probe itself, at any hop
+  limit: every destination is near, and every requester connection is refused, at any
+  `near_hop_limit`; give such a virtual machine a bridged adapter. `zkminer doctor` runs the
+  decision on the real path (to `1.1.1.1:443`, and `8.8.8.8:443` when that looks near) and says
+  which case the host is in. Paths whose first hops send no "time exceeded" refuse every
+  destination. **On Windows**
   TCP does not end a connect on a router's Time Exceeded (measured on Windows 11 with
   `TCP_FAIL_CONNECT_ON_ICMP_ERROR` / `TCP_ICMP_ERROR_INFO`: every hop-limited SYN to a public
   host times out, though `tracert` shows the routers answer). So beside each hop-limited SYN the
@@ -1521,9 +1528,11 @@ no second one):
     sequence number.
   - **Definitional cases read far**, as they did before the S3 review: a router reached on its
     own addresses through policy routing or a VRF leak (it sends "time exceeded" for its own
-    address), a userspace NAT64 (tayga) that uses several hop-limit units in one box, a VM's
-    NAT or a second NAT router that hides a hop (at the default limit the ISP's first box is
-    then far), a carrier-grade NAT hairpinning to the operator's own port mapping (PCP), a
+    address), a userspace NAT64 (tayga) that uses several hop-limit units in one box, a second
+    NAT router or a VM's NAT that routes, hiding a hop (at the default limit the ISP's first box
+    is then far; a VM's NAT that re-creates each connection from the host makes every
+    destination near instead, above), a carrier-grade NAT hairpinning to the operator's own port
+    mapping (PCP), a
     transient routing loop, a stateless per-packet balancer that sends the connection another
     way than the probe.
   - **Silent paths refuse.** A path whose routers at hops `N` to `N+2` send no "time exceeded"
