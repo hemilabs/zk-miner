@@ -247,7 +247,7 @@ pub async fn run(config_path: Option<&std::path::Path>, headless: bool) -> Resul
         }
     }
 
-    zkminer_tui::start_benchmark_if_incomplete(&state, !headless).await;
+    zkminer_tui::start_benchmark_if_incomplete(&state, !headless, None).await;
 
     // Spawn background tasks
     let block_handle = tokio::spawn(block_ticker(state.clone()));

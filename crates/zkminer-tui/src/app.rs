@@ -1084,7 +1084,16 @@ fn report_unusable_benchmark(
 /// Benchmarks the GPUs, in the background, if the saved results don't cover every card and prover
 /// this miner started. `show` opens the Benchmark screen for it. Call before the miner can claim:
 /// `startup_benchmark_pending` holds claims back until the cards are free.
-pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
+///
+/// `held_first`: the locks this start must drive (kept across a restart) are proven first, and the
+/// benchmark starts once it resolves. A benchmark takes every card for its whole suite (minutes; over
+/// half an hour on some cards), and a kept lock waiting behind it can run out of time and be released
+/// at the penalty. New claims wait for both.
+pub async fn start_benchmark_if_incomplete(
+    state: &SharedState,
+    show: bool,
+    held_first: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+) {
     use zkminer_prover::engine;
 
     let targets = engine::worker_pool()
@@ -1109,8 +1118,33 @@ pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
             }
             StartupBenchmark::Run(missing) => missing,
         };
-        s.benchmark_running = true;
         s.startup_benchmark_pending = true;
+        if held_first.is_some() {
+            let message = format!(
+                "Benchmark: no saved results for {}; it runs once the locks kept from the last run \
+                 are proven (it takes every card). New claims wait for it",
+                pairs_text(&missing)
+            );
+            tracing::info!("{message}");
+            s.add_log_logged(LogLevel::Info, message);
+            drop(s);
+            let state = state.clone();
+            tokio::spawn(async move {
+                if let Some(first) = held_first {
+                    first.await;
+                }
+                {
+                    let mut s = state.write().await;
+                    s.add_log_logged(
+                        LogLevel::Info,
+                        "Benchmarking: the locks kept from the last run are proven",
+                    );
+                }
+                spawn_startup_benchmark(state);
+            });
+            return;
+        }
+        s.benchmark_running = true;
         if show {
             s.return_to_setup_after_benchmark = s.current_screen == Screen::Setup;
             s.current_screen = Screen::Benchmark;
@@ -1124,6 +1158,12 @@ pub async fn start_benchmark_if_incomplete(state: &SharedState, show: bool) {
     }
 
     let state = state.clone();
+    spawn_startup_benchmark(state);
+}
+
+/// The start-up benchmark's run, in a task of its own: every card, then claims are let go. Every
+/// start path spawns it (at once, or after the kept locks' proofs).
+fn spawn_startup_benchmark(state: SharedState) {
     tokio::spawn(async move {
         // Run in a task of its own: a panic in it ends that task, not this one, and the hold it
         // put on claims is lifted here either way. It used to stay for the process's life.

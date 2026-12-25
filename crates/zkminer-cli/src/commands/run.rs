@@ -4098,6 +4098,44 @@ fn note_post_claim_divergence_for(
     slash_latch::save_breaker(record);
 }
 
+/// The jobs of `journal` whose proof is still ahead: an entry not yet at its fulfil.
+fn proofs_ahead(journal: &crate::journal::JobJournal) -> std::collections::HashSet<B256> {
+    journal
+        .entries
+        .iter()
+        .filter(|(_, e)| e.state != crate::journal::JournalState::Fulfilling)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// How often [`held_locks_proven`] looks at the journal.
+const HELD_PROVEN_POLL: Duration = Duration::from_secs(5);
+
+/// Resolves once every lock the journal holds now has its proof (its entry is gone, or at its
+/// fulfil): the start-up benchmark waits for it. `None` when no lock is held. Never resolves during
+/// a stop.
+fn held_locks_proven(
+    journal: &SharedJournal,
+) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
+    let held = proofs_ahead(&journal.lock().unwrap_or_else(|p| p.into_inner()));
+    if held.is_empty() {
+        return None;
+    }
+    let journal = journal.clone();
+    Some(Box::pin(async move {
+        loop {
+            tokio::time::sleep(HELD_PROVEN_POLL).await;
+            if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            let ahead = proofs_ahead(&journal.lock().unwrap_or_else(|p| p.into_inner()));
+            if held.is_disjoint(&ahead) {
+                return;
+            }
+        }
+    }))
+}
+
 /// Unix seconds now (0 before 1970).
 fn unix_now_secs() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
@@ -8500,12 +8538,6 @@ pub async fn run(
         }
     });
 
-    // Before the brain starts, so it sees the claim hold. Not when watching: a watch-only run
-    // proves nothing.
-    if !watch_only() {
-        zkminer_tui::start_benchmark_if_incomplete(&state, !headless).await;
-    }
-
     // The journal is the AUTHORITATIVE record of what we hold on-chain: a breadcrumb is
     // written BEFORE every claim tx and removed only on fulfil or successful release, so it
     // brackets the on-chain lock exactly. `active_jobs` does NOT — a job is pushed there only
@@ -8521,6 +8553,13 @@ pub async fn run(
     // Every fulfil and release this run signs is recorded in its lock's entry before it goes out.
     if !client.is_watch_only() {
         client.set_signed_journal(Arc::new(SendRecorder(crate::journal::sends_dir())));
+    }
+    // Before the brain starts, so it sees the claim hold. Not when watching: a watch-only run
+    // proves nothing. With locks kept from the last run, after their proofs: the benchmark takes
+    // every card for its whole suite, and a kept lock waiting behind it can run out of time.
+    if !watch_only() {
+        zkminer_tui::start_benchmark_if_incomplete(&state, !headless, held_locks_proven(&journal))
+            .await;
     }
     // Locks on record from the last run: awake through startup and recovery, before the first tick.
     keep_awake(
@@ -31602,6 +31641,56 @@ mod r2_sizing_tests {
         let f = &f[..f.find("\n}\n").unwrap()];
         assert!(
             f.contains("run_unit_check(") && !f.contains("ensure_ready(expected))\n        .await")
+        );
+    }
+
+    /// A start with locks kept from the last run benchmarks after their proofs, not beside them:
+    /// the wait covers every entry not yet at its fulfil, resolves when they are, and is passed to
+    /// the start-up benchmark before the brain starts.
+    #[tokio::test]
+    async fn the_start_up_benchmark_waits_for_the_kept_locks_proofs() {
+        use crate::journal::{JobJournal, JournalEntry, JournalState};
+        let mut j = JobJournal::default();
+        assert!(held_locks_proven(&Arc::new(Mutex::new(j.clone()))).is_none());
+        for (n, st) in [(1u8, JournalState::Proving), (2, JournalState::Fulfilling)] {
+            j.entries.insert(
+                B256::repeat_byte(n),
+                JournalEntry {
+                    job_id: B256::repeat_byte(n),
+                    state: st,
+                    ..JournalEntry::default()
+                },
+            );
+        }
+        assert_eq!(
+            proofs_ahead(&j),
+            [B256::repeat_byte(1)].into_iter().collect()
+        );
+        let shared: SharedJournal = Arc::new(Mutex::new(j));
+        let wait = held_locks_proven(&shared).expect("a lock to prove");
+        shared
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(&B256::repeat_byte(1))
+            .unwrap()
+            .state = JournalState::Fulfilling;
+        tokio::time::timeout(HELD_PROVEN_POLL * 3, wait)
+            .await
+            .expect("resolves once the proof is done");
+        let src = include_str!("run.rs");
+        let bench = src
+            .find("start_benchmark_if_incomplete(&state, !headless, held_locks_proven(&journal))")
+            .unwrap();
+        let journal = src
+            .find("let journal: SharedJournal = Arc::new(Mutex::new(loaded_journal));")
+            .unwrap();
+        let brain = src
+            .find("    let brain_handle = tokio::spawn(async move {")
+            .unwrap();
+        assert!(
+            journal < bench && bench < brain,
+            "journal, then benchmark, then the brain"
         );
     }
 
