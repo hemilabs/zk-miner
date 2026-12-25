@@ -4495,6 +4495,15 @@ fn is_intel_slot(key: &str) -> bool {
     key.split(':').nth(1) == Some("intel")
 }
 
+/// Whether a failed proof's answer (`kind`, `message`) from a worker of `backend` says its SP1 server
+/// cannot run here (`SP1_SERVER_CANNOT_RUN`): what `WorkerPool::sp1_server_declined` checks with a
+/// fresh worker.
+fn says_sp1_server_cannot_run(backend: &str, kind: &ErrorKind, message: &str) -> bool {
+    backend == zkminer_prover_protocol::BACKEND_SP1
+        && matches!(kind, ErrorKind::Internal)
+        && message.contains(zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN)
+}
+
 /// Whether `key`'s warm-up proves on its card: every risc0 GPU worker's but Metal's proves one
 /// verified Groth16 receipt (`zkminer-prove-risc0`'s `warm_up`), and an Intel card's compiles its
 /// kernels doing so. Such a warm-up takes the card's guard like any other work on it.
@@ -18803,6 +18812,11 @@ impl WorkerPool {
                     // worker answers no later job (`end_unproven_worker`). For SP1 the fresh
                     // worker brings a fresh GPU server, which may be what could no longer prove.
                     Self::end_unproven_worker(&mut slot, entry, key);
+                    if let Some(declined) =
+                        self.sp1_server_declined(&mut slot, entry, key, &kind, &message)
+                    {
+                        return Err(declined);
+                    }
                 }
                 Err(anyhow::Error::new(typed))
             }
@@ -18815,6 +18829,35 @@ impl WorkerPool {
                 bail!("Unexpected response from {key}: {}", other.describe())
             }
         }
+    }
+
+    /// After an SP1 proof that failed because its worker found its `sp1-gpu-server` cannot run here
+    /// ([`says_sp1_server_cannot_run`], before the server started): a fresh worker, whose handshake
+    /// no guest has reached, says whether that holds. When it declines, the slot is declined and
+    /// the attempt is answered as that decline, which holds nothing against the job's program or
+    /// submitter: the server is this host's, not the job's. The failed worker's text can be a
+    /// guest's; it only brings forward the respawn the next proof would make.
+    fn sp1_server_declined(
+        &self,
+        slot: &mut WorkerSlot,
+        entry: &WorkerEntry,
+        key: &str,
+        kind: &ErrorKind,
+        message: &str,
+    ) -> Option<anyhow::Error> {
+        if !says_sp1_server_cannot_run(&slot.backend, kind, message) {
+            return None;
+        }
+        tracing::warn!(
+            "{key}: its worker found that its sp1-gpu-server cannot run here; a fresh worker's \
+             handshake decides whether the slot is declined"
+        );
+        let respawned = self.ensure_alive(slot, entry).is_ok();
+        (!respawned && slot.declined.is_some()).then(|| {
+            anyhow::Error::new(zkminer_prover_protocol::types::WorkerDeclined {
+                slot_key: key.to_string(),
+            })
+        })
     }
 
     /// Ends the worker of `slot` after a request it answered with anything but a proof (an error
@@ -25834,6 +25877,34 @@ mod tests {
         ] {
             assert!(!super::warm_up_proves_on_card(key), "{key}");
         }
+    }
+
+    /// Only an SP1 worker's own failure that names its server as unable to run here has a fresh
+    /// worker's handshake checked: not another backend's, not a proof that failed, not other text.
+    #[test]
+    fn a_server_that_cannot_run_is_checked_with_a_fresh_worker() {
+        use zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN;
+        let said = format!("{SP1_SERVER_CANNOT_RUN}: C:\\x\\sp1-gpu-server.exe cannot start");
+        assert!(super::says_sp1_server_cannot_run(
+            "sp1",
+            &ErrorKind::Internal,
+            &said
+        ));
+        assert!(!super::says_sp1_server_cannot_run(
+            "risc0",
+            &ErrorKind::Internal,
+            &said
+        ));
+        assert!(!super::says_sp1_server_cannot_run(
+            "sp1",
+            &ErrorKind::ProofFailed,
+            &said
+        ));
+        assert!(!super::says_sp1_server_cannot_run(
+            "sp1",
+            &ErrorKind::Internal,
+            "CUDA error 700"
+        ));
     }
 
     #[test]

@@ -726,6 +726,7 @@ fn prepare_stripped_circuit(server: &Path, build_dir: &Path) -> Result<()> {
         Outcome::Ran {
             success: false,
             stderr,
+            ..
         } => {
             bail!("building the stripped circuit failed: {}", stderr.trim())
         }

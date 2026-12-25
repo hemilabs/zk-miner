@@ -80,6 +80,10 @@ pub enum Outcome {
     /// Ran to completion inside the budget.
     Ran {
         success: bool,
+        /// Its exit code; `None` where a signal ended it (Unix). On Windows, a program the loader
+        /// could not start exits with the loader's status (0xC0000135 for a missing DLL, as an
+        /// `i32`) and prints nothing: this is how to tell.
+        code: Option<i32>,
         /// Captured stderr. The cap bounds BYTES READ, not the resulting `String`: invalid
         /// UTF-8 is replaced lossily, and U+FFFD is three bytes per bad byte, so a 64 KiB cap
         /// can yield a larger string. Bounded either way, which is what matters.
@@ -110,7 +114,9 @@ impl Outcome {
     /// A short phrase naming the outcome, for assertion and log messages.
     pub fn describe(&self) -> String {
         match self {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Ran {
+                success, stderr, ..
+            } => {
                 format!("Ran{{success:{success}, stderr:{:?}}}", stderr.trim())
             }
             Outcome::TimedOut { stderr } => {
@@ -307,6 +313,7 @@ fn run(
                 guard.released();
                 return Outcome::Ran {
                     success: status.success(),
+                    code: status.code(),
                     stderr,
                 };
             }
@@ -601,7 +608,9 @@ mod tests {
             "i=0; while [ $i -lt 2048 ]; do printf '%0512d' $i >&2; i=$((i+1)); done; exit 1",
         );
         match output_with_timeout(&mut Command::new(sh.path()), Duration::from_secs(10), 4096) {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Ran {
+                success, stderr, ..
+            } => {
                 assert!(!success);
                 assert!(
                     stderr.len() <= 4096,
@@ -630,7 +639,9 @@ mod tests {
             "i=0; while [ $i -lt 512 ]; do printf '%0512d' $i >&2; i=$((i+1)); done; exit 0",
         );
         match output_with_timeout(&mut Command::new(sh.path()), Duration::from_secs(10), 1024) {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Ran {
+                success, stderr, ..
+            } => {
                 assert!(
                     success,
                     "the child must still exit 0: a cap is our limit, not its problem"
@@ -651,7 +662,9 @@ mod tests {
              shared object file' >&2; exit 127",
         );
         match run(&sh, Duration::from_secs(10)) {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Ran {
+                success, stderr, ..
+            } => {
                 assert!(!success);
                 assert!(
                     stderr.contains("error while loading shared libraries")
@@ -855,7 +868,9 @@ mod capture_tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         match got {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Ran {
+                success, stderr, ..
+            } => {
                 assert!(!success, "the child exits 127");
                 assert!(
                     stderr.contains("libcudart.so.12"),
@@ -970,9 +985,31 @@ mod windows_tests {
             Duration::from_secs(10),
             64 * 1024,
         ) {
-            Outcome::Ran { success, stderr } => {
+            Outcome::Ran {
+                success,
+                code,
+                stderr,
+            } => {
                 assert!(!success);
+                assert_eq!(code, Some(3));
                 assert_eq!(stderr.trim(), "it broke");
+            }
+            other => panic!("expected a completed run, got {}", other.describe()),
+        }
+    }
+
+    /// The exit code is carried whole: a program the loader could not start exits with the
+    /// loader's NTSTATUS (here STATUS_DLL_NOT_FOUND) and prints nothing.
+    #[test]
+    fn a_loader_status_is_carried_as_the_exit_code() {
+        match output_with_timeout(
+            &mut cmd("exit -1073741515"),
+            Duration::from_secs(10),
+            64 * 1024,
+        ) {
+            Outcome::Ran { success, code, .. } => {
+                assert!(!success);
+                assert_eq!(code.map(|c| c as u32), Some(0xC000_0135));
             }
             other => panic!("expected a completed run, got {}", other.describe()),
         }

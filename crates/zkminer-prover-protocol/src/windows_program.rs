@@ -6,64 +6,96 @@ use crate::windows_manifest::{PROGRAM_MANIFEST_ID, RT_MANIFEST};
 /// The code page number of UTF-8.
 pub const UTF8_CODE_PAGE: u32 = 65001;
 
+/// The headers of a Windows program's image (PE format) that locate its tables, and reading at
+/// offsets of it without running off its end.
+struct Pe<'a> {
+    image: &'a [u8],
+    sections: usize,
+    section_table: usize,
+    /// The data directories: where the first is, and how many there are.
+    directories: usize,
+    directory_count: u32,
+}
+
+impl<'a> Pe<'a> {
+    fn of(image: &'a [u8]) -> Option<Self> {
+        let mut pe = Pe {
+            image,
+            sections: 0,
+            section_table: 0,
+            directories: 0,
+            directory_count: 0,
+        };
+        if image.get(..2)? != b"MZ" {
+            return None;
+        }
+        let header = pe.u32_at(0x3C)? as usize;
+        if image.get(header..header.checked_add(4)?)? != b"PE\0\0" {
+            return None;
+        }
+        let coff = header + 4;
+        pe.sections = usize::from(pe.u16_at(coff + 2)?);
+        let optional = coff + 20;
+        pe.section_table = optional + usize::from(pe.u16_at(coff + 16)?);
+        // The data directories' count and the first of them, by the optional header's format.
+        let (count_at, directories) = match pe.u16_at(optional)? {
+            0x20b => (optional + 108, optional + 112),
+            0x10b => (optional + 92, optional + 96),
+            _ => return None,
+        };
+        pe.directory_count = pe.u32_at(count_at)?;
+        pe.directories = directories;
+        Some(pe)
+    }
+
+    fn u16_at(&self, at: usize) -> Option<u16> {
+        let b = self.image.get(at..at.checked_add(2)?)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn u32_at(&self, at: usize) -> Option<u32> {
+        let b = self.image.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// The address of data directory `index` (1 the import table, 2 the resource table), if the
+    /// image has one.
+    fn directory(&self, index: u32) -> Option<u32> {
+        if index >= self.directory_count {
+            return None;
+        }
+        let rva = self.u32_at(self.directories + index as usize * 8)?;
+        (rva != 0).then_some(rva)
+    }
+
+    /// Where the loaded image's address `rva` is in the file.
+    fn file_offset(&self, rva: u32) -> Option<usize> {
+        (0..self.sections).find_map(|i| {
+            let header = self.section_table + i * 40;
+            let span = self.u32_at(header + 8)?.max(self.u32_at(header + 16)?);
+            let start = self.u32_at(header + 12)?;
+            let into = rva.checked_sub(start).filter(|into| *into < span)?;
+            Some(self.u32_at(header + 20)?.checked_add(into)? as usize)
+        })
+    }
+}
+
 /// The manifest `image` (a Windows program's bytes, PE format) embeds as `RT_MANIFEST` ID 1, the one
 /// Windows reads when it starts the program; `None` for a file that is not such an image or embeds
 /// none. Of several languages, the first.
 pub fn embedded_manifest(image: &[u8]) -> Option<&[u8]> {
-    let u16_at = |at: usize| -> Option<u16> {
-        let b = image.get(at..at.checked_add(2)?)?;
-        Some(u16::from_le_bytes([b[0], b[1]]))
-    };
-    let u32_at = |at: usize| -> Option<u32> {
-        let b = image.get(at..at.checked_add(4)?)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    if image.get(..2)? != b"MZ" {
-        return None;
-    }
-    let pe = u32_at(0x3C)? as usize;
-    if image.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
-        return None;
-    }
-    let coff = pe + 4;
-    let sections = usize::from(u16_at(coff + 2)?);
-    let optional = coff + 20;
-    let section_table = optional + usize::from(u16_at(coff + 16)?);
-    // The data directories' count and the first of them, by the optional header's format.
-    let (count_at, directories) = match u16_at(optional)? {
-        0x20b => (optional + 108, optional + 112),
-        0x10b => (optional + 92, optional + 96),
-        _ => return None,
-    };
-    // The third directory is the resource table.
-    if u32_at(count_at)? < 3 {
-        return None;
-    }
-    let resources = u32_at(directories + 2 * 8)?;
-    if resources == 0 {
-        return None;
-    }
-    // Where an address of the loaded image is in the file.
-    let file_offset = |rva: u32| -> Option<usize> {
-        (0..sections).find_map(|i| {
-            let header = section_table + i * 40;
-            let span = u32_at(header + 8)?.max(u32_at(header + 16)?);
-            let start = u32_at(header + 12)?;
-            let into = rva.checked_sub(start).filter(|into| *into < span)?;
-            Some(u32_at(header + 20)?.checked_add(into)? as usize)
-        })
-    };
-    let root = file_offset(resources)?;
+    let pe = Pe::of(image)?;
+    let root = pe.file_offset(pe.directory(2)?)?;
     // The entry of the directory at `dir` (from the table's start) for `id`, or its first entry:
     // what the entry points at.
     let entry = |dir: usize, id: Option<u16>| -> Option<u32> {
         let at = root.checked_add(dir)?;
-        let count = usize::from(u16_at(at + 12)?) + usize::from(u16_at(at + 14)?);
+        let count = usize::from(pe.u16_at(at + 12)?) + usize::from(pe.u16_at(at + 14)?);
         (0..count).find_map(|i| {
             let entry = at + 16 + i * 8;
-            let name = u32_at(entry)?;
+            let name = pe.u32_at(entry)?;
             id.is_none_or(|id| name == u32::from(id))
-                .then(|| u32_at(entry + 4))
+                .then(|| pe.u32_at(entry + 4))
                 .flatten()
         })
     };
@@ -76,8 +108,37 @@ pub fn embedded_manifest(image: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let data = root.checked_add(data as usize)?;
-    let at = file_offset(u32_at(data)?)?;
-    image.get(at..at.checked_add(u32_at(data + 4)? as usize)?)
+    let at = pe.file_offset(pe.u32_at(data)?)?;
+    image.get(at..at.checked_add(pe.u32_at(data + 4)? as usize)?)
+}
+
+/// The DLLs `image` (a Windows program's bytes, PE format) imports by name, in its import table's
+/// order, which Windows loads before the program runs (delay-loaded ones are not among them);
+/// `None` for a file that is not such an image, or whose table runs off its end.
+pub fn imported_dlls(image: &[u8]) -> Option<Vec<String>> {
+    /// More than any real program imports: a table that does not end is not read on.
+    const MOST: usize = 1024;
+    let pe = Pe::of(image)?;
+    let Some(table) = pe.directory(1) else {
+        return Some(Vec::new());
+    };
+    let mut at = pe.file_offset(table)?;
+    let mut names = Vec::new();
+    // One 20-byte descriptor per DLL, the address of its name at +12; one of zeros ends the table.
+    loop {
+        let descriptor = image.get(at..at.checked_add(20)?)?;
+        if descriptor.iter().all(|b| *b == 0) {
+            return Some(names);
+        }
+        let name_at = pe.file_offset(pe.u32_at(at + 12)?)?;
+        let name = image.get(name_at..)?;
+        let end = name.iter().position(|b| *b == 0)?;
+        names.push(String::from_utf8_lossy(&name[..end]).into_owned());
+        if names.len() > MOST {
+            return None;
+        }
+        at += 20;
+    }
 }
 
 /// What a manifest turns on, of the settings [`crate::windows_manifest::MANIFEST`] sets.
@@ -264,8 +325,12 @@ mod tests {
 
     /// A PE32+ image laid out as a linker lays one out: headers, one `.rsrc` section whose resource
     /// table holds `manifest` under the given type and ID (language 0x409).
-    fn image_with(kind: u16, id: u16, manifest: &[u8]) -> Vec<u8> {
-        const SECTION_RVA: u32 = 0x3000;
+    /// The section's address in the images the tests build.
+    const SECTION_RVA: u32 = 0x3000;
+
+    /// A PE32+ image laid out as a linker lays one out: headers, then one section, `section`, which
+    /// data directory `directory` (1 the import table, 2 the resource table) points at the start of.
+    fn image_of(directory: usize, name: &[u8; 8], section: &[u8]) -> Vec<u8> {
         const SECTION_FILE: usize = 0x400;
         let mut image = vec![0u8; SECTION_FILE];
         image[..2].copy_from_slice(b"MZ");
@@ -280,9 +345,20 @@ mod tests {
         let optional = coff + 20;
         image[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
         image[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
-        let resources_dir = optional + 112 + 2 * 8;
-        image[resources_dir..resources_dir + 4].copy_from_slice(&SECTION_RVA.to_le_bytes());
+        let entry = optional + 112 + directory * 8;
+        image[entry..entry + 4].copy_from_slice(&SECTION_RVA.to_le_bytes());
+        let header = optional + optional_size;
+        image[header..header + 8].copy_from_slice(name);
+        image[header + 8..header + 12].copy_from_slice(&(section.len() as u32).to_le_bytes());
+        image[header + 12..header + 16].copy_from_slice(&SECTION_RVA.to_le_bytes());
+        image[header + 16..header + 20].copy_from_slice(&(section.len() as u32).to_le_bytes());
+        image[header + 20..header + 24].copy_from_slice(&(SECTION_FILE as u32).to_le_bytes());
+        image.extend_from_slice(section);
+        image
+    }
 
+    /// An image whose resource table holds `manifest` under the given type and ID (language 0x409).
+    fn image_with(kind: u16, id: u16, manifest: &[u8]) -> Vec<u8> {
         // The resource table: type -> name -> language -> data entry -> the bytes.
         let mut rsrc = Vec::new();
         let directory = |rsrc: &mut Vec<u8>, id: u32, target: u32| {
@@ -301,15 +377,48 @@ mod tests {
         rsrc.extend_from_slice(&[0u8; 8]);
         assert_eq!(rsrc.len(), data_at as usize);
         rsrc.extend_from_slice(manifest);
+        image_of(2, b".rsrc\0\0\0", &rsrc)
+    }
 
-        let section = optional + optional_size;
-        image[section..section + 8].copy_from_slice(b".rsrc\0\0\0");
-        image[section + 8..section + 12].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
-        image[section + 12..section + 16].copy_from_slice(&SECTION_RVA.to_le_bytes());
-        image[section + 16..section + 20].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
-        image[section + 20..section + 24].copy_from_slice(&(SECTION_FILE as u32).to_le_bytes());
-        image.extend_from_slice(&rsrc);
-        image
+    /// An image whose import table names `dlls`.
+    fn image_importing(dlls: &[&str]) -> Vec<u8> {
+        let mut idata = vec![0u8; 20 * (dlls.len() + 1)];
+        for (i, dll) in dlls.iter().enumerate() {
+            let name = SECTION_RVA + idata.len() as u32;
+            idata[i * 20 + 12..i * 20 + 16].copy_from_slice(&name.to_le_bytes());
+            idata.extend_from_slice(dll.as_bytes());
+            idata.push(0);
+        }
+        image_of(1, b".idata\0\0", &idata)
+    }
+
+    /// The import table's DLL names, in order; none for an image without one; nothing for a file
+    /// that is not an image or whose table runs off its end.
+    #[test]
+    fn the_imported_dlls_are_read_back_from_an_image() {
+        let image = image_importing(&["KERNEL32.dll", "sp1gnark.dll"]);
+        assert_eq!(
+            imported_dlls(&image),
+            Some(vec!["KERNEL32.dll".to_string(), "sp1gnark.dll".to_string()])
+        );
+        assert_eq!(
+            imported_dlls(&image_with(RT_MANIFEST, 1, b"<x/>")),
+            Some(Vec::new())
+        );
+        assert_eq!(imported_dlls(b"not a program"), None);
+        assert_eq!(imported_dlls(&image[..image.len() - 3]), None);
+    }
+
+    /// Windows: this test program imports kernel32, as every Rust program there does.
+    #[cfg(windows)]
+    #[test]
+    fn this_program_imports_kernel32() {
+        let image = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let dlls = imported_dlls(&image).unwrap();
+        assert!(
+            dlls.iter().any(|d| d.eq_ignore_ascii_case("kernel32.dll")),
+            "{dlls:?}"
+        );
     }
 
     /// The reader finds resource 1 of type `RT_MANIFEST`, and nothing in an image whose manifest has

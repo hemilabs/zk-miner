@@ -2296,6 +2296,12 @@ pub const CUDA_DEVICE_ID_ENV: &str = "ZKMINER_CUDA_DEVICE_ID";
 /// makes the miner claim jobs it must then release at a penalty. Callers match on this
 /// to tell the two apart.
 pub const WORKER_DECLINED: &str = "worker declined: cannot prove on this host";
+/// What an SP1 worker says when its `sp1-gpu-server` cannot run here (it cannot start, or is not
+/// this worker's build): at the handshake, where it declines SP1, and in the failure of a proof that
+/// found it so before starting the server. The dispatcher then has a fresh worker's handshake, which
+/// no guest has reached, decide whether the slot is declined. A guest can write this text too; it
+/// only brings that check forward.
+pub const SP1_SERVER_CANNOT_RUN: &str = "this sp1-gpu-server cannot run here";
 /// The host has too little RAM free to start this proof right now.
 ///
 /// A TYPED error, not a string marker. It used to be a `&str` embedded in an `anyhow` message and

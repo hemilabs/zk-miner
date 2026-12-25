@@ -2168,20 +2168,16 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
             server.display()
         ));
     }
-    let (outcome, stdout) = proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new(&server).arg("--version"),
-        PROBE_TIMEOUT,
-        PROBE_STDERR_CAP,
-    );
-    let want = sp1_primitives::SP1_CRATE_VERSION;
+    let (outcome, stdout) = probe_server_version(&server, PROBE_TIMEOUT);
+    // One that cannot start, or of another version (which the SDK would try to replace, with a
+    // network this worker no longer has), is not started: the failure names it, and the dispatcher
+    // checks a fresh worker's handshake on it (`SP1_SERVER_CANNOT_RUN`).
+    if let Outcome::Ran { code, stderr, .. } = &outcome {
+        if let Some(refusal) = server_refusal(&server, *code, &stdout, stderr) {
+            return Err(refusal);
+        }
+    }
     match outcome {
-        Outcome::Ran { .. } if stdout.trim() != want => Err(format!(
-            "{} reports version {:?}, not {want:?}; the SDK would download another, and this \
-             worker has no network to: install the sp1-gpu-server shipped beside this worker \
-             (built from the same hemilabs/sp1 commit)",
-            server.display(),
-            stdout.trim()
-        )),
         // And it must share memory through descriptors and listen where this worker says
         // (`SERVER_NEEDS`), checked again here, with a full budget, for a handshake that could not
         // tell: unsettled is a no here.
@@ -2976,25 +2972,30 @@ fn sp1_usability() -> Result<(), String> {
     // and the one this release ships was installed above if it could be.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     executor_build::check_server(&server)?;
-    // Decline ONLY on an UNREPAIRABLE failure. Being stricter than this disables hosts
-    // the SDK can fix by itself.
-    //
-    // `maybe_download_server` ignores `--version`'s exit STATUS entirely: it reads
-    // stdout, compares it to SP1_CRATE_VERSION, and re-downloads on a mismatch. A stale,
-    // truncated, zero-byte or wrong-version server is therefore exactly the state the SDK
-    // exists to repair, and declining it here would permanently kill SP1 over something
-    // that self-heals on the next run.
-    //
-    // What does NOT self-heal is a loader failure: the asset is pinned to the SDK's own
-    // version, so a re-download reproduces the same libcudart.so.12 ABI gap. That, and a
-    // binary that cannot be exec'd at all, is the only case worth declining.
+    server_runs_here(&server)
+}
+
+/// Whether `server` runs here and is this worker's build: its `--version` must print this worker's
+/// SP1 version, whatever its exit status ([`server_refusal`]: no server of another version, and none
+/// that cannot start, is ever replaced or started), then it must list what this worker needs of it
+/// (`server_capability`). A probe that cannot tell (it timed out, the wait failed, the start failed
+/// for a moment) leaves SP1 advertised: only what provably cannot work is declined.
+fn server_runs_here(server: &std::path::Path) -> Result<(), String> {
     let probed = Instant::now();
-    match probe_server_version(&server, PROBE_TIMEOUT) {
-        // It runs. Then what it can do: see `server_capability`. Only here, where `--version` came
-        // back, so the two probes fit the handshake: the second has what is left of the first's
-        // budget, and at least a second (the binary is in the page cache by now).
+    let (outcome, stdout) = probe_server_version(server, PROBE_TIMEOUT);
+    if let Outcome::Ran { code, stderr, .. } = &outcome {
+        if let Some(refusal) = server_refusal(server, *code, &stdout, stderr) {
+            return Err(refusal);
+        }
+    }
+    let server = server.to_path_buf();
+    match outcome {
+        // It runs and is this worker's version. Then what it can do: see `server_capability`. Only
+        // here, where `--version` came back, so the two probes fit the handshake: the second has
+        // what is left of the first's budget, and at least a second (the binary is in the page
+        // cache by now).
         #[cfg(any(target_os = "linux", windows))]
-        Outcome::Ran { success: true, .. } => {
+        Outcome::Ran { .. } => {
             let timeout = PROBE_TIMEOUT
                 .saturating_sub(probed.elapsed())
                 .max(Duration::from_secs(1));
@@ -3013,7 +3014,7 @@ fn sp1_usability() -> Result<(), String> {
         }
         // On a Mac: that it is the Metal build (SP1 Metal port V0's `--capabilities`).
         #[cfg(target_os = "macos")]
-        Outcome::Ran { success: true, .. } => {
+        Outcome::Ran { .. } => {
             let timeout = PROBE_TIMEOUT
                 .saturating_sub(probed.elapsed())
                 .max(Duration::from_secs(1));
@@ -3031,7 +3032,7 @@ fn sp1_usability() -> Result<(), String> {
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        Outcome::Ran { success: true, .. } => {
+        Outcome::Ran { .. } => {
             let _ = probed;
             Ok(())
         }
@@ -3070,31 +3071,6 @@ fn sp1_usability() -> Result<(), String> {
                 server.display()
             );
             Ok(())
-        }
-        Outcome::Ran {
-            success: false,
-            stderr,
-        } => {
-            let low = stderr.to_ascii_lowercase();
-            let unrepairable = low.contains("error while loading shared libraries")
-                || low.contains("cannot open shared object file")
-                || low.contains("symbol lookup error")
-                || low.contains("glibc_");
-            if unrepairable {
-                Err(format!(
-                    "{} exists but cannot run: {}",
-                    server.display(),
-                    stderr.trim()
-                ))
-            } else {
-                tracing::warn!(
-                    "{} --version exited non-zero without a loader error; leaving the \
-                     verdict to the SDK's own version check and re-download: {}",
-                    server.display(),
-                    stderr.trim()
-                );
-                Ok(())
-            }
         }
         // Could not exec at all. Decline only when that is a property of the binary; a
         // transient condition (the file being rewritten, a fork failing under memory
@@ -3304,12 +3280,128 @@ const PROBE_STDERR_CAP: u64 = 64 * 1024;
 /// WHERE it runs: inside the Hello handshake, on the one thread that forks every worker in
 /// the process. See `zkminer_prover_protocol::proc` for the rest of the reasoning and for
 /// the capture/cap/kill details, all of which are shared with the other bounded probes.
-fn probe_server_version(server: &std::path::Path, timeout: Duration) -> Outcome {
-    proc::output_with_timeout(
+fn probe_server_version(server: &std::path::Path, timeout: Duration) -> (Outcome, String) {
+    proc::output_with_timeout_capturing_stdout(
         std::process::Command::new(server).arg("--version"),
         timeout,
         PROBE_STDERR_CAP,
     )
+}
+
+/// Why `server` cannot be this worker's server, from a `--version` that ran (exit status `code`,
+/// and what it printed), or `None` when it reported this worker's SP1 version. Nothing replaces such
+/// a server: this worker starts its server only after it has denied itself the network
+/// ([`build_prover`]), and refuses one of another version before every start
+/// ([`server_needs_no_download`]). So every proof it was offered for would fail, after its job was
+/// claimed. The reason names what was seen: on Windows a loader status (a server that imports a DLL
+/// that is not there exits 0xC0000135 and prints nothing), on Linux the loader's own words.
+fn version_refusal(
+    server: &std::path::Path,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    let want = sp1_primitives::SP1_CRATE_VERSION;
+    let printed = stdout.trim();
+    if printed == want {
+        return None;
+    }
+    let low = stderr.to_ascii_lowercase();
+    let seen = if let Some(status) = code.and_then(loader_status) {
+        format!("cannot start: Windows ends it with {status}")
+    } else if low.contains("error while loading shared libraries")
+        || low.contains("cannot open shared object file")
+        || low.contains("symbol lookup error")
+        || low.contains("glibc_")
+    {
+        format!("cannot start: {}", stderr.trim())
+    } else if printed.is_empty() {
+        match code {
+            Some(0) => "prints no version".to_string(),
+            Some(code) => format!(
+                "exits with {code} ({:#x}) and prints no version",
+                code as u32
+            ),
+            None => "is ended by a signal and prints no version".to_string(),
+        }
+    } else {
+        format!("reports version {printed:?}")
+    };
+    Some(format!(
+        "{}: {} {seen}, not version {want:?}, the one this worker was built with. Install the \
+         sp1-gpu-server shipped beside this worker (built from the same hemilabs/sp1 commit)",
+        zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN,
+        server.display()
+    ))
+}
+
+/// The status Windows' loader ends a program with when it cannot start it (an NTSTATUS, as the
+/// program's exit code), by name and meaning; `None` for any other code.
+fn loader_status(code: i32) -> Option<&'static str> {
+    Some(match code as u32 {
+        0xC000_0135 => "STATUS_DLL_NOT_FOUND (0xC0000135): a DLL it needs was not found",
+        0xC000_0139 => {
+            "STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139): a DLL it loads lacks a function it needs"
+        }
+        0xC000_0138 => {
+            "STATUS_ORDINAL_NOT_FOUND (0xC0000138): a DLL it loads lacks a function it needs"
+        }
+        0xC000_007B => {
+            "STATUS_INVALID_IMAGE_FORMAT (0xC000007B): it, or a DLL it loads, is not a 64-bit \
+             Windows program"
+        }
+        0xC000_0142 => "STATUS_DLL_INIT_FAILED (0xC0000142): a DLL it loads failed to start",
+        0xC000_012F => "STATUS_INVALID_IMAGE_NOT_MZ (0xC000012F): it is not a Windows program",
+        0xC000_0428 => {
+            "STATUS_INVALID_IMAGE_HASH (0xC0000428): Windows' code integrity refused it or a DLL \
+             it loads"
+        }
+        0xC000_0145 => "STATUS_APP_INIT_FAILURE (0xC0000145): it failed to initialize",
+        _ => return None,
+    })
+}
+
+/// [`version_refusal`] for a `--version` run, with on Windows the DLL that `server` imports and
+/// that is in none of the places Windows looks (its own directory, its `<name>-lib` directory, which
+/// the worker puts first on the server's `PATH`, the system directory, `PATH`), when it exited
+/// STATUS_DLL_NOT_FOUND and one can be named.
+fn server_refusal(
+    server: &std::path::Path,
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    let refusal = version_refusal(server, code, stdout, stderr)?;
+    #[cfg(windows)]
+    if code.map(|code| code as u32) == Some(0xC000_0135) {
+        if let Some(dll) = missing_dll(server) {
+            return Some(format!("{refusal} ({dll} is the DLL it cannot find)"));
+        }
+    }
+    Some(refusal)
+}
+
+/// The first DLL `server` imports by name that is in none of the places Windows looks for it when
+/// the worker starts `server`, if one can be told (API sets and the system's known DLLs are always
+/// found).
+#[cfg(windows)]
+fn missing_dll(server: &std::path::Path) -> Option<String> {
+    use std::path::{Path, PathBuf};
+    let image = std::fs::read(server).ok()?;
+    let imports = zkminer_prover_protocol::windows_program::imported_dlls(&image)?;
+    let mut places: Vec<PathBuf> = server.parent().map(Path::to_path_buf).into_iter().collect();
+    if let Some(lib) = bundled_server::server_lib_dir() {
+        places.push(lib);
+    }
+    places.push(PathBuf::from(std::env::var_os("SystemRoot")?).join("System32"));
+    places.extend(std::env::var_os("PATH").map_or_else(Vec::new, |path| {
+        std::env::split_paths(&path).collect::<Vec<_>>()
+    }));
+    imports.into_iter().find(|dll| {
+        let api_set = dll.to_ascii_lowercase();
+        !(api_set.starts_with("api-ms-") || api_set.starts_with("ext-ms-"))
+            && !places.iter().any(|place| place.join(dll).is_file())
+    })
 }
 
 /// True if the kernel driver reports at least one NVIDIA GPU, independent of nvidia-smi.
@@ -7215,11 +7307,12 @@ mod usability_tests {
         }
     }
 
-    /// A non-zero `--version` that is NOT a loader failure must NOT be declined:
-    /// that is the stale/wrong-version state `maybe_download_server` exists to repair,
-    /// and the SDK ignores the exit status entirely.
+    /// A `--version` that does not print this worker's version is declined whatever its exit
+    /// status: nothing replaces such a server (the worker starts its server only once it has no
+    /// network, and refuses one of another version before every start), so every proof it was
+    /// offered for would fail after its job was claimed.
     #[test]
-    fn a_non_loader_failure_is_left_to_the_sdk() {
+    fn a_server_that_reports_no_version_is_declined() {
         let _g = super::usability_tests::env_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -7249,12 +7342,13 @@ mod usability_tests {
             None => unsafe { std::env::remove_var("HOME") },
         }
         let _ = std::fs::remove_dir_all(&tmp);
-        if let Err(e) = r {
-            assert!(
-                e.contains("GPU"),
-                "a plain non-zero exit must be left to the SDK, not declined: {e}"
-            );
-        }
+        let e = r.expect_err("a server that reports no version must be declined");
+        assert!(
+            e.contains(zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN)
+                && e.contains("prints no version")
+                || e.contains("GPU"),
+            "unexpected reason: {e}"
+        );
     }
 
     /// The converse: a LOADER failure is unrepairable (the asset is version-pinned, so a
@@ -7364,6 +7458,7 @@ mod metal_capability_tests {
     fn ran(success: bool, stderr: &str) -> Outcome {
         Outcome::Ran {
             success,
+            code: Some(if success { 0 } else { 1 }),
             stderr: stderr.to_string(),
         }
     }
@@ -7549,6 +7644,7 @@ mod server_need_tests {
     fn ran(success: bool, stderr: &str) -> Outcome {
         Outcome::Ran {
             success,
+            code: Some(if success { 0 } else { 1 }),
             stderr: stderr.to_string(),
         }
     }
@@ -9049,5 +9145,72 @@ mod zs4_bench_tests {
         let build = bench.find("get_prover!").expect("prover");
         assert!(refuse < build);
         assert!(arm("WorkerCommand::Warmup { request_id } => {").contains("\"warmup\""));
+    }
+}
+
+#[cfg(test)]
+mod server_refusal_tests {
+    use super::{loader_status, version_refusal};
+    use std::path::Path;
+    use zkminer_prover_protocol::types::SP1_SERVER_CANNOT_RUN;
+
+    /// A `--version` run is taken only when it printed this worker's version; otherwise the reason
+    /// names what was seen: a Windows loader status, the Linux loader's words, no version at all, or
+    /// another version.
+    #[test]
+    fn a_server_that_is_not_this_workers_build_is_named() {
+        let server = Path::new("/home/miner/.sp1/bin/sp1-gpu-server");
+        let want = sp1_primitives::SP1_CRATE_VERSION;
+        assert_eq!(
+            version_refusal(server, Some(0), &format!("{want}\n"), ""),
+            None
+        );
+        let dll = version_refusal(server, Some(0xC000_0135_u32 as i32), "", "").unwrap();
+        assert!(
+            dll.contains(SP1_SERVER_CANNOT_RUN) && dll.contains("STATUS_DLL_NOT_FOUND"),
+            "{dll}"
+        );
+        let glibc = version_refusal(
+            server,
+            Some(127),
+            "",
+            "error while loading shared libraries: libcudart.so.12: cannot open shared object file",
+        )
+        .unwrap();
+        assert!(glibc.contains("libcudart.so.12"), "{glibc}");
+        let none = version_refusal(server, Some(2), "", "bad args").unwrap();
+        assert!(
+            none.contains("exits with 2") && none.contains("prints no version"),
+            "{none}"
+        );
+        let other = version_refusal(server, Some(0), "0.0.0", "").unwrap();
+        assert!(other.contains("reports version \"0.0.0\""), "{other}");
+        assert!(loader_status(0xC000_007B_u32 as i32)
+            .unwrap()
+            .contains("STATUS_INVALID_IMAGE_FORMAT"));
+        assert_eq!(loader_status(1), None);
+    }
+
+    /// Windows: a server that dies in the loader (a DLL it imports is missing: it exits
+    /// STATUS_DLL_NOT_FOUND and prints nothing) and one that reports another version are declined
+    /// at the handshake's probe. Both were advertised before, and failed every claimed job.
+    #[cfg(windows)]
+    #[test]
+    fn a_server_that_cannot_start_is_declined_at_the_handshake() {
+        let root = crate::warmup::TestDir::new();
+        let stand_in = |name: &str, body: &str| {
+            let path = root.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        let missing_dll = stand_in("missing-dll.cmd", "@exit /b -1073741515\r\n");
+        let err = super::server_runs_here(&missing_dll).unwrap_err();
+        assert!(
+            err.contains(SP1_SERVER_CANNOT_RUN) && err.contains("STATUS_DLL_NOT_FOUND"),
+            "{err}"
+        );
+        let older = stand_in("older.cmd", "@echo 0.0.0\r\n");
+        let err = super::server_runs_here(&older).unwrap_err();
+        assert!(err.contains("reports version \"0.0.0\""), "{err}");
     }
 }

@@ -927,7 +927,13 @@ escape its executor:
   started is the process serving it. A worker offers SP1 only with a server that takes the name
   from it (`sp1-gpu-server --capabilities` lists `socket-from-env`): one built before that, which
   only `ZKMINER_SP1_SERVER_INSTALL=0` keeps in place, is declined at the handshake, before any job
-  is claimed, with a message that says to install the server this release ships.
+  is claimed, with a message that says to install the server this release ships. So is one that
+  cannot start (Windows ends a server whose DLL is missing with STATUS_DLL_NOT_FOUND, 0xC0000135,
+  and the message names the status and, where it can, the DLL) or that reports another version: on
+  every OS, nothing replaces such a server, and every proof it was offered for would fail after its
+  claim. A server that breaks after the handshake fails the proof before it starts; the miner then
+  asks a fresh worker, and when that one declines, the failure is the host's, not held against the
+  job's program or submitter.
 - **Files.** A Low worker writes only its temporary, cache and segment directories, which the
   miner makes plain directories again before each Low worker (a file or a link a Low process
   put there is removed, never followed). What a warm-up downloads or builds in the profile (the
