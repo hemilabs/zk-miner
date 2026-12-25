@@ -313,12 +313,25 @@ fn kept_apart(miner: &ZkMinerConfig, miner_config: &Path) -> Vec<KeptApart> {
 }
 
 /// A place for the broker's spool that no miner refuses, for the refusal to name: not beside
-/// the broker's configuration file, which may itself be in the miner's own directory.
-const SPOOL_EXAMPLE: &str = if cfg!(windows) {
-    r"C:\ProgramData\zkminer-broker\spool"
-} else {
-    "/var/lib/zkminer-broker/spool"
-};
+/// the broker's configuration file, which may itself be in the miner's own directory. On Windows
+/// below this account's own local application data (the broker's start makes it this account's
+/// alone), not below `C:\ProgramData`, whose folders every local user may add files and folders
+/// to: another account could keep the broker's own directory there taken, and the broker would
+/// never start.
+fn spool_example() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Users\<account>\AppData\Local"))
+            .join("zkminer-broker")
+            .join("spool")
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from("/var/lib/zkminer-broker/spool")
+    }
+}
 
 /// Why `spool_dir` is refused among `kept`, in the operator's words; `None` when it stands apart
 /// from all of them.
@@ -340,9 +353,41 @@ fn spool_dir_refusal(spool_dir: &Path, kept: &[KeptApart]) -> Option<String> {
             k.what,
             k.dir.display(),
             ZkMinerConfig::default_dir().display(),
-            SPOOL_EXAMPLE
+            spool_example().display()
         ))
     })
+}
+
+/// Windows: why the reach of other accounts refuses the broker's spool `spool_dir`, or `None`. One
+/// that another account may add a file or a folder to (a folder made below `C:\ProgramData`, or
+/// made there first by that account) lets it keep the broker's own directory in it taken before
+/// every start, so the broker never starts and witness serving stays off, or put a link where that
+/// directory is made. Read from the spool's access list, as the retention store's is.
+#[cfg(windows)]
+fn spool_dir_exposure(spool_dir: &Path) -> Result<Option<String>> {
+    use zkminer_prover::windows_account::{principal_name, tree_access};
+    let own = zkminer_config::wallet::current_user_sid().context("this account's SID")?;
+    let (writers, _) = tree_access(spool_dir, &own).with_context(|| {
+        format!(
+            "the access list of the broker's spool {}",
+            spool_dir.display()
+        )
+    })?;
+    if writers.is_empty() {
+        return Ok(None);
+    }
+    let who: Vec<String> = writers.iter().map(|sid| principal_name(sid)).collect();
+    Ok(Some(format!(
+        "the broker's spool {dir} lets {who} add files and folders in it: another account could \
+         keep the broker's own directory there taken, and witness serving would stay off. Set \
+         spool_dir to a directory of this account's own (for example {example}, which the miner \
+         makes this account's alone), or make this one so: `icacls \"{dir}\" /inheritance:r \
+         /grant:r *{own}:(OI)(CI)F *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F` (as an \
+         administrator if this account does not own it)",
+        dir = spool_dir.display(),
+        who = who.join(", "),
+        example = spool_example().display(),
+    )))
 }
 
 /// What a running miner refuses of the broker file's `spool_dir` before it starts the broker
@@ -354,7 +399,10 @@ fn spool_dir_refusal(spool_dir: &Path, kept: &[KeptApart]) -> Option<String> {
 ///
 /// On Windows it first takes back what an earlier build granted the broker's sandbox on a whole
 /// `spool_dir`, wherever that grant would still reach something now ([`stale_grant_dirs`]),
-/// also when the file or its `spool_dir` is refused.
+/// also when the file or its `spool_dir` is refused. Where that cannot be done on the directory of
+/// the broker file or of a key file it names, or one above them, the broker is not started: holding
+/// such a grant it could rewrite the file the miner reads to know what to grant it. And a
+/// `spool_dir` another account can add to is refused ([`spool_dir_exposure`]).
 pub fn check_spool_dir(
     broker_config: &Path,
     miner: &ZkMinerConfig,
@@ -364,16 +412,66 @@ pub fn check_spool_dir(
     let cfg = BrokerConfig::load_for_connector(broker_config, miner.net_mode())
         .with_context(|| format!("the broker config {}", broker_config.display()));
     #[cfg(windows)]
-    clear_stale_grants(&stale_grant_dirs(
-        broker_config,
-        &kept,
-        cfg.as_ref().ok().map(|c| c.spool_dir.as_path()),
-    ));
-    let cfg = cfg?;
-    match spool_dir_refusal(&cfg.spool_dir, &kept) {
-        Some(why) => anyhow::bail!("the broker config {}: {why}", broker_config.display()),
-        None => Ok(()),
+    {
+        let failed = clear_stale_grants(&stale_grant_dirs(
+            broker_config,
+            &kept,
+            cfg.as_ref().ok().map(|c| c.spool_dir.as_path()),
+        ));
+        if let Some(why) = own_file_failure(failed, &broker_file_dirs(broker_config)) {
+            anyhow::bail!(
+                "the broker config {}: {why}. A broker holding such a grant could rewrite its own \
+                 configuration, so it is not started until it is removed",
+                broker_config.display()
+            );
+        }
     }
+    let cfg = cfg?;
+    if let Some(why) = spool_dir_refusal(&cfg.spool_dir, &kept) {
+        anyhow::bail!("the broker config {}: {why}", broker_config.display());
+    }
+    #[cfg(windows)]
+    if cfg.spool_dir.exists() {
+        if let Some(why) = spool_dir_exposure(&cfg.spool_dir)? {
+            anyhow::bail!("the broker config {}: {why}", broker_config.display());
+        }
+    }
+    Ok(())
+}
+
+/// Windows: of the directories whose old grant could not be checked or taken back (`failed`: each
+/// with what to do), the first that is one of `own_files` ([`broker_file_dirs`]), whose text refuses
+/// the broker's start. A failure elsewhere is only said ([`clear_stale_grants`]).
+#[cfg(windows)]
+fn own_file_failure(
+    failed: Vec<(std::path::PathBuf, String)>,
+    own_files: &[std::path::PathBuf],
+) -> Option<String> {
+    failed
+        .into_iter()
+        .find_map(|(dir, why)| own_files.contains(&dir).then_some(why))
+}
+
+/// Windows: the directories of the broker file and of the key files it names, each with every
+/// directory above it: where a grant to the broker's sandbox would let it rewrite them.
+#[cfg(windows)]
+fn broker_file_dirs(broker_config: &Path) -> Vec<std::path::PathBuf> {
+    let parent = |file: &Path| {
+        std::path::absolute(file)
+            .ok()
+            .and_then(|f| f.parent().map(Path::to_path_buf))
+    };
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    let files = std::iter::once(broker_config.to_path_buf())
+        .chain(broker_key_files(broker_config).unwrap_or_default());
+    for dir in files.filter_map(|f| parent(&f)) {
+        for at in dir.ancestors() {
+            if !out.iter().any(|seen| seen == at) {
+                out.push(at.to_path_buf());
+            }
+        }
+    }
+    out
 }
 
 /// Windows: where a grant an earlier build made on all of `spool_dir` would still matter, each
@@ -419,21 +517,24 @@ fn stale_grant_dirs(
 }
 
 /// Windows: takes back from each of `dirs` what an earlier build granted the broker's sandbox
-/// there ([`revoke_own_grant`]), saying so. Never refuses anything: one that cannot be checked
-/// is named, with the command that removes such a grant by hand.
+/// there ([`revoke_own_grant`]), saying so. One that cannot be checked is named, with the command
+/// that removes such a grant by hand, and returned with that text (the caller refuses where it
+/// matters: [`check_spool_dir`]).
 #[cfg(windows)]
-fn clear_stale_grants(dirs: &[std::path::PathBuf]) {
+fn clear_stale_grants(dirs: &[std::path::PathBuf]) -> Vec<(std::path::PathBuf, String)> {
     use zkminer_witness_winsandbox as ws;
     let sid = match ws::container_sid(ws::Role::Broker) {
         Ok(sid) => sid,
         Err(e) => {
+            // The broker's own start needs it too, and fails on it.
             tracing::warn!(
                 "could not check for access an earlier build granted the witness broker's \
                  sandbox: its capability SID ({e})"
             );
-            return;
+            return Vec::new();
         }
     };
+    let mut failed = Vec::new();
     for dir in dirs {
         match revoke_own_grant(dir, sid.as_psid()) {
             Ok(false) => {}
@@ -442,15 +543,20 @@ fn clear_stale_grants(dirs: &[std::path::PathBuf]) {
                  and everything below it",
                 dir.display()
             ),
-            Err(e) => tracing::warn!(
-                "could not check {} for access an earlier build granted the witness broker's \
-                 sandbox ({e}): remove any there by hand with `icacls \"{}\" /remove:g *{}`",
-                dir.display(),
-                dir.display(),
-                sid.to_string_sid()
-            ),
+            Err(e) => {
+                let why = format!(
+                    "could not check {} for access an earlier build granted the witness broker's \
+                     sandbox ({e}): remove any there by hand with `icacls \"{}\" /remove:g *{}`",
+                    dir.display(),
+                    dir.display(),
+                    sid.to_string_sid()
+                );
+                tracing::warn!("{why}");
+                failed.push((dir.clone(), why));
+            }
         }
     }
+    failed
 }
 
 /// Windows: removes the allow entries `sid` has on `dir` itself, and with them what everything
@@ -937,8 +1043,14 @@ impl BrokerProcess {
                 tracing::warn!("{why}");
             }
         }
-        std::fs::create_dir_all(&spool_dir)
+        // Made this account's alone when it is made here; one that exists must let no other
+        // account add to it ([`spool_dir_exposure`]), or that account could keep the broker's own
+        // directory in it taken.
+        zkminer_config::wallet::create_private_dir(&spool_dir)
             .with_context(|| format!("creating the broker's spool {}", spool_dir.display()))?;
+        if let Some(why) = spool_dir_exposure(&spool_dir)? {
+            anyhow::bail!("{why}");
+        }
         // An earlier build granted the capability all of `spool_dir`, and a grant persists: it
         // is taken back, or this broker would hold everything there beside its own directory.
         let stale = revoke_own_grant(&spool_dir, sid.as_psid()).with_context(|| {
@@ -1726,7 +1838,10 @@ mod spool_dir_tests {
         // The place a refusal names is one no miner refuses, whatever its own layout: the broker's
         // configuration file may be in the miner's own directory, and a spool beside it is not.
         let why = refused(&ZkMinerConfig::default_dir().join("spool")).unwrap();
-        assert!(why.contains(SPOOL_EXAMPLE), "{why}");
+        assert!(
+            why.contains(&spool_example().display().to_string()),
+            "{why}"
+        );
         assert!(
             why.contains(&ZkMinerConfig::default_dir().display().to_string()),
             "{why}"
@@ -1735,7 +1850,67 @@ mod spool_dir_tests {
             !why.contains("beside the broker's configuration file"),
             "{why}"
         );
-        assert_eq!(refused(Path::new(SPOOL_EXAMPLE)), None);
+        assert_eq!(refused(&spool_example()), None);
+        // On Windows this account's own, not a folder every local user may add to.
+        #[cfg(windows)]
+        {
+            let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+            assert!(spool_example().starts_with(&local), "{:?}", spool_example());
+            assert!(!spool_example()
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("programdata"));
+        }
+    }
+
+    /// Windows: a spool another account may add files and folders to is refused, naming who and
+    /// how to make it this account's alone; one the miner made (private from its creation) is used.
+    #[cfg(windows)]
+    #[test]
+    fn a_spool_other_accounts_can_add_to_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("own");
+        zkminer_config::wallet::create_private_dir(&own).unwrap();
+        assert_eq!(spool_dir_exposure(&own).unwrap(), None);
+        // As `C:\ProgramData` gives every local user below it: add files and folders.
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let out = std::process::Command::new("icacls")
+            .arg(&shared)
+            .args(["/grant", "*S-1-5-32-545:(CI)(WD,AD,WEA,WA)"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let why = spool_dir_exposure(&shared).unwrap().unwrap();
+        assert!(
+            why.contains("S-1-5-32-545") && why.contains("icacls"),
+            "{why}"
+        );
+    }
+
+    /// Windows: an old grant that could not be checked or removed refuses the broker's start where
+    /// it would let the broker rewrite its own files (the broker file's directory, a key file's,
+    /// one above them), and only warns elsewhere.
+    #[cfg(windows)]
+    #[test]
+    fn an_old_grant_that_cannot_be_removed_from_the_brokers_files_refuses_its_start() {
+        let root = tempfile::tempdir().unwrap();
+        let etc = root.path().join("etc");
+        std::fs::create_dir_all(etc.join("keys")).unwrap();
+        let config = etc.join("broker.toml");
+        std::fs::write(&config, broker_file_naming_keys("keys/a.key", None)).unwrap();
+        let own = broker_file_dirs(&config);
+        for dir in [etc.clone(), etc.join("keys"), root.path().to_path_buf()] {
+            assert!(own.contains(&dir), "{} not in {own:?}", dir.display());
+        }
+        let elsewhere = root.path().join("spool");
+        assert!(!own.contains(&elsewhere));
+        let failed = |dir: &Path| vec![(dir.to_path_buf(), format!("{} failed", dir.display()))];
+        assert_eq!(own_file_failure(failed(&elsewhere), &own), None);
+        for dir in [etc.clone(), etc.join("keys"), root.path().to_path_buf()] {
+            let why = own_file_failure(failed(&dir), &own).unwrap();
+            assert!(why.contains(&dir.display().to_string()), "{why}");
+        }
     }
 
     /// Windows: the broker's own directory is made anew and private; what stood there is removed
@@ -1892,6 +2067,24 @@ mod spool_dir_tests {
         assert!(sddl(&work).contains(&name));
     }
 
+    /// A broker file that parses (`zkminer_witness_broker::config::key_file_paths` reads it as one)
+    /// naming the key file `evm` for its RPC endpoint and `artifacts`, if any, for its artifacts.
+    #[cfg(windows)]
+    fn broker_file_naming_keys(evm: &str, artifacts: Option<&str>) -> String {
+        let mut file = format!(
+            "chain_rpc_host = \"rpc.example\"\nspool_dir = \"spool\"\n\
+             [[evm_rpc]]\nalias = \"a\"\nurl = \"https://a.example\"\nchain_id = 1\n\
+             method_sets = [\"base\"]\nkey_file = '{evm}'\n"
+        );
+        if let Some(key) = artifacts {
+            file.push_str(&format!(
+                "[artifacts]\nalias = \"b\"\nurl = \"https://b.example\"\nchain_id = 1\n\
+                 key_file = '{key}'\n"
+            ));
+        }
+        file
+    }
+
     /// Windows: a grant an earlier build left on a directory that is no longer the spool is
     /// looked for wherever it would still reach something: above the broker file (an earlier
     /// spool that held it would let the broker rewrite it), above the spool named now and above
@@ -1908,8 +2101,7 @@ mod spool_dir_tests {
         let config = old.join("broker.toml");
         std::fs::write(
             &config,
-            "[[evm_rpc]]\nalias = \"a\"\nkey_file = \"keys/a.key\"\n\
-             [artifacts]\nkey_file = 'C:\\elsewhere\\b.key'\n",
+            broker_file_naming_keys("keys/a.key", Some(r"C:\elsewhere\b.key")),
         )
         .unwrap();
         std::fs::write(old.join("keys").join("a.key"), b"k").unwrap();
