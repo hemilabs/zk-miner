@@ -1231,7 +1231,10 @@ no second one):
   do not explain trips a persisted slash latch (`~/.zkminer/slash_latch.json`, labelled against
   Low-integrity workers on Windows): `PAGE: SLASHED` / `PAGE: STAKE-DROP`, no new claims across
   restarts until the operator runs `zkminer resume-claims`, held locks still driven. Clearing it
-  while the cause remains allows another round. None of this prevents the slash. Size the stake to
+  while the cause remains allows another round. The latch is the home's: a latch file the miner
+  cannot read (or a newer build's) holds every chain and key of the home and is never written over,
+  and a key with no record in the home whose chain count of slashed locks is above zero (a key moved
+  from another account or PC) starts tripped. None of this prevents the slash. Size the stake to
   what you accept losing, and run on a DDoS-protected link where you can. These bounds hold against
   an honest chain endpoint only (next).
 - **The chain endpoint is trusted for everything it says.** The miner reads each job's terms (its

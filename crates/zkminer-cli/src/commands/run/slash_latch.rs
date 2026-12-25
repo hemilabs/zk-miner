@@ -26,9 +26,21 @@
 //!
 //! The record is `~/.zkminer/slash_latch.json`, one entry per chain and prover, written atomically
 //! (tmp + rename) and, on Windows, labelled like the journal so a Low-integrity worker cannot clear
-//! it. A missing file is a fresh baseline (a fresh install, or an upgrade); an unreadable one counts
-//! as tripped, so losing the record never resumes claims. A running miner sees a `resume-claims` from
-//! another terminal within seconds (it re-reads the file when it changes).
+//! it. Losing the record never resumes claims:
+//! - a file that cannot be read, or that a newer build wrote (`format_version`), counts as tripped
+//!   for every chain and prover of the home and is never written over (it holds their latches too):
+//!   a run keeps its latch in memory and reads the file again every few seconds, and `zkminer
+//!   resume-claims` moves it aside, never deleting it, before it writes a clear record;
+//! - a prover with no record in this home (a new home, a key moved from another account or PC, a
+//!   record deleted) trips at its first reading when the chain already counts a slashed lock of it
+//!   (`jobsSlashed` above zero): nothing here says whether that slash was ever looked into.
+//!
+//! A running miner sees a `resume-claims` from another terminal within seconds (it re-reads the file
+//! when it changes).
+//!
+//! A reading's block number is kept as a mark, so that a replica lagging behind is not read as a
+//! fall or a slash; it is written only once a later reading confirms it, and readings far below it
+//! (a reset test chain, a fork, a wrong answer) move it down rather than being skipped for good.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -81,6 +93,14 @@ pub(crate) const PAGE_REPEAT: Duration = Duration::from_secs(30 * 60);
 /// The least time between two looks at the file for a change (a `resume-claims` from elsewhere).
 const RELOAD_EVERY: Duration = Duration::from_secs(2);
 
+/// The format this build writes ([`LatchFile::format_version`]). A file of a later one is refused:
+/// tripped, and never written over, since a later build may keep safety state this one cannot read.
+pub(crate) const LATCH_FORMAT_VERSION: u32 = 1;
+
+/// How far below the newest reading a reading's block may be and still come from a replica lagging
+/// behind (about a day of 12-second blocks). Further below, the block seen before was wrong.
+const MARK_LAG_BLOCKS: u64 = 7_200;
+
 /// Amounts are kept as decimal strings: JSON numbers above 2^53 do not survive every reader.
 mod dec {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -99,11 +119,34 @@ mod dec {
     }
 }
 
+/// Fields of a later build that this one does not know: kept as read and written back, so that a
+/// rewrite by this build drops nothing.
+type Unknown = BTreeMap<String, serde_json::Value>;
+
 /// The whole file: one [`ProverLatch`] per `<chain id>:<prover>` ([`key`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LatchFile {
+    /// The format it is written in ([`LATCH_FORMAT_VERSION`]); a file without it is of format 1.
+    #[serde(default = "format_v1")]
+    pub format_version: u32,
     #[serde(default)]
     pub provers: BTreeMap<String, ProverLatch>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
+}
+
+fn format_v1() -> u32 {
+    1
+}
+
+impl Default for LatchFile {
+    fn default() -> Self {
+        Self {
+            format_version: LATCH_FORMAT_VERSION,
+            provers: BTreeMap::new(),
+            unknown: Unknown::new(),
+        }
+    }
 }
 
 /// A release penalty of ours not yet seen leave the stake: the fallback explanation of a fall when
@@ -120,6 +163,8 @@ pub(crate) struct OwnPenalty {
     /// Unix seconds when its release was confirmed; `None` while it is being sent.
     #[serde(default)]
     pub confirmed_at: Option<u64>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 /// A stake fall that a withdrawal does not explain, waiting for the chain's events (review 7 LD-1).
@@ -147,6 +192,8 @@ pub(crate) struct PendingFall {
     /// Event reads that came back and did not cover it.
     #[serde(default)]
     pub unexplained_reads: u32,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 impl PendingFall {
@@ -166,6 +213,8 @@ pub(crate) struct Trip {
     /// What was seen after it, while it stayed tripped (the last few).
     #[serde(default)]
     pub later: Vec<String>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 /// The most later events a trip keeps.
@@ -182,6 +231,8 @@ pub(crate) struct ProverLatch {
     pub total_staked_seen: Option<u128>,
     #[serde(default, with = "dec")]
     pub unstake_seen: Option<u128>,
+    /// The newest reading's block that a later reading confirmed (one at or above it): an answer
+    /// from far ahead (another chain, a lie) is never written here ([`Marks`]).
     #[serde(default)]
     pub block_seen: Option<u64>,
     /// Release penalties of ours that a stake fall has not yet used up.
@@ -193,6 +244,42 @@ pub(crate) struct ProverLatch {
     /// Set by a trip; cleared only by [`ProverLatch::clear`] (`zkminer resume-claims`).
     #[serde(default)]
     pub tripped: Option<Trip>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
+    #[serde(skip)]
+    pub marks: Marks,
+}
+
+/// What this run has seen of the readings' block numbers, in memory only (the block written is
+/// [`ProverLatch::block_seen`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Marks {
+    /// The newest reading's block, until a later reading at or above it confirms it.
+    newest: Option<u64>,
+    /// A reading far below the confirmed block ([`MARK_LAG_BLOCKS`]): a second one in a row moves
+    /// the mark down to it.
+    far_below: Option<u64>,
+    /// What to page for a mark moved down, until the run pages it.
+    moved_down: Option<String>,
+}
+
+/// Two latches that differ only in what a run has seen of block numbers hold the same record: a
+/// change there alone is never a reason to write the file.
+impl PartialEq for Marks {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Marks {}
+
+/// Where a reading's block puts it ([`ProverLatch::place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    /// A reading to judge; `after`: the block of the reading it follows, when known.
+    Use { after: Option<u64> },
+    /// Older than one already judged (a replica behind): nothing in it is taken.
+    Older,
 }
 
 /// One refresh's reading. Each field is `None` when its read failed.
@@ -223,8 +310,20 @@ impl ProverLatch {
         let mut event = None;
         // A replica behind the last reading would show an older stake, and then the newer one
         // again as a fall; and an older `jobsSlashed`, and then the newer one again as a slash.
-        let older = matches!((obs.block, self.block_seen), (Some(b), Some(seen)) if b < seen);
-        if let Some(n) = obs.jobs_slashed.filter(|_| !older) {
+        let after = match obs.block {
+            Some(b) => match self.place(b) {
+                Placed::Use { after } => after,
+                Placed::Older => return None,
+            },
+            None => self.marks.newest.or(self.block_seen),
+        };
+        // A reading with no block before it to place it against while a baseline is kept (the
+        // first after `resume-claims`, which forgets the block) may come from a replica behind the
+        // baseline: it only trips on a rise in `jobsSlashed` (no replica shows one) and sets the
+        // mark; the reading after it is placed, and judged in full.
+        let unplaced = after.is_none()
+            && (self.jobs_slashed_seen.is_some() || self.total_staked_seen.is_some());
+        if let Some(n) = obs.jobs_slashed {
             if let Some(seen) = self.jobs_slashed_seen {
                 if n > seen {
                     event = Some(Event {
@@ -236,33 +335,30 @@ impl ProverLatch {
                     });
                 }
             }
-            self.jobs_slashed_seen = Some(n);
+            if !unplaced || self.jobs_slashed_seen.is_none_or(|seen| n > seen) {
+                self.jobs_slashed_seen = Some(n);
+            }
         }
-        if let (Some(total), Some(unstake)) = (obs.total_staked, obs.unstake) {
-            if !older {
-                self.own_penalties
-                    .retain(|p| now.saturating_sub(p.at) <= CREDIT_KEEP_SECS);
-                if let (Some(before), Some(unstake_before)) =
-                    (self.total_staked_seen, self.unstake_seen)
-                {
-                    if total < before {
-                        let fall = before - total;
-                        // `withdrawUnstaked` takes the pending amount out of the stake. (A slash
-                        // that caps a pending unstake lowers it too, but `jobsSlashed` counts that.)
-                        let withdrawn = unstake_before.saturating_sub(unstake);
-                        let left = fall.saturating_sub(withdrawn);
-                        if left > STAKE_DROP_TOLERANCE {
-                            // Not judged here: the chain's events say whose it is (`explain_pending`).
-                            self.note_fall(before, total, left, obs.block, now);
-                        }
+        if let (Some(total), Some(unstake), false) = (obs.total_staked, obs.unstake, unplaced) {
+            self.own_penalties
+                .retain(|p| now.saturating_sub(p.at) <= CREDIT_KEEP_SECS);
+            if let (Some(before), Some(unstake_before)) =
+                (self.total_staked_seen, self.unstake_seen)
+            {
+                if total < before {
+                    let fall = before - total;
+                    // `withdrawUnstaked` takes the pending amount out of the stake. (A slash that
+                    // caps a pending unstake lowers it too, but `jobsSlashed` counts that.)
+                    let withdrawn = unstake_before.saturating_sub(unstake);
+                    let left = fall.saturating_sub(withdrawn);
+                    if left > STAKE_DROP_TOLERANCE {
+                        // Not judged here: the chain's events say whose it is (`explain_pending`).
+                        self.note_fall(before, total, left, after, obs.block, now);
                     }
                 }
-                self.total_staked_seen = Some(total);
-                self.unstake_seen = Some(unstake);
-                if obs.block.is_some() {
-                    self.block_seen = obs.block;
-                }
             }
+            self.total_staked_seen = Some(total);
+            self.unstake_seen = Some(unstake);
         }
         if let Some(e) = &event {
             self.trip(e, now);
@@ -270,9 +366,66 @@ impl ProverLatch {
         event
     }
 
-    /// Hold a fall of `left` (the stake `before` -> `total`, seen at `block`) for the chain's events.
-    /// A second fall before the first is decided widens it.
-    fn note_fall(&mut self, before: u128, total: u128, left: u128, block: Option<u64>, now: u64) {
+    /// Place a reading at block `b` against the blocks seen before, moving the marks: at or above
+    /// the newest it is judged, and confirms the newest (the one written from then on); a little
+    /// below (a replica lagging behind, [`MARK_LAG_BLOCKS`]) it is skipped. Far below an unconfirmed
+    /// newest, that one was a single answer from far ahead (another chain's, a lie): forgotten.
+    /// Far below the confirmed block, twice in a row, the confirmed block was wrong (a reset test
+    /// chain, a local fork mined ahead): the mark moves down, said in [`Marks::moved_down`], rather
+    /// than every later reading being skipped for good.
+    fn place(&mut self, b: u64) -> Placed {
+        let unconfirmed = self.marks.newest.filter(|n| Some(*n) > self.block_seen);
+        let Some(newest) = unconfirmed.or(self.block_seen) else {
+            self.marks.newest = Some(b);
+            return Placed::Use { after: None };
+        };
+        if b >= newest {
+            self.block_seen = Some(newest);
+            self.marks.newest = Some(b);
+            self.marks.far_below = None;
+            return Placed::Use {
+                after: Some(newest),
+            };
+        }
+        if newest - b <= MARK_LAG_BLOCKS {
+            return Placed::Older;
+        }
+        if unconfirmed.is_some() {
+            self.marks.newest = None;
+            return self.place(b);
+        }
+        match self.marks.far_below {
+            Some(first) if b >= first => {
+                self.marks.moved_down = Some(format!(
+                    "two readings in a row (blocks {first} and {b}) are far below block {newest}, \
+                     the newest the slash latch had seen for this prover: the chain was reset, a \
+                     local fork was mined ahead of it, or that block came from a wrong answer. The \
+                     latch now counts from block {first}; check that `[chain] rpc_url` serves the \
+                     configured chain"
+                ));
+                self.block_seen = Some(first);
+                self.marks.newest = Some(b);
+                self.marks.far_below = None;
+                Placed::Use { after: Some(first) }
+            }
+            _ => {
+                self.marks.far_below = Some(b);
+                Placed::Older
+            }
+        }
+    }
+
+    /// Hold a fall of `left` (the stake `before` -> `total`, seen at `block`, the reading before it
+    /// at `after`) for the chain's events. A second fall before the first is decided widens it.
+    fn note_fall(
+        &mut self,
+        before: u128,
+        total: u128,
+        left: u128,
+        after: Option<u64>,
+        block: Option<u64>,
+        now: u64,
+    ) {
         match &mut self.pending_fall {
             Some(p) => {
                 p.left = Some(p.left().saturating_add(left));
@@ -285,7 +438,7 @@ impl ProverLatch {
             }
             None => {
                 self.pending_fall = Some(PendingFall {
-                    after_block: self.block_seen,
+                    after_block: after,
                     to_block: block,
                     before: Some(before),
                     total: Some(total),
@@ -293,6 +446,7 @@ impl ProverLatch {
                     first_seen: now,
                     last_seen: now,
                     unexplained_reads: 0,
+                    unknown: Unknown::new(),
                 })
             }
         }
@@ -317,6 +471,7 @@ impl ProverLatch {
                 wei: Some(wei),
                 job,
                 confirmed_at: confirmed.then_some(now),
+                unknown: Unknown::new(),
             });
         }
     }
@@ -471,6 +626,7 @@ impl ProverLatch {
                     kind: e.kind.to_string(),
                     reason: e.detail.clone(),
                     later: Vec::new(),
+                    unknown: Unknown::new(),
                 })
             }
             Some(t) => {
@@ -482,9 +638,18 @@ impl ProverLatch {
         }
     }
 
-    /// Clear the latch, keeping the baseline. Returns what it held.
+    /// Clear the latch, keeping the baseline (a slash seen is not seen again) but not the block
+    /// it was read at: a block from a wrong answer must not outlive a clear. Returns what it held.
     pub(crate) fn clear(&mut self) -> Option<Trip> {
+        self.forget_block();
         self.tripped.take()
+    }
+
+    /// Forget the block the baseline was read at (`resume-claims`). The first reading after it
+    /// only sets the mark (see [`Self::observe`]).
+    pub(crate) fn forget_block(&mut self) {
+        self.block_seen = None;
+        self.marks = Marks::default();
     }
 }
 
@@ -515,14 +680,65 @@ pub(crate) fn path() -> PathBuf {
     super::zkminer_home().join(FILE_NAME)
 }
 
-/// Read the file. Missing is an empty file (`Ok`); unreadable or unparsable is `Err`.
-pub(crate) fn load(path: &Path) -> Result<LatchFile> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("{} does not parse", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LatchFile::default()),
-        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+/// A latch file of a later format than this build's ([`LATCH_FORMAT_VERSION`]).
+#[derive(Debug)]
+pub(crate) struct NewerFormat(pub u32);
+
+impl std::fmt::Display for NewerFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "it is format {}, newer than this build's {LATCH_FORMAT_VERSION}: a newer zkminer wrote \
+             it, and it may hold a latch this build cannot read",
+            self.0
+        )
     }
+}
+
+impl std::error::Error for NewerFormat {}
+
+/// Read the file. Missing is an empty file (`Ok`); unreadable, unparsable or of a later format is
+/// `Err`.
+pub(crate) fn load(path: &Path) -> Result<LatchFile> {
+    load_present(path).map(Option::unwrap_or_default)
+}
+
+/// Read the file: `None` when there is none (and the folder that would hold it is there: behind a
+/// junction or link whose target is gone the record is out of reach, not missing); `Err` when it
+/// cannot be read or does not parse, or is of a later format ([`NewerFormat`], read before the
+/// rest: a later format may change the shape too).
+pub(crate) fn load_present(path: &Path) -> Result<Option<LatchFile>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && crate::journal::absent(path) => {
+            return Ok(None)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| {
+                format!(
+                    "read {}: its folder is out of reach (a junction or link whose target is \
+                     gone, or a drive that is not there)",
+                    path.display()
+                )
+            })
+        }
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{} does not parse", path.display()))?;
+    match value.get("format_version").map(serde_json::Value::as_u64) {
+        Some(Some(found)) if found > u64::from(LATCH_FORMAT_VERSION) => {
+            return Err(anyhow::Error::new(NewerFormat(
+                u32::try_from(found).unwrap_or(u32::MAX),
+            )))
+            .with_context(|| format!("{}", path.display()));
+        }
+        Some(None) => anyhow::bail!("{}: format_version is not a number", path.display()),
+        _ => {}
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .with_context(|| format!("{} does not parse", path.display()))
 }
 
 /// Write the file atomically (tmp + rename); on Windows labelled from its creation, like the journal,
@@ -554,14 +770,61 @@ pub(crate) fn save(path: &Path, file: &LatchFile) -> Result<()> {
     })
 }
 
-/// The trip an unreadable file stands for: claims stay stopped until a human looks.
-fn unreadable_trip(e: &anyhow::Error, now: u64) -> Trip {
+/// Why a file that cannot be used stands for a trip: claims stop, for every chain and prover of the
+/// home, until a human looks.
+fn unusable_reason(path: &Path, e: &anyhow::Error) -> String {
+    format!(
+        "the slash latch at {} cannot be used ({e:#}): every chain and prover of this home counts as \
+         tripped, and the file is not written over (it holds their latches too); `{RESUME_COMMAND}` \
+         moves it aside and writes a clear record",
+        path.display()
+    )
+}
+
+/// The trip an unusable file stands for ([`unusable_reason`]).
+fn unreadable_trip(path: &Path, e: &anyhow::Error, now: u64) -> Trip {
     Trip {
         at_unix: now,
         kind: "SLASHED".into(),
-        reason: format!("the slash latch could not be read ({e:#}); treated as tripped"),
+        reason: unusable_reason(path, e),
         later: Vec::new(),
+        unknown: Unknown::new(),
     }
+}
+
+/// The trip for a prover with no record in this home whose first reading counts `n` slashed locks.
+fn no_record_event(n: u64) -> Event {
+    Event {
+        kind: "SLASHED",
+        detail: format!(
+            "this home has no slash-latch record of this prover, and the chain already counts {n} \
+             slashed lock(s) of it (jobsSlashed): a key moved here from another account, PC or home, \
+             or a record deleted. Find out when and why it was slashed before resuming"
+        ),
+    }
+}
+
+/// An event a trip kept in its `later` list (`"<kind>: <detail>"`), for a trip made again.
+fn event_of(later: &str) -> Event {
+    for kind in ["SLASHED", "STAKE-DROP"] {
+        if let Some(detail) = later.strip_prefix(kind).and_then(|r| r.strip_prefix(": ")) {
+            return Event {
+                kind,
+                detail: detail.to_string(),
+            };
+        }
+    }
+    Event {
+        kind: "SLASHED",
+        detail: later.to_string(),
+    }
+}
+
+/// `<path>.unusable-<unix seconds>`: where `resume-claims` moves a file it cannot use.
+fn aside_path(path: &Path, stamp: u64) -> PathBuf {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".unusable-{stamp}"));
+    PathBuf::from(aside)
 }
 
 fn unix_now() -> u64 {
@@ -577,8 +840,13 @@ struct Live {
     path: PathBuf,
     key: String,
     latch: ProverLatch,
-    /// The rest of the file (other chains and provers), written back as read.
-    file: LatchFile,
+    /// The rest of the file (other chains and provers), written back as read. `None` while the file
+    /// cannot be used (unreadable, or of a later format): it is then never written, since a rewrite
+    /// with this prover's entry alone would drop every other chain's and prover's latch, a tripped
+    /// one included.
+    file: Option<LatchFile>,
+    /// The file had no entry for this prover when read: its first `jobsSlashed` above zero trips.
+    no_record: bool,
     /// The file's modification time when last read or written here.
     stamp: Option<SystemTime>,
     checked: Instant,
@@ -591,42 +859,93 @@ static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
 impl Live {
     /// Re-read the file if it changed since we last read or wrote it (a `resume-claims` from another
-    /// terminal). A file gone or unreadable keeps what is in memory.
+    /// terminal) or, while it cannot be used, every time (a scanner or a program that held it at
+    /// the start lets go). A file gone or unreadable keeps what is in memory; one a later build
+    /// wrote meanwhile is no longer written, and trips.
     fn reload_if_changed(&mut self, force: bool) {
         if !force && self.checked.elapsed() < RELOAD_EVERY {
             return;
         }
         self.checked = Instant::now();
         let now_stamp = modified(&self.path);
-        if now_stamp.is_none() || now_stamp == self.stamp {
+        if self.file.is_some() && (now_stamp.is_none() || now_stamp == self.stamp) {
             return;
         }
-        if let Ok(file) = load(&self.path) {
-            let was = self.latch.tripped.is_some();
-            self.latch = file.provers.get(&self.key).cloned().unwrap_or_default();
-            self.file = file;
-            self.stamp = now_stamp;
-            if was && self.latch.tripped.is_none() {
-                tracing::warn!(
-                    "slash latch cleared ({RESUME_COMMAND}): claiming resumes. Each further \
-                     isolation can again take up to {} of the stake that is left.",
-                    super::collateral::STAKE_FRACTION_KEY
-                );
+        let file = match load_present(&self.path) {
+            Ok(Some(file)) => file,
+            Ok(None) => return,
+            Err(e) => {
+                if self.file.is_some() && e.downcast_ref::<NewerFormat>().is_some() {
+                    self.file = None;
+                    let event = Event {
+                        kind: "SLASHED",
+                        detail: unusable_reason(&self.path, &e),
+                    };
+                    self.latch.trip(&event, unix_now());
+                    self.page(&event);
+                }
+                return;
+            }
+        };
+        let was = self.latch.tripped.is_some();
+        let mut latch = file.provers.get(&self.key).cloned().unwrap_or_default();
+        let unusable_until_now = self.file.is_none();
+        let mut merged = false;
+        if unusable_until_now {
+            // There after all: its record for this prover holds, with what this run saw meanwhile
+            // (the trips after the one that stood for the unusable file, the penalties it noted).
+            self.no_record = !file.provers.contains_key(&self.key);
+            let now = unix_now();
+            for later in self.latch.tripped.iter().flat_map(|t| t.later.iter()) {
+                latch.trip(&event_of(later), now);
+                merged = true;
+            }
+            for p in &self.latch.own_penalties {
+                latch.note_own_penalty(p.job, p.wei.unwrap_or(0), p.at, p.confirmed_at.is_some());
+                merged = true;
+            }
+        }
+        self.latch = latch;
+        self.file = Some(file);
+        self.stamp = now_stamp;
+        if merged {
+            self.persist();
+        }
+        if unusable_until_now {
+            tracing::warn!(
+                "the slash latch at {} can be read again: its record for this prover is used ({})",
+                self.path.display(),
+                if self.latch.tripped.is_some() {
+                    "tripped: claims stay stopped"
+                } else {
+                    "not tripped: claiming resumes"
+                }
+            );
+            if self.latch.tripped.is_none() {
                 self.last_page = None;
             }
+        } else if was && self.latch.tripped.is_none() {
+            tracing::warn!(
+                "slash latch cleared ({RESUME_COMMAND}): claiming resumes. Each further \
+                 isolation can again take up to {} of the stake that is left.",
+                super::collateral::STAKE_FRACTION_KEY
+            );
+            self.last_page = None;
         }
     }
 
     /// Write the file. Callers re-read it first (`reload_if_changed(true)`) and change it after, all
-    /// under the lock, so a clear written by another process is never written over.
+    /// under the lock, so a clear written by another process is never written over. Never over a
+    /// file that cannot be used (see [`Live::file`]).
     fn persist(&mut self) {
         if !self.persist {
             return;
         }
-        self.file
-            .provers
-            .insert(self.key.clone(), self.latch.clone());
-        match save(&self.path, &self.file) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        file.provers.insert(self.key.clone(), self.latch.clone());
+        match save(&self.path, file) {
             Ok(()) => self.stamp = modified(&self.path),
             Err(e) => tracing::warn!(
                 "could not save the slash latch ({e:#}); it holds in memory for this run"
@@ -650,19 +969,22 @@ fn page_event(e: &Event) {
 }
 
 impl Live {
-    /// The latch for `key` in the file at `path`. An unreadable file is a tripped latch.
+    /// The latch for `key` in the file at `path`. A file that cannot be used is a tripped latch,
+    /// and is not written (see [`Live::file`]).
     fn open(path: PathBuf, key: String, persist: bool) -> Live {
-        let (file, latch) = match load(&path) {
-            Ok(file) => {
-                let latch = file.provers.get(&key).cloned().unwrap_or_default();
-                (file, latch)
+        let (file, latch, no_record) = match load_present(&path) {
+            Ok(Some(file)) => {
+                let latch = file.provers.get(&key).cloned();
+                let no_record = latch.is_none();
+                (Some(file), latch.unwrap_or_default(), no_record)
             }
+            Ok(None) => (Some(LatchFile::default()), ProverLatch::default(), true),
             Err(e) => {
                 let latch = ProverLatch {
-                    tripped: Some(unreadable_trip(&e, unix_now())),
+                    tripped: Some(unreadable_trip(&path, &e, unix_now())),
                     ..ProverLatch::default()
                 };
-                (LatchFile::default(), latch)
+                (None, latch, false)
             }
         };
         Live {
@@ -671,6 +993,7 @@ impl Live {
             key,
             latch,
             file,
+            no_record,
             checked: Instant::now(),
             persist,
             last_page: None,
@@ -681,8 +1004,22 @@ impl Live {
     fn observe(&mut self, obs: &Observation) {
         self.reload_if_changed(true);
         let before = self.latch.clone();
-        if let Some(e) = self.latch.observe(obs, unix_now()) {
+        let now = unix_now();
+        // No record of this prover here, and the chain already counts a slashed lock of it: the
+        // trip may have stayed in the home it came from (a watch-only run only looks).
+        if let Some(n) = obs.jobs_slashed.filter(|_| self.no_record) {
+            self.no_record = false;
+            if n > 0 && self.persist {
+                let e = no_record_event(n);
+                self.latch.trip(&e, now);
+                self.page(&e);
+            }
+        }
+        if let Some(e) = self.latch.observe(obs, now) {
             self.page(&e);
+        }
+        if let Some(msg) = self.latch.marks.moved_down.take() {
+            tracing::error!("PAGE: LATCH-MARK-MOVED — {msg}");
         }
         // Not for the block alone, which moves on every refresh: that would rewrite the file every
         // 15 s. A restart that reads an older block back loses nothing.
@@ -1083,8 +1420,9 @@ pub(crate) fn describe(chain_id: u64, prover: Address) -> (bool, Vec<String>) {
         Err(e) => (
             true,
             vec![format!(
-                "unreadable ({e:#}): `zkminer run` treats it as tripped; `{RESUME_COMMAND}` \
-                 rewrites it"
+                "cannot be used ({e:#}): `zkminer run` treats it as tripped for every chain and \
+                 prover of this home and does not write over it; `{RESUME_COMMAND}` moves it \
+                 aside and writes a clear record"
             )],
         ),
         Ok(file) => match file.provers.get(&key(chain_id, prover)) {
@@ -1114,25 +1452,55 @@ pub(crate) fn describe(chain_id: u64, prover: Address) -> (bool, Vec<String>) {
             Some(_) => (false, vec!["clear (claims allowed)".into()]),
             None => (
                 false,
-                vec!["clear (no baseline yet: the next `zkminer run` records one)".into()],
+                vec![
+                    "clear (no record of this prover in this home yet: the next `zkminer run` \
+                     records one, and trips if the chain already counts a slashed lock of it)"
+                        .into(),
+                ],
             ),
         },
     }
 }
 
-/// `zkminer resume-claims`: show every tripped latch in this home and clear it, keeping the baseline.
+/// `zkminer resume-claims`: show every tripped latch in this home and clear it, keeping the baseline
+/// (each entry's block mark is forgotten, see [`ProverLatch::clear`]). A file that cannot be used is
+/// moved aside, never deleted, and a clear record written in its place.
 pub fn resume(yes: bool) -> Result<()> {
-    let path = path();
+    resume_at(&path(), yes)
+}
+
+/// [`resume`] on the file at `path`.
+fn resume_at(path: &Path, yes: bool) -> Result<()> {
+    let path = path.to_path_buf();
     let mut file = match load(&path) {
         Ok(f) => f,
         Err(e) => {
+            let aside = aside_path(&path, unix_now());
             println!(
-                "{} is unreadable ({e:#}); it will be rewritten clear.",
-                path.display()
+                "{} cannot be used ({e:#}). It holds the slash latch of every chain and prover of \
+                 this home, any of them tripped; it will be moved to {} as it is, and a clear \
+                 record written.",
+                path.display(),
+                aside.display()
             );
-            crate::commands::signer_guard::confirm("Rewrite it and allow claims again?", yes)?;
+            crate::commands::signer_guard::confirm(
+                "Move it aside and allow claims again for every chain and prover of this home?",
+                yes,
+            )?;
+            std::fs::rename(&path, &aside).with_context(|| {
+                format!(
+                    "move {} to {} (nothing was written)",
+                    path.display(),
+                    aside.display()
+                )
+            })?;
             save(&path, &LatchFile::default())?;
-            println!("Rewritten: the next refresh records a new baseline.");
+            println!(
+                "Moved to {}; a clear record is written, and the next refresh records a new \
+                 baseline. Look at the old file before starting a miner of another chain or key \
+                 of this home: its latch there is cleared too.",
+                aside.display()
+            );
             return Ok(());
         }
     };
@@ -1142,6 +1510,12 @@ pub fn resume(yes: bool) -> Result<()> {
         .filter_map(|(k, p)| p.tripped.clone().map(|t| (k.clone(), t)))
         .collect();
     if tripped.is_empty() {
+        // The block marks are forgotten all the same (a wrong one must not outlive a resume), and
+        // the record written: a running miner whose file could not be used reads it again.
+        for p in file.provers.values_mut() {
+            p.forget_block();
+        }
+        save(&path, &file)?;
         println!(
             "No slash latch is tripped in {}: claims are allowed.",
             path.display()
@@ -1166,6 +1540,9 @@ pub fn resume(yes: bool) -> Result<()> {
         if let Some(p) = file.provers.get_mut(k) {
             p.clear();
         }
+    }
+    for p in file.provers.values_mut() {
+        p.forget_block();
     }
     save(&path, &file)?;
     println!("Cleared. A running miner resumes claiming within seconds.");
@@ -1698,5 +2075,275 @@ mod tests {
         ));
         assert_eq!(RESUME_COMMAND, "zkminer resume-claims");
         assert!(HOLD_SHORT.contains(RESUME_COMMAND));
+    }
+
+    /// A file of two provers: `1:a` tripped, `2:b` with a baseline.
+    fn two_provers() -> (LatchFile, String, String) {
+        let (a, b) = (
+            key(1, Address::repeat_byte(0xaa)),
+            key(2, Address::repeat_byte(0xbb)),
+        );
+        let mut tripped = ProverLatch::default();
+        tripped.observe(&reading(0, 1_000 * H, 0, 10), 100);
+        tripped.trip(
+            &lock_lost(B256::repeat_byte(1), "ended past its deadline"),
+            110,
+        );
+        let mut clear = ProverLatch::default();
+        clear.observe(&reading(0, 500 * H, 0, 10), 100);
+        let mut file = LatchFile::default();
+        file.provers.insert(a.clone(), tripped);
+        file.provers.insert(b.clone(), clear);
+        (file, a, b)
+    }
+
+    /// W6-XS-1: a file that cannot be read is never written over by a run, which holds its own
+    /// latch tripped in memory (another chain's or prover's tripped latch in it survives); once it
+    /// reads again its record is used, with what the run saw meanwhile; `resume-claims` moves an
+    /// unusable file aside before writing a clear one.
+    #[test]
+    fn a_latch_file_that_cannot_be_read_is_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(FILE_NAME);
+        let (file, a, b) = two_provers();
+        save(&p, &file).unwrap();
+        let good = std::fs::read(&p).unwrap();
+        let mut damaged = good.clone();
+        damaged.truncate(good.len() / 2);
+        std::fs::write(&p, &damaged).unwrap();
+
+        let mut live = Live::open(p.clone(), b.clone(), true);
+        let t = live.latch.tripped.clone().expect("tripped");
+        assert!(
+            t.reason.contains("every chain and prover") && t.reason.contains(RESUME_COMMAND),
+            "{}",
+            t.reason
+        );
+        // Every writer of the run: the first reading, a trip, a noted penalty.
+        live.observe(&reading(0, 500 * H, 0, 11));
+        live.trip_now(&lock_lost(B256::repeat_byte(2), "x"));
+        live.update(|l, now| l.note_own_penalty(Some(B256::repeat_byte(3)), 5 * H, now, false));
+        assert_eq!(std::fs::read(&p).unwrap(), damaged, "never written over");
+
+        // Readable again (a program that held it let go): its record is used, the other entry is
+        // kept, and this run's own trip and penalty are added.
+        std::fs::write(&p, &good).unwrap();
+        live.reload_if_changed(true);
+        let back = load(&p).unwrap();
+        assert!(
+            back.provers[&a].tripped.is_some(),
+            "the other tripped latch survives"
+        );
+        let ours = &back.provers[&b];
+        assert!(ours
+            .tripped
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("lock 0x0202"));
+        assert_eq!(ours.own_penalties.len(), 1);
+        assert_eq!(ours.total_staked_seen, Some(500 * H), "the file's baseline");
+
+        // `resume-claims` on an unusable file: moved aside as it is, a clear one written.
+        std::fs::write(&p, &damaged).unwrap();
+        resume_at(&p, true).unwrap();
+        assert_eq!(load(&p).unwrap(), LatchFile::default());
+        let aside: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".unusable-"))
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read(aside[0].path()).unwrap(), damaged);
+    }
+
+    /// A file a newer build wrote (a later format, whatever its shape) is refused like an unreadable
+    /// one: tripped and never written; fields this build does not know are written back as read; a
+    /// file with no format is format 1.
+    #[test]
+    fn a_newer_latch_format_is_refused_and_unknown_fields_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(FILE_NAME);
+        let text = r#"{"budget":{"x":1},"provers":{"k":{"jobs_slashed_seen":1,"future":[1,2],
+            "tripped":{"at_unix":5,"kind":"SLASHED","reason":"r","why":"w"},
+            "own_penalties":[{"at":1,"wei":"7","more":true}],
+            "pending_fall":{"left":"9","extra":null}}}}"#;
+        std::fs::write(&p, text).unwrap();
+        let f = load(&p).unwrap();
+        assert_eq!(f.format_version, 1);
+        save(&p, &f).unwrap();
+        let back: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(back["format_version"], 1);
+        assert_eq!(back["budget"]["x"], 1);
+        let k = &back["provers"]["k"];
+        assert_eq!(k["future"], serde_json::json!([1, 2]));
+        assert_eq!(k["tripped"]["why"], "w");
+        assert_eq!(k["own_penalties"][0]["more"], true);
+        assert!(k["pending_fall"].as_object().unwrap().contains_key("extra"));
+
+        for newer in [
+            r#"{"format_version":2,"provers":{}}"#,
+            r#"{"format_version":2,"provers":[]}"#,
+        ] {
+            std::fs::write(&p, newer).unwrap();
+            let e = load(&p).unwrap_err();
+            assert!(
+                matches!(e.downcast_ref::<NewerFormat>(), Some(NewerFormat(2))),
+                "{e:#}"
+            );
+            let mut live = Live::open(p.clone(), "k".into(), true);
+            assert!(live.latch.tripped.is_some());
+            live.observe(&reading(0, H, 0, 1));
+            live.trip_now(&lock_lost(B256::repeat_byte(2), "x"));
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), newer, "never written");
+        }
+        std::fs::write(&p, r#"{"format_version":"two"}"#).unwrap();
+        assert!(load(&p).is_err());
+    }
+
+    /// W7-PS-2: a prover with no record in this home (no file, or none for it in the file) trips at
+    /// its first reading when the chain already counts a slashed lock of it, and the trip is
+    /// written; a count of 0, a record kept here, or a watch-only run does not.
+    #[test]
+    fn a_prover_with_no_record_here_and_slashes_on_chain_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(FILE_NAME);
+        let (file, a, b) = two_provers();
+        let other = key(3, Address::repeat_byte(0xcc));
+
+        // No file at all.
+        let mut live = Live::open(p.clone(), other.clone(), true);
+        assert!(live.latch.tripped.is_none());
+        live.observe(&reading(3, 1_000 * H, 0, 10));
+        let t = live.latch.tripped.clone().expect("tripped");
+        assert!(t.reason.contains("no slash-latch record") && t.reason.contains('3'));
+        assert!(
+            load(&p).unwrap().provers[&other].tripped.is_some(),
+            "written"
+        );
+
+        // A file without this prover: the same; with it (a baseline of 1), no trip.
+        save(&p, &file).unwrap();
+        let fresh = key(4, Address::repeat_byte(0xdd));
+        let mut live = Live::open(p.clone(), fresh.clone(), true);
+        live.observe(&reading(1, H, 0, 10));
+        assert!(live.latch.tripped.is_some());
+        assert!(
+            load(&p).unwrap().provers[&a].tripped.is_some(),
+            "the others kept"
+        );
+        let mut file = file;
+        file.provers.get_mut(&b).unwrap().jobs_slashed_seen = Some(1);
+        save(&p, &file).unwrap();
+        let mut live = Live::open(p.clone(), b.clone(), true);
+        live.observe(&reading(1, 500 * H, 0, 11));
+        assert!(live.latch.tripped.is_none());
+
+        // Never slashed: no trip; a watch-only run only looks.
+        let mut live = Live::open(p.clone(), key(5, Address::ZERO), true);
+        live.observe(&reading(0, H, 0, 10));
+        assert!(live.latch.tripped.is_none());
+        let mut watch = Live::open(p.clone(), key(6, Address::ZERO), false);
+        watch.observe(&reading(9, H, 0, 10));
+        assert!(watch.latch.tripped.is_none());
+    }
+
+    /// W7-PR-1: one answer from far ahead is never written as the mark and blinds nothing: the
+    /// honest readings after it are judged.
+    #[test]
+    fn one_answer_from_far_ahead_blinds_nothing() {
+        let mut l = ProverLatch::default();
+        l.observe(&reading(0, 1_000 * H, 0, 7_500_000), 100);
+        l.observe(&reading(0, 1_000 * H, 0, 7_500_001), 115);
+        assert_eq!(
+            l.block_seen,
+            Some(7_500_000),
+            "confirmed by the reading after it"
+        );
+        assert_eq!(
+            l.observe(&reading(0, 1_000 * H, 0, 10u64.pow(12)), 130),
+            None
+        );
+        assert_eq!(l.block_seen, Some(7_500_001), "the far one is not");
+        let e = l
+            .observe(&reading(1, 900 * H, 0, 7_500_002), 145)
+            .expect("a slash");
+        assert_eq!(e.kind, "SLASHED");
+        assert!(l.pending_fall.is_some(), "and the fall is held");
+        assert!(l.marks.moved_down.is_none(), "nothing to page");
+        // A replica a few blocks behind is still skipped.
+        assert_eq!(l.observe(&reading(0, 2_000 * H, 0, 7_499_990), 160), None);
+        assert_eq!(
+            (l.jobs_slashed_seen, l.total_staked_seen),
+            (Some(1), Some(900 * H))
+        );
+    }
+
+    /// W7-PR-1: a mark far ahead of the chain (written by a build before the confirmation, or a
+    /// reset test chain) moves down at the second reading in a row far below it, and says so;
+    /// a single one is skipped.
+    #[test]
+    fn a_mark_far_ahead_of_the_chain_moves_down_after_two_readings() {
+        let mut l = ProverLatch {
+            jobs_slashed_seen: Some(0),
+            total_staked_seen: Some(1_000 * H),
+            unstake_seen: Some(0),
+            block_seen: Some(10u64.pow(12)),
+            ..ProverLatch::default()
+        };
+        assert_eq!(l.observe(&reading(1, 1_000 * H, 0, 7_500_000), 100), None);
+        assert!(l.marks.moved_down.is_none());
+        let e = l
+            .observe(&reading(1, 1_000 * H, 0, 7_500_001), 115)
+            .expect("judged again: the slash trips");
+        assert_eq!(e.kind, "SLASHED");
+        let msg = l.marks.moved_down.take().expect("said");
+        assert!(msg.contains("7500000") && msg.contains("rpc_url"), "{msg}");
+        assert_eq!(l.block_seen, Some(7_500_000));
+        // Through a file: the page is the run's.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(FILE_NAME);
+        let mut file = LatchFile::default();
+        let mut stale = ProverLatch::default();
+        stale.observe(&reading(0, H, 0, 5), 1);
+        stale.block_seen = Some(10u64.pow(12));
+        file.provers.insert("k".into(), stale);
+        save(&p, &file).unwrap();
+        let mut live = Live::open(p.clone(), "k".into(), true);
+        live.observe(&reading(0, H, 0, 100));
+        live.observe(&reading(0, H, 0, 101));
+        assert!(live.latch.marks.moved_down.is_none(), "taken by the page");
+        assert_eq!(live.latch.block_seen, Some(100));
+    }
+
+    /// W7-PR-1: `resume-claims` forgets the mark (a wrong one must not outlive it), and the first
+    /// reading after it, which nothing places, lowers no count and takes no stake: a replica behind
+    /// the slash just cleared does not make it trip again.
+    #[test]
+    fn resume_claims_forgets_the_mark_without_tripping_again_on_a_lagging_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(FILE_NAME);
+        let k = key(743111, Address::repeat_byte(0x33));
+        let mut live = Live::open(p.clone(), k.clone(), true);
+        live.observe(&reading(0, 1_000 * H, 0, 10));
+        live.observe(&reading(0, 1_000 * H, 0, 11));
+        assert!(live
+            .latch
+            .observe(&reading(1, 500 * H, 0, 12), 100)
+            .is_some());
+        // The fall is the slash's (its events would say so); only the trip is left to clear.
+        live.latch.pending_fall = None;
+        live.persist();
+        resume_at(&p, true).unwrap();
+        let cleared = &load(&p).unwrap().provers[&k];
+        assert!(cleared.tripped.is_none());
+        assert_eq!(cleared.block_seen, None, "the mark is forgotten");
+        // The miner reads the clear; a replica from before the slash answers first.
+        std::thread::sleep(Duration::from_millis(20));
+        live.reload_if_changed(true);
+        live.observe(&reading(0, 1_000 * H, 0, 11));
+        live.observe(&reading(1, 500 * H, 0, 13));
+        assert!(live.latch.tripped.is_none(), "not tripped again");
+        assert!(live.latch.pending_fall.is_none());
     }
 }

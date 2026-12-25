@@ -249,6 +249,24 @@ impl Default for JobJournal {
     }
 }
 
+/// Whether nothing is at `path` and the folder that would hold it is there, or is itself missing
+/// from a folder that is: reading a file that is not there is then a true "no file". Reading one
+/// through a junction or link whose target is gone (a data folder moved to a volume not mounted yet),
+/// or on a drive that is not there, is `NotFound` too, but that is a record out of reach, and a link
+/// left in place of the file is not "no file" either.
+pub(crate) fn absent(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    match path.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => true,
+        Some(dir) => std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) || absent(dir),
+        // A root that is not there.
+        None => false,
+    }
+}
+
 /// `<path>.aside-<stamp>`: where a run that could not load `path` writes its journal.
 fn aside_path(path: &Path, stamp: i64) -> PathBuf {
     let mut aside = path.as_os_str().to_owned();

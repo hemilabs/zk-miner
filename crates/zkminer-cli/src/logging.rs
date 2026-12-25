@@ -118,6 +118,8 @@ pub fn event_id(code: &str) -> u32 {
         "SLEPT-WHILE-HOLDING" => 141,
         // A stake `zkminer stake` asked the running miner for.
         "STAKE-REQUEST" => 142,
+        // The slash latch's block mark was wrong (a reset chain, a fork, a wrong answer).
+        "LATCH-MARK-MOVED" => 143,
         // Chain watch, workers and the host.
         "LOCK-AT-RISK" => 150,
         "WORKERS-RECYCLED" => 151,

@@ -1463,8 +1463,12 @@ Worth knowing:
        `C:\Windows\System32\config\systemprofile\.zkminer\key` to `C:\Users\zkminer\.zkminer\key`
        and run `icacls C:\Users\zkminer\.zkminer\key /inheritance:r /grant:r zkminer:(R,WO)
        SYSTEM:F`. For a key in `AppEnvironmentExtra`, run `zkminer init --import-env-key` as the
-       account instead (it reads the service's environment). Then `zkminer doctor` as the account
-       must show the same address as before; only then delete the old copy.
+       account instead (it reads the service's environment). Copy `slash_latch.json`,
+       `job_journal.json` (step 3 left it holding nothing) and `logs\pages.log` from the old
+       `.zkminer` to the new one too: the slash latch is the home's, and a key that arrives with
+       no record of it, while the chain counts a slashed lock of it, starts with claims stopped
+       until `zkminer resume-claims`. Then `zkminer doctor` as the account must show the same
+       address as before; only then delete the old copy.
      - **Rotate.** While still LocalSystem, `psexec -s ... unstake --all`, `withdraw` 7 days on,
        move the HEMI, and only then delete the old copy; give the new account a new key
        (`zkminer init --generate-key` as the account).
@@ -1590,6 +1594,15 @@ Worth knowing:
   still fulfilled or released. The page repeats every 30 minutes while it holds; `zkminer status`
   shows it and exits 2, `zkminer doctor` fails on it, and the dashboard shows `SLASHED`. Find out
   why the lock was lost (the link, the RPC, the card) before resuming: see the cut-off point below.
+  The record is the home's, one entry per chain and key, and losing it never resumes claims: a
+  `slash_latch.json` that cannot be read (or that a newer zkminer wrote) holds every chain and key
+  of the home, and the miner does not write over it; `resume-claims` then moves it aside (to
+  `slash_latch.json.unusable-<time>`, kept) and writes a clear one. A key with no record in the
+  home (a new home, a key moved from another account or PC, a deleted record) trips at the first
+  reading if the chain already counts a slashed lock of it, since nothing here says whether that
+  slash was looked into: when you move a miner to another home, copy `slash_latch.json` with the
+  key. `PAGE: LATCH-MARK-MOVED` says the block the latch last read was far ahead of what the
+  endpoint now serves (a reset test chain, a fork, a wrong answer): check `[chain] rpc_url`.
 - **Drain before an upgrade that changes the `sys_rand` rule.** risc0 guests' randomness is a
   public function of the program and input (`crates/zkminer-prover-protocol/src/sys_rand.rs`), so
   a measurement and the proof after it agree on any host, and no key needs keeping (an old
