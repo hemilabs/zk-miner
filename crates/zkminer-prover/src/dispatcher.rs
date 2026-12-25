@@ -2692,7 +2692,7 @@ fn gpu_vram_bytes(
             .args([
                 "--query-gpu=memory.total",
                 "--format=csv,noheader,nounits",
-                &format!("--id={idx}"),
+                &format!("--id={}", smi_card_id(idx, pci_bus_id)),
             ]),
         VRAM_QUERY_TIMEOUT,
         16 * 1024,
@@ -2834,24 +2834,35 @@ fn slot_cuda_index(key: &str) -> Option<u32> {
     parts.next()?.trim().parse().ok()
 }
 
-/// One bounded `nvidia-smi` query against one device. `None` on any failure, which callers treat as
-/// "unknown" and NOT as "zero".
-fn nvidia_smi_query(query: &str, device_index: u32) -> Option<String> {
-    nvidia_smi_query_outcome(query, device_index).ok()
+/// What `nvidia-smi --id` names the card at `device_index` by: its PCI address when the slot knows it,
+/// else the index. An index names another card once one has fallen off the bus (NVML numbers the
+/// cards left again), where an address names that card or, once it is gone, none (`nvidia-smi` then
+/// exits non-zero, an unknown reading).
+fn smi_card_id(device_index: u32, pci_bus_id: Option<&str>) -> String {
+    pci_bus_id
+        .map(crate::discovery::normalize_pci_bus_id)
+        .filter(|pci| !pci.is_empty())
+        .unwrap_or_else(|| device_index.to_string())
+}
+
+/// One bounded `nvidia-smi` query against one card (`card`, [`smi_card_id`]). `None` on any failure,
+/// which callers treat as "unknown" and NOT as "zero".
+fn nvidia_smi_query(query: &str, card: &str) -> Option<String> {
+    nvidia_smi_query_outcome(query, card).ok()
 }
 
 /// As `nvidia_smi_query`, but saying whether a failure was the tool hanging (`Err(true)`) rather than
 /// refusing (`Err(false)`). A hang is not worth a second query: `nvidia-smi` blocks while a large CUDA
 /// context is torn down, which is exactly when the reclaim waits poll it, and a fallback query would
 /// spend a second timeout on the same stall.
-fn nvidia_smi_query_outcome(query: &str, device_index: u32) -> Result<String, bool> {
+fn nvidia_smi_query_outcome(query: &str, card: &str) -> Result<String, bool> {
     let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
         zkminer_prover_protocol::trust::nvidia_smi()
             .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
             .args([
                 query,
                 "--format=csv,noheader,nounits",
-                &format!("--id={device_index}"),
+                &format!("--id={card}"),
             ]),
         FOREIGN_VRAM_QUERY_TIMEOUT,
         64 * 1024,
@@ -3284,6 +3295,10 @@ fn apps_we_can_attribute(
 /// Read one card and attribute its compute contexts. `None` when the card cannot be read, which every
 /// caller treats as "no opinion" and NOT as "full" or "empty".
 ///
+/// The card is the one at `pci_bus_id` where the slot has it, else the one at `device_index`
+/// (`smi_card_id`): a card that has left the bus then reads as unknown, not as the card that took
+/// its index.
+///
 /// `slot_pids` maps each live worker's PUBLISHED pid to its slot key. With an empty map, everything of
 /// ours reads as `unattributed` (or `draining`) — still ours, never foreign.
 ///
@@ -3295,32 +3310,38 @@ fn apps_we_can_attribute(
 /// per-process accounting instead (`windows_gpu_memory`).
 fn read_card_occupancy(
     device_index: u32,
+    pci_bus_id: Option<&str>,
     slot_pids: &HashMap<u32, String>,
 ) -> Option<CardOccupancy> {
+    let card_id = smi_card_id(device_index, pci_bus_id);
     // `memory.reserved` is not known to every driver, and an unknown field fails the whole query — so
     // ask without it before giving up on the card. But not after a HANG: see `nvidia_smi_query_outcome`.
     let (used_mib, total_mib, reserved_mib) = match nvidia_smi_query_outcome(
         "--query-gpu=memory.used,memory.total,memory.reserved",
-        device_index,
+        &card_id,
     ) {
         Ok(out) => parse_memory_row(&out)?,
         Err(true) => return None,
         Err(false) => parse_memory_row(&nvidia_smi_query(
             "--query-gpu=memory.used,memory.total",
-            device_index,
+            &card_id,
         )?)?,
     };
     // Unreadable compute apps attribute nothing to anyone, so everything in `used` reads as foreign:
     // the conservative direction. An empty list is also the normal answer for an idle card, so the
     // two cannot be told apart here and must be safe either way.
-    let apps = nvidia_smi_query("--query-compute-apps=pid,used_gpu_memory", device_index)
+    let apps = nvidia_smi_query("--query-compute-apps=pid,used_gpu_memory", &card_id)
         .map(|out| parse_compute_apps(&out));
     let apps_unread = apps.is_none();
     let apps = apps.unwrap_or_default();
     #[cfg(windows)]
     let apps = crate::windows_gpu_memory::fill_unreported(
         apps,
-        card_pci_bus_id(device_index).as_deref(),
+        pci_bus_id
+            .map(crate::discovery::normalize_pci_bus_id)
+            .filter(|pci| !pci.is_empty())
+            .or_else(|| card_pci_bus_id(device_index))
+            .as_deref(),
         used_mib,
     );
     let miner = std::process::id();
@@ -3414,7 +3435,7 @@ fn card_pci_bus_id(device_index: u32) -> Option<String> {
     {
         return Some(pci.clone());
     }
-    let pci = nvidia_smi_query("--query-gpu=pci.bus_id", device_index)
+    let pci = nvidia_smi_query("--query-gpu=pci.bus_id", &device_index.to_string())
         .map(|out| crate::discovery::normalize_pci_bus_id(out.trim()))
         .filter(|pci| !pci.is_empty())?;
     KNOWN
@@ -7345,7 +7366,9 @@ impl WorkerPool {
                         // Our OTHER workers on the card are counted as free here, deliberately: see
                         // `CardOccupancy::available_if_ours_made_room`.
                         if let Some(idx) = device_index {
-                            if let Some(card) = read_card_occupancy(idx, &HashMap::new()) {
+                            if let Some(card) =
+                                read_card_occupancy(idx, pci_bus_id, &HashMap::new())
+                            {
                                 env.insert(
                                     zkminer_prover_protocol::types::CUDA_VRAM_AVAILABLE_BYTES_ENV
                                         .into(),
@@ -17222,7 +17245,10 @@ impl WorkerPool {
             })
             .collect();
         if let Some(idx) = slot_cuda_index(key) {
-            return read_card_occupancy(idx, &slot_pids);
+            // By the card's address where the slot has it: an index reads another card once one has
+            // fallen off the bus (`smi_card_id`).
+            let pci_bus_id = self.workers.get(key).and_then(|e| e.pci_bus_id.as_deref());
+            return read_card_occupancy(idx, pci_bus_id, &slot_pids);
         }
         let gpu_tag = key.split(':').nth(1)?;
         let pci_bus_id = self.workers.get(key)?.pci_bus_id.as_deref()?;
@@ -23408,10 +23434,12 @@ mod tests {
             eprintln!("no card — skipping");
             return;
         };
-        for idx in 0..gpus.len() as u32 {
+        for gpu in &gpus {
+            let idx = gpu.device_index;
             // The reading admission uses, through the same parse: `read_card_occupancy` is what
             // `check_vram_budget` and `calibrate_slot_po2` see.
-            let Some(card) = read_card_occupancy(idx, &HashMap::new()) else {
+            let Some(card) = read_card_occupancy(idx, Some(&gpu.pci_bus_id), &HashMap::new())
+            else {
                 continue;
             };
             let total = card.total;
@@ -25062,10 +25090,12 @@ mod tests {
             eprintln!("nvidia-smi reports no card — skipping the live VRAM reading check");
             return;
         }
-        for idx in 0..gpus.len() as u32 {
+        for gpu in &gpus {
+            let idx = gpu.device_index;
             // `None` is a documented outcome — `nvidia-smi` can stall while a large context is torn
             // down — and not this test's subject.
-            let Some(card) = read_card_occupancy(idx, &HashMap::new()) else {
+            let Some(card) = read_card_occupancy(idx, Some(&gpu.pci_bus_id), &HashMap::new())
+            else {
                 eprintln!("cuda:{idx}: no reading this time — skipping");
                 continue;
             };
@@ -25081,7 +25111,7 @@ mod tests {
             // make the sum disagree.
             let row = nvidia_smi_query(
                 "--query-gpu=memory.used,memory.reserved,memory.free,memory.total",
-                idx,
+                &smi_card_id(idx, Some(&gpu.pci_bus_id)),
             );
             let figures: Option<Vec<u64>> = row.as_deref().map(|r| {
                 r.trim()
@@ -25113,6 +25143,44 @@ mod tests {
                 total as f64 / (1024.0 * 1024.0),
             );
         }
+    }
+
+    /// `nvidia-smi` is asked about a slot's card by the card's address, which names that card and no
+    /// other, and by the index only for a slot that has none.
+    #[test]
+    fn nvidia_smi_names_a_card_by_its_address() {
+        assert_eq!(smi_card_id(1, Some("00000000:0A:00.0")), "0000:0a:00.0");
+        assert_eq!(smi_card_id(1, Some("0000:01:00.0")), "0000:01:00.0");
+        assert_eq!(smi_card_id(1, Some("")), "1");
+        assert_eq!(smi_card_id(1, Some("  ")), "1");
+        assert_eq!(smi_card_id(2, None), "2");
+    }
+
+    /// A card that has left the bus reads as unknown, never as the card that now has its index: NVML
+    /// numbers the cards left again, and a slot that asked by index (`--id=0`) read another card's
+    /// memory as its own. Asked by an address no card has, `nvidia-smi` finds no device; asked by the
+    /// card's own address at the same index, it reads the card (the control).
+    #[test]
+    fn a_card_that_is_gone_reads_as_unknown_not_as_another_card() {
+        let Some(gpus) = crate::discovery::detect_nvidia_via_smi_for_test() else {
+            eprintln!("nvidia-smi reports no card — skipping the live check");
+            return;
+        };
+        let Some(gpu) = gpus.first() else {
+            eprintln!("nvidia-smi reports no card — skipping the live check");
+            return;
+        };
+        let idx = gpu.device_index;
+        // Bus 0xff, device 31, function 7: the last address PCI has, never an NVIDIA GPU's.
+        let gone = Some("0000:ff:1f.7");
+        assert!(read_card_occupancy(idx, gone, &HashMap::new()).is_none());
+        assert_eq!(gpu_vram_bytes("cuda", Some(idx), gone), None);
+        let total = gpu_vram_bytes("cuda", Some(idx), Some(&gpu.pci_bus_id));
+        assert!(
+            total.is_some_and(|t| t > 1_000_000_000),
+            "cuda:{idx} at {}: {total:?}",
+            gpu.pci_bus_id
+        );
     }
 
     #[test]
