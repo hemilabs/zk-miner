@@ -547,14 +547,20 @@ executor:
   `~/.zkminer/.env`, the config when one of its URLs carries a provider's key, and the witness
   broker's key files lie outside every path a worker reads: the system's paths (`/etc` counts but
   for the miner's own files there, which no worker is granted), the directories of
-  `LD_LIBRARY_PATH`, the SDKs' directories, and the whole directory of every worker binary it may
-  start (a worker of an older release read all of its own directory). One that does not is `PAGE:
-  SECRETS-IN-WORKER-REACH`, naming the file, the path and what to move, and the miner then starts
-  no worker that runs guests until it is restarted without it; `zkminer doctor` fails on the same.
-  The documented layout keeps them apart: workers in `~/.zkminer/provers/`, `zkminer` and the
-  witness binaries in a directory of their own (`~/.zkminer/bin/`), the miner's own files in
-  `~/.zkminer`. Commands other than `zkminer run` (`benchmark`, `simulate`) start workers without
-  this check.
+  `LD_LIBRARY_PATH` (one that is or holds a worker's directory or `~/.zkminer`, wherever that
+  leads, is read entry by entry, like a worker's own), the SDKs' directories, and of the
+  directory of every worker binary it may start what that worker's rules name there: the worker
+  and server binaries, libraries and licence files by name, and the runtime directories whole.
+  Not that directory itself: a key file beside a worker is out of its reach, and an install with
+  the workers beside the miner in `~/.zkminer` is not refused. The check and the workers go by
+  the same rules, and a worker built before them never runs a guest here: the rules came with
+  worker protocol 23, and the handshake refuses any other version. A secret that does lie within
+  reach is `PAGE: SECRETS-IN-WORKER-REACH`, naming the file, the path and what to move, and the
+  miner then starts no worker that runs guests until it is restarted without it (it proves
+  nothing meanwhile, held locks included); `zkminer doctor` fails on the same. The documented
+  layout keeps them apart: workers in `~/.zkminer/provers/`, `zkminer` and the witness binaries
+  in a directory of their own (`~/.zkminer/bin/`), the miner's own files in `~/.zkminer`.
+  Commands other than `zkminer run` (`benchmark`, `simulate`) start workers without this check.
 - **Directories a worker writes.** A write rule is for everything below its path, so a directory
   the operator names for workers to write in must hold nothing else: `[retention] segment_dir`
   (each risc0 worker's own directory is made below it), `SP1_GROTH16_QUEUE_DIR`,

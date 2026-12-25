@@ -14,11 +14,16 @@
 //!   ([`is_miner_state`]), nothing through a symbolic link, and not the list of its names.
 //! - **A library directory** ([`library_dir_rule`]). A directory of `LD_LIBRARY_PATH` is granted
 //!   whole, unless it is the worker's own directory or holds it, or is or holds the miner's state
-//!   directory (`~/.zkminer`, and so the home directory and everything above it): such a one is
-//!   granted entry by entry, as the worker's own directory is.
-//! - **The miner's side** ([`secrets_in_reach`]). Which of the miner's secrets lie in or below a
-//!   path a worker is granted for reading: the miner starts no worker beside a secret one could
-//!   read. [`url_carries_key`] says whether a config's URL makes the config a secret.
+//!   directory (`~/.zkminer`, and so the home directory and everything above it; where
+//!   `~/.zkminer` is a symbolic link, the directory it leads to as well: [`state_dirs`]): such a
+//!   one is granted entry by entry, as the worker's own directory is.
+//! - **The miner's side** ([`worker_read_grants`], [`secrets_in_reach`]). The paths a worker is
+//!   granted for reading, worked out from the same rules (of a worker's own directory the entries
+//!   above, never the directory), and which of the miner's secrets lie in or below one: the miner
+//!   starts no worker beside a secret one could read. Every worker it starts follows these rules:
+//!   the handshake refuses one built for another protocol version, and the version moved when
+//!   the rules were narrowed to this. [`url_carries_key`] says whether a config's URL makes the
+//!   config a secret.
 //! - **Directories a worker writes** ([`writable_dir_refusal`]). A write rule is for everything
 //!   below its path too, and some of those paths are the operator's to name (a segment directory,
 //!   a queue directory, cache directories). One that is, holds or lies in what the miner runs or
@@ -136,19 +141,251 @@ pub enum LibraryDir {
     Entries,
 }
 
+/// Where the miner's state directory is, for a rule that must not hand it over: `.zkminer` in the
+/// home directory `home` as that resolves, and, where `~/.zkminer` is a symbolic link (a state
+/// directory kept on another disk), the directory it leads to as well. A rule reaches what is
+/// below its path as the kernel sees it, so the second is where the key file really is; the first
+/// keeps the home directory itself from being granted whole.
+pub fn state_dirs(home: &Path) -> Vec<PathBuf> {
+    let named = resolved(home).join(".zkminer");
+    let real = resolved(&named);
+    if real == named {
+        vec![named]
+    } else {
+        vec![named, real]
+    }
+}
+
 /// How a confined worker is granted `dir`, a directory of `LD_LIBRARY_PATH`, given the directory
-/// its executable is in (`own_dir`) and the user's home directory (`home`), all three with their
-/// symbolic links resolved. Whole, as an operator's library directory is meant, unless that would
-/// hand over the worker's own directory (`dir` is it, or holds it) or the miner's state directory
-/// (`dir` is `<home>/.zkminer` or holds it: the home directory, `/home`, `/`).
-pub fn library_dir_rule(dir: &Path, own_dir: Option<&Path>, home: Option<&Path>) -> LibraryDir {
-    let state = home.map(|h| h.join(".zkminer"));
-    let holds = |p: Option<&Path>| p.is_some_and(|p| p.starts_with(dir));
-    if holds(own_dir) || holds(state.as_deref()) {
+/// its executable is in (`own_dir`) and the miner's state directory (`state_dirs`:
+/// [`state_dirs`]), all with their symbolic links resolved. Whole, as an operator's library
+/// directory is meant, unless that would hand over the worker's own directory (`dir` is it, or
+/// holds it) or the miner's state directory (`dir` is `~/.zkminer` or holds it: the home
+/// directory, `/home`, `/`).
+pub fn library_dir_rule(dir: &Path, own_dir: Option<&Path>, state_dirs: &[PathBuf]) -> LibraryDir {
+    let holds = |p: &Path| p.starts_with(dir);
+    if own_dir.is_some_and(holds) || state_dirs.iter().any(|s| holds(s)) {
         LibraryDir::Entries
     } else {
         LibraryDir::Whole
     }
+}
+
+/// [`library_dir_rule`] over every worker the miner may start, each in its own directory
+/// (`own_dirs`): whole as soon as one of them is granted `dir` whole, entry by entry only when
+/// every one is.
+pub fn library_dir_rule_for_all(
+    dir: &Path,
+    own_dirs: &[PathBuf],
+    state_dirs: &[PathBuf],
+) -> LibraryDir {
+    let whole = |own: Option<&Path>| library_dir_rule(dir, own, state_dirs) == LibraryDir::Whole;
+    let any_whole = match own_dirs {
+        [] => whole(None),
+        dirs => dirs.iter().any(|own| whole(Some(own))),
+    };
+    if any_whole {
+        LibraryDir::Whole
+    } else {
+        LibraryDir::Entries
+    }
+}
+
+/// What a confined process may read of `dir`, the directory a program of a release is in: its
+/// entries that a release ships beside a worker ([`ships_beside_a_worker`]: the worker binaries,
+/// `sp1-gpu-server*` and their `-lib` directories, `zkminer-rocm/`, `zkminer-intel/`, `cuda12/`,
+/// shared libraries and their licence files), each a file or a directory of its own (a directory
+/// with everything below it). Nothing else: no file of the miner's state, whatever the directory
+/// is, and no symbolic link (what one points to is read where a rule grants that: the release's
+/// `sp1-gpu-server-sycl-lib` points into `zkminer-intel/`, which is granted). An entry put there
+/// after the rules are applied cannot be read.
+pub fn program_dir_read_paths(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        // Not listable: nothing of it is granted.
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return false;
+            };
+            // The entry itself, as `lstat` sees it: never what a link points to.
+            let kind = match entry.file_type() {
+                Ok(t) if t.is_symlink() => EntryKind::Symlink,
+                Ok(t) if t.is_dir() => EntryKind::Dir,
+                Ok(t) if t.is_file() => EntryKind::File,
+                _ => EntryKind::Other,
+            };
+            ships_beside_a_worker(name, kind)
+        })
+        .map(|entry| entry.path())
+        .collect();
+    out.sort();
+    out
+}
+
+/// A path a worker's confinement lets it read, as the miner works the workers' rules out
+/// ([`worker_read_grants`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadGrant {
+    /// With its symbolic links resolved, as the kernel sees what a rule on it reaches.
+    pub path: PathBuf,
+    /// What it is to a worker: after the path and a comma for a directory ("which every worker
+    /// may read"), after "is" for a file a rule names by itself.
+    pub what: String,
+    /// What to do about a secret there: a sentence or two, the last without its full stop.
+    pub fix: String,
+}
+
+impl ReadGrant {
+    /// Where the secret `secret` (`what`: "the key file") lies in this grant: "`<file>` (the key
+    /// file) is in `<path>`, which ...", or, when the rule names the file itself, "`<file>` (the
+    /// key file) is ...".
+    pub fn place(&self, secret: &Path, what: &str) -> String {
+        if secret == self.path {
+            format!("{} ({what}) is {}", secret.display(), self.what)
+        } else {
+            format!(
+                "{} ({what}) is in {}, {}",
+                secret.display(),
+                self.path.display(),
+                self.what
+            )
+        }
+    }
+}
+
+/// What the miner knows of the host its workers run on, for [`worker_read_grants`]. Every path
+/// with its symbolic links resolved, and only those that exist.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerHost {
+    /// The system's paths, which every confined worker reads whole (`/usr`, `/opt`, what `/etc`
+    /// holds but for the miner's own files).
+    pub system: Vec<PathBuf>,
+    /// The directories workers load libraries from: `LD_LIBRARY_PATH`, and a CUDA runtime named
+    /// for SP1's server.
+    pub library_dirs: Vec<PathBuf>,
+    /// The worker binaries the miner may start: each as it was found (for the message) and as it
+    /// resolves (where the worker itself finds its executable).
+    pub workers: Vec<(PathBuf, PathBuf)>,
+    /// The miner's state directory ([`state_dirs`]).
+    pub state_dirs: Vec<PathBuf>,
+    /// The directories some worker reads whole, each with what it is: "which the SP1 worker
+    /// reads (SP1's files)".
+    pub data: Vec<(PathBuf, String)>,
+}
+
+const SYSTEM_WHAT: &str = "which every worker may read as one of the system's paths";
+const SYSTEM_FIX: &str = "Move it to ~/.zkminer (a unit's file: to /etc/zkminer, which no worker \
+                          reads) and point what names it (the setting, the unit's \
+                          EnvironmentFile=, --config) at its new place";
+const LIBRARY_FIX: &str = "Take that directory off LD_LIBRARY_PATH, or keep the file elsewhere";
+const RUNTIME_DIR_FIX: &str = "Move the file out of that directory, which is for a runtime's \
+                               libraries only (to ~/.zkminer, say), and point what names it at \
+                               its new place";
+const SHIPPED_NAME_FIX: &str = "Give the file a name that is none of those (not `lib*.so*`, \
+                                `zkminer-prove-*`, `sp1-gpu-server*` or `*.LICENSE.txt`), or \
+                                move it to another directory, and point what names it at its \
+                                new place";
+const DATA_FIX: &str = "Keep the file elsewhere";
+
+/// The grants of `dir`'s entries a worker reads ([`program_dir_read_paths`]), `dir` being
+/// `whose` ("the directory of the worker ..."): a runtime directory with everything below it, a
+/// file by itself.
+fn entry_grants(dir: &Path, whose: &str) -> Vec<ReadGrant> {
+    program_dir_read_paths(dir)
+        .into_iter()
+        .map(|path| {
+            if path.is_dir() {
+                ReadGrant {
+                    path,
+                    what: format!(
+                        "a runtime directory in {whose}, which a worker reads with everything \
+                         in it"
+                    ),
+                    fix: RUNTIME_DIR_FIX.to_string(),
+                }
+            } else {
+                ReadGrant {
+                    path,
+                    what: format!(
+                        "read by its name in {whose}: of such a directory a worker reads what \
+                         is named as a release's libraries, workers, SP1 servers and licence \
+                         files are"
+                    ),
+                    fix: SHIPPED_NAME_FIX.to_string(),
+                }
+            }
+        })
+        .collect()
+}
+
+/// What a worker that runs guests may read once it has confined itself, as the workers' own rules
+/// grant it (`zkminer-prove-risc0`'s and `zkminer-prove-sp1`'s `confinement`, and
+/// `confine::Confinement::with_system`), each path once, with what it is and what to do about a
+/// secret there:
+/// - the system's paths, whole;
+/// - a library directory whole, or entry by entry where every worker is granted it so
+///   ([`library_dir_rule_for_all`]);
+/// - of the directory each worker binary is in, the entries a release ships beside a worker
+///   ([`program_dir_read_paths`]) and the binary itself. Never the directory: no worker the miner
+///   starts reads it, so a key beside a worker (`~/.zkminer/key` beside
+///   `~/.zkminer/zkminer-prove-risc0-cpu`) is not within reach;
+/// - the SDKs' and the miner's data directories, whole.
+pub fn worker_read_grants(host: &WorkerHost) -> Vec<ReadGrant> {
+    let mut grants: Vec<ReadGrant> = Vec::new();
+    let mut add = |grant: ReadGrant| {
+        if !grant.path.as_os_str().is_empty() && !grants.iter().any(|g| g.path == grant.path) {
+            grants.push(grant);
+        }
+    };
+    for path in &host.system {
+        add(ReadGrant {
+            path: path.clone(),
+            what: SYSTEM_WHAT.to_string(),
+            fix: SYSTEM_FIX.to_string(),
+        });
+    }
+    let own_dirs: Vec<PathBuf> = host
+        .workers
+        .iter()
+        .filter_map(|(_, real)| real.parent().map(Path::to_path_buf))
+        .collect();
+    for dir in &host.library_dirs {
+        match library_dir_rule_for_all(dir, &own_dirs, &host.state_dirs) {
+            LibraryDir::Whole => add(ReadGrant {
+                path: dir.clone(),
+                what: "which workers load libraries from (LD_LIBRARY_PATH)".to_string(),
+                fix: LIBRARY_FIX.to_string(),
+            }),
+            LibraryDir::Entries => {
+                let whose = format!("{} (on LD_LIBRARY_PATH)", dir.display());
+                entry_grants(dir, &whose).into_iter().for_each(&mut add);
+            }
+        }
+    }
+    for (named, real) in &host.workers {
+        if let Some(dir) = real.parent() {
+            let whose = format!("the directory of the worker {}", named.display());
+            entry_grants(dir, &whose).into_iter().for_each(&mut add);
+        }
+        // Its own executable, whatever it is named.
+        add(ReadGrant {
+            path: real.clone(),
+            what: "a worker binary, which that worker reads".to_string(),
+            fix: DATA_FIX.to_string(),
+        });
+    }
+    for (dir, what) in &host.data {
+        add(ReadGrant {
+            path: dir.clone(),
+            what: what.clone(),
+            fix: DATA_FIX.to_string(),
+        });
+    }
+    grants
 }
 
 /// Those of `secrets` that lie in or below a path of `granted`: each as its index and the index of
@@ -505,9 +742,9 @@ mod tests {
     /// directory or the miner's state directory is granted entry by entry.
     #[test]
     fn a_library_directory_never_hands_over_the_state_directory() {
-        let home = Path::new("/home/miner");
+        let state = [PathBuf::from("/home/miner/.zkminer")];
         let own = Path::new("/home/miner/.zkminer/provers");
-        let rule = |dir: &str| library_dir_rule(Path::new(dir), Some(own), Some(home));
+        let rule = |dir: &str| library_dir_rule(Path::new(dir), Some(own), &state);
         for dir in [
             "/usr/local/cuda-12.4/lib64",
             "/opt/rocm/lib",
@@ -532,24 +769,256 @@ mod tests {
         }
         // A worker beside the miner in /usr/local/bin, or in /opt/zkminer.
         let own = Path::new("/opt/zkminer");
-        let rule = |dir: &str| library_dir_rule(Path::new(dir), Some(own), Some(home));
+        let rule = |dir: &str| library_dir_rule(Path::new(dir), Some(own), &state);
         assert_eq!(rule("/opt/zkminer"), LibraryDir::Entries);
         assert_eq!(rule("/opt"), LibraryDir::Entries);
         assert_eq!(rule("/opt/zkminer/zkminer-rocm/lib"), LibraryDir::Whole);
         assert_eq!(rule("/home/miner/.zkminer"), LibraryDir::Entries);
         // Without a home directory or an executable's directory to go by, the other still counts.
         assert_eq!(
-            library_dir_rule(Path::new("/opt"), Some(own), None),
+            library_dir_rule(Path::new("/opt"), Some(own), &[]),
             LibraryDir::Entries
         );
         assert_eq!(
-            library_dir_rule(Path::new("/home/miner"), None, Some(home)),
+            library_dir_rule(Path::new("/home/miner"), None, &state),
             LibraryDir::Entries
         );
         assert_eq!(
-            library_dir_rule(Path::new("/opt/rocm/lib"), None, None),
+            library_dir_rule(Path::new("/opt/rocm/lib"), None, &[]),
             LibraryDir::Whole
         );
+    }
+
+    /// `~/.zkminer` kept on another disk through a symbolic link: the directory it leads to is the
+    /// state directory too, and neither it nor one above it is granted whole; the home directory,
+    /// which holds the link, is still not either.
+    #[test]
+    fn a_state_directory_behind_a_link_is_not_handed_over() {
+        let state = [
+            PathBuf::from("/home/miner/.zkminer"),
+            PathBuf::from("/data/zkminer"),
+        ];
+        let own = Path::new("/data/zkminer/provers");
+        for dir in ["/data/zkminer", "/data", "/home/miner", "/"] {
+            for own in [Some(own), None] {
+                assert_eq!(
+                    library_dir_rule(Path::new(dir), own, &state),
+                    LibraryDir::Entries,
+                    "{dir}"
+                );
+            }
+        }
+        assert_eq!(
+            library_dir_rule(Path::new("/data/cuda/lib64"), Some(own), &state),
+            LibraryDir::Whole
+        );
+        // As the directories are found on disk: a home directory as it is, and one whose
+        // `.zkminer` exists as a directory, give the one name.
+        let home = tempfile::tempdir().unwrap();
+        let real_home = std::fs::canonicalize(home.path()).unwrap();
+        assert_eq!(state_dirs(home.path()), [real_home.join(".zkminer")]);
+        std::fs::create_dir(home.path().join(".zkminer")).unwrap();
+        assert_eq!(state_dirs(home.path()), [real_home.join(".zkminer")]);
+    }
+
+    /// With several workers, a library directory counts as read whole as soon as one of them is
+    /// granted it whole: the one whose own directory it does not hold.
+    #[test]
+    fn a_library_directory_is_whole_if_any_worker_reads_it_whole() {
+        let state = [PathBuf::from("/home/miner/.zkminer")];
+        let dirs = |own: &[&str]| own.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let rule =
+            |dir: &str, own: &[&str]| library_dir_rule_for_all(Path::new(dir), &dirs(own), &state);
+        let both = ["/srv/zk/a/bin", "/srv/zk/b"];
+        assert_eq!(rule("/srv/zk/a", &both), LibraryDir::Whole);
+        assert_eq!(rule("/srv/zk/a", &both[..1]), LibraryDir::Entries);
+        assert_eq!(rule("/srv/zk", &both), LibraryDir::Entries);
+        // The state directory decides for every worker alike, and with none found.
+        assert_eq!(rule("/home/miner", &both), LibraryDir::Entries);
+        assert_eq!(rule("/home/miner", &[]), LibraryDir::Entries);
+        assert_eq!(rule("/opt/rocm/lib", &both), LibraryDir::Whole);
+        assert_eq!(rule("/opt/rocm/lib", &[]), LibraryDir::Whole);
+    }
+
+    /// `rel` (its parts separated by `/`) below `base`, joined part by part: a resolved path on
+    /// Windows takes no other separator than its own.
+    fn at(base: &Path, rel: &str) -> PathBuf {
+        rel.split('/')
+            .fold(base.to_path_buf(), |p, part| p.join(part))
+    }
+
+    fn touch(p: &Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+
+    /// The install the README described until this release: `zkminer` and the witness binaries,
+    /// one of them a worker, in `~/.zkminer` beside the key file, `.env` and the config. The
+    /// worker reads none of those there, so none is within reach and nothing is refused; the
+    /// same for a flat install (a container image) and for a home directory on the library path.
+    #[test]
+    fn a_key_beside_a_worker_is_outside_what_the_worker_reads() {
+        let home = tempfile::tempdir().unwrap();
+        let home = resolved(home.path());
+        let state = home.join(".zkminer");
+        for f in [
+            "zkminer",
+            "zkminer-prove-risc0-cpu",
+            "zkminer-prove-sp1",
+            "zkminer-witness-broker",
+            "zkminer-witness-builder",
+            "zkminer-witness-sandbox-probe",
+            "key",
+            ".env",
+            "config.toml",
+            "broker.toml",
+            "job_journal.json",
+            "provers/zkminer-prove-risc0-cuda",
+            "provers/zkminer-rocm/lib/libamdhip64.so.7",
+        ] {
+            touch(&at(&state, f));
+        }
+        let secrets = [
+            state.join("key"),
+            state.join(".env"),
+            state.join("config.toml"),
+            state.join("broker.toml"),
+        ];
+        let read = program_dir_read_paths(&state);
+        assert_eq!(
+            read,
+            [
+                state.join("zkminer-prove-risc0-cpu"),
+                state.join("zkminer-prove-sp1")
+            ]
+        );
+        let worker = |p: PathBuf| (p.clone(), p);
+        let host = WorkerHost {
+            workers: vec![
+                worker(state.join("zkminer-prove-risc0-cpu")),
+                worker(state.join("zkminer-prove-sp1")),
+                worker(state.join("provers").join("zkminer-prove-risc0-cuda")),
+            ],
+            // The home directory on the library path, as a worker is granted it: entry by entry.
+            library_dirs: vec![home.clone(), state.clone()],
+            state_dirs: state_dirs(&home),
+            ..WorkerHost::default()
+        };
+        let grants = worker_read_grants(&host);
+        let paths: Vec<PathBuf> = grants.iter().map(|g| g.path.clone()).collect();
+        assert!(
+            !paths.contains(&state) && !paths.contains(&home),
+            "{paths:?}"
+        );
+        assert!(paths.contains(&state.join("provers").join("zkminer-rocm")));
+        assert!(!paths.contains(&state.join("provers")), "{paths:?}");
+        assert!(secrets_in_reach(&secrets, &paths).is_empty());
+
+        // A flat install: everything in one directory that is not the home's.
+        let app = home.join("app");
+        for f in ["zkminer", "zkminer-prove-risc0-cuda", "config.toml", "key"] {
+            touch(&app.join(f));
+        }
+        let host = WorkerHost {
+            workers: vec![worker(app.join("zkminer-prove-risc0-cuda"))],
+            state_dirs: state_dirs(&home),
+            ..WorkerHost::default()
+        };
+        let paths: Vec<PathBuf> = worker_read_grants(&host)
+            .into_iter()
+            .map(|g| g.path)
+            .collect();
+        assert_eq!(paths, [app.join("zkminer-prove-risc0-cuda")]);
+        assert!(secrets_in_reach(&[app.join("key"), app.join("config.toml")], &paths).is_empty());
+    }
+
+    /// What a worker's rules do reach is still found, with the path that reaches it, what it is
+    /// and the move that takes the secret out of reach: a file below a system path, in a library
+    /// directory granted whole, inside a runtime directory beside a worker, under a name a worker
+    /// reads beside itself, or in a directory of an SDK's.
+    #[test]
+    fn a_secret_a_workers_rules_reach_is_found_with_what_to_do() {
+        let home = tempfile::tempdir().unwrap();
+        let home = resolved(home.path());
+        let state = home.join(".zkminer");
+        let provers = state.join("provers");
+        for f in [
+            "provers/zkminer-prove-risc0-rocm",
+            "provers/zkminer-rocm/lib/libamdhip64.so.7",
+            "provers/zkminer-rocm/key",
+            "provers/libkeys.so",
+            "provers/key",
+            "key",
+        ] {
+            touch(&at(&state, f));
+        }
+        let (opt, libs, sp1) = (home.join("opt"), at(&home, "cuda/lib64"), home.join(".sp1"));
+        for f in [at(&opt, "zkminer/key"), libs.join("key"), sp1.join("key")] {
+            touch(&f);
+        }
+        let named = Path::new("zkminer-prove-risc0-rocm");
+        let host = WorkerHost {
+            system: vec![opt.clone()],
+            library_dirs: vec![libs.clone()],
+            workers: vec![(
+                named.to_path_buf(),
+                provers.join("zkminer-prove-risc0-rocm"),
+            )],
+            state_dirs: state_dirs(&home),
+            data: vec![(
+                sp1.clone(),
+                "which the SP1 worker reads (SP1's files)".to_string(),
+            )],
+        };
+        let grants = worker_read_grants(&host);
+        let paths: Vec<PathBuf> = grants.iter().map(|g| g.path.clone()).collect();
+        let found = |secret: &Path| {
+            let hit = secrets_in_reach(&[secret.to_path_buf()], &paths);
+            hit.first().map(|(_, g)| {
+                let text = format!(
+                    "{}. {}",
+                    grants[*g].place(secret, "the key file"),
+                    grants[*g].fix
+                );
+                assert!(text.starts_with(&secret.display().to_string()), "{text}");
+                assert!(text.contains("(the key file) is "), "{text}");
+                assert!(!text.contains("  "), "{text}");
+                (grants[*g].path.clone(), text)
+            })
+        };
+        // Beside the worker and in the miner's own directory: out of reach.
+        assert_eq!(found(&provers.join("key")), None);
+        assert_eq!(found(&state.join("key")), None);
+
+        let (path, text) = found(&at(&opt, "zkminer/key")).unwrap();
+        assert_eq!(path, opt);
+        assert!(text.contains("one of the system's paths"), "{text}");
+        assert!(text.contains("Move it to ~/.zkminer"), "{text}");
+        assert!(text.contains("/etc/zkminer"), "{text}");
+
+        let (path, text) = found(&libs.join("key")).unwrap();
+        assert_eq!(path, libs);
+        assert!(text.contains("Take that directory off LD_LIBRARY_PATH"));
+
+        let (path, text) = found(&at(&provers, "zkminer-rocm/key")).unwrap();
+        assert_eq!(path, provers.join("zkminer-rocm"));
+        assert!(text.contains(" is in "), "{text}");
+        assert!(text.contains("a runtime directory in the directory of the worker"));
+        assert!(text.contains("zkminer-prove-risc0-rocm"), "{text}");
+        assert!(
+            text.contains("Move the file out of that directory"),
+            "{text}"
+        );
+
+        // A secret named as a library is: the rule that reaches it names the file itself.
+        let (path, text) = found(&provers.join("libkeys.so")).unwrap();
+        assert_eq!(path, provers.join("libkeys.so"));
+        assert!(text.contains("(the key file) is read by its name in the directory of the worker"));
+        assert!(text.contains("Give the file a name that is none of those"));
+
+        let (path, text) = found(&sp1.join("key")).unwrap();
+        assert_eq!(path, sp1);
+        assert!(text.contains("SP1's files") && text.contains("Keep the file elsewhere"));
     }
 
     /// The miner's check: a key below `/opt`, below a worker's directory or below a library

@@ -53,7 +53,10 @@ use landlock::{
 };
 
 pub use crate::netdeny::{OpenSocket, Sockets};
-use crate::reach::{self, EntryKind, LibraryDir, Protected};
+/// What a confined process may read of the directory a program of a release is in: the entries a
+/// release ships beside a worker, never the directory (decided in [`reach`], from names alone).
+pub use crate::reach::program_dir_read_paths;
+use crate::reach::{self, LibraryDir, Protected};
 use crate::restrict::{landlock_abi, thread_count, MIN_LANDLOCK_ABI};
 use crate::{localfs, netdeny, SandboxError};
 
@@ -223,8 +226,9 @@ impl Confinement {
 
     /// Reading the directories of `LD_LIBRARY_PATH` ([`library_path_dirs`]), which a GPU runtime
     /// loads libraries from: each whole, but one that is this executable's directory or holds it,
-    /// or is or holds the miner's state directory (`~/.zkminer`, so the home directory too), which
-    /// is granted like the executable's own ([`reach::library_dir_rule`]). An SP1 worker puts its
+    /// or is or holds the miner's state directory (`~/.zkminer`, so the home directory too, and
+    /// where `~/.zkminer` is a link, the directory it leads to: [`reach::state_dirs`]), which is
+    /// granted like the executable's own ([`reach::library_dir_rule`]). An SP1 worker puts its
     /// own directory there for its server's CUDA runtime.
     pub fn allow_library_dirs(&mut self) -> &mut Self {
         let real = |p: PathBuf| std::fs::canonicalize(p).ok();
@@ -232,14 +236,16 @@ impl Confinement {
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
             .and_then(real);
-        let home = std::env::home_dir().and_then(real);
+        let state = std::env::home_dir()
+            .map(|home| reach::state_dirs(&home))
+            .unwrap_or_default();
         for dir in library_path_dirs() {
             // With its links resolved, as the kernel sees what a rule on it reaches. One that does
             // not exist grants nothing.
             let Some(dir) = real(dir) else {
                 continue;
             };
-            match reach::library_dir_rule(&dir, own_dir.as_deref(), home.as_deref()) {
+            match reach::library_dir_rule(&dir, own_dir.as_deref(), &state) {
                 LibraryDir::Whole => {
                     self.allow(dir, Rights::READ);
                 }
@@ -813,41 +819,6 @@ fn read_paths_without(dir: &Path, denied: &[Vec<&str>], out: &mut Vec<PathBuf>) 
             out.push(entry.path());
         }
     }
-}
-
-/// What a confined process may read of `dir`, the directory a program of a release is in: its
-/// entries that a release ships beside a worker ([`reach::ships_beside_a_worker`]: the worker
-/// binaries, `sp1-gpu-server*` and their `-lib` directories, `zkminer-rocm/`, `zkminer-intel/`,
-/// `cuda12/`, shared libraries and their licence files), each a file or a directory of its own
-/// (a directory with everything below it). Nothing else: no file of the miner's state, whatever
-/// the directory is, and no symbolic link (what one points to is read where a rule grants that:
-/// the release's `sp1-gpu-server-sycl-lib` points into `zkminer-intel/`, which is granted). As
-/// with [`etc_read_paths`], an entry put there after the rules are applied cannot be read.
-pub fn program_dir_read_paths(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        // Not listable: nothing of it is granted.
-        return Vec::new();
-    };
-    let mut out: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                return false;
-            };
-            // The entry itself, as `lstat` sees it: never what a link points to.
-            let kind = match entry.file_type() {
-                Ok(t) if t.is_symlink() => EntryKind::Symlink,
-                Ok(t) if t.is_dir() => EntryKind::Dir,
-                Ok(t) if t.is_file() => EntryKind::File,
-                _ => EntryKind::Other,
-            };
-            reach::ships_beside_a_worker(name, kind)
-        })
-        .map(|entry| entry.path())
-        .collect();
-    out.sort();
-    out
 }
 
 /// The places no worker may be given to write in, as this process finds them, for

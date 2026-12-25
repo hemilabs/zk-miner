@@ -24,10 +24,12 @@
 //!   own directories and, of the directory its executable is in, what a release ships beside a
 //!   worker. The key file, a unit's environment file, `~/.zkminer/.env`, the config when its URLs
 //!   carry a provider's key, and the witness broker's key files must lie outside all of it
-//!   ([`secrets_in_worker_reach`]), the whole directory of every worker included (a worker of an
-//!   older release read all of its own). One that does not is a `PAGE:
-//!   SECRETS-IN-WORKER-REACH` at start-up and a doctor failure, and the miner then starts no
-//!   worker that runs guests: a guest that escaped its executor would otherwise read the key.
+//!   ([`secrets_in_worker_reach`]). Of a worker's own directory that is the entries its rules
+//!   name, not the directory: a key file beside a worker is out of its reach, and every worker
+//!   this miner starts follows those rules (the handshake refuses one of another protocol
+//!   version, which moved with them). One that does not is a `PAGE: SECRETS-IN-WORKER-REACH` at
+//!   start-up and a doctor failure, and the miner then starts no worker that runs guests: a
+//!   guest that escaped its executor would otherwise read the key.
 //! - **Directories a worker writes.** A directory the operator names for workers to write in
 //!   (`[retention] segment_dir`, the SP1 servers' queue, the cache directories) must not be, hold
 //!   or lie in what the miner runs or reads ([`unsafe_writable_dirs`]): a write rule is for
@@ -264,25 +266,10 @@ pub(crate) fn key_file_findings(wallet: &WalletConfig, service: Option<&str>) ->
         .collect()
 }
 
-/// A path a worker's confinement lets it read, as the miner knows the workers' rules.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WorkerGrant {
-    /// With its symbolic links resolved, as the kernel sees what a rule on it reaches.
-    pub path: PathBuf,
-    /// What it is to a worker, after the path and a comma: "which every worker may read".
-    pub what: String,
-    /// What to do about a secret in it, as a sentence without its full stop.
-    pub fix: String,
-}
-
-const SYSTEM_FIX: &str = "Keep it in ~/.zkminer (a unit's files: in /etc/zkminer, which no \
-                          worker reads) and name it there in the config";
-const LIBRARY_FIX: &str = "Take that directory off LD_LIBRARY_PATH, or keep the file elsewhere";
-const WORKER_DIR_FIX: &str =
-    "Keep the workers in a directory that holds nothing of the miner's (the GPU workers in \
-     ~/.zkminer/provers; zkminer and the witness binaries in one of their own, such as \
-     ~/.zkminer/bin), or keep the file elsewhere";
-const DATA_FIX: &str = "Keep the file elsewhere";
+/// A path a worker's confinement lets it read, as the miner knows the workers' rules
+/// (`reach::worker_read_grants`), with what it is to a worker and what to do about a secret
+/// there.
+pub(crate) use zkminer_witness_sandbox::reach::ReadGrant as WorkerGrant;
 
 /// The worker binaries this miner may start: those configured, those in the directories searched
 /// for workers and on `PATH` (by name: `zkminer-prove*`), the witness jobs' own, and the Keccak
@@ -328,68 +315,23 @@ fn worker_binaries(config: &ZkMinerConfig) -> Vec<PathBuf> {
     found
 }
 
-/// What a worker that runs guests may read once it has confined itself, as its own rules grant it
-/// (`zkminer-prove-risc0`'s and `zkminer-prove-sp1`'s `confinement`, and
-/// `zkminer_witness_sandbox::confine::Confinement::with_system`): the system's paths; the
-/// directories of `LD_LIBRARY_PATH` and of a CUDA runtime named for SP1; the directory of every
-/// worker binary this miner may start, whole (what a worker of an older release read of it; one
-/// of this release reads only what is shipped beside a worker); and the SDKs' directories. Each
-/// with its links resolved; one that does not exist grants nothing.
+/// What a worker that runs guests may read once it has confined itself, as the workers' own
+/// rules grant it (`reach::worker_read_grants`, from what this host has): the system's paths;
+/// the directories of `LD_LIBRARY_PATH` and of a CUDA runtime named for SP1, each whole or
+/// entry by entry as the workers are granted it; of the directory of every worker binary this
+/// miner may start, the entries a release ships beside a worker (not the directory: no worker
+/// this miner starts reads it); and the SDKs' directories. Each with its links resolved; one
+/// that does not exist grants nothing.
 pub(crate) fn worker_read_grants(config: &ZkMinerConfig) -> Vec<WorkerGrant> {
-    let mut grants: Vec<WorkerGrant> = Vec::new();
-    let mut add = |path: PathBuf, what: String, fix: &str| {
-        if let Ok(path) = std::fs::canonicalize(path) {
-            if !grants.iter().any(|g| g.path == path) {
-                grants.push(WorkerGrant {
-                    path,
-                    what,
-                    fix: fix.to_string(),
-                });
-            }
-        }
-    };
-    for path in confine::system_read_paths() {
-        add(
-            path,
-            "which every worker may read as one of the system's paths".into(),
-            SYSTEM_FIX,
-        );
-    }
+    let real = |path: PathBuf| std::fs::canonicalize(path).ok();
     let env_path = |var: &str| {
         std::env::var_os(var)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
-    for dir in confine::library_path_dirs()
-        .into_iter()
-        .chain(env_path("ZKMINER_SP1_CUDA_RUNTIME_DIR"))
-    {
-        add(
-            dir,
-            "which workers load libraries from (LD_LIBRARY_PATH)".into(),
-            LIBRARY_FIX,
-        );
-    }
-    for binary in worker_binaries(config) {
-        // Where the worker itself finds its executable: through every link.
-        let Ok(real) = std::fs::canonicalize(&binary) else {
-            continue;
-        };
-        if let Some(dir) = real.parent() {
-            add(
-                dir.to_path_buf(),
-                format!(
-                    "the directory of the worker {} (a worker reads what is shipped beside it; \
-                     one of an older release, all of its directory)",
-                    binary.display()
-                ),
-                WORKER_DIR_FIX,
-            );
-        }
-    }
     let home = dirs::home_dir();
     let in_home = |name: &str| home.as_ref().map(|h| h.join(name));
-    for (dir, what) in [
+    let data = [
         (in_home(".sp1"), "which the SP1 worker reads (SP1's files)"),
         (
             env_path("SP1_GROTH16_CIRCUIT_PATH"),
@@ -415,12 +357,28 @@ pub(crate) fn worker_read_grants(config: &ZkMinerConfig) -> Vec<WorkerGrant> {
             config.retention.as_ref().map(|r| r.dir.clone()),
             "which proving workers read (the retention store)",
         ),
-    ] {
-        if let Some(dir) = dir {
-            add(dir, what.to_string(), DATA_FIX);
-        }
-    }
-    grants
+    ];
+    reach::worker_read_grants(&reach::WorkerHost {
+        system: confine::system_read_paths()
+            .into_iter()
+            .filter_map(real)
+            .collect(),
+        library_dirs: confine::library_path_dirs()
+            .into_iter()
+            .chain(env_path("ZKMINER_SP1_CUDA_RUNTIME_DIR"))
+            .filter_map(real)
+            .collect(),
+        // Where the worker itself finds its executable: through every link.
+        workers: worker_binaries(config)
+            .into_iter()
+            .filter_map(|named| real(named.clone()).map(|at| (named, at)))
+            .collect(),
+        state_dirs: home.as_deref().map(reach::state_dirs).unwrap_or_default(),
+        data: data
+            .into_iter()
+            .filter_map(|(dir, what)| Some((real(dir?)?, what.to_string())))
+            .collect(),
+    })
 }
 
 /// The `key_file`s the witness broker's config at `config` names (a relative one from the config's
@@ -453,7 +411,10 @@ fn broker_secrets(config: &Path) -> Vec<(PathBuf, &'static str)> {
     let mut keyed_url = false;
     visit(&value, &mut |key, text| {
         if key == "key_file" {
-            out.push((base.join(text), "a key file of the witness broker"));
+            out.push((
+                base.join(text),
+                "a key file of the witness broker, key_file in its config",
+            ));
         } else if key.ends_with("url") && reach::url_carries_key(text) {
             keyed_url = true;
         }
@@ -461,14 +422,15 @@ fn broker_secrets(config: &Path) -> Vec<(PathBuf, &'static str)> {
     if keyed_url {
         out.push((
             config.to_path_buf(),
-            "the witness broker's config, whose URLs carry a key",
+            "the witness broker's config, [broker] config, whose URLs carry a key",
         ));
     }
     out
 }
 
-/// The files that hold a secret of the miner's, each with what it is and with its links resolved
-/// (one that does not exist holds nothing): the key file, or with an `env` key [`UNIT_ENV_FILE`]
+/// The files that hold a secret of the miner's, each with what it is (and the setting that names
+/// it, which a page then tells the operator to change) and with its links resolved (one that
+/// does not exist holds nothing): the key file, or with an `env` key [`UNIT_ENV_FILE`]
 /// and `env_files` (a unit's environment files); the config this miner was started with, when a
 /// URL in it carries a provider's key; `~/.zkminer/.env`; and the witness broker's key files
 /// ([`broker_secrets`]).
@@ -480,7 +442,7 @@ pub(crate) fn miner_secrets(
     match config.wallet.key_source.as_str() {
         "file" => {
             if let Some(p) = config.wallet.key_file_path.as_deref() {
-                named.push((PathBuf::from(p), "the key file"));
+                named.push((PathBuf::from(p), "the key file, [wallet] key_file_path"));
             }
         }
         "env" => {
@@ -527,15 +489,10 @@ pub(crate) struct SecretInReach {
 }
 
 impl SecretInReach {
-    /// "`<file>` (the key file) is in `<path>`, which ...".
+    /// "`<file>` (the key file) is in `<path>`, which ...", or for a rule that names the file
+    /// itself, "`<file>` (the key file) is ...".
     fn place(&self) -> String {
-        format!(
-            "{} ({}) is in {}, {}",
-            self.secret.display(),
-            self.what,
-            self.grant.path.display(),
-            self.grant.what
-        )
+        self.grant.place(&self.secret, self.what)
     }
 }
 
@@ -910,12 +867,14 @@ mod tests {
         }
     }
 
-    /// A key beside a worker, or below a system path, is found with the path that reaches it and
-    /// what to do; one in a directory no worker reads is not.
+    /// A key below a system path, or inside a runtime directory beside a worker, is found with
+    /// the path that reaches it and what to do; one beside a worker, or in a directory no worker
+    /// reads, is not.
     #[test]
-    fn a_secret_beside_a_worker_is_found_and_paged() {
+    fn a_secret_within_a_workers_reach_is_found_and_paged() {
         let home = tempfile::tempdir().unwrap();
         let state = home.path().join(".zkminer");
+        let runtime = state.join("provers").join("zkminer-rocm");
         let secrets = [
             (state.join("key"), "the key file"),
             (PathBuf::from("/etc/zkminer/env"), "an environment file"),
@@ -923,52 +882,52 @@ mod tests {
                 PathBuf::from("/opt/zkminer/broker.key"),
                 "a key file of the witness broker",
             ),
+            (runtime.join("key"), "the key file"),
         ];
-        // The documented layout: the workers in provers/, the miner in bin/.
-        let apart = [
-            grant(Path::new("/usr"), "which every worker may read", SYSTEM_FIX),
-            grant(
-                &state.join("provers"),
-                "the directory of a worker",
-                WORKER_DIR_FIX,
-            ),
-            grant(
-                &state.join("bin"),
-                "the directory of a worker",
-                WORKER_DIR_FIX,
-            ),
-        ];
-        assert_eq!(found_in_reach(&secrets[..2], &apart), []);
-        // A worker beside the miner in ~/.zkminer, and a broker key below /opt.
+        // What a worker beside the miner in ~/.zkminer reads there: itself, never the directory.
         let beside = [
-            grant(Path::new("/opt"), "which every worker may read", SYSTEM_FIX),
+            grant(Path::new("/usr"), "which every worker may read", "Move it"),
             grant(
-                &state,
-                "the directory of the worker zkminer-prove-sp1",
-                WORKER_DIR_FIX,
+                &state.join("zkminer-prove-sp1"),
+                "read by its name in the directory of the worker zkminer-prove-sp1",
+                "Give the file another name",
             ),
         ];
-        let found = found_in_reach(&secrets, &beside);
+        assert!(found_in_reach(&secrets[..2], &beside).is_empty());
+        // A broker key below /opt, and a key inside a runtime directory beside a worker.
+        let reached = [
+            grant(
+                Path::new("/opt"),
+                "which every worker may read as one of the system's paths",
+                "Move it to ~/.zkminer",
+            ),
+            grant(
+                &runtime,
+                "a runtime directory in the directory of the worker zkminer-prove-risc0-rocm, \
+                 which a worker reads with everything in it",
+                "Move the file out of that directory",
+            ),
+        ];
+        let found = found_in_reach(&secrets, &reached);
         assert_eq!(found.len(), 2, "{found:?}");
-        assert_eq!(found[0].secret, state.join("key"));
-        assert_eq!(found[0].grant.path, state);
-        assert_eq!(found[1].grant.path, Path::new("/opt"));
-        let page = worker_reach_page(&found[0]);
+        assert_eq!(found[0].grant.path, Path::new("/opt"));
+        assert_eq!(found[1].secret, runtime.join("key"));
+        assert_eq!(found[1].grant.path, runtime);
+        let page = worker_reach_page(&found[1]);
         assert!(page.starts_with("PAGE: SECRETS-IN-WORKER-REACH "), "{page}");
         for part in [
-            state.join("key").display().to_string().as_str(),
-            "(the key file)",
-            "zkminer-prove-sp1",
+            runtime.join("key").display().to_string().as_str(),
+            "(the key file) is in ",
+            "zkminer-prove-risc0-rocm",
             "No worker that runs guests is started",
-            "~/.zkminer/provers",
-            "~/.zkminer/bin",
+            "Move the file out of that directory",
             "restart the miner",
         ] {
             assert!(page.contains(part), "{part}: {page}");
         }
         assert!(!page.contains("  "), "{page}");
-        let page = worker_reach_page(&found[1]);
-        assert!(page.contains("/opt/zkminer/broker.key") && page.contains("/etc/zkminer"));
+        let page = worker_reach_page(&found[0]);
+        assert!(page.contains("/opt/zkminer/broker.key") && page.contains("Move it to ~/.zkminer"));
     }
 
     /// A directory named for workers to write in that is the miner's own is paged with the
@@ -1075,15 +1034,25 @@ mod tests {
         assert!(!names(&config).iter().any(|p| p.ends_with("absent")));
     }
 
-    /// What the workers read, as the miner knows it: the system's paths, the library path, and
-    /// every worker's own directory, whole.
+    /// What the workers read, as the miner knows it: the system's paths, and of every worker's
+    /// own directory what a release ships beside a worker, never the directory. A key beside a
+    /// worker is out of its reach; one inside a runtime directory there is not.
     #[test]
-    fn the_workers_read_grants_include_each_workers_directory() {
+    fn the_workers_read_grants_are_entries_of_each_workers_directory() {
         let dir = tempfile::tempdir().unwrap();
         let dir = std::fs::canonicalize(dir.path()).unwrap();
-        let worker = dir.join("provers").join("zkminer-prove-sp1");
-        std::fs::create_dir_all(worker.parent().unwrap()).unwrap();
-        std::fs::write(&worker, b"").unwrap();
+        let provers = dir.join("provers");
+        let runtime = provers.join("zkminer-rocm");
+        let worker = provers.join("zkminer-prove-sp1");
+        std::fs::create_dir_all(&runtime).unwrap();
+        for f in [
+            &worker,
+            &provers.join("key"),
+            &runtime.join("key"),
+            &dir.join("key"),
+        ] {
+            std::fs::write(f, b"").unwrap();
+        }
         // A configured worker that is a link: its directory is where the link leads.
         let link = dir.join("zkminer-prove-risc0-cuda");
         std::os::unix::fs::symlink(&worker, &link).unwrap();
@@ -1095,18 +1064,21 @@ mod tests {
         let grants = worker_read_grants(&config);
         let has = |p: &Path| grants.iter().any(|g| g.path == p);
         assert!(has(Path::new("/usr")), "{grants:?}");
-        assert!(has(&dir.join("provers")), "{grants:?}");
-        assert!(!has(&dir), "{grants:?}");
+        assert!(has(&worker) && has(&runtime), "{grants:?}");
+        assert!(!has(&provers) && !has(&dir), "{grants:?}");
         assert!(!has(Path::new("/etc")) && !has(Path::new("/etc/zkminer")));
-        // A key beside that worker is within reach; beside the link it is not.
         let secrets = [
-            (dir.join("provers").join("key"), "the key file"),
+            (provers.join("key"), "the key file"),
             (dir.join("key"), "the key file"),
+            (runtime.join("key"), "the key file"),
         ];
         let found = found_in_reach(&secrets, &grants);
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].secret, dir.join("provers").join("key"));
-        assert!(found[0].grant.fix.contains("~/.zkminer/bin"));
+        assert_eq!(found[0].secret, runtime.join("key"));
+        assert!(found[0]
+            .grant
+            .fix
+            .contains("Move the file out of that directory"));
     }
 
     /// Review r6 LS3: a directory searched for workers that its group may write is found (the

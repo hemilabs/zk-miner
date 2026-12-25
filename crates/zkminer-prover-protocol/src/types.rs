@@ -113,7 +113,15 @@ use serde::{Deserialize, Serialize};
 /// `WitnessProve` is one field short, and a v21 SP1 worker refuses the job outright, so the
 /// handshake refuses both. The proof's ending is `Prove::output`, as for an inline proof (an SP1
 /// worker proves Groth16 and refuses any other).
-pub const PROTOCOL_VERSION: u32 = 22;
+/// 23: what a confined Linux worker reads. The wire is unchanged. From this version a worker
+/// reads, of the directory its binary is in, only what a release ships beside a worker (never
+/// the directory, which beside the miner holds the key file), and a library directory that is
+/// or holds the miner's own directory entry by entry, wherever `~/.zkminer` leads. The miner's
+/// start-up check of its secrets (`PAGE: SECRETS-IN-WORKER-REACH`) counts on exactly those
+/// rules, so the handshake must refuse a worker that reads more: a v22 worker may read all of
+/// its own directory. As with every version, each worker binary must be from the miner's
+/// release.
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// What a risc0 job proof must end in (`WorkerCommand::Prove::output`, protocol 20).
 ///

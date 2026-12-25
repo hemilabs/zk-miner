@@ -287,24 +287,32 @@ witness jobs looks for them in its own directory, and without them serves none, 
 missing.
 
 **Keep programs and secrets apart (Linux).** `~/.zkminer` itself holds the miner's own files (the
-key file, `config.toml`, `.env`, the lock journal, the logs): put no worker there. A worker that
-has run a requester's guest is confined, but it may still read the system's directories (`/usr`
-and `/opt`, whole) and, of the directory its own binary is in, what a release ships beside a
-worker; `zkminer-prove-risc0-cpu` and `zkminer-prove-sp1` are workers too. So:
+key file, `config.toml`, `.env`, the lock journal, the logs). A worker that has run a requester's
+guest is confined, but it may still read the system's directories (`/usr` and `/opt`, whole), the
+directories on `LD_LIBRARY_PATH` and, of the directory its own binary is in, what a release ships
+beside a worker: the worker and SP1 server binaries, shared libraries (`lib*.so*`) and their
+licence files by name, and the runtime directories (`zkminer-rocm/`, `zkminer-intel/`, `cuda12/`,
+a server's `-lib/`) with everything in them. Never that directory as a whole, and nothing of the
+miner's there; `zkminer-prove-risc0-cpu` and `zkminer-prove-sp1` are workers too. So:
 
-- workers only in `~/.zkminer/provers/`, `zkminer` and the witness binaries only in a directory
-  like `~/.zkminer/bin/`, and nothing else in either;
+- workers in `~/.zkminer/provers/`, `zkminer` and the witness binaries in a directory like
+  `~/.zkminer/bin/`, and nothing else in either;
 - the key file, `.env` and a config whose RPC URLs carry a provider's key never below `/opt` or
-  `/usr`, not even beside an install there, and never in a directory on `LD_LIBRARY_PATH`: keep
-  them in `~/.zkminer` (a systemd unit's key in `/etc/zkminer/env`, which no worker reads).
+  `/usr`, not even beside an install there, never in a directory on `LD_LIBRARY_PATH`, never
+  inside one of those runtime directories and never under a library's name: keep them in
+  `~/.zkminer` (a systemd unit's key in `/etc/zkminer/env`, which no worker reads).
 
 The miner checks this when it starts: if the key file, `.env`, such a config or a key file of the
-witness broker lies in a directory a worker reads (the whole directory of a worker binary counts:
-a worker of an older release read all of its own), it logs `PAGE: SECRETS-IN-WORKER-REACH`, naming
-the file and the directory, and starts no worker until the file or the binaries are moved and the
-miner restarted; `zkminer doctor` reports the same without starting anything. An install made as
-this README used to describe, with `zkminer` and the witness binaries in `~/.zkminer` itself, is
-such a case: move them to `~/.zkminer/bin/` and point your `PATH` or unit there.
+witness broker lies where a worker reads, it logs `PAGE: SECRETS-IN-WORKER-REACH`, naming the
+file, the path that reaches it and the move that takes it out of reach, and starts no worker
+until that is done and the miner restarted. Until then it proves nothing, the locks it already
+holds included, so act on that page at once; `zkminer doctor` reports the same without starting
+anything, and is worth running before an upgrade. An install made as this README used to
+describe, with `zkminer` and the witness binaries in `~/.zkminer` itself, beside the key file,
+still starts its workers: they read none of the miner's files there. (That holds for the workers
+of this release only, and the miner starts no other: one built for another protocol version is
+refused, see "Rebuild every worker with the miner" below.) `~/.zkminer/bin/` is still the better
+place for them.
 
 The same goes for a directory you name for workers to write in (`[retention] segment_dir`,
 `SP1_GROTH16_QUEUE_DIR`, `RISC0_G16_CACHE_DIR`, `SYCL_CACHE_DIR`, `NEO_CACHE_DIR`,
