@@ -314,6 +314,11 @@ of this release only, and the miner starts no other: one built for another proto
 refused, see "Rebuild every worker with the miner" below.) `~/.zkminer/bin/` is still the better
 place for them.
 
+An account whose home directory is itself below `/opt` or `/usr` (a service account in
+`/opt/zkminer`, say) has all of `~/.zkminer` within every worker's reach. The page then says so,
+and names what works there: the key file in `/etc/zkminer` (which no worker reads) or in a
+directory outside, such as `/var/lib/zkminer`, or another home directory for the account.
+
 The same goes for a directory you name for workers to write in (`[retention] segment_dir`,
 `SP1_GROTH16_QUEUE_DIR`, `RISC0_G16_CACHE_DIR`, `SYCL_CACHE_DIR`, `NEO_CACHE_DIR`,
 `XDG_CACHE_HOME`): give each a directory of its own, since a worker may write everything below
@@ -321,7 +326,11 @@ it. One that is, or holds, your home directory, `~/.zkminer`, `/tmp` or a direct
 that lies in a directory programs or libraries are loaded from (`~/.zkminer/provers`,
 `~/.zkminer/bin`, `~/.sp1`, `/usr`), is refused at start with `PAGE: WORKER-WRITABLE-DIR`, which
 names the setting and the reason, and no worker starts until it is changed (`zkminer doctor`
-reports it too). A new directory of its own inside `~/.zkminer` is fine.
+reports it too). A new directory of its own inside `~/.zkminer` is fine. A cache directory you
+did not name is kept below `~/.cache`; where that is no place for a worker to write (a home
+directory below `/usr`, or one on `LD_LIBRARY_PATH`), the worker that keeps it (the risc0 CUDA
+or Intel worker) refuses it and runs no guest, and the same page names the variable to set
+(`RISC0_G16_CACHE_DIR`, `SYCL_CACHE_DIR`, `NEO_CACHE_DIR`); the other workers start.
 
 `zkminer-prove-risc0-cpu` is also the CPU unit of the RISC Zero Keccak STARK proof systems
 (`risczero.keccak-stark.v1.r2`, `risczero.groth16+keccak-stark.v1.r2`): it re-proves each of their GPU

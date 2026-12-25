@@ -291,6 +291,23 @@ const SHIPPED_NAME_FIX: &str = "Give the file a name that is none of those (not 
                                 new place";
 const DATA_FIX: &str = "Keep the file elsewhere";
 
+/// What to do about a secret below the system path `path`. "Move it to `~/.zkminer`" is no move
+/// where the home directory (or what `~/.zkminer` links to) is itself below that path: then a
+/// place that is out of every worker's reach on any host is named instead.
+fn system_fix(path: &Path, state_dirs: &[PathBuf]) -> String {
+    if !state_dirs.iter().any(|state| state.starts_with(path)) {
+        return SYSTEM_FIX.to_string();
+    }
+    let at = path.display();
+    format!(
+        "This account's own directory (~/.zkminer) is below {at} too, so nothing kept in it is \
+         out of a worker's reach. Move the file to /etc/zkminer (which no worker reads; make it \
+         readable by the miner's user only) or to a directory outside {at} such as \
+         /var/lib/zkminer, and point what names it (the setting, the unit's EnvironmentFile=, \
+         --config) at its new place; or give the account a home directory outside {at}"
+    )
+}
+
 /// The grants of `dir`'s entries a worker reads ([`program_dir_read_paths`]), `dir` being
 /// `whose` ("the directory of the worker ..."): a runtime directory with everything below it, a
 /// file by itself.
@@ -345,7 +362,7 @@ pub fn worker_read_grants(host: &WorkerHost) -> Vec<ReadGrant> {
         add(ReadGrant {
             path: path.clone(),
             what: SYSTEM_WHAT.to_string(),
-            fix: SYSTEM_FIX.to_string(),
+            fix: system_fix(path, &host.state_dirs),
         });
     }
     let own_dirs: Vec<PathBuf> = host
@@ -421,6 +438,26 @@ pub struct Protected {
 /// The directories below the miner's own (`~/.zkminer`) that are the workers' to write in: a
 /// risc0 worker's proof segments, and the SP1 servers' Groth16 queue.
 pub const WORKER_DIRS_IN_STATE: &[&str] = &["risc0-segments", "locks"];
+
+/// The cache directories a GPU worker writes in where no variable names another, by the name of
+/// its binary: the variable that names each, and its name below the cache home
+/// (`$XDG_CACHE_HOME`, else `~/.cache`). The risc0 CUDA worker keeps risc0's Groth16 cache there,
+/// the risc0 Intel worker the SYCL and compute-runtime kernel caches (`zkminer-prove-risc0`'s
+/// `confinement`). Such a worker runs no guest while one of them is where it must not write
+/// ([`writable_dir_refusal`]: a home directory below `/usr`, or on `LD_LIBRARY_PATH`), so the
+/// miner looks at them when it starts, as it does at the directories an operator names.
+pub fn default_cache_dirs(worker: &str) -> &'static [(&'static str, &'static str)] {
+    if worker.starts_with("zkminer-prove-risc0-cuda") {
+        &[("RISC0_G16_CACHE_DIR", "risc0-groth16")]
+    } else if worker.starts_with("zkminer-prove-risc0-intel") {
+        &[
+            ("SYCL_CACHE_DIR", "libsycl_cache"),
+            ("NEO_CACHE_DIR", "neo_compiler_cache"),
+        ]
+    } else {
+        &[]
+    }
+}
 
 /// `path` made absolute, with its symbolic links resolved as far as it exists and the rest as it
 /// is: what a rule on it would reach, also before the directory is made.
@@ -1227,6 +1264,93 @@ mod tests {
             writable_dir_refusal(Path::new("/data/segments"), None, &[]),
             None
         );
+    }
+
+    /// The default cache directories are the ones the risc0 worker itself falls back to, under the
+    /// variables it reads; a worker that writes no cache has none.
+    #[test]
+    fn the_default_caches_are_the_risc0_workers_own() {
+        let worker = include_str!("../../zkminer-prove-risc0/src/confinement.rs");
+        let cuda = default_cache_dirs("zkminer-prove-risc0-cuda");
+        assert_eq!(cuda, [("RISC0_G16_CACHE_DIR", "risc0-groth16")]);
+        let intel = default_cache_dirs("zkminer-prove-risc0-intel");
+        assert_eq!(intel.len(), 2);
+        for (var, name) in cuda.iter().chain(intel) {
+            assert!(worker.contains(&format!("\"{var}\"")), "{var}");
+            assert!(worker.contains(&format!("\"{name}\"")), "{name}");
+        }
+        for name in [
+            "zkminer-prove-risc0-cpu",
+            "zkminer-prove-risc0-rocm",
+            "zkminer-prove-sp1",
+            "zkminer-prove-openvm",
+            "zkminer",
+        ] {
+            assert!(default_cache_dirs(name).is_empty(), "{name}");
+        }
+    }
+
+    /// A home directory below `/usr`: the default caches are inside a system directory, where no
+    /// worker may write, and the miner's own files there are out of no worker's reach, so the
+    /// advice names a place that is. Below `/opt` the caches are fine, and the advice the same.
+    #[test]
+    fn a_home_below_a_system_path_gets_advice_that_can_be_followed() {
+        let places = [
+            place("/usr", true, "a system directory"),
+            place(
+                "/opt",
+                false,
+                "a directory shared with other programs or users",
+            ),
+        ];
+        for (home, refused) in [("/usr/local/zkminer", true), ("/opt/zkminer", false)] {
+            let home = Path::new(home);
+            let state = home.join(".zkminer");
+            for (_, name) in default_cache_dirs("zkminer-prove-risc0-cuda") {
+                let dir = home.join(".cache").join(name);
+                let why = writable_dir_refusal(&dir, Some(&state), &places);
+                assert_eq!(why.is_some(), refused, "{}: {why:?}", dir.display());
+                if let Some(why) = why {
+                    let why = why.replace('\\', "/");
+                    assert!(why.contains("is inside /usr (a system directory)"), "{why}");
+                }
+            }
+            // The workers' own directories in the miner's stay theirs, wherever the home is.
+            let segments = state.join("risc0-segments").join("4242-17");
+            assert_eq!(writable_dir_refusal(&segments, Some(&state), &places), None);
+        }
+        // The key in ~/.zkminer of such a home: "move it to ~/.zkminer" would be no move.
+        let system = Path::new("/opt");
+        let state = [PathBuf::from("/opt/zkminer/.zkminer")];
+        let fix = system_fix(system, &state);
+        for part in [
+            "(~/.zkminer) is below /opt too",
+            "/etc/zkminer (which no worker reads",
+            "/var/lib/zkminer",
+            "a home directory outside /opt",
+        ] {
+            assert!(fix.contains(part), "{part}: {fix}");
+        }
+        assert!(
+            !fix.contains("Move it to ~/.zkminer") && !fix.contains("  "),
+            "{fix}"
+        );
+        // Through the grants, and for a state directory that only links there.
+        let host = WorkerHost {
+            system: vec![system.to_path_buf()],
+            state_dirs: vec![
+                PathBuf::from("/home/miner/.zkminer"),
+                PathBuf::from("/opt/zkminer-state"),
+            ],
+            ..WorkerHost::default()
+        };
+        assert!(worker_read_grants(&host)[0]
+            .fix
+            .contains("/var/lib/zkminer"));
+        // An ordinary home keeps the short advice.
+        let home = [PathBuf::from("/home/miner/.zkminer")];
+        assert_eq!(system_fix(system, &home), SYSTEM_FIX);
+        assert!(SYSTEM_FIX.starts_with("Move it to ~/.zkminer"));
     }
 
     /// A path is judged as it resolves: what exists with its links followed, the rest as named.

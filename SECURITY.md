@@ -559,8 +559,11 @@ executor:
   miner then starts no worker that runs guests until it is restarted without it (it proves
   nothing meanwhile, held locks included); `zkminer doctor` fails on the same. The documented
   layout keeps them apart: workers in `~/.zkminer/provers/`, `zkminer` and the witness binaries
-  in a directory of their own (`~/.zkminer/bin/`), the miner's own files in `~/.zkminer`.
-  Commands other than `zkminer run` (`benchmark`, `simulate`) start workers without this check.
+  in a directory of their own (`~/.zkminer/bin/`), the miner's own files in `~/.zkminer`. Where
+  the account's home directory is itself below `/opt` or `/usr`, all of `~/.zkminer` is within
+  reach, and the page names a place that is not (`/etc/zkminer`, a directory outside, or another
+  home). Commands other than `zkminer run` (`benchmark`, `simulate`) start workers without this
+  check.
 - **Directories a worker writes.** A write rule is for everything below its path, so a directory
   the operator names for workers to write in must hold nothing else: `[retention] segment_dir`
   (each risc0 worker's own directory is made below it), `SP1_GROTH16_QUEUE_DIR`,
@@ -576,7 +579,10 @@ executor:
   against every worker's directory, the retention store, and the directory that holds the config
   or the key file: `PAGE: WORKER-WRITABLE-DIR` names the setting, the directory and why, and no
   worker that runs guests is started until it is changed and the miner restarted (`zkminer
-  doctor` fails on it too). On Windows the Low-writable directories have the corresponding rule
+  doctor` fails on it too). The cache directories nobody named (below `~/.cache`) are checked as
+  the worker that keeps them judges them: one it refuses (a home directory below `/usr`, or on
+  `LD_LIBRARY_PATH`) is paged under the same name with the variable to set, and only that
+  worker runs no guest. On Windows the Low-writable directories have the corresponding rule
   (below).
 - **Filesystems within reach.** Landlock decides what may be opened, read, written or executed,
   but not the path walk: `stat`, `access`, `readlink`, `getxattr`, `statfs`, and the lookups of

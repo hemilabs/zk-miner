@@ -35,6 +35,10 @@
 //!   or lie in what the miner runs or reads ([`unsafe_writable_dirs`]): a write rule is for
 //!   everything below its path. One that does is a `PAGE: WORKER-WRITABLE-DIR`, a doctor failure,
 //!   and likewise no worker that runs guests; the workers refuse such a directory themselves too.
+//!   A cache directory nobody named, which a GPU worker then keeps below `~/.cache`, is looked
+//!   at too ([`refused_default_caches`]): where the home directory is below `/usr`, or on
+//!   `LD_LIBRARY_PATH`, that worker refuses it and runs no guest, which is paged under the same
+//!   name with the variable to set. The other workers are started.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -633,11 +637,85 @@ fn writable_dir_page(found: &UnsafeWritableDir) -> String {
     )
 }
 
+/// A cache directory a GPU worker keeps where no variable names another, and which that worker
+/// refuses to write in: it then runs no guest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefusedDefaultCache {
+    /// The worker binary's name: "zkminer-prove-risc0-cuda".
+    pub worker: String,
+    /// The variable that would name another directory.
+    pub var: &'static str,
+    /// `reach::writable_dir_refusal`'s reason, which names the directory.
+    pub why: String,
+}
+
+/// The default cache directories of the GPU workers found here (`reach::default_cache_dirs`,
+/// below `~/.cache`) that such a worker refuses for itself (the rule of
+/// `confine::writable_dir_refusal`, with the worker's own directory): with a home directory
+/// below `/usr`, or one on `LD_LIBRARY_PATH`, the risc0 CUDA and Intel workers answer every
+/// guest with that refusal. Only where neither the directory's own variable nor
+/// `XDG_CACHE_HOME` names another: those are among [`named_writable_dirs`].
+pub(crate) fn refused_default_caches(config: &ZkMinerConfig) -> Vec<RefusedDefaultCache> {
+    let set = |var: &str| std::env::var_os(var).is_some_and(|v| !v.is_empty());
+    let Some(cache) = dirs::home_dir().map(|home| home.join(".cache")) else {
+        return Vec::new();
+    };
+    if set("XDG_CACHE_HOME") {
+        return Vec::new();
+    }
+    let (state, places) = confine::protected_places();
+    let mut found: Vec<RefusedDefaultCache> = Vec::new();
+    for binary in worker_binaries(config) {
+        let Some(name) = binary.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let caches = reach::default_cache_dirs(name);
+        if caches.is_empty() {
+            continue;
+        }
+        // As that worker judges it: the directory it is in is one of its places too.
+        let mut places = places.clone();
+        let real = std::fs::canonicalize(&binary).ok();
+        if let Some(dir) = real.as_deref().and_then(Path::parent) {
+            places.extend(confine::program_dir_places(
+                dir,
+                "the directory this worker is in",
+            ));
+        }
+        for (var, dir) in caches {
+            if set(var) || found.iter().any(|f| f.var == *var) {
+                continue;
+            }
+            let dir = reach::resolved(&cache.join(dir));
+            if let Some(why) = reach::writable_dir_refusal(&dir, state.as_deref(), &places) {
+                found.push(RefusedDefaultCache {
+                    worker: name.to_string(),
+                    var,
+                    why,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// What is wrong with a default cache directory and what to do, for the page and for `doctor`.
+fn default_cache_problem(found: &RefusedDefaultCache) -> String {
+    format!(
+        "the default cache directory of {} ({} names no other): {}. That worker runs no guest \
+         until then: set {} in the miner's environment to a directory of the worker's own that \
+         this user can write (below /var/cache or /var/lib, say) and restart the miner",
+        found.worker, found.var, found.why, found.var
+    )
+}
+
 /// At the miner's start: the pages of [`secrets_in_worker_reach`], with the environment files of
 /// the unit this process runs in, and of [`unsafe_writable_dirs`]. With any, this process starts no
 /// worker that runs guests from here on (`confine::refuse_guest_workers`, which the worker spawn
 /// asks), as a Windows miner starts no Low worker beside a secret it could not label: the miner
-/// itself runs on, to drive (and release) what it holds.
+/// itself runs on, to drive (and release) what it holds. And the pages of
+/// [`refused_default_caches`], which refuse nothing here: the one worker that would write there
+/// refuses its guests itself, and the others prove on.
 pub(crate) fn worker_reach_pages(config: &ZkMinerConfig) -> Vec<String> {
     let found = secrets_in_worker_reach(config, &own_unit_env_files(&config.wallet).0);
     let writable = unsafe_writable_dirs(config);
@@ -656,16 +734,22 @@ pub(crate) fn worker_reach_pages(config: &ZkMinerConfig) -> Vec<String> {
         )
     });
     confine::refuse_guest_workers(secret.or(directory));
+    let caches = refused_default_caches(config);
     found
         .iter()
         .map(worker_reach_page)
         .chain(writable.iter().map(writable_dir_page))
+        .chain(
+            caches
+                .iter()
+                .map(|c| format!("PAGE: WORKER-WRITABLE-DIR {}", default_cache_problem(c))),
+        )
         .collect()
 }
 
 /// `zkminer doctor`: [`secrets_in_worker_reach`] with the installed [`SERVICE`]'s environment
-/// files (`service`: [`installed_service`]'s output) and [`unsafe_writable_dirs`], each as a
-/// failure's text. Nothing is refused here.
+/// files (`service`: [`installed_service`]'s output), [`unsafe_writable_dirs`] and
+/// [`refused_default_caches`], each as a failure's text. Nothing is refused here.
 pub(crate) fn worker_reach_findings(config: &ZkMinerConfig, service: Option<&str>) -> Vec<String> {
     let env_files = service.map(environment_files).unwrap_or_default();
     let secrets = secrets_in_worker_reach(config, &env_files);
@@ -686,7 +770,11 @@ pub(crate) fn worker_reach_findings(config: &ZkMinerConfig, service: Option<&str
             w.named_by, w.why
         )
     });
-    secrets.chain(writable).collect()
+    let caches = refused_default_caches(config);
+    let caches = caches
+        .iter()
+        .map(|c| format!("{} (PAGE: WORKER-WRITABLE-DIR)", default_cache_problem(c)));
+    secrets.chain(writable).chain(caches).collect()
 }
 
 /// What [`replace_problems`] checks: this program, the configuration file `config_file`, the
@@ -962,6 +1050,36 @@ mod tests {
             named.iter().all(|(_, by)| by != "[retention] segment_dir"),
             "{named:?}"
         );
+    }
+
+    /// A default cache directory its worker refuses (a home directory below `/usr`) is told with
+    /// the worker, the directory, the reason and the variable that names another.
+    #[test]
+    fn a_default_cache_directory_its_worker_refuses_is_told_with_the_variable() {
+        let dir = Path::new("/usr/local/zkminer/.cache/risc0-groth16");
+        let places = [reach::Protected {
+            path: PathBuf::from("/usr"),
+            inside: true,
+            what: "a system directory".into(),
+        }];
+        let state = Path::new("/usr/local/zkminer/.zkminer");
+        let (var, _) = reach::default_cache_dirs("zkminer-prove-risc0-cuda")[0];
+        let told = default_cache_problem(&RefusedDefaultCache {
+            worker: "zkminer-prove-risc0-cuda".into(),
+            var,
+            why: reach::writable_dir_refusal(dir, Some(state), &places).unwrap(),
+        });
+        for part in [
+            "the default cache directory of zkminer-prove-risc0-cuda (RISC0_G16_CACHE_DIR names \
+             no other): /usr/local/zkminer/.cache/risc0-groth16 is inside /usr (a system \
+             directory)",
+            "That worker runs no guest until then",
+            "set RISC0_G16_CACHE_DIR in the miner's environment",
+            "restart the miner",
+        ] {
+            assert!(told.contains(part), "{part}: {told}");
+        }
+        assert!(!told.contains("  "), "{told}");
     }
 
     /// The secrets are found where the config puts them: the key file, the config itself only
