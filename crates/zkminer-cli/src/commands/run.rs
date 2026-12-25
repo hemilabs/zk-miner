@@ -35920,14 +35920,24 @@ mod nonce_jam_page_tests {
         assert_eq!(due(Some(7), 2, true, &mut paged), None, "watching");
         assert_eq!(due(Some(7), 2, false, &mut paged), Some(Some(7)));
         assert_eq!(due(Some(7), 2, false, &mut paged), None, "once");
-        assert_eq!(due(Some(8), 2, false, &mut paged), Some(Some(8)), "a new nonce");
+        assert_eq!(
+            due(Some(8), 2, false, &mut paged),
+            Some(Some(8)),
+            "a new nonce"
+        );
         assert_eq!(due(None, 2, false, &mut paged), None);
-        assert_eq!(due(Some(8), 2, false, &mut paged), Some(Some(8)), "after it cleared");
+        assert_eq!(
+            due(Some(8), 2, false, &mut paged),
+            Some(Some(8)),
+            "after it cleared"
+        );
         // Asked before every early exit of the claim gate.
         let src = include_str!("run.rs");
         let brain = &src[src.find("async fn miner_brain(").unwrap()..];
         let ask = brain.find("if let Some(page) = jam_page_due(").unwrap();
-        let first_exit = brain.find("if paused || held_locks_only() || open_jobs.is_empty() {").unwrap();
+        let first_exit = brain
+            .find("if paused || held_locks_only() || open_jobs.is_empty() {")
+            .unwrap();
         assert!(ask < first_exit);
         let poll = brain.find("client.protocol_paused().await").unwrap();
         assert!(poll < first_exit);

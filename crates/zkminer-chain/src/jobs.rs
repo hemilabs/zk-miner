@@ -5662,6 +5662,8 @@ mod hashed_fulfil_tests {
         let src = include_str!("jobs.rs");
         let hold = &src[src.find("JobBid::Hold(t, m) if published => {").unwrap()..];
         let hold = &hold[..hold.find("held = true;").unwrap()];
-        assert!(hold.contains("if !held {") && hold.contains("self.note_nonce_undisplaceable(nonce);"));
+        assert!(
+            hold.contains("if !held {") && hold.contains("self.note_nonce_undisplaceable(nonce);")
+        );
     }
 }

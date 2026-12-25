@@ -2498,8 +2498,8 @@ fn dangerous_overrides_check(report: &mut Report, get: impl Fn(&str) -> Option<S
         );
     }
     let fraction_env = super::run::collateral::FRACTION_ENV;
-    let fraction_refused = get(fraction_env)
-        .filter(|raw| super::run::collateral::parse_fraction(Some(raw)).is_err());
+    let fraction_refused =
+        get(fraction_env).filter(|raw| super::run::collateral::parse_fraction(Some(raw)).is_err());
     if let Some(raw) = &fraction_refused {
         report.say(
             Level::Fail,

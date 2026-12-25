@@ -229,15 +229,15 @@ pub(crate) fn note_fraction() {
 }
 
 fn fraction() -> f64 {
-    *FRACTION.get_or_init(|| {
-        match parse_fraction(std::env::var(FRACTION_ENV).ok().as_deref()) {
+    *FRACTION.get_or_init(
+        || match parse_fraction(std::env::var(FRACTION_ENV).ok().as_deref()) {
             Ok(f) => f,
             Err(raw) => {
                 tracing::warn!("{}", refused_fraction_text(&raw));
                 REFUSED_FRACTION
             }
-        }
-    })
+        },
+    )
 }
 
 /// Sets the share of the total stake every lock held here may come to together

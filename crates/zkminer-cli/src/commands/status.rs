@@ -1200,18 +1200,30 @@ mod tests {
     /// to write nothing, so `status` exited 2 until real time caught up).
     #[test]
     fn pages_after_a_corrected_clock_can_be_acknowledged() {
-        let dir = std::env::temp_dir().join(format!("zkminer-status-ahead-ack-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("zkminer-status-ahead-ack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let now = 1_900_000_000i64;
         let ahead = now + 30 * 86_400;
         crate::logging::write_ack(&dir, ahead).unwrap();
         let stamp = crate::logging::page_stamp(&dir, now);
-        crate::logging::append_page(&dir, &format!("{stamp} PAGE: LOCK-AT-RISK 0x1 — x"), 1 << 20)
-            .unwrap();
+        crate::logging::append_page(
+            &dir,
+            &format!("{stamp} PAGE: LOCK-AT-RISK 0x1 — x"),
+            1 << 20,
+        )
+        .unwrap();
         let before = pages_report_at(&dir, false, now);
         assert_eq!(before.unacked, 1);
-        assert!(before.lines.iter().any(|l| l.contains("ahead of this clock")), "{:?}", before.lines);
+        assert!(
+            before
+                .lines
+                .iter()
+                .any(|l| l.contains("ahead of this clock")),
+            "{:?}",
+            before.lines
+        );
         let acked = pages_report_at(&dir, true, now);
         assert_eq!(acked.unacked, 0, "{:?}", acked.lines);
         assert_eq!(crate::logging::read_ack(&dir), ahead + 1);
