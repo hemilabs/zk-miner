@@ -966,7 +966,8 @@ the locks it holds need. Each transfer is recorded in `~/.zkminer/pq-seals/top-u
 so a restart does not forget them. When a bound stops a top-up the miner pages and says what to do:
 `PQ-TOPUP-LIMIT` (the 24-hour total), `PQ-TOPUP-UNSEEN` (a mined transfer the key's balance does not
 show: check the RPC), `PQ-TOPUP-RESERVE` (send ETH to the prover key), `PQ-TOPUP-CAPPED` (fees above
-what four top-ups cover). The key goes on with what it holds, no Keccak STARK job is claimed while
+what four top-ups cover), `PQ-TOPUP-PENDING` (a transfer neither mined nor replaced, or unreadable,
+for ten minutes). The key goes on with what it holds, no Keccak STARK job is claimed while
 no key can pay for a session, and a held Keccak STARK lock whose session finds no key that can is
 released at the penalty, as before when no key could be funded. You may always send ETH to an
 uploader address yourself, or raise `pq_uploader_top_up_wei`, which raises both bounds.

@@ -16,7 +16,8 @@
 //!   ([`UploaderPool::keeping_for`]). Each transfer is remembered on disk before its broadcast
 //!   ([`super::top_ups`]). A key that is not refilled goes on with what it holds while that pays
 //!   for a session, and the stop is paged (`PQ-TOPUP-LIMIT`, `PQ-TOPUP-UNSEEN`,
-//!   `PQ-TOPUP-RESERVE`, `PQ-TOPUP-CAPPED`).
+//!   `PQ-TOPUP-RESERVE`, `PQ-TOPUP-CAPPED`; `PQ-TOPUP-PENDING` when a transfer's fate stays
+//!   unread for ten minutes).
 //! - *Crash safety:* every signed transaction is recorded ([`super::record`]) before its broadcast.
 //!   Before a key sends anything new (at startup, [`UploaderPool::recover`], and at every lease) it
 //!   settles each recorded nonce the chain has not consumed: the recorded bytes are broadcast again
@@ -330,6 +331,8 @@ enum Funded {
 const TOP_UP_RECEIPT_WAIT: Duration = Duration::from_secs(180);
 /// How often a top-up stop that lasts is paged again, per key and kind.
 const TOP_UP_PAGE_EVERY: Duration = Duration::from_secs(3600);
+/// How long a key may wait on a top-up whose fate cannot be read before that is paged.
+const TOP_UP_PENDING_PAGE_AFTER: Duration = Duration::from_secs(600);
 
 /// The wall clock, unix seconds: the top-up totals' time. Not the chain's clock, which the RPC's
 /// headers move.
@@ -1689,6 +1692,10 @@ impl UploaderPool {
     }
 
     fn set_top_up_hold(&self, i: usize, hold: Option<TopUpHold>) {
+        if hold.is_none() {
+            // Funded, or as funded as a top-up makes it: no wait is running.
+            self.awaiting_for(i, false);
+        }
         if let Some(slot) = self
             .top_up_holds
             .lock()
@@ -1699,10 +1706,41 @@ impl UploaderPool {
         }
     }
 
+    /// How long key `i` has waited on a top-up whose fate it cannot read (`waiting`: it still
+    /// does).
+    fn awaiting_for(&self, i: usize, waiting: bool) -> Duration {
+        let mut said = self.top_up_paged.lock().unwrap_or_else(|p| p.into_inner());
+        if !waiting {
+            said.remove(&(i, "awaiting"));
+            return Duration::ZERO;
+        }
+        said.entry((i, "awaiting"))
+            .or_insert_with(Instant::now)
+            .elapsed()
+    }
+
     /// Key `i` stays below its floor: remembered when the stop lasts (the claim gate reads it).
+    /// A wait for its last top-up's fate that does not end is no passing wait: nothing else is
+    /// sent to the key meanwhile, so it is paged like a stop.
     fn not_funded(&self, i: usize, have: U256, one: u128, hold: TopUpHold) -> Funded {
         if hold.stops() {
             self.set_top_up_hold(i, Some(hold.clone()));
+        }
+        let waited = self.awaiting_for(i, matches!(hold, TopUpHold::Awaiting(_)));
+        if waited >= TOP_UP_PENDING_PAGE_AFTER && self.say_now(i, "PQ-TOPUP-PENDING") {
+            tracing::error!(
+                "PAGE: PQ-TOPUP-PENDING: uploader key {i} ({}) has had no top-up for {} min: \
+                 {hold}. Nothing more is sent to it until its last top-up is mined, or replaced, \
+                 and its balance can be read at that block. It holds {}; one Keccak STARK session \
+                 costs up to {}. If the staked key's transactions are not being mined, or [chain] \
+                 rpc_url cannot answer at recent blocks, that is the cause. No Keccak STARK job \
+                 is claimed while no key can pay for a session, and a held lock whose session \
+                 finds none is released at the penalty; you may send ETH to the key yourself",
+                self.addrs[i],
+                waited.as_secs() / 60,
+                eth(have),
+                crate::gas::fmt_eth(one, true)
+            );
         }
         Funded::No { have, one, hold }
     }
@@ -1796,8 +1834,11 @@ impl UploaderPool {
             Err(TopUpRefusal::AtCap) => {
                 // Not a stop: the key holds what a top-up gives, and goes on with it.
                 self.set_top_up_hold(i, None);
-                if self.say_now(i, "PQ-TOPUP-CAPPED") {
-                    if have_wei < one {
+                // Paged when the key is under a session's cost, whatever was said while it was
+                // not: the two are timed apart.
+                let urgent = have_wei < one;
+                if self.say_now(i, if urgent { "PQ-TOPUP-CAPPED" } else { "capped" }) {
+                    if urgent {
                         tracing::error!(
                             "PAGE: PQ-TOPUP-CAPPED: fees are high: one Keccak STARK session may \
                              cost up to {} at the live base fee ({base} wei), and uploader key {i} \
@@ -1857,7 +1898,17 @@ impl UploaderPool {
                 return Ok(self.not_funded(i, have, one, TopUpHold::Daily));
             }
             Err(TopUpRefusal::Reserve) => {
-                if self.say_now(i, "PQ-TOPUP-RESERVE") {
+                // As above: the page for a key under a session's cost is not held back by the
+                // warning that came while it still held one.
+                let urgent = have_wei < one;
+                if self.say_now(
+                    i,
+                    if urgent {
+                        "PQ-TOPUP-RESERVE"
+                    } else {
+                        "reserve"
+                    },
+                ) {
                     // What would let the smallest useful transfer go.
                     let least = if have_wei < one {
                         one - have_wei
@@ -1875,7 +1926,7 @@ impl UploaderPool {
                         eth(have),
                         fmt(one, true)
                     );
-                    if have_wei < one {
+                    if urgent {
                         tracing::error!(
                             "PAGE: {what}. No Keccak STARK job is claimed while no key can pay \
                              for a session, and a held lock whose session finds none is released \
