@@ -1358,6 +1358,29 @@ impl WitnessRuntime {
             self.client.hemi_prove,
             self.client.address,
         );
+        // Windows: who else can reach the store, read BEFORE it is opened and paged whether or not
+        // it opens: a store another user planted a tree in is refused (`BadLayout`), and its
+        // RETENTION-UNAVAILABLE needs this page to say why. Opened whoever can reach it, every held
+        // lock is still proven; new witness jobs are refused while others can write it
+        // (`start_serving`).
+        #[cfg(windows)]
+        {
+            let r = r.clone();
+            let found = blocking(move || {
+                run::store_access::check(&[
+                    ("retention store", r.dir.as_path()),
+                    ("segment directory", r.segment_dir.as_path()),
+                ])
+            })
+            .await
+            .unwrap_or_default();
+            for f in found {
+                match f {
+                    Ok(e) => tracing::error!("PAGE: RETENTION-EXPOSED {}", e.text),
+                    Err(why) => tracing::warn!("witness: {why}"),
+                }
+            }
+        }
         match blocking(move || open_store(&r, chain, router, prover)).await {
             Ok(Ok(s)) => {
                 let report = s.open_report();
@@ -1369,26 +1392,6 @@ impl WitnessRuntime {
                 );
                 s.spare_jobs(lock(&self.undecided).iter().copied());
                 *lock(&self.store) = Some(Arc::new(s));
-                // Windows: opened whoever else can reach it, so every held lock is still proven;
-                // paged, and new witness jobs refused while others can write it (`start_serving`).
-                #[cfg(windows)]
-                if let Some(r) = &self.retention {
-                    let r = r.clone();
-                    let found = blocking(move || {
-                        run::store_access::check(&[
-                            ("retention store", r.dir.as_path()),
-                            ("segment directory", r.segment_dir.as_path()),
-                        ])
-                    })
-                    .await
-                    .unwrap_or_default();
-                    for f in found {
-                        match f {
-                            Ok(e) => tracing::error!("PAGE: RETENTION-EXPOSED {}", e.text),
-                            Err(why) => tracing::warn!("witness: {why}"),
-                        }
-                    }
-                }
             }
             Ok(Err(e)) => tracing::error!(
                 "PAGE: RETENTION-UNAVAILABLE the retention store cannot be opened ({e}): every witness \
@@ -1516,8 +1519,19 @@ impl WitnessRuntime {
                 })
                 .await
                 .unwrap_or_default();
-                if let Some(e) = found.into_iter().flatten().find(|e| e.refuse) {
-                    return self.disable(e.text);
+                // An ACL that cannot be read (FAT, exFAT, a share) is refused too: nothing then says
+                // who else can write the store.
+                for f in found {
+                    match f {
+                        Ok(e) if e.refuse => return self.disable(e.text),
+                        Ok(_) => {}
+                        Err(why) => {
+                            return self.disable(format!(
+                                "{why}: witness serving needs a store whose access this host can \
+                                 read (an NTFS directory set up by `zkminer witness init-store`)"
+                            ))
+                        }
+                    }
                 }
             }
         }
