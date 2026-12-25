@@ -4,7 +4,12 @@
 //!
 //! ```text
 //! zkminer-witness-winsandbox-probe --out H --loopback-port P --user-file F --user-dir D --alloc N
+//! zkminer-witness-winsandbox-probe --out H --sections N [--hold-ms T]
 //! ```
+//!
+//! The second form does one thing: it commits `N` bytes in pagefile-backed sections, which the job
+//! object's memory cap does not count, and holds them for `T` ms (10 s unless given). Under a cap
+//! below `N` the miner ends it meanwhile; `sections allowed …` is printed only if nothing did.
 
 #[cfg(not(windows))]
 fn main() {}
@@ -32,6 +37,18 @@ fn main() {
     let mut say = |line: String| {
         let _ = writeln!(out, "{line}");
     };
+
+    // The self-test's other run: sections past the job's memory cap, and nothing else.
+    if let Some(n) = get("--sections").and_then(|v| v.parse::<usize>().ok()) {
+        let hold = get("--hold-ms")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(10_000);
+        say(format!(
+            "sections {}",
+            checks::sections(n, std::time::Duration::from_millis(hold))
+        ));
+        return;
+    }
 
     say(format!(
         "app_container {}",
@@ -136,7 +153,8 @@ mod checks {
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Memory::{
-        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        CreateFileMappingW, MapViewOfFile, VirtualAlloc, VirtualFree, FILE_MAP_WRITE, MEM_COMMIT,
+        MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
     };
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
@@ -301,6 +319,42 @@ mod checks {
             VirtualFree(p, 0, MEM_RELEASE);
         }
         "allowed".into()
+    }
+
+    /// Commits `n` bytes in unnamed pagefile-backed sections of 4 MiB (each created, mapped, and
+    /// every page of it written) and holds them for `hold`: `allowed …` if this process still
+    /// runs then, `denied …` if the system refused one. They are never released: the process ends
+    /// first, one way or the other.
+    pub fn sections(n: usize, hold: std::time::Duration) -> String {
+        const SECTION_BYTES: usize = 4 << 20;
+        let mut held = 0usize;
+        while held < n {
+            // SAFETY: plain FFI; the view is `SECTION_BYTES` long and writable, and stays mapped.
+            unsafe {
+                let section = CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    SECTION_BYTES as u32,
+                    std::ptr::null(),
+                );
+                if section.is_null() {
+                    return format!("denied err={} after {held} bytes", GetLastError());
+                }
+                let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SECTION_BYTES);
+                if view.Value.is_null() {
+                    return format!("denied map err={} after {held} bytes", GetLastError());
+                }
+                let bytes = view.Value.cast::<u8>();
+                for page in (0..SECTION_BYTES).step_by(4096) {
+                    bytes.add(page).write_volatile(1);
+                }
+            }
+            held += SECTION_BYTES;
+        }
+        std::thread::sleep(hold);
+        format!("allowed {held} bytes held for {} ms", hold.as_millis())
     }
 }
 

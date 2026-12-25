@@ -20,6 +20,14 @@
 //!   restrictions (no desktop, clipboard, atoms or other processes' windows). A completion port
 //!   reports a memory-limit hit ([`SandboxedChild::memory_limit_hit`]), as a cgroup's `oom_kill`
 //!   count does.
+//! - **A watch on what the job's cap does not count.** The job object refuses *private* commit
+//!   past the cap; the commit of pagefile-backed sections (`CreateFileMappingW` on no file) is
+//!   charged to no job, and no job limit refuses it. So the miner measures every capped process
+//!   itself, from before its first instruction and every [`MEMORY_WATCH_EVERY`]: its private and
+//!   shared commit together ([`Committed`]), and ends its job once that is past the cap
+//!   ([`SandboxedChild::memory_over_cap`]), reported as the cap's own hit is. One call commits a
+//!   section of any size without touching a page, so the watch bounds how long a process holds
+//!   more than its cap (one interval, and its own ending), not how much it asks for meanwhile.
 //! - **Process mitigations**: no child processes, win32k system calls disabled, extension points
 //!   (AppInit DLLs, IMEs, hooks) disabled, non-system fonts refused, no image loads from a remote
 //!   share or with a Low label, strict handle checks, heap termination on corruption, mandatory
@@ -54,6 +62,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
@@ -104,6 +113,7 @@ pub mod pipe;
 mod selftest;
 pub use selftest::{
     integrity_rid, self_test, self_test_role, Check, Report, PROBE_ALLOC, PROBE_MEMORY_CAP,
+    PROBE_SECTIONS, PROBE_SECTIONS_CAP,
 };
 
 /// Why the sandbox could not be set up. A sandboxed process is never started without it.
@@ -782,7 +792,10 @@ fn file_identity(path: &Path) -> Option<(u64, i64)> {
 /// The resource caps of one sandboxed process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Committed memory of the whole job, in bytes (`None`: no cap).
+    /// Committed memory of the whole job, in bytes (`None`: no cap). The job object refuses
+    /// private commit past it, and the miner ends the job once its process's private and shared
+    /// commit together are past it (the module docs' watch; the job holds that one process: the
+    /// child-process policy refuses another whatever `active_processes` says).
     pub memory_bytes: Option<u64>,
     /// Processes in the job at once: 1 (the process itself).
     pub active_processes: u32,
@@ -842,6 +855,8 @@ pub struct SandboxedChild {
     port: OwnedHandle,
     pid: u32,
     memory_limit_hit: AtomicBool,
+    /// The watch on its committed memory, when it has a cap.
+    watch: Option<MemoryWatch>,
     /// Its own AppContainer SID (no other process holds it).
     package: String,
     /// Its AppContainer's profile, deleted last: after the job (kill-on-close) ends the process.
@@ -850,10 +865,18 @@ pub struct SandboxedChild {
 
 impl Drop for SandboxedChild {
     /// Ends the process and waits (briefly) for it to be gone before its profile is deleted (the
-    /// fields drop after this): a profile whose process is still exiting may not delete.
+    /// fields drop after this): a profile whose process is still exiting may not delete. Its
+    /// memory watch ends with it (or at its next look), and its handles close here, before the
+    /// job's and the process's own.
     fn drop(&mut self) {
+        if let Some(watch) = &self.watch {
+            watch.state.stop.store(true, Ordering::Relaxed);
+        }
         let _ = self.kill();
         let _ = self.wait_timeout(Duration::from_secs(2));
+        if let Some(thread) = self.watch.as_mut().and_then(|w| w.thread.take()) {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -915,7 +938,8 @@ impl SandboxedChild {
         }
     }
 
-    /// Whether the job hit its memory cap (an allocation was refused), as a cgroup's `oom_kill`.
+    /// Whether the job hit its memory cap, as a cgroup's `oom_kill`: an allocation was refused, or
+    /// the miner ended it for what it had committed ([`Self::memory_over_cap`]).
     pub fn memory_limit_hit(&self) -> bool {
         loop {
             let mut msg = 0u32;
@@ -939,10 +963,22 @@ impl SandboxedChild {
                 self.memory_limit_hit.store(true, Ordering::Relaxed);
             }
         }
-        self.memory_limit_hit.load(Ordering::Relaxed)
+        self.memory_limit_hit.load(Ordering::Relaxed) || self.memory_over_cap().is_some()
     }
 
-    /// The job's peak committed memory, in bytes.
+    /// What the process had committed when the miner ended its job for it: more than its cap,
+    /// sections included (the module docs' watch). `None` if that never happened.
+    pub fn memory_over_cap(&self) -> Option<Committed> {
+        self.watch.as_ref()?.state.over.get().copied()
+    }
+
+    /// What the process has committed now.
+    pub fn committed_memory(&self) -> io::Result<Committed> {
+        committed_of(self.process.as_raw_handle() as HANDLE)
+    }
+
+    /// The job's peak committed memory, in bytes: private commit, as the job object counts it
+    /// (sections are not in it).
     pub fn peak_memory(&self) -> u64 {
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: plain FFI with a correctly sized buffer.
@@ -965,6 +1001,189 @@ impl SandboxedChild {
 
 /// The exit code a killed sandboxed process reports.
 pub const EXIT_KILLED: u32 = 0xDEAD;
+
+/// What a process has committed, as the system charges it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Committed {
+    /// Private commit (heaps, stacks, copy-on-write pages): what a job object's cap counts.
+    pub private: u64,
+    /// Shared commit: every pagefile-backed section the process holds a handle to or has a view
+    /// of, each counted whole and once, whoever created it. Charged to no job.
+    pub shared: u64,
+}
+
+impl Committed {
+    pub fn total(&self) -> u64 {
+        self.private.saturating_add(self.shared)
+    }
+}
+
+impl std::fmt::Display for Committed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} bytes committed ({} private, {} in shared sections)",
+            self.total(),
+            self.private,
+            self.shared
+        )
+    }
+}
+
+/// `PROCESS_MEMORY_COUNTERS_EX2` (psapi.h).
+#[repr(C)]
+struct ProcessMemoryCountersEx2 {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+    private_working_set_size: usize,
+    shared_commit_usage: u64,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn K32GetProcessMemoryInfo(
+        process: HANDLE,
+        counters: *mut ProcessMemoryCountersEx2,
+        cb: u32,
+    ) -> i32;
+}
+
+/// What the process `process` (a handle that may query it) has committed. An error on a Windows
+/// that does not report shared commit: one that predates this version of the structure fills an
+/// older one and still reports success (measured), leaving the size it wrote in `cb` and the new
+/// fields as they were.
+fn committed_of(process: HANDLE) -> io::Result<Committed> {
+    const UNWRITTEN: u64 = u64::MAX;
+    let size = std::mem::size_of::<ProcessMemoryCountersEx2>() as u32;
+    // SAFETY: plain data, all zeros valid.
+    let mut counters: ProcessMemoryCountersEx2 = unsafe { std::mem::zeroed() };
+    counters.cb = size;
+    counters.shared_commit_usage = UNWRITTEN;
+    // SAFETY: plain FFI with a buffer of the stated size.
+    if unsafe { K32GetProcessMemoryInfo(process, &mut counters, size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if counters.cb < size || counters.shared_commit_usage == UNWRITTEN {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this Windows does not report a process's shared commit (it needs Windows 10 22H2 or \
+             Windows 11 22H2 with the September 2023 update, or later)",
+        ));
+    }
+    Ok(Committed {
+        private: counters.private_usage as u64,
+        shared: counters.shared_commit_usage,
+    })
+}
+
+/// How often a capped process's committed memory is measured against its cap (see the module
+/// docs). The pause is a timed wait on the process, so it is as coarse as the system's timer: up
+/// to about 16 ms longer.
+pub const MEMORY_WATCH_EVERY: Duration = Duration::from_millis(20);
+/// Measurements in a row that may fail while the process still runs before its job is ended
+/// unmeasured (a second of them): a capped process is not left running unwatched. One that is
+/// exiting may fail a few on its way out.
+const MEMORY_WATCH_FAILURES: u32 = 50;
+
+/// The watch on one capped process (the module docs).
+struct MemoryWatch {
+    state: Arc<WatchState>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct WatchState {
+    /// Set when the child is dropped: the watch ends at its next look.
+    stop: AtomicBool,
+    /// What the process had committed when the watch ended its job for it.
+    over: OnceLock<Committed>,
+}
+
+impl MemoryWatch {
+    /// Starts the watch on `process` (in `job`, capped at `cap` bytes). Call it before the process
+    /// runs. It measures once first: where that fails (a Windows that does not report shared
+    /// commit), no capped process is started.
+    fn start(process: &OwnedHandle, job: &OwnedHandle, cap: u64) -> Result<Self, SandboxError> {
+        committed_of(process.as_raw_handle() as HANDLE).map_err(|e| SandboxError::Os {
+            what: "measuring the sandboxed process's committed memory",
+            source: e,
+        })?;
+        // Handles of its own: the watch outlives no handle it uses, whatever the child's owner does.
+        let own = |h: &OwnedHandle| {
+            h.try_clone().map_err(|e| SandboxError::Os {
+                what: "duplicating a handle for the memory watch",
+                source: e,
+            })
+        };
+        let (process, job) = (own(process)?, own(job)?);
+        let state = Arc::new(WatchState::default());
+        let thread = std::thread::Builder::new()
+            .name("witness-memory-watch".into())
+            .stack_size(64 << 10)
+            .spawn({
+                let state = state.clone();
+                move || watch_memory(&process, &job, cap, &state)
+            })
+            .map_err(|e| SandboxError::Os {
+                what: "starting the memory watch",
+                source: e,
+            })?;
+        Ok(Self {
+            state,
+            thread: Some(thread),
+        })
+    }
+}
+
+/// The watch's thread: until the process is gone (or its owner dropped it), measures it every
+/// [`MEMORY_WATCH_EVERY`] and ends its job once it has more than `cap` committed.
+fn watch_memory(process: &OwnedHandle, job: &OwnedHandle, cap: u64, state: &WatchState) {
+    let (process, job) = (
+        process.as_raw_handle() as HANDLE,
+        job.as_raw_handle() as HANDLE,
+    );
+    let end = || {
+        // SAFETY: plain FFI on a job handle this thread owns.
+        unsafe { TerminateJobObject(job, EXIT_KILLED) };
+    };
+    let mut failures = 0u32;
+    loop {
+        // The pause between two measurements: it ends at once when the process does.
+        // SAFETY: plain FFI on a process handle this thread owns.
+        match unsafe { WaitForSingleObject(process, MEMORY_WATCH_EVERY.as_millis() as u32) } {
+            WAIT_TIMEOUT => {}
+            WAIT_OBJECT_0 => return,
+            // A wait that fails on a handle of our own: nothing can be watched.
+            _ => return end(),
+        }
+        if state.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match committed_of(process) {
+            Ok(c) if c.total() <= cap => failures = 0,
+            Ok(c) => {
+                // Recorded before the job ends: whoever sees it gone sees why.
+                let _ = state.over.set(c);
+                return end();
+            }
+            Err(_) => {
+                failures += 1;
+                if failures >= MEMORY_WATCH_FAILURES {
+                    return end();
+                }
+            }
+        }
+    }
+}
 
 /// Quotes one argument for `CommandLineToArgvW` / the CRT, as std does.
 fn quote_arg(arg: &OsStr, out: &mut Vec<u16>) {
@@ -1338,12 +1557,13 @@ pub fn spawn_with_stderr(
     };
     drop(dups);
     drop(stderr_dup);
-    let child = SandboxedChild {
+    let mut child = SandboxedChild {
         process,
         job,
         port,
         pid: pi.dwProcessId,
         memory_limit_hit: AtomicBool::new(false),
+        watch: None,
         package: sid.to_string_sid(),
         _profile: profile,
     };
@@ -1371,6 +1591,17 @@ pub fn spawn_with_stderr(
     if let Err(e) = narrowed {
         let _ = child.kill();
         return Err(e);
+    }
+    // Watched from before its first instruction: what the job's cap does not count (sections) is
+    // measured against it too.
+    if let Some(cap) = limits.memory_bytes {
+        match MemoryWatch::start(&child.process, &child.job, cap) {
+            Ok(watch) => child.watch = Some(watch),
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e);
+            }
+        }
     }
     // SAFETY: the suspended main thread.
     if unsafe { ResumeThread(thread.as_raw_handle() as HANDLE) } == u32::MAX {

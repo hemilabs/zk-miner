@@ -203,6 +203,9 @@ pub struct BrokerProcess {
     /// Windows: ends the broker log thread's read once the broker is gone.
     #[cfg(windows)]
     log_stop: Option<crate::winio::StopReads>,
+    /// Windows: the broker's memory cap, and whether its end for being over it was logged.
+    #[cfg(windows)]
+    memory: (u64, bool),
     pub client: Arc<BrokerClient>,
     /// The miner's connector: every connection the broker uses.
     pub connector: Arc<Connector>,
@@ -549,15 +552,22 @@ impl BrokerProcess {
         self.child.pid()
     }
 
-    /// Whether the broker has exited (its exit code as the status's code).
+    /// Whether the broker has exited (its exit code as the status's code). A broker the sandbox
+    /// ended for what it had committed (sections past its cap, which its job object does not
+    /// count) has exited as one that ran out of memory has: it is replaced as any that exited on
+    /// its own, and why is logged here, once.
     #[cfg(windows)]
     pub fn exited(&mut self) -> Option<std::process::ExitStatus> {
         use std::os::windows::process::ExitStatusExt;
-        self.child
-            .try_wait()
-            .ok()
-            .flatten()
-            .map(std::process::ExitStatus::from_raw)
+        let status = self.child.try_wait().ok().flatten()?;
+        if let (Some(held), (cap, false)) = (self.child.memory_over_cap(), self.memory) {
+            self.memory.1 = true;
+            tracing::error!(
+                "the witness broker was ended by the miner: {held}, over its memory cap of {cap} \
+                 bytes ([broker] memory_bytes)"
+            );
+        }
+        Some(std::process::ExitStatus::from_raw(status))
     }
 }
 
@@ -751,6 +761,7 @@ impl BrokerProcess {
         Ok(Self {
             child,
             log_stop: Some(log_stop),
+            memory: (memory_bytes, false),
             client,
             connector,
             session: Some(session),

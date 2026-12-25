@@ -35,6 +35,9 @@ pub struct ExecSpec {
     pub name: String,
     /// The job's committed-memory cap (`memory.max` on Linux). Committed, not resident: Windows
     /// charges an allocation when it is made, so the cap refuses it rather than killing later.
+    /// The job object counts private commit only; what the worker commits in pagefile-backed
+    /// sections (SP1's trace chunks are such) counts against the cap too, measured by the
+    /// sandbox's watch, which ends the job once both together are past it.
     pub memory_max: u64,
     /// The job's CPU weight on the job object's 1–9 scale (5 is a normal process's share).
     pub cpu_weight: u32,
@@ -300,6 +303,15 @@ fn run_in(
         spec.name,
         started.elapsed().as_secs_f64(),
     );
+    // Ended by the sandbox's own measure of it (sections, which the job's cap does not count):
+    // judged below as the cap's hit is.
+    if let Some(held) = child.memory_over_cap() {
+        tracing::warn!(
+            "witness execute {}: ended by the miner: {held}, over its memory cap of {} bytes",
+            spec.name,
+            spec.memory_max
+        );
+    }
     // The worker is gone: everything it wrote is in the pipes. End the reads once they are drained,
     // and a write it never read.
     stop.stop();

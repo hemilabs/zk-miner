@@ -62,3 +62,105 @@ fn a_sandboxed_process_carries_a_medium_no_up_label() {
         "{sddl}"
     );
 }
+
+/// The probe in the builder runner's sandbox under a memory cap of `cap`, told to commit
+/// `sections` bytes in pagefile-backed sections and hold them for `hold_ms`: the child, and a
+/// reader of what it prints.
+fn probe_with_sections(
+    cap: u64,
+    sections: u64,
+    hold_ms: u64,
+) -> (
+    zkminer_witness_winsandbox::SandboxedChild,
+    std::thread::JoinHandle<String>,
+) {
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+    use zkminer_witness_winsandbox::{grant_program_once, spawn, Limits};
+
+    let probe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_zkminer-witness-winsandbox-probe"));
+    grant_program_once(&probe, Role::BuilderRunner).unwrap();
+    let (read, write) = std::io::pipe().unwrap();
+    let child = spawn(
+        &probe,
+        Role::BuilderRunner,
+        Limits {
+            memory_bytes: Some(cap),
+            active_processes: 1,
+            cpu_weight: None,
+        },
+        &[write.as_raw_handle()],
+        |h| {
+            vec![
+                "--out".into(),
+                h[0].to_string().into(),
+                "--sections".into(),
+                sections.to_string().into(),
+                "--hold-ms".into(),
+                hold_ms.to_string().into(),
+            ]
+        },
+    )
+    .unwrap();
+    drop(write);
+    let reader = std::thread::spawn(move || {
+        let mut read = read;
+        let mut s = String::new();
+        let _ = read.read_to_string(&mut s);
+        s
+    });
+    (child, reader)
+}
+
+/// The job object's memory cap refuses private commit only: a process can create, map and write
+/// pagefile-backed sections far past it (2 GiB under a 128 MiB cap, measured), and so take the
+/// host's commit. The miner measures what the process has committed, sections included, and ends
+/// its job once that is past the cap, reported as the cap's own hit is.
+#[test]
+fn a_process_that_commits_sections_past_its_cap_is_ended() {
+    use zkminer_witness_winsandbox::{wait_or_kill, EXIT_KILLED};
+    const CAP: u64 = 48 << 20;
+
+    let started = std::time::Instant::now();
+    let (child, reader) = probe_with_sections(CAP, 160 << 20, 20_000);
+    let exit = wait_or_kill(&child, std::time::Duration::from_secs(60)).unwrap();
+    let took = started.elapsed();
+    let said = reader.join().unwrap();
+    assert_eq!(
+        exit,
+        Some(EXIT_KILLED),
+        "ended by the miner, not at its own end ({said:?})"
+    );
+    assert!(
+        child.memory_limit_hit(),
+        "reported as a memory-limit hit ({said:?})"
+    );
+    // What it held when it was ended: more than the cap, nearly all of it in sections (the job's
+    // own count of it, its private commit, stayed far below the cap).
+    let held = child
+        .memory_over_cap()
+        .expect("ended for what it committed");
+    println!("ended after {took:?} holding {held}");
+    assert!(held.total() > CAP && held.shared > held.private, "{held}");
+    assert!(child.peak_memory() < CAP, "{}", child.peak_memory());
+    assert!(!said.contains("allowed"), "{said:?}");
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "long before the probe let go of them: {took:?}"
+    );
+}
+
+/// Sections within the cap are left alone: the probe holds 16 MiB of them under a 256 MiB cap
+/// and ends on its own, with no memory-limit hit.
+#[test]
+fn sections_within_the_cap_are_left_alone() {
+    use zkminer_witness_winsandbox::wait_or_kill;
+
+    let (child, reader) = probe_with_sections(256 << 20, 16 << 20, 400);
+    let exit = wait_or_kill(&child, std::time::Duration::from_secs(60)).unwrap();
+    let said = reader.join().unwrap();
+    assert_eq!(exit, Some(0), "{said:?}");
+    assert!(said.contains("sections allowed 16777216 bytes"), "{said:?}");
+    assert!(!child.memory_limit_hit());
+    assert_eq!(child.memory_over_cap(), None);
+}

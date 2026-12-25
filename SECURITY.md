@@ -966,7 +966,10 @@ reached one of them (passed over the runner's job socket) cannot be re-routed th
 **On Windows** there is no seccomp or Landlock. The broker, the builder runner and the execute
 worker each run in an AppContainer of their own (one per process) holding only its role's own
 capability (which grants no network: files only), in a job object (memory cap,
-one process, kill-on-close) and under process mitigations (no child processes, win32k off). An
+one process, kill-on-close) and under process mitigations (no child processes, win32k off). The
+job object's cap refuses private memory only; memory in pagefile-backed sections, which Windows
+charges to no job, is measured by the miner every 20 ms, and a process whose two together are past
+its cap is ended (a moment after the fact, where a cgroup's `memory.max` refuses it: §10.5). An
 AppContainer without a network capability has no outbound connection and no loopback: the broker may
 create a socket, but its `connect` fails (`WSAEACCES`). The connector hands it connected sockets
 with `WSADuplicateSocketW` over named pipes the miner created, in place of `SCM_RIGHTS` over a

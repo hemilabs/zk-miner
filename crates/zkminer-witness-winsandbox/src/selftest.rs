@@ -15,11 +15,17 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use crate::{container_sid, grant_program, spawn, wait_or_kill, Limits, Role, SandboxError};
+use crate::{
+    container_sid, grant_program, spawn, wait_or_kill, Limits, Role, SandboxError, EXIT_KILLED,
+};
 
 /// The job memory cap the probe runs under, and what it then tries to commit.
 pub const PROBE_MEMORY_CAP: u64 = 256 << 20;
 pub const PROBE_ALLOC: u64 = 512 << 20;
+/// The cap of the probe's second run, and what it then commits in pagefile-backed sections
+/// (which the job object does not count): the miner's watch must end it.
+pub const PROBE_SECTIONS_CAP: u64 = 64 << 20;
+pub const PROBE_SECTIONS: u64 = 128 << 20;
 
 /// One property: what the probe observed, and whether that is what the sandbox must give.
 #[derive(Debug, Clone)]
@@ -177,7 +183,57 @@ pub fn self_test_role(role: Role, probe: &Path) -> Result<Report, SandboxError> 
         observed: format!("{exit:?}"),
         ok: exit == Some(0),
     });
+    checks.push(sections_over_cap(role, probe)?);
     Ok(Report { role, checks })
+}
+
+/// The probe's second run in `role`'s sandbox, under [`PROBE_SECTIONS_CAP`]: it commits
+/// [`PROBE_SECTIONS`] in sections and holds them for ten seconds. It passes when the miner's
+/// watch ended it meanwhile and that reads as a memory-limit hit; a probe that ran to its own end
+/// (or was refused the sections by the system) fails it.
+fn sections_over_cap(role: Role, probe: &Path) -> Result<Check, SandboxError> {
+    let (read, write) = pipe()?;
+    let child = spawn(
+        probe,
+        role,
+        Limits {
+            memory_bytes: Some(PROBE_SECTIONS_CAP),
+            active_processes: 1,
+            cpu_weight: None,
+        },
+        &[write.as_raw_handle()],
+        |h| {
+            vec![
+                "--out".into(),
+                h[0].to_string().into(),
+                "--sections".into(),
+                PROBE_SECTIONS.to_string().into(),
+            ]
+        },
+    )?;
+    drop(write);
+    let reader = std::thread::spawn(move || {
+        let mut f = std::fs::File::from(read);
+        let mut s = String::new();
+        let _ = f.read_to_string(&mut s);
+        s
+    });
+    let exit = wait_or_kill(&child, Duration::from_secs(60)).map_err(|e| SandboxError::Os {
+        what: "waiting for the probe",
+        source: e,
+    })?;
+    let output = reader.join().unwrap_or_default();
+    let over = child.memory_over_cap();
+    let ok = exit == Some(EXIT_KILLED) && over.is_some() && child.memory_limit_hit();
+    let observed = match over {
+        Some(held) => format!("ended holding {held}"),
+        None => format!("not ended (exit {exit:?}): {}", output.trim()),
+    };
+    Ok(Check {
+        name: "sections_over_cap".into(),
+        observed,
+        ok,
+    })
 }
 
 /// Runs [`self_test_role`] for every role. Witness serving must stay off unless all pass.

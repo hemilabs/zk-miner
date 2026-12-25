@@ -1147,7 +1147,7 @@ resumed.
 
 | Linux (§10.2, §10.3) | Windows |
 |---|---|
-| A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a CPU weight (2 for the runner and execute worker, on the job object's 1–9 scale where 5 is a normal process's), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing |
+| A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a CPU weight (2 for the runner and execute worker, on the job object's 1–9 scale where 5 is a normal process's), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing. The job object counts **private** commit only, so the miner also measures each process itself every 20 ms (its private commit plus the pagefile-backed sections it holds or has mapped, `PROCESS_MEMORY_COUNTERS_EX2`) and ends its job once the two together are past the cap, reported as the cap's own hit (see "The memory cap" below) |
 | `cgroup.kill`; `PR_SET_PDEATHSIG`, the reaper | `TerminateJobObject`; the job is kill-on-close, so the process dies with the miner's handle however the miner ends |
 | User, mount, pid, network and ipc namespaces; a uid of its own; Landlock with no filesystem rights | An AppContainer **of its own for every process** (a profile `zkminer.<role>.<miner pid>.<n>.<random>`, made for it and deleted with it; a miner that ended without deleting them has them deleted at its next start), holding one capability, its role's (`zkminer.witness.runner`, `.worker`, `.broker`, derived from the name) and no other; its token is Low integrity and filtered of privileges. It reaches only objects whose ACL names its SID, its role's capability or ALL APPLICATION PACKAGES: not the user's profile, `~/.zkminer`, the key or the journal, nor any other job's process. The miner grants each role's capability read and execute on its own program file only; the broker's also reads its config and key files and reads and writes its own directory inside `spool_dir` (`<spool_dir>\zkminer-witness-broker`, which the miner makes anew at each broker start with an ACL of its account alone; nothing else in `spool_dir`) |
 | Empty network namespace; seccomp: no `socket`, `connect` | No network: an AppContainer with no capability has no outbound connection and no loopback (nothing exempts it). The broker may create a socket but `connect` fails (`WSAEACCES`); it fetches only on connections the miner's connector made and handed over with `WSADuplicateSocketW` |
@@ -1203,6 +1203,28 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   sandboxed processes are then open to them until the lock-down).
 - **No crash dumps of sandboxed processes** by Windows Error Reporting or a process viewer: the
   descriptor gives the user no right to read their memory.
+- **The memory cap is enforced in two ways, and one of them after the fact.** `memory.max` charges
+  a cgroup for every page its processes use, shared memory included. A job object's cap refuses
+  private commit (heaps, stacks, copy-on-write pages) and counts nothing else: a process can
+  create pagefile-backed sections (`CreateFileMappingW` on no file) of any size, and Windows has
+  no job limit that refuses them (measured: 2 GiB mapped and written under a 128 MiB cap). So the
+  miner watches each sandboxed process from before its first instruction: every 20 ms (a timed
+  wait, so up to about 16 ms more) it reads the process's private and shared commit and, once
+  their sum is past the cap, ends the job. The builder runner and the execute worker are then
+  judged as on a memory-limit hit (`BuilderMemoryExhausted`, the execute's out-of-memory), the
+  broker as one that exited (replaced, with the usual wait), and the log says what was held. An
+  honest process's sections count too, as its shared memory does on Linux: the broker's artifact
+  cache (up to `[cache] artifact_max_bytes`, 256 MiB, within `[broker] memory_bytes`) and the SP1
+  execute's trace chunks (about 2.2 GiB each, committed whole when they are made; the 7 GiB that
+  `[witness] sp1_execute_memory_bytes` sets aside beside the guest is for them). What the watch does not
+  bound is the moment in between: one call commits a section of any size without touching a
+  page, so a process that broke out of its executor can take what commit the host has left until
+  the next look and its own ending (measured: gone, and the commit released, about 130 ms after
+  the kill of a process with 1 GiB written; pages are written at about 4 GiB/s a thread, so little
+  of it becomes resident). Other processes' allocations can fail for that moment on a host
+  whose page file cannot grow. The watch counts sections the process holds a handle to or has
+  mapped, each whole; it does not count file-backed views (no commit), kernel pool, or page
+  tables.
 - **Any Medium process of the user can end a sandboxed process or duplicate a handle into it**
   (the rights the miner needs, which the descriptor cannot give the miner alone).
 - **The GPU workers' segment directories** are writable by every Low worker (they share the
@@ -1228,7 +1250,9 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
 
 **Requirements:**
 
-- Windows 10 or 11, x64. The retention store on NTFS or ReFS on a local volume
+- Windows 10 22H2 or Windows 11 22H2, with the September 2023 cumulative update or later, x64: the
+  first to report a process's shared commit, which the memory cap's watch reads. On an older
+  Windows no capped process is started (the sandbox self-test fails, naming it). The retention store on NTFS or ReFS on a local volume
   (`zkminer witness init-store`). Its files inherit the root's ACL, so the root and `[retention]
   segment_dir` must be the miner's account's alone (with SYSTEM and Administrators): the miner
   makes them so when it creates them, and a volume's root (`require_dedicated_mount`), whose
@@ -1250,7 +1274,9 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   user directory, no child process, a 512 MiB commit refused and the memory limit reported, a clean
   exit, a thread started after its lock-down that names no user or package SID, its default DACL
   narrowed, an AppContainer of its own holding its role's capability, and no write to that
-  AppContainer's folder: 15 checks in 3 roles, 45 in all. Then the broker's self-test, as on Linux. It runs at
+  AppContainer's folder; then it runs once more under a 64 MiB cap, commits 128 MiB in sections,
+  and must be ended by the miner's watch with the memory limit reported: 16 checks in 3 roles, 48
+  in all. Then the broker's self-test, as on Linux. It runs at
   startup and hourly, like §10.3's, and any failure keeps or switches serving off
   (`PAGE: WITNESS-DISABLED`). `zkminer witness self-test` runs both by hand, and `zkminer doctor`
   runs the sandbox part (its "witness sandbox" line fails only when `[witness] enabled` is set).

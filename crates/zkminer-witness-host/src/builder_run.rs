@@ -554,7 +554,14 @@ fn run_blocking<S: WitnessSink>(
     raw.log = log_t.join().unwrap_or_default();
     // The job's cap refuses a commit rather than killing (an allocation fails, and the runner then
     // dies or reports `MEMORY`): a hit counts as the cgroup's OOM kill unless the run succeeded
-    // anyway (W is then whole: nothing was lost to the refusal).
+    // anyway (W is then whole: nothing was lost to the refusal). A runner the sandbox's watch ended
+    // for what it had committed in sections, which the job's cap does not count, is a hit too.
+    if let Some(held) = child.memory_over_cap() {
+        tracing::warn!(
+            "the builder runner was ended by the miner: {held}, over its memory cap of {} bytes",
+            sandbox_limits.memory_bytes.unwrap_or_default()
+        );
+    }
     raw.oom_killed = child.memory_limit_hit() && raw.exit != Some(zkminer_witness::ipc::exit::OK);
     raw.memory_peak = Some(child.peak_memory()).filter(|&p| p > 0);
     (raw, sink)
