@@ -744,12 +744,7 @@ impl ChainClient {
         // Unsynced → fetch the chain nonce and anchor. Loop to resolve a race where a
         // concurrent task anchors first (then our anchor returns None → retry try_reserve).
         loop {
-            let chain = self
-                .provider
-                .get_transaction_count(self.address)
-                .pending()
-                .await
-                .context("Failed to fetch nonce")?;
+            let chain = self.anchor_count().await?;
             if let Some(n) = self.nonce_mgr.anchor_if_unsynced(chain) {
                 self.note_inherited_pending(chain).await;
                 return Ok(n);
@@ -758,6 +753,35 @@ impl ChainClient {
                 return Ok(n);
             }
         }
+    }
+
+    /// The pending count the allocator anchors at: an answer the endpoint gives twice in a row.
+    ///
+    /// The allocator only ever moves up, so one wrong answer above the account's nonce (a faulty
+    /// replica, a party on the path) would put every later transaction of the run at a nonce the
+    /// chain never reaches, with nothing in the process to bring it back; one below it would aim
+    /// the first send at a transaction a previous run left pending. Honest answers agree, but for
+    /// the moment a transaction lands between two reads.
+    async fn anchor_count(&self) -> Result<u64> {
+        let read = || async {
+            self.provider
+                .get_transaction_count(self.address)
+                .pending()
+                .await
+                .context("Failed to fetch nonce")
+        };
+        let mut last = read().await?;
+        for _ in 0..3 {
+            let again = read().await?;
+            if again == last {
+                return Ok(again);
+            }
+            last = again;
+        }
+        anyhow::bail!(
+            "the endpoint's answers for {}'s pending nonce do not agree; not anchoring on one of them",
+            self.address
+        )
     }
 
     /// The nonces (`[from, to)`) of this account's transactions still unmined that this process
@@ -995,13 +1019,44 @@ impl ChainClient {
         // evicted, the nonce becomes a permanent on-chain gap `freed` no longer holds →
         // the whole signer wedges. The mined frontier can only advance monotonically as
         // txs actually mine, so pruning against it never forgets a live gap.
-        let chain = self
+        let read_mined = || async {
+            self.provider
+                .get_transaction_count(self.address)
+                .await
+                .context("Failed to re-sync nonce")
+        };
+        let chain = read_mined().await?;
+        // At or below everything this process handed out: the usual answer. It can only prune.
+        let Some(next) = self.nonce_mgr.peek_next().filter(|next| chain > *next) else {
+            self.nonce_mgr.resync(chain);
+            return Ok(chain);
+        };
+        // Above it: transactions sent from elsewhere took those nonces (a stake from another
+        // process), or the answer is wrong. The allocator never comes down, so one wrong answer
+        // here put every later claim, fulfil and release at a nonce the chain never reaches, for
+        // the rest of the run. Follow it only if the endpoint repeats it and its own pending
+        // count agrees (a node's pending count is never below its mined one).
+        let again = read_mined().await?;
+        let pending = self
             .provider
             .get_transaction_count(self.address)
+            .pending()
             .await
-            .context("Failed to re-sync nonce")?;
-        self.nonce_mgr.resync(chain);
-        Ok(chain)
+            .context("Failed to re-sync nonce (pending count)")?;
+        if again >= chain && pending >= chain {
+            self.nonce_mgr.resync(chain);
+            return Ok(chain);
+        }
+        // Not repeated: only what every answer agrees on, and nothing above what was handed out.
+        let agreed = chain.min(again).min(pending).min(next);
+        tracing::warn!(
+            "nonce re-sync: the endpoint answered a mined count of {chain} for {} (the allocator is \
+             at {next}), then {again} with {pending} pending — not following an answer it does \
+             not repeat",
+            self.address
+        );
+        self.nonce_mgr.resync(agreed);
+        Ok(agreed)
     }
 
     /// The lowest nonce with no EXECUTABLE tx, if we have handed out anything strictly above
@@ -1015,7 +1070,7 @@ impl ChainClient {
             Some(n) => n,
             None => return Ok(None),
         };
-        if next <= mined + 1 {
+        if next <= mined.saturating_add(1) {
             return Ok(None); // nothing handed out past the frontier: no pending read needed
         }
         // `.max(mined)` because pending can never legitimately trail mined; a load-balanced
@@ -1027,7 +1082,7 @@ impl ChainClient {
             .await
             .context("gap-check: pending nonce")?
             .max(mined);
-        Ok((next > pending + 1).then_some(pending))
+        Ok((next > pending.saturating_add(1)).then_some(pending))
     }
 
     /// Detect and heal a nonce GAP that has wedged the signer. A hole at the mined frontier
@@ -1350,6 +1405,13 @@ impl ChainClient {
         // frontier, but need not be: a hole above the frontier blocks everything above it
         // just as effectively, and is the case the detector was previously blind to.
         let next = self.nonce_mgr.peek_next().unwrap_or(hole);
+        // A hole is a nonce this process handed out. One at or above `next` was read off a wrong
+        // count: a self-transfer there would sit at a nonce the chain may never reach.
+        if hole >= next && self.nonce_mgr.peek_next().is_some() {
+            anyhow::bail!(
+                "heal: nonce {hole} was never handed out (the allocator is at {next}); not filling it"
+            );
+        }
         tracing::warn!(
             "nonce {hole} wedging the signer (next={next}) — filling/displacing with a self-transfer"
         );

@@ -5,8 +5,9 @@
 //! assertions are on those signed bytes: what leaves the process is what the operator configured,
 //! whatever the endpoint says.
 
+use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
 };
 
@@ -94,6 +95,11 @@ struct Stub {
     base_fee: Mutex<u64>,
     /// Every raw transaction handed to `eth_sendRawTransaction`, in order.
     raw_txs: Mutex<Vec<Bytes>>,
+    /// The account's mined transaction count.
+    mined: AtomicU64,
+    /// Wrong answers for the next reads of the mined and of the pending count, one read each.
+    wrong_mined: Mutex<VecDeque<u64>>,
+    wrong_pending: Mutex<VecDeque<u64>>,
 }
 
 impl Stub {
@@ -104,6 +110,9 @@ impl Stub {
             chain_id_calls: AtomicU32::new(0),
             base_fee: Mutex::new(behaviour.base_fee),
             raw_txs: Mutex::new(Vec::new()),
+            mined: AtomicU64::new(N),
+            wrong_mined: Mutex::default(),
+            wrong_pending: Mutex::default(),
         })
     }
 
@@ -214,11 +223,18 @@ fn handle(req: &Value, stub: &Stub) -> Value {
         }
         "eth_estimateGas" => reply(id, json!("0x186a0")),
         "eth_getBalance" => reply(id, word(U256::from(BALANCE))),
-        // Nothing is ever mined past N; what was taken is pending.
+        // Nothing the stub is sent is ever mined; what it took is pending.
         "eth_getTransactionCount" => {
-            let top = stub.sent().iter().map(|tx| tx.nonce() + 1).max();
-            let pending = params[1].as_str() == Some("pending");
-            reply(id, hex_u64(top.filter(|_| pending).unwrap_or(N).max(N)))
+            let mined = stub.mined.load(Ordering::SeqCst);
+            let count = if params[1].as_str() == Some("pending") {
+                let top = stub.sent().iter().map(|tx| tx.nonce() + 1).max();
+                let wrong = stub.wrong_pending.lock().unwrap().pop_front();
+                wrong.unwrap_or(top.unwrap_or(0).max(mined))
+            } else {
+                let wrong = stub.wrong_mined.lock().unwrap().pop_front();
+                wrong.unwrap_or(mined)
+            };
+            reply(id, hex_u64(count))
         }
         "eth_sendRawTransaction" => {
             let raw: Bytes = params[0].as_str().unwrap_or("0x").parse().expect("raw tx");
@@ -726,4 +742,43 @@ async fn a_redirect_is_not_followed() {
         0,
         "the request was sent again to the redirect's target"
     );
+}
+
+// ── Transaction counts ──────────────────────────────────────────────────────────────────────────
+
+/// The nonce allocator only moves up, so one wrong `eth_getTransactionCount` answer far above the
+/// account's nonce (a faulty replica, a party on the path) must not move it: every later
+/// transaction of the run would be signed at a nonce the chain never reaches, and held locks
+/// slashed. An advance the endpoint repeats (transactions sent from elsewhere) is still followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_wrong_transaction_count_does_not_move_the_nonce_allocator() {
+    let stub = Stub::new(Behaviour::default());
+    let client = client_for(&stub).await;
+    assert_eq!(client.reserve_nonce().await.unwrap(), N);
+    // One mined count a million above the account's nonce, then the truth again.
+    stub.wrong_mined.lock().unwrap().push_back(N + 1_000_000);
+    let _ = client.resync_nonce().await;
+    assert_eq!(
+        client.peek_nonce(),
+        Some(N + 1),
+        "one wrong count moved the allocator"
+    );
+    // One pending count at the top of its range: no hole is read off it.
+    assert_eq!(client.reserve_nonce().await.unwrap(), N + 1);
+    stub.wrong_pending.lock().unwrap().push_back(u64::MAX);
+    assert_eq!(client.nonce_gap_frontier().await.unwrap(), None);
+    // Seven transactions from elsewhere really mined: the answer repeats, the allocator follows.
+    stub.mined.store(N + 7, Ordering::SeqCst);
+    assert_eq!(client.resync_nonce().await.unwrap(), N + 7);
+    assert_eq!(client.reserve_nonce().await.unwrap(), N + 7);
+}
+
+/// The first reservation of a run anchors the allocator at the pending count: one wrong answer
+/// there does not anchor it either.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_wrong_pending_count_does_not_anchor_the_allocator() {
+    let stub = Stub::new(Behaviour::default());
+    let client = client_for(&stub).await;
+    stub.wrong_pending.lock().unwrap().push_back(N + 1_000_000);
+    assert_eq!(client.reserve_nonce().await.unwrap(), N);
 }

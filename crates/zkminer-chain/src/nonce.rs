@@ -270,8 +270,10 @@ impl NonceManager {
 
     /// Exclusively claim `nonce` out of the allocator so a concurrent `reserve` can't also
     /// hand it out (used by the gap watchdog before it broadcasts its fill/displace tx at
-    /// that nonce — otherwise a racing reserve double-issues it). Removes it from `freed`
-    /// and keeps `next` strictly ahead. No-op while unsynced.
+    /// that nonce — otherwise a racing reserve double-issues it). Removes it from `freed`.
+    /// No-op (and `false`) while unsynced, and for a nonce at or above `next`: that one was never
+    /// handed out, so it is no gap of ours (it was read off a wrong count). Claiming it used to
+    /// raise `next` past it, and `next` never comes down again.
     /// Returns whether the nonce was still a recycled gap at the moment it was claimed.
     ///
     /// `false` means someone re-reserved it since the caller last looked. That distinction is
@@ -282,12 +284,10 @@ impl NonceManager {
     /// tx it had no right to touch.
     pub fn claim_gap(&self, nonce: u64) -> bool {
         let mut g = self.lock();
-        if !g.synced {
+        if !g.synced || nonce >= g.next {
             return false;
         }
-        let was_freed = g.freed.remove(&nonce);
-        g.next = g.next.max(nonce.saturating_add(1));
-        was_freed
+        g.freed.remove(&nonce)
     }
 
     /// Record that we successfully BROADCAST `(tip, max_fee)` at `nonce`.
@@ -697,6 +697,20 @@ mod tests {
     }
     use super::*;
     use std::time::Duration;
+
+    /// A gap is a nonce that was handed out: claiming one at or above `next` (a hole read off a
+    /// wrong count) is refused and moves nothing.
+    #[test]
+    fn a_nonce_never_handed_out_is_no_gap_to_claim() {
+        let m = NonceManager::new();
+        assert_eq!(m.anchor_if_unsynced(100), Some(100));
+        assert!(!m.claim_gap(101));
+        assert!(!m.claim_gap(u64::MAX));
+        assert_eq!(m.peek_next(), Some(101));
+        m.abort(100);
+        assert!(m.claim_gap(100));
+        assert_eq!(m.peek_next(), Some(101));
+    }
 
     #[test]
     fn unsynced_until_anchored() {
