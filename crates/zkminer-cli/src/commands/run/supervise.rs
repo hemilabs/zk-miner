@@ -585,6 +585,9 @@ mod tests {
     /// A task of the miner that panics makes the supervisor stop the miner for a restart: the
     /// ladder goes to its drain, marked to end by keeping the locks, and never to an abandon.
     #[tokio::test]
+    // The guard serialises this test with the others that count proof starts, on other threads: it
+    // is held through the test's awaits on purpose (this test's runtime has one thread).
+    #[allow(clippy::await_holding_lock)]
     async fn a_task_that_panics_stops_the_miner_for_a_restart() {
         // The stop ends every counted proof start, which the tests that count them share.
         let _serial = super::super::tests::JOURNAL_SAVE_TESTS
