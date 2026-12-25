@@ -2979,6 +2979,8 @@ mod stub_chain_tests {
         balance_lie: HashMap<Address, U256>,
         /// Every value transfer mined: (from, to, wei).
         transfers: Vec<(Address, Address, U256)>,
+        /// Nonces whose transaction of ours is mined without its receipt ever being served.
+        unreceipted: BTreeSet<(Address, u64)>,
     }
 
     impl Chain {
@@ -3154,6 +3156,11 @@ mod stub_chain_tests {
                 if c.steal.remove(&(from, nonce)) {
                     // Pooled, but another transaction takes the nonce: no receipt for ours, ever.
                     *c.counts.entry(from).or_default() += 1;
+                    return reply(id, json!(format!("{hash:#x}")));
+                }
+                if c.unreceipted.remove(&(from, nonce)) {
+                    *c.counts.entry(from).or_default() += 1;
+                    facts_effect(&mut c, tx.input(), head);
                     return reply(id, json!(format!("{hash:#x}")));
                 }
                 if let Some((h, t)) = c.pooled.get(&(from, nonce)).copied() {
@@ -3678,5 +3685,50 @@ mod stub_chain_tests {
             top_ups_to(&stub.chain(), key),
             vec![U256::from(policy.top_up_wei)]
         );
+    }
+
+    /// The final chunk is mined but its receipt never shows (the node dropped it, a replica
+    /// lacks it): its nonce counts as used by a transaction this run holds no receipt for. The
+    /// session is complete all the same, and the upload ends with the fact, read at a block no
+    /// older than that: the block the stage cites, with no second read pinned at the last
+    /// receipt it did see.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_final_chunk_whose_receipt_never_shows_still_ends_with_the_fact() {
+        let w = world(|c, key| {
+            c.counts.insert(key, 0);
+            // The opening and two chunks at 0..2, the withheld chunk at 3.
+            c.unreceipted.insert((key, 3));
+        })
+        .await;
+        let s = session("taken-final");
+        let started = Instant::now();
+        let up = w.pool.upload(&s).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(
+            up.txs.len(),
+            3,
+            "the final chunk has no receipt: {:?}",
+            up.txs
+        );
+        assert!(up.txs.iter().all(|t| !t.what.contains("final chunk")));
+        let c = w.stub.chain();
+        assert_eq!(c.facts.get(&s.claim).copied(), Some(up.fact_block));
+        assert!(up.fact_block >= up.txs.last().unwrap().block);
+        assert!(!up.already_verified);
+        // The session read as complete, so the chunk was not sent again at the next nonce.
+        let finals: Vec<u64> = c
+            .sent
+            .iter()
+            .filter(|(.., input)| {
+                IRiscZeroStarkFacts::verifyQueriesCall::abi_decode(input)
+                    .is_ok_and(|q| q.queryMask == 1 << 16)
+            })
+            .map(|(_, nonce, ..)| *nonce)
+            .collect();
+        assert!(
+            !finals.is_empty() && finals.iter().all(|n| *n == 3),
+            "{finals:?}"
+        );
+        one_payload_per_nonce(&c, w.key);
     }
 }

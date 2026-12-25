@@ -449,9 +449,11 @@ pub(super) async fn code_table(client: &ChainClient, facts: Address) -> Result<A
                 let _ = std::fs::remove_file(c);
             }
             let bytes = zkminer_chain::pq_session::read_code_table(client, facts, None).await?;
-            CodeTable::from_level16(&bytes).with_context(|| {
-                format!("Facts {facts}'s code table does not hash to the control ID ({e:#})")
-            })?
+            CodeTable::from_level16(&bytes)
+                .map_err(|_| anyhow::Error::new(CodeTableMismatch))
+                .with_context(|| {
+                    format!("Facts {facts}'s code table does not hash to the control ID ({e:#})")
+                })?
         }
     };
     let t = Arc::new(table);
@@ -460,6 +462,52 @@ pub(super) async fn code_table(client: &ChainClient, facts: Address) -> Result<A
         .unwrap_or_else(|p| p.into_inner())
         .push((facts, t.clone()));
     Ok(t)
+}
+
+/// The registry's code table was read from the chain and is not the stage's: a verdict, not a
+/// read to try again.
+#[derive(Debug)]
+struct CodeTableMismatch;
+
+impl std::fmt::Display for CodeTableMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the code table read from the chain is not the Keccak identity program's")
+    }
+}
+
+impl std::error::Error for CodeTableMismatch {}
+
+/// A chain read the stage cannot go on without, tried again with a growing pause until it answers
+/// or the stage's `deadline` comes. One that still fails then says nothing about the proof, which
+/// is done (and whose session may be paid for): the lock is handed back, not released, and
+/// recovery drives it again from the recorded seal, or releases it once its window leaves no room.
+pub(super) async fn stage_read<T, F, Fut>(
+    what: &str,
+    deadline: &zkminer_prover::slept::Deadline,
+    read: F,
+) -> Result<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut pause = Duration::from_secs(2);
+    loop {
+        let e = match read().await {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        if deadline.remaining() <= pause {
+            return Err(anyhow::Error::new(super::HandBack(format!(
+                "Keccak STARK stage: {what} could not be read ({e:#})"
+            ))));
+        }
+        tracing::warn!(
+            "Keccak STARK stage: {what} could not be read ({e:#}); reading it again in {}s",
+            pause.as_secs()
+        );
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(30));
+    }
 }
 
 /// Where a job's seal, its encoding and the signed session transactions are kept.
@@ -565,7 +613,10 @@ pub(super) async fn keccak_stark_stage(
     };
     // A fact for this claim already exists (another job of the same statement, ours or anyone's):
     // the adapter accepts it as it stands, so no stage and no session.
-    let existing = zkminer_chain::pq_session::verified_at(client, route.facts, claim, None).await?;
+    let existing = stage_read("the Facts registry's fact for the claim", &deadline, || {
+        zkminer_chain::pq_session::verified_at(client, route.facts, claim, None)
+    })
+    .await?;
     if existing != 0 {
         tracing::info!(
             "{}: Facts already holds the fact for claim {claim} (block {existing}): no Keccak stage \
@@ -575,7 +626,14 @@ pub(super) async fn keccak_stark_stage(
         report.fact_block = existing;
         return Ok((proof_bytes, report));
     }
-    let table = code_table(client, route.facts).await?;
+    // A table that is not the stage's is a verdict (the inner `Err`); a failed read is not.
+    let table = stage_read("the Facts registry's code table", &deadline, || async {
+        match code_table(client, route.facts).await {
+            Err(e) if e.downcast_ref::<CodeTableMismatch>().is_some() => Ok(Err(e)),
+            read => read.map(Ok),
+        }
+    })
+    .await??;
     let expected = host_pq_params();
     let dir = job_dir(job_id);
     let succinct = Arc::new(succinct);
@@ -761,12 +819,11 @@ pub(super) async fn keccak_stark_stage(
         report.upload_secs
     );
 
-    // Pinned read before the fulfil: the fact at a block no older than the last session receipt.
-    let at = uploaded.txs.last().map(|t| t.block);
-    let fact =
-        zkminer_chain::pq_session::verified_at(client, route.facts, checked.claim, at).await?;
+    // The uploader read the fact before returning, at a block no older than the session's last
+    // transaction (its own or, when a nonce was used by one it holds no receipt for, the chain's):
+    // no second read here, which pinned at the last receipt this run saw could miss it.
     ensure!(
-        fact != 0,
+        uploaded.fact_block != 0,
         "no fact for claim {} before the fulfil",
         checked.claim
     );
@@ -801,6 +858,53 @@ mod tests {
         let upload =
             anyhow::anyhow!("the session's transaction reverted").context("the Keccak STARK stage");
         assert!(!is_receipt_defect(&upload));
+    }
+
+    /// A stage read that fails once is read again and the stage goes on; one that keeps failing
+    /// until the stage's deadline hands the lock back (a `HandBack`, which is not released)
+    /// instead of failing the stage.
+    #[tokio::test]
+    async fn a_failed_stage_read_is_tried_again_and_handed_back_not_released() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use zkminer_prover::slept::Deadline;
+        let calls = AtomicU32::new(0);
+        let once = stage_read(
+            "the fact",
+            &Deadline::after(Duration::from_secs(60)),
+            || async {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    bail!("error sending request")
+                }
+                Ok(7u64)
+            },
+        )
+        .await;
+        assert_eq!(once.unwrap(), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let calls = AtomicU32::new(0);
+        let never = stage_read(
+            "the fact",
+            &Deadline::after(Duration::from_secs(3)),
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err::<u64, _>(anyhow::anyhow!("429 Too Many Requests"))
+            },
+        )
+        .await;
+        let e = never.unwrap_err();
+        let h = e
+            .downcast_ref::<super::super::HandBack>()
+            .expect("handed back");
+        assert!(h.0.contains("the fact") && h.0.contains("429"), "{h}");
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "read again before giving up"
+        );
+        // A code table that is not the stage's is a verdict: never mistaken for a hand-back.
+        let wrong = anyhow::Error::new(CodeTableMismatch).context("does not hash");
+        assert!(wrong.downcast_ref::<CodeTableMismatch>().is_some());
+        assert!(wrong.downcast_ref::<super::super::HandBack>().is_none());
     }
 
     #[test]

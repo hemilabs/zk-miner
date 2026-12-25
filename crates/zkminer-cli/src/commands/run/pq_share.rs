@@ -382,31 +382,18 @@ pub(super) async fn keccak_stark_stage(
                     }
                     Next::Done(block) => {
                         drop(wait);
-                        // Pinned at the fact's block, as before any fulfil.
-                        let mut fact = 0;
-                        for attempt in 0..3 {
-                            match zkminer_chain::pq_session::verified_at(
+                        // Pinned at the fact's block, as before any fulfil. The fact is on
+                        // the registry: a read that fails is tried again until this job's stage
+                        // deadline, and then hands the lock back rather than releasing it.
+                        let fact = pq::stage_read("the fact at its block", &deadline, || {
+                            zkminer_chain::pq_session::verified_at(
                                 client,
                                 route.facts,
                                 claim,
                                 Some(block),
                             )
-                            .await
-                            {
-                                Ok(b) => {
-                                    fact = b;
-                                    break;
-                                }
-                                Err(e) if attempt < 2 => {
-                                    tracing::debug!(
-                                        "{}: the pinned fact read at block {block}: {e:#}",
-                                        short(job_id)
-                                    );
-                                    tokio::time::sleep(Duration::from_secs(4)).await;
-                                }
-                                Err(e) => return Err(e.context("the pinned fact read")),
-                            }
-                        }
+                        })
+                        .await?;
                         if fact == 0 {
                             // The registry does not show it at that block: stage it anew (its first
                             // step reads the registry again).
