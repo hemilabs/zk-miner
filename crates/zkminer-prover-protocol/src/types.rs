@@ -2992,6 +2992,48 @@ pub struct BenchPowerState {
     pub thermal: Option<u8>,
 }
 
+/// Windows: the power source and energy saver (`GetSystemPowerStatus`), as a benchmark row and the
+/// host read them: `on_battery` when the AC line is off and a battery is present, `low_power_mode`
+/// for energy saver (battery saver). `None` where the reading fails.
+#[cfg(windows)]
+pub fn windows_power_state() -> Option<BenchPowerState> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+    }
+    let mut status = SystemPowerStatus::default();
+    // SAFETY: `status` is valid for writes of its size and outlives the call.
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return None;
+    }
+    Some(windows_power_state_from(
+        status.ac_line_status,
+        status.battery_flag,
+        status.system_status_flag,
+    ))
+}
+
+/// [`windows_power_state`] from `SYSTEM_POWER_STATUS`'s `ACLineStatus` (0 offline, 1 online, 255
+/// unknown), `BatteryFlag` (128: no system battery) and `SystemStatusFlag` (1: energy saver on).
+pub fn windows_power_state_from(ac_line: u8, battery_flag: u8, status_flag: u8) -> BenchPowerState {
+    const NO_SYSTEM_BATTERY: u8 = 128;
+    BenchPowerState {
+        low_power_mode: Some(status_flag == 1),
+        on_battery: Some(ac_line == 0 && battery_flag & NO_SYSTEM_BATTERY == 0),
+        thermal: None,
+    }
+}
+
 /// `NSProcessInfo.thermalState` from which proving is throttled (serious). Fair is normal under
 /// sustained load and does not count.
 pub const THERMAL_THROTTLED: u8 = 2;
@@ -4309,6 +4351,20 @@ mod tests {
     }
 
     use super::*;
+
+    /// Windows' power reading: on battery only with the AC line off and a battery present; energy
+    /// saver is the reduced-power mode. Read once here (it answers on any PC).
+    #[test]
+    fn the_windows_power_source_is_read_as_a_benchmark_row_carries_it() {
+        let on = |ac, flag, saver| windows_power_state_from(ac, flag, saver).reduced();
+        assert_eq!(on(1, 0, 0), None);
+        assert_eq!(on(0, 0, 0).as_deref(), Some("on battery"));
+        assert_eq!(on(0, 128, 0), None, "no battery");
+        assert_eq!(on(255, 0, 0), None, "unknown");
+        assert_eq!(on(1, 0, 1).as_deref(), Some("Low Power Mode"));
+        #[cfg(windows)]
+        assert!(windows_power_state().is_some());
+    }
 
     #[test]
     fn gpu_oom_classification() {

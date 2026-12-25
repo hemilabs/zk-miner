@@ -3672,6 +3672,9 @@ impl WitnessRuntime {
         if let Some(why) = run::slash_latch::hold_short() {
             return Some(why);
         }
+        if let Some(why) = run::power_source::claim_hold() {
+            return Some(why);
+        }
         let st = self.state.read().await;
         claims_held_reason(
             run::held_locks_only(),

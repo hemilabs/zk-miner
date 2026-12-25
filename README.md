@@ -1410,7 +1410,13 @@ Worth knowing:
   Windows is shutting down the service's stop is a keep-locks stop, which first releases each lock
   too close to its deadline to outlast the restart and keeps the rest for the next start. Before a
   restart you choose, `zkminer stop --keep-locks --wait`; keep automatic restarts out of the hours
-  the miner holds locks. To be told when no miner is running with locks held, schedule `zkminer
+  the miner holds locks. **Shut down is not a stop for a service:** with fast startup (Windows'
+  default) Shut down from the Start menu or the power button hibernates the service miner with its
+  locks and proofs and restores it at the next power-on as if no time had passed. Each lock whose
+  deadline passed meanwhile is lost (the miner pages `SLEPT-WHILE-HOLDING` as it resumes) and it
+  carries on with the rest; Restart does stop it. Before you turn a PC off, `zkminer stop --wait`
+  as the service account, then `nssm stop zkminer`, and never start the same key on another PC
+  while this one may be switched on again. To be told when no miner is running with locks held, schedule `zkminer
   status` (exit status 2) every few minutes; the event-log alert cannot say it.
 
   Exit status 75 means it stopped with locks still held (or by keep-locks): start it again
@@ -1434,7 +1440,10 @@ Worth knowing:
   level, and on a Modern Standby laptop on battery five minutes after its sleep timer. A lock
   whose deadline passes while the PC sleeps loses its whole bond; at the wake the miner drives
   what is left. Set Sleep and Hibernate to Never while it mines, keep a laptop open and on mains,
-  and do not mine on battery. Nothing starts an interactive miner again after a restart, a
+  and do not mine on battery: on battery Windows runs programs at their most efficient speed, so
+  the miner claims nothing new while the PC runs on its battery (`PAGE: ON-BATTERY`; held locks are
+  still driven; `ZKMINER_MINE_ON_BATTERY=1` claims anyway), and it takes itself and its workers out
+  of Windows' power throttling. Nothing starts an interactive miner again after a restart, a
   sign-out or a power cut: run it as the service below (it starts at boot, before anyone signs
   in), or as a logon task for the signed-in user. Make it in Windows PowerShell without Task
   Scheduler's defaults, which end a task after 72 hours and when a laptop goes onto battery, in a

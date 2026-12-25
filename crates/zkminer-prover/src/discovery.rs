@@ -264,7 +264,11 @@ pub fn host_power_state() -> zkminer_prover_protocol::BenchPowerState {
             thermal: mac_owner::thermal_state(),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        zkminer_prover_protocol::types::windows_power_state().unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         zkminer_prover_protocol::BenchPowerState::default()
     }

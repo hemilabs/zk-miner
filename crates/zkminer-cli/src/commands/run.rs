@@ -84,6 +84,8 @@ pub(crate) mod privilege;
 /// Linux: the key's files readable by others, and who can replace the miner (review r6 LS1, LS3).
 #[cfg(target_os = "linux")]
 pub(crate) mod file_access;
+/// A laptop on battery: no new claims (Windows).
+pub(crate) mod power_source;
 /// Windows: a refused account's held locks, each released at its keep horizon (review 6 CR6-1).
 #[cfg(windows)]
 mod refused;
@@ -2345,6 +2347,7 @@ fn claims_held_for(
         || (backend == Some("sp1") && !sp1_claimable())
         || backend.is_some_and(|b| divergence_blocks_claim(submitter, program_id, b))
         || slash_latch::hold_short().is_some()
+        || power_source::claim_hold().is_some()
 }
 
 /// Whether the deployment itself last passed `verify_deployment` (this chain's live stack, wired to
@@ -4483,6 +4486,10 @@ impl AwakeCtl {
             let want = s.holding || s.claims > 0;
             let asked = s.asked;
             let woke = slept();
+            #[cfg(windows)]
+            if woke && want {
+                page_slept_while_holding();
+            }
             if let Some(ask) = awake_step(want, in_place, made_at.elapsed(), woke, every) {
                 let (done, warn) = awake_outcome(call(awake_flags(ask)), &mut warned);
                 if done {
@@ -4535,6 +4542,26 @@ impl AwakeCtl {
 #[cfg(windows)]
 static AWAKE: AwakeCtl = AwakeCtl::new();
 
+/// How long the machine slept (or hibernated) before the keep-awake thread's last look.
+#[cfg(windows)]
+static SLEPT_FOR_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The machine slept or hibernated while this miner held collateral: paged, naming "Shut down"
+/// (with fast startup, Windows' default, it hibernates a service miner and its locks and restores
+/// it at the next power-on as if no time had passed).
+#[cfg(windows)]
+fn page_slept_while_holding() {
+    let secs = SLEPT_FOR_SECS.load(std::sync::atomic::Ordering::SeqCst);
+    let page = format!(
+        "PAGE: SLEPT-WHILE-HOLDING — Windows slept or hibernated for about {secs} s while this \
+         miner held collateral (a sleep, or a Shut down with fast startup, which hibernates a \
+         service miner with its locks): a lock whose deadline passed meanwhile is lost; the miner \
+         drives what is left. Stop the miner before turning the PC off (`zkminer stop --wait`)"
+    );
+    tracing::error!("{page}");
+    note_page(page);
+}
+
 /// Whether the keep-awake thread runs (a claim does not wait for one that could not start).
 #[cfg(windows)]
 static AWAKE_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4550,7 +4577,8 @@ fn start_awake_thread() {
                 extern "system" {
                     fn SetThreadExecutionState(flags: u32) -> u32;
                 }
-                // Sleep since the last look: `Instant` counts it on Windows, awake time does not.
+                // Sleep since the last look: `Instant` counts it on Windows, awake time does not
+                // (nor a hibernation: what "Shut down" does to a service with fast startup on).
                 let mut mark = zkminer_prover::slept::AwakeMark::now();
                 AWAKE.run(
                     // SAFETY: takes a flag word only; no pointers, no ownership.
@@ -4558,9 +4586,10 @@ fn start_awake_thread() {
                     Duration::from_secs(5),
                     AWAKE_REASSERT_EVERY,
                     move || {
-                        let slept = mark.slept() >= AWAKE_RESUME_GAP;
+                        let slept = mark.slept();
+                        SLEPT_FOR_SECS.store(slept.as_secs(), std::sync::atomic::Ordering::SeqCst);
                         mark = zkminer_prover::slept::AwakeMark::now();
-                        slept
+                        slept >= AWAKE_RESUME_GAP
                     },
                     || false,
                 );
@@ -6499,6 +6528,9 @@ pub async fn run(
     // (QuickEdit off until it exits; `console::before_exit` puts the mode back).
     #[cfg(windows)]
     crate::console::quick_edit_off_for_run();
+    // Windows: out of power throttling (EcoQoS), as each worker is when it starts.
+    #[cfg(windows)]
+    zkminer_prover::windows_sandbox::opt_out_of_power_throttling_here();
     // With locks on record a refused config does not end the start: the run drives them, claiming
     // nothing, on the config clamped or on the last one that started (`start_config`). A
     // watch-only run holds nothing.
@@ -13378,6 +13410,13 @@ async fn miner_brain(
         // collateral until the operator clears it. Held locks continue.
         if let Some(why) = slash_latch::hold_reason() {
             publish_claim_hold(&state, "LATCH", why, &mut last_claim_summary).await;
+            continue;
+        }
+
+        // On battery (Windows): Windows slows the provers and lets a laptop sleep, so no new
+        // collateral until the PC is on mains again (`power_source`). Held locks continue.
+        if let Some(why) = power_source::claim_hold() {
+            publish_claim_hold(&state, "BATTERY", why.into(), &mut last_claim_summary).await;
             continue;
         }
 

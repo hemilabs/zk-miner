@@ -2485,6 +2485,59 @@ pub fn label_written_secrets(
     label_secrets(key_file, dirs::home_dir().as_deref(), journal, Some(config))
 }
 
+/// Takes `process` out of Windows' power throttling of its CPU work (`ProcessPowerThrottling`,
+/// `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` controlled and off: "HighQoS"). Windows otherwise
+/// runs a process whose window is minimized or covered, a service, and on battery every process at
+/// its most efficient CPU speed, on efficient cores: a proof admitted at the benchmark's rate then
+/// overruns. Per process, not inherited by a child: the miner calls it for itself and for each
+/// worker it starts. Needs `PROCESS_SET_INFORMATION` on the handle.
+pub fn opt_out_of_power_throttling(process: Handle) -> io::Result<()> {
+    #[repr(C)]
+    struct PowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const CURRENT_VERSION: u32 = 1;
+    const EXECUTION_SPEED: u32 = 0x1;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetProcessInformation(
+            process: Handle,
+            class: i32,
+            information: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let state = PowerThrottlingState {
+        version: CURRENT_VERSION,
+        control_mask: EXECUTION_SPEED,
+        state_mask: 0,
+    };
+    // SAFETY: a valid process handle and a structure of the size given, which outlives the call.
+    if unsafe {
+        SetProcessInformation(
+            process,
+            PROCESS_POWER_THROTTLING,
+            (&state as *const PowerThrottlingState).cast(),
+            std::mem::size_of::<PowerThrottlingState>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// [`opt_out_of_power_throttling`] for this process (the miner), once at its start.
+pub fn opt_out_of_power_throttling_here() {
+    // SAFETY: the pseudo-handle of this process; nothing to close.
+    if let Err(e) = opt_out_of_power_throttling(unsafe { GetCurrentProcess() }) {
+        tracing::debug!("power throttling left on for the miner ({e})");
+    }
+}
+
 /// With Low workers, label the key file (if the key comes from one), `~/.zkminer/.env` and the lock
 /// journal so no Low process can read them; a file that does not exist is skipped. Labels, never
 /// reads, them, and reads each label back. A file this user may neither label nor, as its owner,
@@ -4381,6 +4434,15 @@ fn spawn(
                 None
             }
         };
+        // Out of Windows' power throttling (EcoQoS: the most efficient CPU speed and cores for a
+        // minimized console, a service, a laptop on battery): the choice is per process and not
+        // inherited from the miner, so it is made for each worker before it runs.
+        if let Err(e) = opt_out_of_power_throttling(process.as_raw_handle()) {
+            tracing::debug!(
+                "worker pid {}: power throttling left on ({e})",
+                info.process_id
+            );
+        }
         if ResumeThread(thread.as_raw_handle()) == u32::MAX {
             let e = io::Error::last_os_error();
             TerminateProcess(process.as_raw_handle(), 1);
@@ -4405,6 +4467,22 @@ fn spawn(
 mod tests {
     use super::*;
     use std::io::{BufRead, Read};
+
+    /// The power-throttling opt-out is taken by this process, and is made for each worker before
+    /// it is resumed (a child does not inherit it).
+    #[test]
+    fn workers_are_taken_out_of_power_throttling() {
+        // SAFETY: the pseudo-handle of this process.
+        opt_out_of_power_throttling(unsafe { GetCurrentProcess() }).unwrap();
+        let src = include_str!("windows_sandbox.rs");
+        let opt = src
+            .find("opt_out_of_power_throttling(process.as_raw_handle())")
+            .unwrap();
+        let resume = src
+            .find("if ResumeThread(thread.as_raw_handle()) == u32::MAX {")
+            .unwrap();
+        assert!(opt < resume);
+    }
 
     #[link(name = "kernel32")]
     extern "system" {

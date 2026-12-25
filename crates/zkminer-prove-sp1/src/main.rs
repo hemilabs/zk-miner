@@ -1218,7 +1218,11 @@ fn bench_power_state() -> Option<zkminer_prover_protocol::BenchPowerState> {
     {
         Some(metal_start::power_state())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        zkminer_prover_protocol::types::windows_power_state()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         None
     }

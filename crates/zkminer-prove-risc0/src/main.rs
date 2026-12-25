@@ -3321,7 +3321,11 @@ fn bench_power_state() -> Option<zkminer_prover_protocol::BenchPowerState> {
     {
         Some(metal_start::power_state().to_bench())
     }
-    #[cfg(not(feature = "metal"))]
+    #[cfg(all(not(feature = "metal"), windows))]
+    {
+        zkminer_prover_protocol::types::windows_power_state()
+    }
+    #[cfg(all(not(feature = "metal"), not(windows)))]
     {
         None
     }
