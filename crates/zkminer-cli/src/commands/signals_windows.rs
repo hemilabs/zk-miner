@@ -63,9 +63,20 @@ macro_rules! recv_opt {
     };
 }
 
+/// Whether a console interrupt is a drain request that never escalates: under a service logon, where
+/// nobody can press keys on the service's console and every stop of the service manager (NSSM's
+/// `nssm stop`, Stop in Services, `nssm restart`, and a restart of Windows, which NSSM handles as
+/// a stop) is one Ctrl+C. Taken as a person's second keypress, one of them during a stop already
+/// under way (`zkminer stop`, or the drain after a task of the miner died) released every held
+/// lock at the penalty. `zkminer stop --abandon` and `--force-exit` still release or exit.
+fn interrupt_is_drain_request(service: bool, event: Event) -> bool {
+    service && event == Event::Interrupt
+}
+
 /// Install the console handlers now and drive the shutdown ladder on `sig_tx`.
 pub(crate) fn spawn(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState) {
     use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+    let service = zkminer_prover::windows_account::is_service_logon().unwrap_or(false);
     // Registered here, synchronously, so an event that arrives before the task first polls is
     // still seen (a listener created after the event never observes it).
     let (mut c, mut brk, mut close, mut shutdown) = (
@@ -94,6 +105,18 @@ pub(crate) fn spawn(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState) 
                 _ = recv_opt!(close) => Event::Close,
                 _ = recv_opt!(shutdown) => Event::Close,
             };
+            // A service manager's stop: a drain if the miner is mining, "already stopping" otherwise,
+            // never more (see `interrupt_is_drain_request`).
+            if interrupt_is_drain_request(service, event) {
+                tracing::warn!("the service manager asked the miner to stop (Ctrl+C)");
+                let _ = super::run::apply_stop_request(
+                    zkminer_tui::state::StopMode::Drain,
+                    &sig_tx,
+                    &state,
+                )
+                .await;
+                continue;
+            }
             // From the stage the ladder is at, however it got there (the dashboard's quit prompt
             // and `zkminer stop` advance it too) — but a stage-2 ABANDON another reached is not
             // this task's to escalate past: the first interrupt to see it does not force an exit.
@@ -217,6 +240,29 @@ mod tests {
     const CTRL_BREAK_EVENT: u32 = 1;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CHILD: &str = "ZKMINER_TEST_SIGNAL_LADDER_CHILD";
+
+    /// Under a service logon an interrupt is a drain request and never escalates; a close, and
+    /// every interrupt of an interactive miner, walk the ladder as before.
+    #[test]
+    fn a_service_managers_interrupt_never_escalates() {
+        use super::interrupt_is_drain_request;
+        assert!(interrupt_is_drain_request(true, Event::Interrupt));
+        assert!(!interrupt_is_drain_request(true, Event::Close));
+        assert!(!interrupt_is_drain_request(false, Event::Interrupt));
+        // And the drain request itself never raises a stop that is under way.
+        let src = include_str!("signals_windows.rs");
+        let ask = src
+            .find("if interrupt_is_drain_request(service, event) {")
+            .expect("the task asks");
+        let arm = &src[ask..ask + src[ask..].find("continue;").expect("it goes on")];
+        assert!(arm.contains("zkminer_tui::state::StopMode::Drain"));
+        assert!(!arm.contains("begin_abandon") && !arm.contains("raise_stage"));
+        assert!(
+            ask < src
+                .find("let Some(stage) = next_stage(n, event) else {")
+                .unwrap()
+        );
+    }
 
     /// The stage arithmetic, both modes: the same values the unix task sends.
     #[test]

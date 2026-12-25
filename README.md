@@ -1477,7 +1477,10 @@ Worth knowing:
 
   A service wrapper's stop (NSSM sends Ctrl+C, then kills the process after its timeout) starts
   a drain: keep NSSM's timeout long enough for one (`AppStopMethodConsole` above), or run
-  `zkminer stop --wait` (as the service account) first. To upgrade: `nssm stop zkminer` (it
+  `zkminer stop --wait` (as the service account) first. Under a service logon a Ctrl+C is only
+  ever a drain request: one that comes while a stop is already under way (`nssm stop` after
+  `zkminer stop`, a restart of Windows during a drain) changes nothing, where an interactive
+  miner's second Ctrl+C abandons; `zkminer stop --abandon` still releases everything. To upgrade: `nssm stop zkminer` (it
   waits for the drain), replace the files, `nssm start zkminer`.
 - **Back the key up, but not as a plain file in a synced folder.** The key file is the only
   copy: stake and payouts belong to it. Put the key in a password manager, or copy the file to a
