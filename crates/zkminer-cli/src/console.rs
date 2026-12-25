@@ -397,6 +397,41 @@ pub fn quick_edit_off_for_run() {
     }
 }
 
+/// Whether `zkminer run` takes Ctrl+C back from an inherited ignore ([`take_ctrl_c_back`]): under a
+/// service logon (nothing else shares that console, and the service wrapper stops the miner with
+/// Ctrl+C), or when the console is the miner's alone (`attached`: the processes attached to it).
+/// Not in a console it shares (`start /b` from a shell): Ctrl+C there is for the program in the
+/// foreground, which is why the ignore was passed on.
+#[cfg(any(windows, test))]
+fn ctrl_c_back(service: bool, attached: u32) -> bool {
+    service || attached == 1
+}
+
+/// Windows, `zkminer run`: a process started with Ctrl+C ignored (`start /b`, a launcher's
+/// `CREATE_NEW_PROCESS_GROUP`) inherits the ignore, even into a console of its own, and then its
+/// handlers never see Ctrl+C: a service wrapper's stop never comes, and it kills the miner after
+/// its timeout instead (no drain, no release). So normal Ctrl+C processing is turned back on where
+/// [`ctrl_c_back`] says (on Unix tokio's handler replaces an inherited ignore anyway). The workers
+/// have consoles of their own.
+#[cfg(windows)]
+pub fn take_ctrl_c_back() {
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, SetConsoleCtrlHandler};
+    let service = zkminer_prover::windows_account::is_service_logon().unwrap_or(false);
+    let mut pids = [0u32; 2];
+    // SAFETY: a buffer of two and its length; the count of processes attached is returned.
+    let attached = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) };
+    if ctrl_c_back(service, attached) {
+        // SAFETY: no handler routine; FALSE restores normal processing of Ctrl+C.
+        if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
+            tracing::warn!(
+                "Ctrl+C processing could not be turned back on ({}): stop the miner with \
+                 Ctrl+Break or `zkminer stop`",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 /// Puts the console's mode back as [`quick_edit_off_for_run`] found it, once.
 #[cfg(windows)]
 fn restore_console_mode() {
@@ -617,6 +652,18 @@ pub(crate) mod tests {
         assert_eq!(shown + dropped, LINES, "every line written or counted");
         assert!(shown > 0 && dropped > 0, "{shown} {dropped}");
         assert!(got.lines().all(|l| l == x || l.starts_with("zkminer: ")));
+    }
+
+    /// Ctrl+C is taken back under a service logon and in a console of the miner's own, never in
+    /// one it shares (`start /b`: Ctrl+C there is the foreground program's); with no console at all
+    /// (0 attached) only a service takes it.
+    #[test]
+    fn ctrl_c_is_taken_back_only_where_it_is_the_miners() {
+        assert!(ctrl_c_back(true, 3));
+        assert!(ctrl_c_back(false, 1));
+        assert!(!ctrl_c_back(false, 2));
+        assert!(!ctrl_c_back(false, 0));
+        assert!(ctrl_c_back(true, 0));
     }
 
     /// QuickEdit off: the extended flags set (a change of QuickEdit needs them), every other flag

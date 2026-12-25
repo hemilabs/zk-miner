@@ -1029,6 +1029,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             logging::logs_dir().display()
         );
     }
+    // Windows: Ctrl+C back from an inherited ignore, where it is the miner's (`console`).
+    #[cfg(windows)]
+    if matches!(cli.command, Commands::Run { .. }) {
+        console::take_ctrl_c_back();
+    }
 
     let config_path = cli.config.as_deref().map(std::path::Path::new);
 
