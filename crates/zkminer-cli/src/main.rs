@@ -747,16 +747,18 @@ fn rust_log_in_use(rust_log: Option<String>) -> Option<String> {
 /// every URL cut to its scheme and host: an RPC client's error embeds the request URL, and an
 /// operator's RPC URL carries its API key in the path, the query or the userinfo.
 fn main() -> std::process::ExitCode {
-    let result = run_cli();
-    // What a run queued for its terminal, written out first (bounded), and its console's mode back.
-    console::before_exit();
-    match result {
+    let code = match run_cli() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {}", main_error_text(&e));
+            // Through the console queue, after what a run queued before it: a stderr nobody reads
+            // (a stalled service pipe, a paused console) must not keep the process from exiting.
+            console::err_line(&format!("Error: {}", main_error_text(&e)));
             std::process::ExitCode::FAILURE
         }
-    }
+    };
+    // What was queued for the terminal, written out (bounded), and the console's mode back.
+    console::before_exit();
+    code
 }
 
 /// What [`main`] prints for an error: its chain (`{:?}`), control characters (but line breaks) and

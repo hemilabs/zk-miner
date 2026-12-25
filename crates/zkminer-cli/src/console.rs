@@ -526,6 +526,55 @@ pub(crate) mod tests {
         assert_eq!(text(&err), format!("{}{}", "a".repeat(10), dropped_note(2)));
     }
 
+    /// The same with an OS pipe nobody reads, as a service wrapper's stderr pipe is when it stalls
+    /// (NSSM's on a full disk): once the pipe's buffer is full the queue's thread waits in its
+    /// write, every push still returns at once, and when the pipe is read again what fitted comes
+    /// out with the count of what did not.
+    #[test]
+    fn a_pipe_nobody_reads_holds_no_producer() {
+        use std::io::Read;
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let queue: &'static ConsoleQueue = Box::leak(Box::new(ConsoleQueue::new(
+            64,
+            1 << 20,
+            Box::new(std::io::sink()),
+            Box::new(writer),
+        )));
+        let line = format!("{}\n", "x".repeat(99));
+        let started = Instant::now();
+        // 2 MB: far more than any pipe buffers.
+        for _ in 0..20_000 {
+            queue.push(Stream::Err, line.clone().into_bytes());
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a push waited for the pipe"
+        );
+        let dropped = queue.shared.dropped.load(Ordering::Acquire);
+        assert!(dropped > 10_000, "{dropped}");
+        assert!(!queue.flush(Duration::from_millis(100)), "the pipe is full");
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 65536];
+            while !String::from_utf8_lossy(&got).contains("line(s) of output were dropped") {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = tx.send(got);
+        });
+        assert!(queue.flush(Duration::from_secs(30)));
+        let got = String::from_utf8(rx.recv_timeout(Duration::from_secs(30)).unwrap()).unwrap();
+        let note = got.lines().last().unwrap();
+        assert!(note.contains(&format!("{dropped} line(s)")), "{note}");
+        assert!(got
+            .lines()
+            .take(got.lines().count() - 1)
+            .all(|l| l == "x".repeat(99)));
+    }
+
     /// QuickEdit off: the extended flags set (a change of QuickEdit needs them), every other flag
     /// kept; a mode with it off already stays as it is.
     #[test]

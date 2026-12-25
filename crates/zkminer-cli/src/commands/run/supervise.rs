@@ -104,14 +104,46 @@ fn panic_line(thread: &str, site: &str, message: &str, paged: bool) -> String {
     }
 }
 
+/// What std's own hook prints for a panic: the thread, the place, the message (cleaned as a log
+/// line is: it may quote text from outside) and a backtrace when `RUST_BACKTRACE` asks for one.
+fn usual_panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let thread = std::thread::current();
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<&'static str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "Box<dyn Any>".to_string());
+    let mut text = format!(
+        "\nthread '{}' panicked at {}:\n{}",
+        thread.name().unwrap_or("<unnamed>"),
+        info.location().map_or_else(
+            || "an unknown place".to_string(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column())
+        ),
+        crate::logging::clean_line(&message)
+    );
+    let backtrace = std::backtrace::Backtrace::capture();
+    if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+        text.push_str(&format!("\nstack backtrace:\n{backtrace}"));
+    } else {
+        text.push_str(
+            "\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        );
+    }
+    text
+}
+
 /// From now on a panic anywhere in this process is also logged, as `PAGE: MINER-PANIC`, so that it
 /// reaches the log file, `pages.log` and the dashboard and not only stderr, which a service may
-/// drop and the dashboard covers. The hook that was installed runs first (the usual message), and
-/// the panic then unwinds as before: nothing here decides what becomes of the task.
+/// drop and the dashboard covers. The usual message comes first, and the panic then unwinds as
+/// before: nothing here decides what becomes of the task. That message goes to stderr through the
+/// run's console queue (`console`): printed by the panicking thread itself, a stderr nobody reads
+/// (a paused console window, a service wrapper's stalled pipe) held that thread for good, and the
+/// page after it was never written.
 pub(crate) fn install_panic_hook() {
-    let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        usual(info);
+        crate::console::err_line(&usual_panic_text(info));
         let message = panic_text(info.payload());
         let site = info.location().map_or_else(
             || "an unknown place".to_string(),
