@@ -426,6 +426,9 @@ mod sp1_metal_adapt;
 #[path = "../../zkminer-prover/src/sp1_metal_coexist.rs"]
 mod sp1_metal_coexist;
 
+/// The name of the server's pipe on Windows, new at every server start.
+#[cfg(any(windows, test))]
+mod server_pipe;
 /// The Macs the sizing figures were measured on (ZS12), shared with the host like the sizing
 /// table below.
 #[cfg(target_os = "macos")]
@@ -1209,6 +1212,14 @@ fn build_prover(
     })?;
     server_needs_no_download()?;
     reap_orphaned_gpu_servers(cuda_device_id, ORPHAN_EXIT_WAIT);
+    // Windows: a name for the server's pipe that nobody can have taken (`server_pipe`), new for
+    // this start: the SDK's client reads it below, and the server it starts inherits it.
+    #[cfg(windows)]
+    server_pipe::name_the_next_server().map_err(|e| {
+        format!(
+            "sp1-gpu-server's pipe has no name of its own, so this worker starts no server: {e}"
+        )
+    })?;
     // macOS (ZS3): the server's settings from the memory available now, read after the reaper has
     // returned so a dying orphan's memory is not counted as free, and passed to the server through
     // `SP1_METAL_TIER_SETTINGS`. A refusal starts no server.

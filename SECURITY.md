@@ -762,6 +762,17 @@ escape its executor:
   `PAGE: DISK-LOW`, `PAGE: JOURNAL-UNWRITABLE`), which would keep that count from ever rising.
 - **Other workers.** A Low worker cannot open another's process or first thread (the same
   label), nor the threads it starts later (each worker narrows its own, as the miner does).
+- **The SP1 server's pipe.** An SP1 worker and the `sp1-gpu-server` it starts talk over a named
+  pipe. Pipe names are shared by every process of the PC, any process may create one that does
+  not exist yet, and the server must be the first to create its own. The name used to be the same
+  at every start (`\\.\pipe\<server>-<user>-<card>`): a process of any account that created it
+  first kept the server from starting, so SP1 proved nothing, on jobs already claimed. The worker
+  now ends the name with 128 random bits, drawn anew before every server start and handed to the
+  server in its environment, so nobody knows the name before the server listens on it. The server
+  creates the pipe for this user and SYSTEM only (the default would let every account open it to
+  read, which is enough to connect), so another account can neither open it nor add an instance
+  of its own once the name can be seen. As before, the worker uses a pipe only if the server it
+  started is the process serving it.
 - **Files.** A Low worker writes only its temporary, cache and segment directories, which the
   miner makes plain directories again before each Low worker (a file or a link a Low process
   put there is removed, never followed). What a warm-up downloads or builds in the profile (the
@@ -780,7 +791,8 @@ escape its executor:
   and no firewall rule is installed. Read what the user's files grant Everyone or Users and the
   user's files without a label or the DACL above (the operator's documents, any other file in the
   profile that holds a keyed URL, unless they are kept elsewhere or labelled). Open, read and end the processes another Low
-  worker starts (SP1's `sp1-gpu-server`) and their threads, which keep the token's default DACL,
+  worker starts (SP1's `sp1-gpu-server`) and their threads, which keep the token's default DACL
+  (and that server's pipe once it listens: the pipe is open to this user, whom the guest runs as),
   and tamper with the temporary and cache directories every Low worker shares (a poisoned kernel
   cache, or a full disk), which can fail other jobs' proofs, and with the witness proofs' segment
   directory (`[retention] segment_dir`), labelled Low-writable as a whole: it can read another
