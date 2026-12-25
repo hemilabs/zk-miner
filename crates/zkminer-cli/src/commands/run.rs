@@ -11631,15 +11631,18 @@ fn risc0_conservative_cps(sizes: &[u8]) -> f64 {
         * zkminer_prover::benchmark::RISC0_PO2_STEP_DOWN_FACTOR.powi(i32::from(below))
 }
 
-/// The slowest rate the cached benchmark measured for `backend` on any card, if it measured one.
+/// The slowest rate the cached benchmark measured for `backend` on any of `cards` (benchmark
+/// device ids of GPUs), if it measured one there.
 fn slowest_benchmarked_cps(
     suite: &zkminer_prover::benchmark::BenchmarkSuite,
     backend: &str,
+    cards: &[String],
 ) -> Option<f64> {
     suite
         .device_benchmarks
         .iter()
         .filter(|d| d.prover_backend == backend && d.throughput.is_finite() && d.throughput > 0.0)
+        .filter(|d| d.device_id.starts_with("gpu") && cards.contains(&d.device_id))
         .map(|d| d.throughput)
         .min_by(f64::total_cmp)
 }
@@ -19056,15 +19059,28 @@ async fn process_job_lifecycle(
     let estimate_allowance = execute_allowance_secs(backend, snapshot.measured_execute_secs);
     let mut snapshot = snapshot;
     // A recovered lock has no planning rate either (the claim's is not journalled): its watchdog is
-    // sized on the slowest card the benchmark measured for its backend, as a fresh claim's is on the
-    // slowest card it may go to (`recovered_watchdog_cps`).
+    // sized on the slowest of the cards it may go to, as the benchmark measured them for its
+    // backend, as a fresh claim's is (`recovered_watchdog_cps`).
     if is_recovery && (snapshot.preferred_device.is_none() || snapshot.planning_cps.is_none()) {
         let backend_name = backend.to_string();
+        // Its candidate cards: the GPUs with a prove slot of its backend here that is not switched
+        // off (a CPU row, or a card absent or switched off, would size the watchdog past the window).
+        let off = operator_disabled_slots(state).await;
+        let cards: Vec<String> = zkminer_prover::engine::worker_pool()
+            .map(|p| {
+                p.slot_keys_for(backend)
+                    .into_iter()
+                    .filter(|k| !off.contains(k))
+                    .map(|k| zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(&k))
+                    .filter(|d| d.starts_with("gpu"))
+                    .collect()
+            })
+            .unwrap_or_default();
         let (fastest, slowest) = tokio::task::spawn_blocking(move || {
             zkminer_prover::benchmark::load_cached_benchmark().map_or((None, None), |suite| {
                 (
                     fastest_benchmarked_device(&suite, &backend_name),
-                    slowest_benchmarked_cps(&suite, &backend_name),
+                    slowest_benchmarked_cps(&suite, &backend_name, &cards),
                 )
             })
         })
@@ -32665,21 +32681,39 @@ mod r2_sizing_tests {
             "{watchdog:?} leaves the slow card room"
         );
         // The rate is the slowest benchmarked card's for the backend.
-        let row = |backend: &str, throughput: f64| zkminer_prover::benchmark::DeviceBenchmark {
-            throughput,
-            ..super::tests::row("gpu0", backend, "")
+        // The rate is the slowest benchmarked card's for the backend, among the cards it may go to:
+        // never a CPU row, nor a card absent or switched off.
+        let row = |device: &str, backend: &str, throughput: f64| {
+            zkminer_prover::benchmark::DeviceBenchmark {
+                throughput,
+                ..super::tests::row(device, backend, "")
+            }
         };
         let suite = zkminer_prover::benchmark::BenchmarkSuite {
             device_benchmarks: vec![
-                row("risc0", 1_300_000.0),
-                row("risc0", 116_000.0),
-                row("sp1", 50_000.0),
-                row("risc0", f64::NAN),
+                row("gpu0", "risc0", 1_300_000.0),
+                row("gpu1", "risc0", 116_000.0),
+                row("gpu1", "sp1", 50_000.0),
+                row("gpu2", "risc0", f64::NAN),
+                row("gpu3", "risc0", 20_000.0),
+                row("cpu", "risc0", 5_000.0),
             ],
             ..Default::default()
         };
-        assert_eq!(slowest_benchmarked_cps(&suite, "risc0"), Some(116_000.0));
-        assert_eq!(slowest_benchmarked_cps(&suite, "openvm"), None);
+        let cards = |c: &[&str]| c.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            slowest_benchmarked_cps(&suite, "risc0", &cards(&["gpu0", "gpu1", "gpu2", "cpu"])),
+            Some(116_000.0)
+        );
+        assert_eq!(
+            slowest_benchmarked_cps(&suite, "risc0", &cards(&["gpu0"])),
+            Some(1_300_000.0)
+        );
+        assert_eq!(slowest_benchmarked_cps(&suite, "risc0", &[]), None);
+        assert_eq!(
+            slowest_benchmarked_cps(&suite, "openvm", &cards(&["gpu0"])),
+            None
+        );
     }
 
     #[test]
