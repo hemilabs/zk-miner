@@ -1354,7 +1354,8 @@ Worth knowing:
   deliberately take it: the first Ctrl+C or Ctrl+Break keeps the locks when any are held (a drain
   when none are; for a drain with locks held, run `zkminer stop`), presses less than a second
   apart count as one, and releasing the locks, then a force exit, each take another press between
-  3 and 30 s after the miner said so. A service wrapper's Ctrl+C only ever drains, however often
+  3 and 30 s after the miner said so (after a first Ctrl+C that keeps the locks, the miner waits
+  out those 30 s before it exits, so that the press can still release them). A service wrapper's Ctrl+C only ever drains, however often
   it comes. A miner started with `start /b` (or by a program that starts it in a process group of
   its own) in a console it shares ignores Ctrl+C, as Windows passes that on, and Ctrl+C there is
   the foreground program's: stop it with Ctrl+Break or `zkminer stop`. In a console of its own, or

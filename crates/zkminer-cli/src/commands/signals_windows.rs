@@ -14,7 +14,9 @@
 //!   only as fast as the operator deliberately takes it ([`console_press`]): the first interrupt
 //!   keeps the locks when any are held (a drain when none are), and says that the next step
 //!   (abandon, then force exit) needs another press between [`AGAIN_AFTER`] and [`AGAIN_WITHIN`]
-//!   after that message was shown; presses closer together than [`SAME_PRESS`] are one. In the
+//!   after that message was shown; presses closer together than [`SAME_PRESS`] are one. A
+//!   keep-locks stop begun so waits out that window before it exits, so that the press can still
+//!   release the locks (a close ends the wait). In the
 //!   dashboard Ctrl+C is a key (raw mode) that asks how to stop, like `q`; Ctrl+Break is still a
 //!   signal, and takes this ladder.
 //! - Closing the console window: nobody is there to press anything, and Windows ends the process
@@ -160,6 +162,9 @@ async fn console_interrupt(
                 st.paused = true;
             }
             if locks_held() && !super::run::watch_only() {
+                // Before the request: with nothing being submitted the keep commits at once, and
+                // the press this message announces must find the miner still there.
+                super::run::hold_console_keep_until(now + AGAIN_WITHIN + SAME_PRESS);
                 let _ = super::run::apply_stop_request(
                     zkminer_tui::state::StopMode::KeepLocks,
                     sig_tx,
@@ -195,6 +200,13 @@ async fn console_interrupt(
         Press::Explain => release,
     };
     let mut text = next_press_text(key, next);
+    // A keep-locks stop waits for that press before it exits ([`super::run::CONSOLE_KEEP_HOLD`]),
+    // from this message on.
+    let holds = next == release && super::run::keep_pending();
+    if holds {
+        super::run::hold_console_keep_until(now + AGAIN_WITHIN + SAME_PRESS);
+        text.push_str(" Until then the miner waits; then it exits keeping the locks.");
+    }
     if key == "Ctrl+C" {
         text.push_str(
             " (In Windows Terminal, Ctrl+C with nothing selected is this key: copy with \

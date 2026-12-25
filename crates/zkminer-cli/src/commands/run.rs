@@ -669,6 +669,73 @@ pub(crate) const KEEP_SIGNAL_MSG: &str =
 /// to the chain, and cutting it off would leave the job for the next start to sort out.
 const KEEP_LOCKS_SUBMIT_GRACE: std::time::Duration = std::time::Duration::from_secs(180);
 
+/// Until when a keep-locks stop that a Ctrl+C at a console began waits before it commits, with
+/// nothing else to wait for: the operator was told that another press within the next 30 s
+/// releases the locks instead, and a miner gone by then (a keep with nothing being submitted
+/// commits in milliseconds) could not. Set by the console ladder (`signals_windows`) each time it
+/// says so; `None` for every other keep-locks stop. A close or a supervisor's signal ends it.
+static CONSOLE_KEEP_HOLD: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// Whether a keep-locks stop was asked for and has not committed yet: an abandon may still win.
+#[cfg(windows)]
+pub(crate) fn keep_pending() -> bool {
+    ladder_phase() == PHASE_KEEPING
+}
+
+/// Hold a keep-locks stop until `until` at least ([`CONSOLE_KEEP_HOLD`]).
+#[cfg(windows)]
+pub(crate) fn hold_console_keep_until(until: std::time::Instant) {
+    let mut hold = CONSOLE_KEEP_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+    *hold = Some(hold.map_or(until, |t| t.max(until)));
+}
+
+fn console_keep_hold() -> Option<std::time::Instant> {
+    *CONSOLE_KEEP_HOLD.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// How a keep-locks stop's wait ([`keep_wait_for_submitting`]) ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeepWait {
+    /// Nothing left to wait for: go on with the keep.
+    Done,
+    /// The stop was escalated to an abandon meanwhile.
+    Abandoned,
+}
+
+/// One look of a keep-locks stop's wait, at `now`: how it ends, or `Err(what it waits for)`. In
+/// `phase`, with `submitting` proofs being submitted (waited for until `grace_end`), the console
+/// ladder's `hold` ([`CONSOLE_KEEP_HOLD`]) and whether a close or a supervisor's signal arrived
+/// (`closing`), which leaves no time to hold for.
+fn keep_wait_step(
+    phase: u8,
+    submitting: usize,
+    now: std::time::Instant,
+    grace_end: std::time::Instant,
+    hold: Option<std::time::Instant>,
+    closing: bool,
+) -> Result<KeepWait, String> {
+    if phase == PHASE_ABANDONING {
+        return Ok(KeepWait::Abandoned);
+    }
+    if submitting > 0 && now < grace_end {
+        return Err(format!(
+            "keeping locks: waiting for {submitting} proof(s) being submitted"
+        ));
+    }
+    match hold.filter(|until| now < *until && !closing) {
+        Some(until) => {
+            let left = until.saturating_duration_since(now);
+            Err(format!(
+                "keeping locks: exiting in {} s, unless Ctrl+C is pressed again as said above to \
+                 release them instead",
+                left.as_secs() + u64::from(left.subsec_nanos() > 0)
+            ))
+        }
+        None => Ok(KeepWait::Done),
+    }
+}
+
 /// Where the shutdown ladder is. A stop asked for while it runs may only move it forward, and
 /// every move that decides between keeping and releasing locks is one compare-and-swap, so a
 /// keep-locks request and an abandon cannot both win: a keep-locks request cannot switch off
@@ -1269,6 +1336,48 @@ fn spawn_stop_watcher(
 mod stop_ladder_tests {
     use super::*;
     use zkminer_tui::state::StopMode;
+
+    /// A keep-locks stop a Ctrl+C at a console began, with nothing being submitted, waits out the
+    /// console ladder's hold before it commits, so that the press it announced can still release
+    /// the locks (review W8 F1); an abandon ends the wait at once, and a close or a supervisor's
+    /// signal leaves no time to hold for. A proof being submitted is waited for within its grace.
+    #[test]
+    fn a_console_keep_waits_out_the_window_for_the_releasing_press() {
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        let grace = t0 + s(180);
+        let hold = Some(t0 + s(31));
+        // Nothing submitting, a hold: wait until it passes, then go on.
+        assert!(keep_wait_step(PHASE_KEEPING, 0, t0 + s(5), grace, hold, false).is_err());
+        assert_eq!(
+            keep_wait_step(PHASE_KEEPING, 0, t0 + s(31), grace, hold, false),
+            Ok(KeepWait::Done)
+        );
+        // No hold (a `zkminer stop --keep-locks`, `k`): at once.
+        assert_eq!(
+            keep_wait_step(PHASE_KEEPING, 0, t0, grace, None, false),
+            Ok(KeepWait::Done)
+        );
+        // The releasing press: abandoned, hold or not.
+        assert_eq!(
+            keep_wait_step(PHASE_ABANDONING, 0, t0 + s(5), grace, hold, false),
+            Ok(KeepWait::Abandoned)
+        );
+        // A close: no hold.
+        assert_eq!(
+            keep_wait_step(PHASE_KEEPING, 0, t0 + s(5), grace, hold, true),
+            Ok(KeepWait::Done)
+        );
+        // Proofs being submitted are waited for within the grace, a hold after them.
+        let why = keep_wait_step(PHASE_KEEPING, 2, t0 + s(40), grace, hold, false).unwrap_err();
+        assert!(why.contains("2 proof(s) being submitted"), "{why}");
+        assert_eq!(
+            keep_wait_step(PHASE_KEEPING, 2, t0 + s(181), grace, hold, false),
+            Ok(KeepWait::Done)
+        );
+        let why = keep_wait_step(PHASE_KEEPING, 0, t0 + s(20), grace, hold, false).unwrap_err();
+        assert!(why.contains("exiting in 11 s"), "{why}");
+    }
 
     /// A drain on testnet found a witness job whose claim was sent a second before the stop and not
     /// confirmed yet: no claimed row, so "a lock nothing is working on". It went straight to the
@@ -8290,7 +8399,8 @@ pub async fn run(
         let grace_end = std::time::Instant::now() + KEEP_LOCKS_SUBMIT_GRACE;
         abandoned =
             keep_wait_for_submitting(&state, &journal, &client, &mut sig_rx, headless, grace_end)
-                .await;
+                .await
+                == KeepWait::Abandoned;
         if !abandoned {
             // A lock this close to its cutoff would not survive a restart: the next start needs
             // the release margin plus its own start-up to release it, so keeping it trades a
@@ -8346,6 +8456,7 @@ pub async fn run(
                         began + KEEP_LOCKS_SUBMIT_GRACE,
                     )
                     .await
+                        == KeepWait::Abandoned
                     {
                         abandoned = true;
                         continue;
@@ -23829,10 +23940,10 @@ async fn release_and_clean_with_nonce(
     }
 }
 
-/// A keep-locks stop's wait for the proofs being submitted to reach the chain, until `grace_end`.
-/// The locks within the keep's horizon are freed to release at once and again each second: a
-/// lifecycle reaching its release margin during the wait must not be held back by the keep.
-/// `true` when the stop was escalated to an abandon meanwhile.
+/// A keep-locks stop's wait for the proofs being submitted to reach the chain, until `grace_end`,
+/// and for the console ladder's hold ([`CONSOLE_KEEP_HOLD`]). The locks within the keep's horizon
+/// are freed to release at once and again each second: a lifecycle reaching its release margin
+/// during the wait must not be held back by the keep.
 async fn keep_wait_for_submitting(
     state: &zkminer_tui::state::SharedState,
     journal: &SharedJournal,
@@ -23840,13 +23951,10 @@ async fn keep_wait_for_submitting(
     sig_rx: &mut tokio::sync::watch::Receiver<u8>,
     headless: bool,
     grace_end: std::time::Instant,
-) -> bool {
+) -> KeepWait {
+    let mut warned = false;
     loop {
         exempt_from_keep(keep_too_close(journal, client));
-        if ladder_phase() == PHASE_ABANDONING {
-            tracing::warn!("keep-locks stop escalated — abandoning");
-            return true;
-        }
         let submitting = {
             let s = state.read().await;
             s.active_jobs
@@ -23854,23 +23962,30 @@ async fn keep_wait_for_submitting(
                 .filter(|j| matches!(j.status, MinerJobStatus::Submitting))
                 .count()
         };
-        if submitting == 0 {
-            return false;
-        }
-        if std::time::Instant::now() >= grace_end {
+        let now = std::time::Instant::now();
+        if submitting > 0 && now >= grace_end && !warned {
+            warned = true;
             tracing::warn!(
                 "keep-locks: {submitting} proof(s) still being submitted after {}s — exiting \
                  anyway; the next start re-checks them",
                 KEEP_LOCKS_SUBMIT_GRACE.as_secs()
             );
-            return false;
         }
-        shutdown_status(
-            state,
-            headless,
-            format!("keeping locks: waiting for {submitting} proof(s) being submitted"),
-        )
-        .await;
+        match keep_wait_step(
+            ladder_phase(),
+            submitting,
+            now,
+            grace_end,
+            console_keep_hold(),
+            SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst),
+        ) {
+            Ok(KeepWait::Abandoned) => {
+                tracing::warn!("keep-locks stop escalated — abandoning");
+                return KeepWait::Abandoned;
+            }
+            Ok(end) => return end,
+            Err(status) => shutdown_status(state, headless, status).await,
+        }
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
             _ = sig_rx.changed() => {}
