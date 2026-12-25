@@ -697,6 +697,8 @@ struct Serving {
     /// serves no SP1 witness job (risc0 ones are unaffected). Whether it passed its checks is
     /// `sp1_execute_build`, which each self-test round re-checks.
     sp1_execute_binary: Option<PathBuf>,
+    /// The broker's strictest head freshness ([`BrokerProcess::head_fresh`]).
+    head_fresh: Duration,
 }
 
 /// One job ready for the claim gate: a freshly simulated bundle, or a retained one revalidated.
@@ -1065,6 +1067,8 @@ pub(crate) struct WitnessRuntime {
     rate_expires: Option<i64>,
     /// When `PAGE: RATE-EXPIRED` was last logged (unix seconds; 0: not yet).
     rate_paged_at: AtomicU64,
+    /// When `PAGE: CLOCK-SKEW` for witness jobs was last logged (unix seconds; 0: not yet).
+    skew_paged_at: AtomicU64,
     /// Jobs whose fulfil this runtime saw mined: never driven again, nor released, on a read
     /// (of a lagging replica) that still shows them locked by us. Bounded as the other per-job
     /// memories are.
@@ -1292,6 +1296,7 @@ impl WitnessRuntime {
                 .as_deref()
                 .and_then(|s| rate_expiry(s).ok()),
             rate_paged_at: AtomicU64::new(0),
+            skew_paged_at: AtomicU64::new(0),
             fulfilled: Mutex::new(HashSet::new()),
             secret_path,
             store: Mutex::new(None),
@@ -1593,6 +1598,7 @@ impl WitnessRuntime {
         };
         let broker_client = broker.client.clone();
         let connector = broker.connector.clone();
+        let head_fresh = broker.head_fresh;
         if let Err(failure) = broker_self_test(&broker_client, &connector).await {
             return self.broker_test_failed(failure);
         }
@@ -1614,6 +1620,7 @@ impl WitnessRuntime {
             execute_binary,
             probe_binary,
             sp1_execute_binary,
+            head_fresh,
         }));
         self.enabled.store(true, Ordering::SeqCst);
         tracing::info!(
@@ -2654,6 +2661,21 @@ impl WitnessRuntime {
         // find it out and page, on every pass (looked at again a minute later).
         if self.rate_expired() {
             return unserved(SERVING_OFF_SET_ASIDE, super::UNSERVED_RATE_EXPIRED);
+        }
+        // The broker judges a node at the chain's head against this host's clock, within its
+        // `head_fresh_secs`; the claim gate allowed 300 s of skew, so with the clock behind by more
+        // than the first a lagging node read fresh, its "lacks the block" was final and the caller
+        // blamed. One rule: the claim gate's own reading of the skew, at the broker's tolerance.
+        let fresh = lock(&self.serving).as_ref().map(|s| s.head_fresh);
+        if let Some(why) = fresh.and_then(|f| {
+            freshness_skew_refusal(zkminer_chain::client::chain_clock_skew_secs(), f.as_secs())
+        }) {
+            if rate_page_due(&self.skew_paged_at, now) {
+                tracing::warn!(
+                    "PAGE: CLOCK-SKEW — {why}; witness jobs are not simulated until they agree"
+                );
+            }
+            return unserved(SERVING_OFF_SET_ASIDE, super::UNSERVED_CLOCK_SKEW);
         }
         // Not now, and not the job's doing: the brain has not said what its cards are doing yet, or
         // the host's prove-worker builds are not all known yet. A busy card does not hold the
@@ -8599,6 +8621,21 @@ fn sp1_vkey_failed(timed_out_or_died: bool, ended_by_host: bool) -> bool {
     timed_out_or_died && !ended_by_host
 }
 
+/// Why witness jobs are not simulated at the chain clock skew `skew` (chain minus host, seconds;
+/// `None` before a header was read, which the claim gate holds for itself): the broker reads a
+/// node's head as fresh within `fresh_secs` of this host's clock, which must be at least that close.
+fn freshness_skew_refusal(skew: Option<i64>, fresh_secs: u64) -> Option<String> {
+    let s = skew?;
+    (s.unsigned_abs() > fresh_secs).then(|| {
+        format!(
+            "this host's clock is {}s {} the chain's, more than the broker's head_fresh_secs \
+             ({fresh_secs}s) against which it judges a node at the chain's head (check NTP)",
+            s.unsigned_abs(),
+            if s < 0 { "ahead of" } else { "behind" }
+        )
+    })
+}
+
 /// A lock kept through a pause after its lifecycle failed (`run::is_pause_kept`): the brain drives
 /// it again after the lift. Driven by the store pass meanwhile, it ran the proof that had failed
 /// again every five minutes, while the fulfil could not land until the lift anyway.
@@ -9966,6 +10003,27 @@ mod tests {
         assert!(super::super::policy::passes_on_its_own(
             SkipReason::ProveResources
         ));
+    }
+
+    /// Witness jobs are held back while the host clock is further from the chain's than the
+    /// broker's freshness tolerance, either way; within it, or before any header, they are not.
+    #[test]
+    fn a_clock_off_by_more_than_the_brokers_freshness_holds_witness_jobs() {
+        assert!(freshness_skew_refusal(Some(100), 36)
+            .unwrap()
+            .contains("behind"));
+        assert!(freshness_skew_refusal(Some(-37), 36)
+            .unwrap()
+            .contains("ahead of"));
+        assert_eq!(freshness_skew_refusal(Some(36), 36), None);
+        assert_eq!(freshness_skew_refusal(Some(-5), 36), None);
+        assert_eq!(freshness_skew_refusal(None, 36), None);
+        let src = include_str!("runtime.rs");
+        let offer = &src[src.find("    fn offer(\n").unwrap()..];
+        let offer = &offer[..offer.find("\n    }\n").unwrap()];
+        assert!(
+            offer.contains("return unserved(SERVING_OFF_SET_ASIDE, super::UNSERVED_CLOCK_SKEW);")
+        );
     }
 
     /// An SP1 vkey derivation that ended without an answer counts against its ELF (and caller) only

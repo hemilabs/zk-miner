@@ -215,9 +215,24 @@ pub struct BrokerProcess {
     pub client: Arc<BrokerClient>,
     /// The miner's connector: every connection the broker uses.
     pub connector: Arc<Connector>,
+    /// The strictest `[[evm_rpc]] head_fresh_secs` of its file: the broker judges a node at the
+    /// chain's head when its latest block is within this of this host's clock, so the miner holds
+    /// witness jobs back while the clock is off by more (`DEFAULT_HEAD_FRESH_SECS` with none).
+    pub head_fresh: Duration,
     session: Option<tokio::task::JoinHandle<SessionEnd>>,
     cut: Arc<std::sync::atomic::AtomicBool>,
     refresher: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// The smallest `head_fresh` of `cfg`'s `[[evm_rpc]]` endpoints ([`BrokerProcess::head_fresh`]).
+pub fn strictest_head_fresh(cfg: &BrokerConfig) -> Duration {
+    cfg.evm_rpc
+        .iter()
+        .map(|e| e.head_fresh)
+        .min()
+        .unwrap_or(Duration::from_secs(
+            zkminer_witness_broker::config::DEFAULT_HEAD_FRESH_SECS,
+        ))
 }
 
 /// §11.1: the broker refuses every endpoint on its `chain_rpc_host`, which only keeps the builder's
@@ -805,6 +820,7 @@ impl BrokerProcess {
         let connector = Connector::for_miner(&broker_cfg, &miner_deny, facts_options.clone())
             .context("the broker's connector")?;
         let artifact_fetch = broker_cfg.timeouts.artifact_fetch();
+        let head_fresh = strictest_head_fresh(&broker_cfg);
         drop(broker_cfg);
         let cgroup = Cgroup::create(
             cgroup_root,
@@ -929,6 +945,7 @@ impl BrokerProcess {
             miner_deny,
         )));
         Ok(Self {
+            head_fresh,
             child,
             cgroup: Some(cgroup),
             client,
@@ -1035,6 +1052,7 @@ impl BrokerProcess {
         let connector = Connector::for_miner(&broker_cfg, &miner_deny, facts_options.clone())
             .context("the broker's connector")?;
         let artifact_fetch = broker_cfg.timeouts.artifact_fetch();
+        let head_fresh = strictest_head_fresh(&broker_cfg);
         let spool_dir = broker_cfg.spool_dir.clone();
         drop(broker_cfg);
         let binary = std::path::absolute(binary).context("the broker binary's path")?;
@@ -1234,6 +1252,7 @@ impl BrokerProcess {
             miner_deny,
         )));
         Ok(Self {
+            head_fresh,
             child,
             log_stop: Some(log_stop),
             memory: (memory_bytes, false),
