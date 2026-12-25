@@ -24414,10 +24414,12 @@ async fn ownership_now(client: &ChainClient, job_id: B256) -> Option<bool> {
         .map(|(rec, _)| rec.prover == client.address)
 }
 
-/// Waits until `job_id`'s record shows this prover holding it, or it is no longer Open (another
-/// prover's, cancelled), or its journal entry is gone or `in_flight` says no claim is being sent any
-/// more (the claim's task gave it up), or `budget` has passed: whether it is ours, `None` when no
-/// read succeeded (the caller keeps the job's verdict then).
+/// Waits until `job_id`'s record shows this prover holding it, or its journal entry is gone or
+/// `in_flight` says no claim is being sent any more (the claim's task settled it: its last word is
+/// a read then), or `budget` has passed: whether it is ours, `None` when no read succeeded (the
+/// caller keeps the job's verdict then). A read showing another prover or an ended job does not
+/// end the wait: it is unpinned, and a replica behind our claim still shows the job's previous
+/// holder; the claim's own task learns the answer from its receipt.
 async fn await_claim_settled(
     client: &ChainClient,
     journal: &SharedJournal,
@@ -24445,9 +24447,6 @@ async fn await_claim_settled(
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
                 return Some(true);
-            }
-            if rec.status != zkminer_chain::jobs::JOB_STATUS_OPEN {
-                return Some(false);
             }
         }
         if tokio::time::Instant::now() >= until {
@@ -29399,6 +29398,23 @@ async fn release_and_clean_with_nonce(",
         assert!(f.contains(
             "let slash_opens = view.as_ref().map_or(0, |v| v.slashOpensAt.to::<u64>());"
         ));
+    }
+
+    /// The stop's wait for a claim still in flight ends on our lock, on the claim's task letting
+    /// go, or on its budget: never on one unpinned read naming another prover, which a replica
+    /// behind our claim gives (the release then raced the claim's own post-claim steps).
+    #[test]
+    fn a_claim_in_flight_is_not_judged_lost_on_one_lagging_read() {
+        let f = body(include_str!("run.rs"), "\nasync fn await_claim_settled(");
+        assert!(!f.contains("JOB_STATUS_OPEN"));
+        assert!(f.contains(
+            "if !in_flight() {\n            return ownership_now(client, job_id).await;"
+        ));
+        assert_eq!(
+            f.matches("return Some(false);").count(),
+            1,
+            "only a journal entry gone"
+        );
     }
 
     /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
