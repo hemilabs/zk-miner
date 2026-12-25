@@ -195,6 +195,69 @@ fn written(dir: &Path) -> Option<PathBuf> {
         .find(|proof| proof.exists())
 }
 
+/// A worker told the segment directory that cannot make its own directory there (a file where the
+/// folder of the workers' own directories goes) declines its handshake, saying why, instead of
+/// answering it and then refusing every witness proof after its job was claimed.
+#[test]
+fn a_worker_without_its_segment_directory_declines_its_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+    std::fs::write(dir.path().join("segments").join("inline"), b"planted").unwrap();
+    let mut cmd = Command::new(WORKER);
+    cmd.env_clear()
+        .env(
+            zkminer_prover_protocol::types::WITNESS_READ_DIR_ENV,
+            dir.path(),
+        )
+        .env(
+            zkminer_prover_protocol::types::WITNESS_SEGMENT_DIR_ENV,
+            dir.path().join("segments"),
+        )
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // And the profile's folders (a test harness may point them at a home of its own).
+    for var in [
+        "PATH",
+        "SystemRoot",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ZKVAL_ISOLATED",
+    ] {
+        if let Some(value) = std::env::var_os(var) {
+            cmd.env(var, value);
+        }
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    write_message(
+        &mut stdin,
+        &WorkerCommand::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    let answer: Result<WorkerResponse, _> = read_message(&mut stdout);
+    drop(stdin);
+    let mut said = String::new();
+    let _ = child.stderr.take().unwrap().read_to_string(&mut said);
+    let _ = child.wait();
+    let answer = answer.unwrap_or_else(|e| panic!("{e}; its stderr:\n{said}"));
+    match answer {
+        WorkerResponse::Error { message, .. } => {
+            assert!(
+                message.contains("segment directory") && message.contains("witness"),
+                "{message}"
+            )
+        }
+        other => panic!("answered the handshake: {other:?}"),
+    }
+}
+
 /// A journal other than the bundle's is `JournalDiverged` with what the run committed, and no proof
 /// starts: with every proving attempt rigged to fail (`RISC0_TEST_INJECT_INVALID`), an attempt would
 /// have answered an error instead. The segments go inside the worker's own directory, which is left

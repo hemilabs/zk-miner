@@ -49,7 +49,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use zkminer_prover_protocol::types::WITNESS_SEGMENT_DIR_ENV;
+use zkminer_prover_protocol::types::{SEGMENT_DIR_DECLINE, WITNESS_SEGMENT_DIR_ENV};
 
 /// The directory under the home directory that holds each worker's segment directory.
 const BASE: &str = ".zkminer/risc0-segments";
@@ -65,17 +65,17 @@ pub const MIN_FREE_BYTES: u64 = 1 << 30;
 /// This worker's segment directory, once [`prepare`] made it.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Why there is none, for [`log_fallback`].
+/// Why there is none, for [`log_fallback`] and [`refusal`].
 static FALLBACK: OnceLock<String> = OnceLock::new();
 
 /// At startup, before the confinement (which must be told of the directory) and while the process
-/// has one thread: removes the segment directories of workers that are gone, then makes this
-/// worker's, empty. Without one, segments go where risc0 puts them by default, and this says so on
-/// stderr (logging is not set up yet; [`log_fallback`] says it again once it is).
+/// has one thread: removes the segment directories of workers that are gone (on Windows after, on a
+/// thread of its own: [`prepare_in`]), then makes this worker's, empty. Without one, segments go
+/// where risc0 puts them by default, and this says so on stderr (logging is not set up yet;
+/// [`log_fallback`] says it again once it is), unless the miner named the segment directory: such a
+/// worker declines its handshake instead ([`refusal`]).
 pub fn prepare() {
-    let root = std::env::var_os(WITNESS_SEGMENT_DIR_ENV)
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from);
+    let root = named_root();
     let me = std::process::id();
     match prepare_in(
         dirs::home_dir().as_deref(),
@@ -87,15 +87,26 @@ pub fn prepare() {
             let _ = DIR.set(dir);
         }
         Err(e) => {
-            eprintln!("risc0's segment files go to the temporary directory: {e}");
+            if root.is_some() {
+                eprintln!("no segment directory of this worker's: {e}");
+            } else {
+                eprintln!("risc0's segment files go to the temporary directory: {e}");
+            }
             let _ = FALLBACK.set(e);
         }
     }
 }
 
+/// The miner's segment directory, when it names one ([`WITNESS_SEGMENT_DIR_ENV`]).
+fn named_root() -> Option<PathBuf> {
+    std::env::var_os(WITNESS_SEGMENT_DIR_ENV)
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Says, through the log, that segments go to the temporary directory, if they do.
 pub fn log_fallback() {
-    if let Some(why) = FALLBACK.get() {
+    if let (Some(why), None) = (FALLBACK.get(), refusal()) {
         tracing::warn!(
             "risc0's segment files go to the temporary directory ({why}): on a tmpfs a long proof \
              stages gigabytes of RAM there that the miner does not count"
@@ -103,8 +114,36 @@ pub fn log_fallback() {
     }
 }
 
+/// Why this worker declines its handshake, if it does: the miner named its segment directory (it
+/// proves witness jobs) and [`prepare`] could not make this worker's own directory below it.
+/// Without it every witness proof is refused, after the job was claimed; so the worker takes no job
+/// at all, and the miner pages, with this reason, and starts a fresh worker later.
+pub fn refusal() -> Option<String> {
+    refusal_for(named_root().as_deref(), FALLBACK.get().map(String::as_str))
+}
+
+/// [`refusal`] for a worker told the segment directory `root` whose own directory could not be made
+/// for the reason `failed`.
+fn refusal_for(root: Option<&Path>, failed: Option<&str>) -> Option<String> {
+    let (root, why) = (root?, failed?);
+    Some(format!(
+        "this risc0 worker {SEGMENT_DIR_DECLINE} below the segment directory {} ({why}), and \
+         without it would refuse every witness proof after its job was claimed: it takes no job. \
+         The miner makes {}{}{INLINE} again before each worker on Windows; if this goes on, check \
+         that the segment directory ([retention] segment_dir) is a directory this account can \
+         write, on a volume with room",
+        root.display(),
+        root.display(),
+        std::path::MAIN_SEPARATOR,
+    ))
+}
+
 /// [`prepare`]'s work for a worker `pid` started at `start`: its directory under `root` (the miner's
-/// segment directory) when given, else under `home`. The stale directories go first.
+/// segment directory) when given, else under `home`. The stale directories go first on Unix, before
+/// the confinement narrows what this worker may delete. On Windows they go after, on a thread of
+/// their own ([`sweep_later`]): every Low worker may write where they are, and a Low process can
+/// hold an oplock on a file it made there that makes each delete of it wait about ten seconds; done
+/// first, that cost every worker its handshake.
 fn prepare_in(
     home: Option<&Path>,
     root: Option<&Path>,
@@ -131,12 +170,42 @@ fn prepare_in(
         }
     };
     let name = dir_name(pid, start);
+    #[cfg(not(windows))]
     remove_stale(&base, &name);
     let dir = make(&top, &base, &name, root.is_none())?;
     // Fresh by its name; emptied all the same, in case a worker of the same name left it.
     empty(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(windows)]
+    sweep_later(base, name);
     Ok(dir)
 }
+
+/// Windows: [`remove_stale`] of `base` on a thread of its own, within [`SWEEP_BUDGET`] and
+/// [`SWEEP_ENTRIES`]: what is left goes with the next worker's.
+#[cfg(windows)]
+fn sweep_later(base: PathBuf, own: String) {
+    let spawned = std::thread::Builder::new()
+        .name("segment-sweep".into())
+        .spawn(move || {
+            remove_stale_within(
+                &base,
+                &own,
+                Some(std::time::Instant::now() + SWEEP_BUDGET),
+                SWEEP_ENTRIES,
+            )
+        });
+    if let Err(e) = spawned {
+        eprintln!("the segment directories of dead workers are left for the next worker ({e})");
+    }
+}
+
+/// How long a worker's sweep of dead workers' segment directories may go on starting deletes.
+#[cfg(windows)]
+const SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How many dead workers' directories one worker's sweep removes at most.
+#[cfg(windows)]
+const SWEEP_ENTRIES: usize = 64;
 
 /// `<pid>-<start>`, or `<pid>` where the start time cannot be read.
 fn dir_name(pid: u32, start: Option<u64>) -> String {
@@ -502,8 +571,19 @@ fn private_dir(dir: &Path, _allow_link: bool) -> Result<(), String> {
 /// Removes every directory in `base` of a worker that is gone (and is not `own`, this worker's): one
 /// named `<pid>-<start>` whose pid is not running or runs a process started at another time (a
 /// reused pid), or one named `<pid>` (an older worker's) whose pid is not running.
+#[cfg_attr(windows, allow(dead_code))]
 fn remove_stale(base: &Path, own: &str) {
+    remove_stale_within(base, own, None, usize::MAX);
+}
+
+/// [`remove_stale`], starting no delete after `deadline` (if any) and removing at most `most`
+/// directories.
+fn remove_stale_within(base: &Path, own: &str, deadline: Option<std::time::Instant>, most: usize) {
+    let mut removed = 0;
     for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        if removed >= most || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return;
+        }
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -512,6 +592,7 @@ fn remove_stale(base: &Path, own: &str) {
         }
         // `file_type` does not follow a link: only a real directory is removed.
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            removed += 1;
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -810,6 +891,104 @@ mod windows_tests {
         assert!(!gone(&dir_name(pid, Some(start))));
         assert!(gone(&dir_name(pid, Some(start + 1))));
         assert!(gone(&GONE.to_string()));
+    }
+
+    /// A worker the miner gave a segment directory, whose own directory cannot be made there (a
+    /// file where `inline` goes), has none, and declines its handshake with the reason: it would
+    /// otherwise refuse every witness proof after the claim. Without a segment directory named, a
+    /// worker falls back to the temporary directory, as before.
+    #[test]
+    fn a_worker_without_its_segment_directory_declines_when_one_was_named() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(INLINE), b"planted").unwrap();
+        let (pid, start) = me();
+        let failed =
+            prepare_in(Some(home.path()), Some(root.path()), pid, Some(start)).unwrap_err();
+        let why = refusal_for(Some(root.path()), Some(&failed)).unwrap();
+        assert!(
+            why.contains(&root.path().display().to_string()) && why.contains("witness"),
+            "{why}"
+        );
+        assert_eq!(refusal_for(None, Some(&failed)), None);
+        assert_eq!(refusal_for(Some(root.path()), None), None);
+    }
+
+    /// A dead worker's directory with a file in it a Low process holds with an oplock (each delete
+    /// of it waits about ten seconds) does not hold up the next worker's start: its sweep runs on a
+    /// thread of its own, after its directory is made, and removes the dead one once it can.
+    #[test]
+    fn a_held_file_in_a_dead_workers_directory_does_not_hold_up_a_start() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DeviceIoControl(
+                device: *mut std::ffi::c_void,
+                code: u32,
+                input: *const std::ffi::c_void,
+                input_size: u32,
+                output: *mut std::ffi::c_void,
+                output_size: u32,
+                returned: *mut u32,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().join(BASE);
+        let dead = base.join(format!("{GONE}-3"));
+        std::fs::create_dir_all(&dead).unwrap();
+        let held = dead.join("0.bincode");
+        std::fs::write(&held, b"segment").unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x7)
+            .custom_flags(0x4000_0000)
+            .open(&held)
+            .unwrap();
+        // REQUEST_OPLOCK_INPUT_BUFFER (version 1, 12 bytes, Read-Handle, a request); the buffers
+        // live as long as the test process, the request staying pending.
+        let input: [u32; 3] = [1 | (12 << 16), 0x3, 0x1];
+        let output: &'static mut [u64; 4] = Box::leak(Box::new([0; 4]));
+        let overlapped: &'static mut [u64; 4] = Box::leak(Box::new([0; 4]));
+        // SAFETY: an open overlapped handle and buffers that outlive the request.
+        let ok = unsafe {
+            DeviceIoControl(
+                holder.as_raw_handle(),
+                0x0009_0240,
+                input.as_ptr().cast(),
+                12,
+                output.as_mut_ptr().cast(),
+                32,
+                std::ptr::null_mut(),
+                overlapped.as_mut_ptr().cast(),
+            )
+        };
+        assert!(
+            ok == 0 && std::io::Error::last_os_error().raw_os_error() == Some(997),
+            "no oplock"
+        );
+        // Let go after 8 s whatever happens (a delete on this thread would wait until then).
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            drop(holder);
+        });
+        let (pid, start) = me();
+        let begun = std::time::Instant::now();
+        let dir = prepare_in(Some(home.path()), None, pid, Some(start)).unwrap();
+        let took = begun.elapsed();
+        release.join().unwrap();
+        assert!(dir.is_dir());
+        assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+        let mut swept = false;
+        for _ in 0..300 {
+            if !dead.exists() {
+                swept = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(swept, "the dead worker's directory was not swept");
     }
 }
 

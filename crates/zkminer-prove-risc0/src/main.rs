@@ -207,9 +207,14 @@ fn main() {
 
     // A private temporary directory, named by TMPDIR from here on, while the process has one thread:
     // the confinement lets the worker write there and almost nowhere else (confinement.rs). And the
-    // directory its proofs write their segments to, on disk (segments.rs), which it may write too.
+    // directory its proofs write their segments to, on disk (segments.rs), which it may write too:
+    // not in the one-shot modes that prove nothing, which would otherwise make one and sweep the
+    // directories of dead workers where every worker writes (at Medium integrity, for the Windows
+    // miner's GPU listings and installs, and within their time limits).
     confinement::prepare();
-    segments::prepare();
+    if !proves_nothing() {
+        segments::prepare();
+    }
 
     // Direct benchmark mode runs the operator's own guests and prints a human table to the REAL
     // stdout, so it must come before the fd-1 redirect below. It speaks no IPC.
@@ -470,6 +475,17 @@ fn main() {
     }
 }
 
+/// Whether this run is one of the one-shot modes that prove nothing: the GPU listings for the host's
+/// discovery, a guest's export, the Groth16 component's install.
+fn proves_nothing() -> bool {
+    std::env::args().skip(1).any(|a| {
+        matches!(
+            a.as_str(),
+            "--list-hip-devices" | "--list-ze-devices" | "--export-guest"
+        ) || a == zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG
+    })
+}
+
 /// `--install-artifacts` (`zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG`): what a `Warmup`
 /// installs in the user's profile, its progress and outcome written to `out` as a `Warmup`'s are.
 /// The exit status: 0 once installed.
@@ -563,11 +579,24 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
         match cmd {
             WorkerCommand::Hello { protocol_version } => {
                 tracing::info!("Hello from host (protocol v{protocol_version})");
-                let resp = WorkerResponse::HelloAck {
-                    protocol_version: PROTOCOL_VERSION,
-                    backend: BACKEND_RISC0.to_string(),
-                    sdk_version: format!("risc0-zkvm {}", risc0_zkvm::VERSION),
-                    worker_version: WORKER_VERSION.to_string(),
+                // Told where witness proofs' segments go but without a directory of its own there,
+                // it would refuse every witness proof after the claim: it declines (the miner pages
+                // with the reason, and tries a fresh worker later).
+                let resp = match segments::refusal() {
+                    Some(why) => {
+                        tracing::error!("{why}");
+                        WorkerResponse::Error {
+                            request_id: 0,
+                            kind: ErrorKind::Internal,
+                            message: why,
+                        }
+                    }
+                    None => WorkerResponse::HelloAck {
+                        protocol_version: PROTOCOL_VERSION,
+                        backend: BACKEND_RISC0.to_string(),
+                        sdk_version: format!("risc0-zkvm {}", risc0_zkvm::VERSION),
+                        worker_version: WORKER_VERSION.to_string(),
+                    },
                 };
                 write_message(&mut stdout, &resp)?;
             }
