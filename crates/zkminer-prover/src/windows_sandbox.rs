@@ -1987,6 +1987,8 @@ fn on_network_volume(path: &Path) -> bool {
 enum RemoteHistory {
     /// It names this one of the key's variables.
     Names(String),
+    /// It holds the key's own text (never said).
+    Key,
     /// It names none of them.
     Clean,
     /// It could not be read (why): a Low worker of this account cannot read it either.
@@ -2016,13 +2018,20 @@ fn remote_history_finding(path: &Path, found: &RemoteHistory) -> Result<String, 
              and every 2 minutes: the workers start once it names none",
             path.display()
         )),
+        RemoteHistory::Key => Err(format!(
+            "{shared}, and it holds the key itself (pasted at a prompt). Treat the key as exposed \
+             and rotate it; keep PowerShell from writing the history there ({local}), close every \
+             PowerShell window, then delete it (in PowerShell: `Remove-Item -LiteralPath \"{}\"`). \
+             It is looked at again before each worker and every 2 minutes",
+            path.display()
+        )),
         RemoteHistory::Clean => Ok(format!(
             "{shared}. It names none of the key's variables, so the workers start; never type the \
              key at a prompt, or stop the history going there ({local})"
         )),
         RemoteHistory::Unreadable(why) => Ok(format!(
-            "{shared}, if this account could read it: it could not ({why}), so a worker of this \
-             account cannot either, and the workers start. Stop the history going there ({local})"
+            "{shared}. It could not be checked ({why}), so whether it holds the key is not \
+             known; the workers start. Stop the history going there ({local})"
         )),
     }
 }
@@ -2040,19 +2049,56 @@ fn remote_histories(
             .map(zkminer_config::wallet::key_env_names)
             .unwrap_or_default(),
     );
+    // Read once a change: by size and time of last write, as reading the whole file over the
+    // network before every worker costs what it saves nothing.
+    type Seen = BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>, RemoteHistory)>;
+    static SEEN: Mutex<Seen> = Mutex::new(BTreeMap::new());
+    let keys = wallet.and_then(zkminer_config::wallet::key_texts);
     command_histories(appdata)
         .into_iter()
         .filter(|path| on_network_volume(path))
         .map(|path| {
-            let found = match crate::windows_snapshots::names_in_file(&path, &names) {
-                Ok(Some(var)) => RemoteHistory::Names(var),
-                Ok(None) => RemoteHistory::Clean,
-                Err(why) => RemoteHistory::Unreadable(why),
-            };
+            let stamp = std::fs::metadata(&path)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()));
+            let cached = stamp.and_then(|(len, at)| {
+                SEEN.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&path)
+                    .filter(|(l, a, _)| *l == len && *a == at)
+                    .map(|(_, _, found)| found.clone())
+            });
+            let found = cached.unwrap_or_else(|| {
+                let found = remote_history_holds(&path, &names, keys.as_deref().map(Vec::as_slice));
+                if let (Some((len, at)), false) =
+                    (stamp, matches!(found, RemoteHistory::Unreadable(_)))
+                {
+                    SEEN.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(path.clone(), (len, at, found.clone()));
+                }
+                found
+            });
             let finding = remote_history_finding(&path, &found);
             (path, finding)
         })
         .collect()
+}
+
+/// What the history at `path` holds: one of the key's variables `names`, or the key's own text
+/// (`keys`: `wallet::key_texts`, when the key can be loaded), as the restore-point check looks in
+/// an old copy.
+fn remote_history_holds(path: &Path, names: &[String], keys: Option<&[String]>) -> RemoteHistory {
+    match crate::windows_snapshots::names_in_file(path, names) {
+        Ok(Some(var)) => return RemoteHistory::Names(var),
+        Ok(None) => {}
+        Err(why) => return RemoteHistory::Unreadable(why),
+    }
+    match keys.map(|keys| crate::windows_snapshots::names_in_file(path, keys)) {
+        Some(Ok(Some(_))) => RemoteHistory::Key,
+        Some(Err(why)) => RemoteHistory::Unreadable(why),
+        _ => RemoteHistory::Clean,
+    }
 }
 
 /// [`remote_histories`] as the start and the re-check take it: the refusals, and each warning once
@@ -7044,7 +7090,7 @@ mod tests {
         let unread =
             remote_history_finding(path, &RemoteHistory::Unreadable("offline".into())).unwrap();
         assert!(
-            unread.contains("(offline)") && unread.contains("workers start"),
+            unread.contains("(offline)") && unread.contains("could not be checked"),
             "{unread}"
         );
         // What is read: the names, in the file as the miner reads it.
@@ -7061,6 +7107,24 @@ mod tests {
             crate::windows_snapshots::names_in_file(&typed, &names),
             Ok(None)
         );
+        // The key's own text, pasted bare or as a value, is found too, and never said.
+        let keys = vec!["0xabcdef".to_string(), "abcdef".to_string()];
+        std::fs::write(&typed, "$k = 'ABCDEF'\n").unwrap();
+        assert_eq!(
+            remote_history_holds(&typed, &names, Some(&keys)),
+            RemoteHistory::Key
+        );
+        std::fs::write(&typed, "cd zk\n").unwrap();
+        assert_eq!(
+            remote_history_holds(&typed, &names, Some(&keys)),
+            RemoteHistory::Clean
+        );
+        let refusal = remote_history_finding(path, &RemoteHistory::Key).unwrap_err();
+        assert!(refusal.contains("holds the key itself") && !refusal.contains("abcdef"));
+        assert!(matches!(
+            remote_history_holds(&dir.path().join("gone"), &names, None),
+            RemoteHistory::Unreadable(_)
+        ));
     }
 
     /// A Low-writable directory is walked only the first time this process labels it, and only

@@ -6,6 +6,18 @@ pub use zeroize::Zeroizing;
 use crate::config::WalletConfig;
 
 /// Load a private key signer based on the wallet configuration.
+/// The key's own text as a search looks for it: `0x` and 64 hex digits, and the hex alone
+/// (lowercase; a search ignores case), in memory zeroed afterwards. `None` when the key cannot be
+/// loaded. For a file the miner reads to tell whether the key was pasted into it.
+pub fn key_texts(config: &WalletConfig) -> Option<Zeroizing<Vec<String>>> {
+    let signer = load_signer(config).ok()?;
+    let hex = Zeroizing::new(alloy::hex::encode(signer.to_bytes()));
+    Some(Zeroizing::new(vec![
+        format!("0x{}", hex.as_str()),
+        hex.to_string(),
+    ]))
+}
+
 pub fn load_signer(config: &WalletConfig) -> Result<PrivateKeySigner> {
     match config.key_source.as_str() {
         "env" => load_from_env(&config.key_env_var),
