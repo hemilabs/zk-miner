@@ -921,6 +921,22 @@ fn sweep_dead_progress_dirs(parent: &Path) {
 }
 
 #[cfg(test)]
+pub(super) fn sweep_dead_progress_files_now(tmp: &Path) {
+    sweep_dead_progress_files(tmp)
+}
+
+/// Tests: has the background clean-up look at the directories of workers that ended, now.
+#[cfg(test)]
+pub(super) fn clean_up_now() {
+    queue(Chore::Remove(PathBuf::new()));
+}
+
+#[cfg(test)]
+pub(super) fn delete_natively_for_tests(path: &Path) -> io::Result<()> {
+    delete_natively(path)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -964,20 +980,4 @@ mod tests {
             "{cloud}"
         );
     }
-}
-
-#[cfg(test)]
-pub(super) fn sweep_dead_progress_files_now(tmp: &Path) {
-    sweep_dead_progress_files(tmp)
-}
-
-/// Tests: has the background clean-up look at the directories of workers that ended, now.
-#[cfg(test)]
-pub(super) fn clean_up_now() {
-    queue(Chore::Remove(PathBuf::new()));
-}
-
-#[cfg(test)]
-pub(super) fn delete_natively_for_tests(path: &Path) -> io::Result<()> {
-    delete_natively(path)
 }
