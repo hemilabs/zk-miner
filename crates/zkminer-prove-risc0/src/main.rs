@@ -1246,7 +1246,7 @@ fn devices_seen() -> Result<Vec<String>, String> {
     #[cfg(feature = "cuda")]
     return zkminer_prover_protocol::gpu_devices::cuda::pci_bus_ids();
     #[cfg(all(not(feature = "cuda"), feature = "rocm", windows))]
-    return hip::devices().map(|d| d.into_iter().map(|d| d.pci_bus_id).collect());
+    return hip::pci_bus_ids();
     #[cfg(all(not(feature = "cuda"), feature = "rocm", not(windows)))]
     return zkminer_prover_protocol::gpu_devices::hip::pci_bus_ids();
     #[cfg(all(not(any(feature = "cuda", feature = "rocm")), feature = "intel"))]
