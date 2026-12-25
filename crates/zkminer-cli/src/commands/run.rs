@@ -7946,7 +7946,7 @@ pub async fn run(
     let journal: SharedJournal = Arc::new(Mutex::new(loaded_journal));
     // Every fulfil and release this run signs is recorded in its lock's entry before it goes out.
     if !client.is_watch_only() {
-        client.set_signed_journal(Arc::new(JournalRecorder(journal.clone())));
+        client.set_signed_journal(Arc::new(SendRecorder(crate::journal::sends_dir())));
     }
     // Locks on record from the last run: awake through startup and recovery, before the first tick.
     keep_awake(
@@ -24805,18 +24805,28 @@ thread_local! {
 /// The proving journal, shared across concurrent per-job tasks (one job per GPU).
 type SharedJournal = Arc<Mutex<JobJournal>>;
 
-/// The job journal as the chain client's record of the fulfils and releases this key signs
-/// (`zkminer_chain::client::SignedTxJournal`): each is written to its lock's entry before it is
-/// broadcast.
-struct JournalRecorder(SharedJournal);
+/// The chain client's record of the fulfils and releases this key signs
+/// (`zkminer_chain::client::SignedTxJournal`): each is written to its lock's own file
+/// (`crate::journal::record_send`) before it is broadcast. A record that cannot be written leaves
+/// the send to go out as before.
+struct SendRecorder(PathBuf);
 
-impl zkminer_chain::client::SignedTxJournal for JournalRecorder {
+impl zkminer_chain::client::SignedTxJournal for SendRecorder {
     fn signed(&self, job: B256, kind: zkminer_chain::client::SignedKind, nonce: u64, raw: &[u8]) {
-        let kind = match kind {
-            zkminer_chain::client::SignedKind::Fulfil => crate::journal::RecordedKind::Fulfil,
-            zkminer_chain::client::SignedKind::Release => crate::journal::RecordedKind::Release,
-        };
-        journal_update(&self.0, |j| j.record_signed(job, kind, nonce, raw));
+        if let Err(e) = crate::journal::record_send(&self.0, job, recorded_kind(kind), nonce, raw) {
+            tracing::warn!(
+                "the {kind:?} of {} at nonce {nonce} could not be recorded ({e:#}); a restart \
+                 would not send it again",
+                short_id(job)
+            );
+        }
+    }
+}
+
+fn recorded_kind(kind: zkminer_chain::client::SignedKind) -> crate::journal::RecordedKind {
+    match kind {
+        zkminer_chain::client::SignedKind::Fulfil => crate::journal::RecordedKind::Fulfil,
+        zkminer_chain::client::SignedKind::Release => crate::journal::RecordedKind::Release,
     }
 }
 
@@ -24826,7 +24836,11 @@ impl zkminer_chain::client::SignedTxJournal for JournalRecorder {
 /// its release's: the release displaces the fulfil).
 async fn adopt_recorded_sends(client: &ChainClient, journal: &JobJournal) {
     use crate::journal::RecordedKind;
-    let txs = journal.recorded_txs();
+    let txs = crate::journal::recorded_sends(
+        &crate::journal::sends_dir(),
+        |job| journal.entries.contains_key(&job),
+        |job| journal.other_deployment.contains_key(&job),
+    );
     let released: std::collections::HashSet<B256> = txs
         .iter()
         .filter(|(_, kind, ..)| *kind == RecordedKind::Release)

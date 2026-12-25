@@ -1222,9 +1222,10 @@ twice it.
 
 The ceiling is read at start: to bid higher in a spike, raise `fee_ceiling_gwei`, then `zkminer stop
 --keep-locks` and start again. The journal keeps each lock's finished proof (except a witness lock's,
-which is proven again from its bundle) and the last fulfil and release signed for it. Before it sends
-anything, the next start sends a pending fulfil or release again as it was signed; the lock then goes
-on at that nonce, re-bid up to the new ceiling, and the nonce is never filled with a self-transfer.
+which is proven again from its bundle), and `~/.zkminer/lock-sends` the last fulfil and release
+signed for it. Before it sends anything, the next start sends a pending fulfil or release again as it
+was signed; the lock then goes on at that nonce, re-bid up to the new ceiling, and the nonce is never
+filled with a self-transfer.
 A keep-locks stop still releases, at the old ceiling, the locks too close to their deadline to keep
 (those releases are re-bid the same way at the next start), so stop early in a spike, and fund the
 key for the higher bids.
