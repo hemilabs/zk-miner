@@ -1075,8 +1075,8 @@ pub fn page_account_risk() {
              \"highest privileges\" scheduled task): its prover workers hold that group \
              deny-only, as a console that is not elevated does, but the miner itself and every \
              other program it starts (installs, GPU probes, the witness sandboxes' set-up) are \
-             administrators of this PC. Run it from a console that is not elevated, or as a \
-             dedicated standard user"
+             administrators of this PC. {}",
+            elevated_remedy(crate::windows_account::always_elevated())
         ),
         Ok(Some(AccountRisk::FilteredAdmin)) => tracing::warn!(
             "the miner runs as an administrator, in a console that is not elevated: UAC is not a \
@@ -1088,6 +1088,20 @@ pub fn page_account_risk() {
             "PAGE: PRIVILEGED-ACCOUNT — could not tell which account the miner runs as ({e}); \
              started anyway ({ALLOW_PRIVILEGED_ACCOUNT_ENV}=1)"
         ),
+    }
+}
+
+/// What `PAGE: ELEVATED` tells the operator to do: a console that is not elevated where the
+/// account has one, and a standard account where it runs everything elevated (`always`: the
+/// built-in Administrator on Windows Server, an administrator with UAC off).
+pub fn elevated_remedy(always: bool) -> &'static str {
+    if always {
+        "This account runs every program elevated (the built-in Administrator, as Windows Server \
+         runs it by default, or an administrator with UAC off), so no console of it is not \
+         elevated: run the miner as the service under its own standard account (README: Windows \
+         service)"
+    } else {
+        "Run it from a console that is not elevated, or as a dedicated standard user"
     }
 }
 
@@ -8180,6 +8194,20 @@ mod tests {
     /// A Low worker holds the marker group (`zkminer_prover_protocol::logon::MARKERS`) deny-only:
     /// what the witness sandbox grants that SID while it creates a process is nothing to it. The
     /// miner, which starts it, holds it enabled.
+    /// The remedy `PAGE: ELEVATED` gives an account that runs everything elevated is one it can
+    /// follow; this account (a console that is not elevated) is not one.
+    #[test]
+    fn an_always_elevated_account_is_told_to_use_a_standard_account() {
+        assert!(elevated_remedy(true).contains("service under its own standard account"));
+        assert!(!elevated_remedy(true).contains("console that is not elevated, or"));
+        assert!(elevated_remedy(false).contains("console that is not elevated"));
+        if !crate::windows_account::admin_state()
+            .is_ok_and(|s| s == crate::windows_account::AdminState::Full)
+        {
+            assert!(!crate::windows_account::always_elevated());
+        }
+    }
+
     #[test]
     fn a_low_worker_holds_the_marker_deny_only() {
         const DENY_ONLY: u32 = 0x10;
@@ -8194,8 +8222,14 @@ mod tests {
             std::os::windows::io::AsHandle::as_handle(&child.process),
             &marker,
         );
+        // Nor an administrator: no group UAC filters is enabled in the worker's own token,
+        // whatever this test runs as (an elevated run's worker included).
+        let admin = zkminer_prover_protocol::logon::enabled_uac_filtered(
+            std::os::windows::io::AsHandle::as_handle(&child.process),
+        );
         drop(child.stdin.take());
         let _ = child.wait();
+        assert_eq!(admin.unwrap(), Vec::<String>::new());
         let worker = worker
             .unwrap()
             .expect("the marker is among a worker's groups");

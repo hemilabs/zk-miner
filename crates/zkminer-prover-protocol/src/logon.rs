@@ -260,6 +260,27 @@ pub fn group_attributes(
         .map(|g| g.attributes))
 }
 
+/// The groups UAC filters ([`is_uac_filtered`]) that are enabled in `process`'s token (a handle
+/// with `PROCESS_QUERY_LIMITED_INFORMATION`), as strings: none in a worker's.
+pub fn enabled_uac_filtered(
+    process: std::os::windows::io::BorrowedHandle<'_>,
+) -> io::Result<Vec<String>> {
+    let mut token = std::ptr::null_mut();
+    // SAFETY: a live process handle; the token is owned at once.
+    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just opened.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let groups = token_information(&token, TOKEN_GROUPS)?;
+    Ok(group_entries(&groups)
+        .into_iter()
+        .filter(|g| is_enabled(g.attributes))
+        .filter_map(|g| sid_string(g.sid).ok())
+        .filter(|s| is_uac_filtered(s))
+        .collect())
+}
+
 /// This process's AppContainer SID (`None` outside one) and its capability SIDs, as strings: for
 /// the sandbox's self-test.
 pub fn own_container() -> io::Result<(Option<String>, Vec<String>)> {

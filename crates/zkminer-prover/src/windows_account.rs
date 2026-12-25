@@ -489,6 +489,28 @@ pub fn admin_state_of(groups: &[Group]) -> AdminState {
     }
 }
 
+/// `TokenElevationTypeDefault`: a token with no filtered twin (a standard user's; and, with the
+/// Administrators group enabled, the built-in Administrator's where Admin Approval Mode is off, the
+/// default on Windows Server, or any administrator's with UAC off).
+const TOKEN_ELEVATION_TYPE_DEFAULT: u32 = 1;
+
+/// Whether this account runs everything elevated: its token is elevated (see [`admin_state`]) and
+/// has no filtered twin to start a console that is not elevated from. Then "run it from a console
+/// that is not elevated" is no remedy it can follow; a standard account (the service recipe) is.
+/// `false` where the token cannot be read.
+pub fn always_elevated() -> bool {
+    const TOKEN_ELEVATION_TYPE: i32 = 18;
+    // SAFETY: the pseudo-handle of this process.
+    let Ok(token) = process_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY) else {
+        return false;
+    };
+    let elevation = token_information(token.as_raw_handle(), TOKEN_ELEVATION_TYPE)
+        // SAFETY: TOKEN_ELEVATION_TYPE: one u32.
+        .map(|buf| unsafe { *(buf.as_ptr() as *const u32) });
+    elevation.is_ok_and(|t| t == TOKEN_ELEVATION_TYPE_DEFAULT)
+        && admin_state().is_ok_and(|state| state == AdminState::Full)
+}
+
 /// Whether a token whose groups are `groups` is a service's: it holds the SERVICE group, which the
 /// service control manager gives every service logon. Session 0 alone is not one: an
 /// administrator's OpenSSH, WinRM or PsExec logon and a "highest privileges" scheduled task run

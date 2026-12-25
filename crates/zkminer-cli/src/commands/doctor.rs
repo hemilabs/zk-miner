@@ -879,11 +879,14 @@ fn account_finding(
         ),
         Some(AccountRisk::Elevated) => (
             Level::Warn,
-            "an administrator, elevated: the prover workers would hold the Administrators \
-             group deny-only, but the miner and every other program it starts would be \
-             administrators of this PC. Run the miner from a console that is not elevated, or as \
-             a dedicated standard user"
-                .to_string(),
+            format!(
+                "an administrator, elevated: the prover workers would hold the Administrators \
+                 group deny-only, but the miner and every other program it starts would be \
+                 administrators of this PC. {}",
+                zkminer_prover::windows_sandbox::elevated_remedy(
+                    zkminer_prover::windows_account::always_elevated()
+                )
+            ),
         ),
         Some(AccountRisk::FilteredAdmin) => (
             Level::Warn,

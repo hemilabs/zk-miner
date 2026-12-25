@@ -1521,7 +1521,9 @@ Worth knowing:
   It refuses an administrator's account as a service too (UAC filters no service logon), and a
   start that cannot tell which account it runs as. `zkminer simulate`, which runs requesters'
   guests as well, refuses the same accounts.
-  `ZKMINER_DANGEROUSLY_ALLOW_PRIVILEGED_ACCOUNT=1` runs it anyway, paged at every start. An
+  `ZKMINER_DANGEROUSLY_ALLOW_PRIVILEGED_ACCOUNT=1` runs it anyway, paged at every start. On
+  Windows Server the built-in Administrator runs every program elevated by default: do not mine
+  as it, make a standard user, or use the service recipe (Windows service). An
   elevated (administrator) console is paged (`PAGE: ELEVATED`), not refused, and so is an
   administrator's OpenSSH, WinRM or PsExec logon or a "highest privileges" scheduled task (only a
   token with the SERVICE group counts as a service); an administrator's console that is not
