@@ -3763,6 +3763,37 @@ fn awake_outcome(ret: u32, warned: &mut bool) -> (bool, bool) {
     (false, warn)
 }
 
+/// While the request is wanted it is made again this often: a sleep someone asks for may end it
+/// (Windows ends power requests at a sleep entered by the user), and nothing else renews it.
+#[cfg(any(windows, test))]
+const AWAKE_REASSERT_EVERY: Duration = Duration::from_secs(60);
+
+/// More `Instant` time than awake time by this much between two looks of the keep-awake thread (a
+/// few seconds apart) means the machine slept in between: the request is made again at once.
+#[cfg(any(windows, test))]
+const AWAKE_RESUME_GAP: Duration = Duration::from_secs(10);
+
+/// What the keep-awake thread asks Windows for on one look, if anything: `Some(true)` makes the
+/// request, `Some(false)` withdraws it. `in_place`: the request stands as far as the thread knows;
+/// `since`: since it was last made; `slept`: the machine slept since the last look; `every`:
+/// [`AWAKE_REASSERT_EVERY`]. A standing request is a held state, made again every `every` and right
+/// after a sleep, never a one-off call.
+#[cfg(any(windows, test))]
+fn awake_step(
+    want: bool,
+    in_place: bool,
+    since: Duration,
+    slept: bool,
+    every: Duration,
+) -> Option<bool> {
+    match (want, in_place) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (true, true) if slept || since >= every => Some(true),
+        _ => None,
+    }
+}
+
 /// How long a claim waits for the keep-awake thread to have acted before its transaction is sent:
 /// the thread is woken at once and its call takes microseconds; a thread that cannot keep up does
 /// not hold the claim longer than this.
@@ -3839,35 +3870,61 @@ impl AwakeCtl {
         self.changed.notify_all();
     }
 
-    /// The thread's loop, with `call` for `SetThreadExecutionState`: acts on each change at once,
-    /// and while a refused request is wanted, asks again every `retry`; until `stop`.
-    fn run(&self, mut call: impl FnMut(u32) -> u32, retry: Duration, stop: impl Fn() -> bool) {
+    /// The thread's loop, with `call` for `SetThreadExecutionState`: acts on each change at once;
+    /// looks at least every `retry`, asking again for a refused request while it is wanted; makes a
+    /// standing request again every `every`, and at once after the machine slept (`slept`: since the
+    /// last look), as [`awake_step`] decides; until `stop`.
+    fn run(
+        &self,
+        mut call: impl FnMut(u32) -> u32,
+        retry: Duration,
+        every: Duration,
+        mut slept: impl FnMut() -> bool,
+        stop: impl Fn() -> bool,
+    ) {
         let mut in_place = false;
         let mut warned = false;
+        let mut made_at = std::time::Instant::now();
         let mut s = self.lock();
         while !stop() {
             let want = s.holding || s.claims > 0;
             let asked = s.asked;
-            if want != in_place {
-                let (done, warn) = awake_outcome(call(awake_flags(want)), &mut warned);
+            let woke = slept();
+            if let Some(ask) = awake_step(want, in_place, made_at.elapsed(), woke, every) {
+                let (done, warn) = awake_outcome(call(awake_flags(ask)), &mut warned);
                 if done {
-                    in_place = want;
-                    tracing::debug!(
-                        "{}",
-                        if want {
-                            "holding collateral: keeping Windows from sleeping"
-                        } else {
-                            "no collateral held: Windows may sleep again"
-                        }
-                    );
-                } else if warn {
-                    tracing::warn!(
-                        "Windows refused the request to stay awake while this miner holds \
-                         collateral (SetThreadExecutionState failed); asking again every {}s. \
-                         Until it takes, an idle sleep can let a held lock run past its deadline: \
-                         set Sleep to Never while the miner holds jobs",
-                        retry.as_secs()
-                    );
+                    if ask != in_place {
+                        tracing::debug!(
+                            "{}",
+                            if ask {
+                                "holding collateral: keeping Windows from sleeping"
+                            } else {
+                                "no collateral held: Windows may sleep again"
+                            }
+                        );
+                    } else if woke {
+                        tracing::info!(
+                            "the machine slept while this miner held collateral: asked Windows \
+                             again to keep it awake"
+                        );
+                    }
+                    in_place = ask;
+                    made_at = std::time::Instant::now();
+                } else {
+                    // Refused: what stands is not known, so a wanted request is made again at the
+                    // next look.
+                    if ask {
+                        in_place = false;
+                    }
+                    if warn {
+                        tracing::warn!(
+                            "Windows refused the request to stay awake while this miner holds \
+                             collateral (SetThreadExecutionState failed); asking again every {}s. \
+                             Until it takes, an idle sleep can let a held lock run past its \
+                             deadline: set Sleep to Never while the miner holds jobs",
+                            retry.as_secs()
+                        );
+                    }
                 }
             }
             s.seen = asked;
@@ -3900,10 +3957,18 @@ fn start_awake_thread() {
                 extern "system" {
                     fn SetThreadExecutionState(flags: u32) -> u32;
                 }
+                // Sleep since the last look: `Instant` counts it on Windows, awake time does not.
+                let mut mark = zkminer_prover::slept::AwakeMark::now();
                 AWAKE.run(
                     // SAFETY: takes a flag word only; no pointers, no ownership.
                     |flags| unsafe { SetThreadExecutionState(flags) },
                     Duration::from_secs(5),
+                    AWAKE_REASSERT_EVERY,
+                    move || {
+                        let slept = mark.slept() >= AWAKE_RESUME_GAP;
+                        mark = zkminer_prover::slept::AwakeMark::now();
+                        slept
+                    },
                     || false,
                 );
             });
@@ -4003,6 +4068,9 @@ mod keep_awake_tests {
                         }
                     },
                     Duration::from_millis(20),
+                    // No periodic re-request in this test (see the next).
+                    Duration::from_secs(3_600),
+                    || false,
                     move || stop.load(Ordering::SeqCst),
                 );
             })
@@ -4034,6 +4102,74 @@ mod keep_awake_tests {
         assert_eq!(calls.lock().unwrap().len(), made, "nothing to change");
         stop.store(true, Ordering::SeqCst);
         CTL.set_holding(false);
+        thread.join().unwrap();
+    }
+
+    /// The request is a held state: made when wanted, withdrawn when not, made again every minute
+    /// while it stands and at once after the machine slept (a sleep someone asks for may end it),
+    /// and never made while nothing is held.
+    #[test]
+    fn a_standing_request_is_made_again_every_minute_and_after_a_sleep() {
+        let minute = AWAKE_REASSERT_EVERY;
+        let s = Duration::from_secs;
+        assert_eq!(awake_step(true, false, s(0), false, minute), Some(true));
+        assert_eq!(awake_step(false, true, s(0), false, minute), Some(false));
+        assert_eq!(awake_step(true, true, s(59), false, minute), None);
+        assert_eq!(awake_step(true, true, s(60), false, minute), Some(true));
+        assert_eq!(
+            awake_step(true, true, s(1), true, minute),
+            Some(true),
+            "woke"
+        );
+        assert_eq!(awake_step(false, false, s(600), true, minute), None);
+        // The thread, with a re-request every 40 ms and a sleep signalled once.
+        static CTL: AwakeCtl = AwakeCtl::new();
+        let calls = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let woke = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (calls, stop, woke) = (calls.clone(), stop.clone(), woke.clone());
+            std::thread::spawn(move || {
+                CTL.run(
+                    move |flags| {
+                        calls.lock().unwrap().push(flags);
+                        ES_CONTINUOUS
+                    },
+                    Duration::from_millis(10),
+                    Duration::from_millis(40),
+                    move || woke.swap(false, Ordering::SeqCst),
+                    move || stop.load(Ordering::SeqCst),
+                );
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "nothing held, nothing asked"
+        );
+        CTL.set_holding(true);
+        let seen = until(&calls, |c| c.len() >= 3);
+        assert!(
+            seen.len() >= 3 && seen.iter().all(|f| *f == ASK),
+            "{seen:?}"
+        );
+        let made = calls.lock().unwrap().len();
+        woke.store(true, Ordering::SeqCst);
+        let seen = until(&calls, |c| c.len() > made);
+        assert!(seen.len() > made, "made again after the sleep");
+        CTL.set_holding(false);
+        let seen = until(&calls, |c| c.last() == Some(&ES_CONTINUOUS));
+        assert_eq!(seen.last(), Some(&ES_CONTINUOUS), "{seen:?}");
+        let made = seen.len();
+        woke.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            made,
+            "not held: never made again"
+        );
+        stop.store(true, Ordering::SeqCst);
+        CTL.set_holding(true);
         thread.join().unwrap();
     }
 
