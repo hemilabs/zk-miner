@@ -2,6 +2,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
+#[cfg(windows)]
+mod backtrace_lock;
 mod commands;
 mod console;
 mod journal;
@@ -786,6 +788,10 @@ fn run_cli() -> Result<()> {
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
     }
+    // Windows: the standard library's backtrace lock is the miner's own before anything could
+    // wait on it (see `backtrace_lock`).
+    #[cfg(windows)]
+    backtrace_lock::protect();
     // Windows: libraries loaded by name come from beside the program or System32 only.
     #[cfg(windows)]
     zkminer_prover::windows_sandbox::restrict_library_search();
@@ -1033,6 +1039,10 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
     }
     if let Some(w) = log_filter_warning {
         tracing::warn!("{w}");
+    }
+    #[cfg(windows)]
+    if let Some(note) = backtrace_lock::note() {
+        tracing::warn!("{note}");
     }
     // A run whose filter came from RUST_LOG says so (an inherited one is easy to miss), at WARN so
     // the miner's own floor keeps the line whatever the filter is.
