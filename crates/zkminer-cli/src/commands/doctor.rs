@@ -726,19 +726,46 @@ fn replaceable_findings(
     let level = if service { Level::Fail } else { Level::Warn };
     for (path, found) in checked {
         match found.as_ref().map(|found| found.describe()) {
+            // A Low label alone: no other user, but every Low-integrity process of this account
+            // (a worker that ran a requester's guest) can change it; `zkminer run` refuses to
+            // start a program below one, so this fails on a console too.
+            Ok(Some(what))
+                if found.as_ref().is_ok_and(|found| {
+                    found.owner.is_none() && found.writers.is_empty() && !found.remote
+                }) =>
+            {
+                let refusal = zkminer_prover::windows_account::Refusal {
+                    path: path.clone(),
+                    found: found.clone(),
+                };
+                findings.push((
+                    Level::Fail,
+                    format!(
+                        "{} {what}: what the miner runs or loads from there could be changed \
+                         from a worker. {}",
+                        path.display(),
+                        refusal.remedy()
+                    ),
+                ))
+            }
             Ok(Some(what)) => findings.push((
                 level,
                 format!(
                     "{} {what}: another user of this PC could replace it and run \
                      code as the miner's account, its key included. Keep the miner, its \
                      workers{}, and its configuration in a directory only administrators can \
-                     write (C:\\Program Files\\zkminer, README: Windows service)",
+                     write (C:\\Program Files\\zkminer, README: Windows service). {}",
                     path.display(),
                     if services.is_empty() {
                         ""
                     } else {
                         ", nssm.exe"
+                    },
+                    zkminer_prover::windows_account::Refusal {
+                        path: path.clone(),
+                        found: found.clone(),
                     }
+                    .remedy()
                 ),
             )),
             Ok(None) => {}
@@ -913,6 +940,28 @@ fn replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_file: 
         paths.push(sp1_bin);
     }
     paths.extend(searched);
+    // What `zkminer run` will not start, in its own words: every worker binary wherever it was
+    // found (with an SP1 worker's server) and the witness binaries, held to the rule at run time
+    // (`discovery::worker_refusal`).
+    let mut refused = std::collections::BTreeSet::new();
+    for program in paths.iter().filter(|p| {
+        p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|n| n.starts_with("zkminer-") && n.ends_with(".exe"))
+            && **p != exe
+    }) {
+        if let Some(why) = zkminer_prover::discovery::worker_refusal(program) {
+            if refused.insert(program.clone()) {
+                report.say(
+                    Level::Fail,
+                    "who can replace the miner",
+                    format!("not running {}: {why}", program.display()),
+                );
+            }
+        }
+    }
     // Once each, and only what is there: a missing file is said elsewhere.
     let checked = account::replace_report(&paths, &own);
     let service = !services.is_empty() || account::is_service_logon().unwrap_or(false);

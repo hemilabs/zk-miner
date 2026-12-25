@@ -238,18 +238,27 @@ directory `zkminer` itself is in, then `PATH`; the first found is used. **A back
 is skipped without an error**: `zkminer doctor` (and `zkminer run`'s startup table) says, card by
 card, which worker is missing and where it looked.
 
-A worker found on `PATH` is used only when no other user of the host could have put it there or
-could swap it. Empty and relative `PATH` entries (the directory the miner was started from) are
-not searched at all. On Linux and macOS the file, the directory it is in and every directory
-above it must be owned by root or by the miner's user and writable by no one else (not by their
-group either; a sticky directory such as `/tmp` is fine above, never as the `PATH` directory
-itself). On Windows they must be owned by this account, SYSTEM, Administrators or
-TrustedInstaller, no one else may write the file or its directory, and no one else may rename or
-delete a directory above it. One that fails this is skipped with a warning that names the path
-and what is wrong: install the workers beside `zkminer` or in a directory only root (on
-Windows, administrators) and the miner's user can write, or name them in `worker_binaries`.
-`zkminer doctor` reports the same for everything the miner runs, under "who can replace the
-miner".
+A worker is used only when no other user of the host could have put it there or could swap it.
+Empty and relative `PATH` entries (the directory the miner was started from) are not searched at
+all. On Linux and macOS a worker found on `PATH`, the directory it is in and every directory above
+it must be owned by root or by the miner's user and writable by no one else (not by their group
+either; a sticky directory such as `/tmp` is fine above, never as the `PATH` directory itself);
+`zkminer doctor` checks the other places. On Windows every program the miner starts is held to
+the rule, wherever it was found (`worker_binaries`, `worker_search_paths`, `~/.zkminer/provers`,
+beside `zkminer`, `PATH`, `ZKMINER_RISC0_PQ_UNIT`, the witness binaries, and an SP1 worker's
+`sp1-gpu-server` builds, helpers and `-lib` folders beside it and in `~/.sp1/bin`), once per run
+before it first starts: the file, the libraries beside it, its directory and every directory above
+must be owned by this account, SYSTEM, Administrators or TrustedInstaller; no one else may write
+the file, its libraries or its directory, rename or delete a directory above, or point a link on
+the way (a junction, a symbolic link, a mount point) somewhere else; and none of them may carry a
+Low integrity label, which lets every Low-integrity process of this account (a worker that ran a
+requester's guest among them) change it. A program on a network drive is refused too. One that
+fails this is not started, with a warning that names the path, what is wrong and the command that
+mends it; its backend then has no worker, before anything is claimed. The profile passes (the
+layout below); a folder made at the root of another drive (`D:\zk`) does not, as it inherits
+Modify for Authenticated Users from the drive: install the workers below your profile, or in
+`C:\Program Files\zkminer` for a service. `zkminer doctor` reports the same, in the same words,
+under "who can replace the miner".
 
 The tools the miner and its workers start on Windows are found the same way, never by name
 alone: `nvidia-smi` is run from the Windows system directory, where NVIDIA's driver installs it

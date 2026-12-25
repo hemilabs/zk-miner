@@ -935,7 +935,10 @@ fn find_ze_probe(
     search_dirs: &[PathBuf],
 ) -> Option<PathBuf> {
     if let Some(path) = explicit_binaries.get(BACKEND_RISC0) {
-        if path.is_file() && infer_gpu_tag(path) == "intel" {
+        if path.is_file()
+            && infer_gpu_tag(path) == "intel"
+            && trusted_worker(path, WorkerSource::Configured)
+        {
             return Some(path.clone());
         }
     }
@@ -1697,7 +1700,10 @@ fn find_hip_probe(
 ) -> Option<PathBuf> {
     for backend in ALL_BACKENDS {
         if let Some(path) = explicit_binaries.get(*backend) {
-            if path.is_file() && infer_gpu_tag(path) == "rocm" {
+            if path.is_file()
+                && infer_gpu_tag(path) == "rocm"
+                && trusted_worker(path, WorkerSource::Configured)
+            {
                 return Some(path.clone());
             }
         }
@@ -2332,7 +2338,8 @@ pub fn worker_search_dirs(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
 pub fn pq_unit_binary(search_dirs: &[PathBuf]) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os(PQ_UNIT_ENV).filter(|p| !p.is_empty()) {
         let p = PathBuf::from(p);
-        return (p.is_file() && is_executable(&p)).then_some(p);
+        return (p.is_file() && is_executable(&p) && trusted_worker(&p, WorkerSource::Variable))
+            .then_some(p);
     }
     search_in_dirs(PQ_UNIT_BINARY, &worker_search_dirs(search_dirs))
         .or_else(|| search_in_path(PQ_UNIT_BINARY))
@@ -2385,7 +2392,9 @@ pub fn survey_workers(
         //    0. Putting `worker_binaries = { sp1 = "..." }` in `config.toml`, the documented way to pin
         //    a binary, reverted every property this module exists to provide, without a warning.
         if let Some(path) = explicit_binaries.get(*backend) {
-            if path.is_file() {
+            // One that may not be run (`trusted_worker`, which said why) is passed over as a
+            // missing one is: the search below takes the first that may.
+            if path.is_file() && trusted_worker(path, WorkerSource::Configured) {
                 let gpu_tag = infer_gpu_tag(path);
                 let cuda_cards: Vec<&DetectedGpu> =
                     if gpu_tag == "generic" && drives_cuda_without_visibility_pin(backend) {
@@ -2424,7 +2433,7 @@ pub fn survey_workers(
                     }
                 }
                 continue;
-            } else {
+            } else if !path.is_file() {
                 tracing::warn!(
                     "Configured worker binary for {backend} not found at {}",
                     path.display()
@@ -3239,7 +3248,10 @@ fn worker_file_name(bin_name: &str) -> String {
 fn search_in_dirs(bin_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in dirs {
         let candidate = dir.join(worker_file_name(bin_name));
-        if candidate.is_file() && is_executable(&candidate) {
+        if candidate.is_file()
+            && is_executable(&candidate)
+            && trusted_worker(&candidate, WorkerSource::SearchDir)
+        {
             return Some(candidate);
         }
     }
@@ -3250,7 +3262,10 @@ fn search_in_path(bin_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in path_search_dirs(&path_var) {
         let candidate = dir.join(worker_file_name(bin_name));
-        if candidate.is_file() && is_executable(&candidate) && trusted_path_hit(&candidate) {
+        if candidate.is_file()
+            && is_executable(&candidate)
+            && trusted_worker(&candidate, WorkerSource::Path)
+        {
             return Some(candidate);
         }
     }
@@ -3289,18 +3304,119 @@ pub fn workers_on_path() -> Vec<PathBuf> {
     found
 }
 
-/// Whether the worker binary `candidate`, found on `PATH`, may be run. Not when another user could
-/// have put it there or could swap it: a `PATH` directory can be writable by more than its owner
-/// (a `C:\tools` made at the root of the drive inherits Modify for Authenticated Users; a
-/// group-writable `/usr/local/bin`), can be another user's own, or can stand below a directory
-/// another user may rename, and what discovery runs from there runs as the miner's account, with
-/// access to its key. So one that someone else owns or can write, or in a directory or below one
-/// that someone else owns or can change (`zkminer_prover_protocol::trust::replace_refusal`: on
-/// Windows anyone but this account, SYSTEM, Administrators and TrustedInstaller; elsewhere anyone
-/// but root and this user), or whose access cannot be read, is skipped, with a warning (once per
-/// path) naming what is wrong.
-fn trusted_path_hit(candidate: &Path) -> bool {
-    let Some(why) = zkminer_prover_protocol::trust::replace_refusal(candidate) else {
+/// Where discovery found a worker binary, for [`trusted_worker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerSource {
+    /// `[prover] worker_binaries`.
+    Configured,
+    /// A directory searched for workers: `[prover] worker_search_paths`, `~/.zkminer/provers`,
+    /// the miner's own directory.
+    SearchDir,
+    /// A directory of `PATH`.
+    Path,
+    /// `ZKMINER_RISC0_PQ_UNIT`.
+    Variable,
+}
+
+impl WorkerSource {
+    fn said(self) -> &'static str {
+        match self {
+            WorkerSource::Configured => "named in [prover] worker_binaries",
+            WorkerSource::SearchDir => "found where workers are looked for",
+            WorkerSource::Path => "found on PATH",
+            WorkerSource::Variable => "named by ZKMINER_RISC0_PQ_UNIT",
+        }
+    }
+}
+
+/// Windows: why the worker binary `candidate` may not be run, wherever it was found: someone else
+/// could replace it, a directory on the way to it, a library beside it, a link on the way, or a
+/// Low-integrity process of this account could
+/// (`zkminer_prover_protocol::trust::start_refusal`); for an SP1 worker also the server it runs
+/// ([`sp1_server_paths`]). With what to do about it. `None` if nothing is wrong. Asked once per
+/// path in a process.
+#[cfg(windows)]
+pub fn worker_refusal(candidate: &Path) -> Option<String> {
+    use zkminer_prover_protocol::trust::start_refusal;
+    start_refusal(candidate).or_else(|| {
+        sp1_server_paths(candidate).iter().find_map(|path| {
+            start_refusal(path).map(|why| format!("the SP1 server it runs: {why}"))
+        })
+    })
+}
+
+/// Windows: what an SP1 worker binary at `worker` has run besides itself, at Medium
+/// (`--install-bundled-server`, `--install-artifacts`) and at Low: the server builds and their
+/// helpers shipped beside it (`sp1-gpu-server*` with their `-lib` directories,
+/// `groth16_gpu_helper.exe`, `r1cs_solve_plan.exe`), and `~/.sp1/bin`, where the server is
+/// installed and run from, with what is there. Nothing for any other binary.
+#[cfg(windows)]
+fn sp1_server_paths(worker: &Path) -> Vec<PathBuf> {
+    let name = worker
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !name.starts_with("zkminer-prove-sp1") {
+        return Vec::new();
+    }
+    let servers_in = |dir: &Path| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .is_some_and(|n| {
+                        n.starts_with("sp1-gpu-server")
+                            || n == "groth16_gpu_helper.exe"
+                            || n == "r1cs_solve_plan.exe"
+                    })
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let mut paths = worker.parent().map(servers_in).unwrap_or_default();
+    if let Some(home) = dirs::home_dir() {
+        let bin = home.join(".sp1").join("bin");
+        if bin.is_dir() {
+            paths.push(bin.clone());
+            paths.extend(servers_in(&bin));
+        }
+    }
+    paths
+}
+
+/// Whether the worker binary `candidate`, found where `source` says, may be run. What discovery
+/// takes runs as the miner's account, at Medium for the GPU listings and the installs: a directory
+/// can be writable by more than its owner (a `D:\zk` or `C:\tools` made at the root of a drive
+/// inherits Modify for Authenticated Users; a group-writable `/usr/local/bin`), can be another
+/// user's own, can stand below a directory another user may rename or a link one may point
+/// elsewhere, or (Windows) carry a Low label, which lets a worker that ran a requester's guest
+/// change it. On Windows every binary, wherever it was found, is held to the rule
+/// ([`worker_refusal`]); elsewhere one found on `PATH` is
+/// (`zkminer_prover_protocol::trust::replace_refusal`), and `zkminer doctor` reports on the rest.
+/// One that fails is skipped, with a warning (once per path) naming what is wrong and what to do:
+/// its backend then has no worker before anything is claimed.
+fn trusted_worker(candidate: &Path, source: WorkerSource) -> bool {
+    #[cfg(windows)]
+    let why = worker_refusal(candidate);
+    #[cfg(not(windows))]
+    let why = (source == WorkerSource::Path)
+        .then(|| zkminer_prover_protocol::trust::replace_refusal(candidate))
+        .flatten()
+        .map(|why| {
+            format!(
+                "{why}. Install the workers beside the miner or in a directory only root and this \
+                 user can write"
+            )
+        });
+    let Some(why) = why else {
         return true;
     };
     static WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
@@ -3311,14 +3427,9 @@ fn trusted_path_hit(candidate: &Path) -> bool {
         .insert(candidate.to_path_buf())
     {
         tracing::warn!(
-            "not running {} from PATH: {why}. Install the workers beside the miner or in a \
-             directory only {} can write, or name them in [prover] worker_binaries",
+            "not running {} ({}): {why}",
             candidate.display(),
-            if cfg!(windows) {
-                "administrators"
-            } else {
-                "root and this user"
-            }
+            source.said()
         );
     }
     false
@@ -4748,18 +4859,124 @@ mod tests {
         let file = dir.path().join("zkminer-prove-risc0-rocm.exe");
         std::fs::write(&file, b"").unwrap();
         let before = replace_refusal(&file);
-        assert_eq!(trusted_path_hit(&file), before.is_none(), "{before:?}");
+        assert_eq!(
+            trusted_worker(&file, WorkerSource::Path),
+            before.is_none(),
+            "{before:?}"
+        );
         let out = std::process::Command::new("icacls")
             .arg(dir.path())
             .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
-        let why = replace_refusal(&file).unwrap();
+        // Another file: the rule's answer for a path is kept for the process.
+        let other = dir.path().join("zkminer-prove-sp1.exe");
+        std::fs::write(&other, b"").unwrap();
+        let why = replace_refusal(&other).unwrap();
         assert!(
             before.is_some() || why.contains("can be written by Authenticated Users (S-1-5-11)"),
             "{why}"
         );
-        assert!(!trusted_path_hit(&file));
+        assert!(!trusted_worker(&other, WorkerSource::Path));
+    }
+
+    /// Windows, on this host's file system: a worker found in a directory searched for workers,
+    /// named in `[prover] worker_binaries` or by `ZKMINER_RISC0_PQ_UNIT` is held to the rule a
+    /// `PATH` one is. One in a directory Authenticated Users may write (what a folder made at a
+    /// drive's root inherits) is passed over, and the refusal says what to do (no longer: name it
+    /// in `worker_binaries`); one in the profile, where the README installs them, is taken.
+    #[cfg(windows)]
+    #[test]
+    fn workers_wherever_found_are_held_to_the_rule() {
+        let base = tempfile::tempdir().unwrap();
+        let (clean, open) = (base.path().join("provers"), base.path().join("open"));
+        let name = worker_binary_name("risc0", "rocm");
+        let file = worker_file_name(&name);
+        for dir in [&clean, &open] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join(&file), b"").unwrap();
+        }
+        let out = std::process::Command::new("icacls")
+            .arg(&open)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        // Whatever stands above the temporary directory on this host is not this test's.
+        if worker_refusal(&clean.join(&file)).is_none() {
+            assert_eq!(
+                search_in_dirs(&name, &[open.clone(), clean.clone()]),
+                Some(clean.join(&file))
+            );
+        }
+        let why = worker_refusal(&open.join(&file)).unwrap();
+        assert!(why.contains("Authenticated Users (S-1-5-11)"), "{why}");
+        assert!(
+            why.contains("icacls") && !why.contains("worker_binaries"),
+            "{why}"
+        );
+        assert!(!trusted_worker(&open.join(&file), WorkerSource::Configured));
+        assert!(!trusted_worker(&open.join(&file), WorkerSource::Variable));
+        assert_eq!(search_in_dirs(&name, std::slice::from_ref(&open)), None);
+        // The README's layout: workers below the profile's `.zkminer` (here the test's own home).
+        let home = dirs::home_dir().unwrap();
+        let provers = home.join(".zkminer").join("provers");
+        std::fs::create_dir_all(&provers).unwrap();
+        let ours = provers.join(format!("zkminer-trust-layout-{}.exe", std::process::id()));
+        std::fs::write(&ours, b"").unwrap();
+        let found = worker_refusal(&ours);
+        let _ = std::fs::remove_file(&ours);
+        assert_eq!(found, None, "the README layout below {}", home.display());
+    }
+
+    /// Windows: an SP1 worker brings the server builds and helpers shipped beside it and
+    /// `~/.sp1/bin` into its check, and one of them that others can write refuses the worker.
+    #[cfg(windows)]
+    #[test]
+    fn an_sp1_worker_is_held_to_the_rule_for_its_server_too() {
+        let layout = |open_lib: bool| {
+            let base = tempfile::tempdir().unwrap();
+            let lib = base.path().join("sp1-gpu-server-hip-lib");
+            std::fs::create_dir(&lib).unwrap();
+            for file in [
+                "zkminer-prove-sp1.exe",
+                "sp1-gpu-server-hip.exe",
+                "groth16_gpu_helper.exe",
+                "unrelated.txt",
+            ] {
+                std::fs::write(base.path().join(file), b"").unwrap();
+            }
+            if open_lib {
+                let out = std::process::Command::new("icacls")
+                    .arg(&lib)
+                    .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+            }
+            base
+        };
+        let clean = layout(false);
+        let worker = clean.path().join("zkminer-prove-sp1.exe");
+        let paths = sp1_server_paths(&worker);
+        for expected in [
+            "sp1-gpu-server-hip.exe",
+            "sp1-gpu-server-hip-lib",
+            "groth16_gpu_helper.exe",
+        ] {
+            assert!(paths.contains(&clean.path().join(expected)), "{paths:?}");
+        }
+        assert!(!paths.contains(&clean.path().join("unrelated.txt")));
+        assert!(sp1_server_paths(&clean.path().join("zkminer-prove-risc0-cuda.exe")).is_empty());
+        // Whatever stands above the temporary directory on this host is not this test's.
+        let before = worker_refusal(&worker);
+        let open = layout(true);
+        let why = worker_refusal(&open.path().join("zkminer-prove-sp1.exe")).unwrap();
+        assert!(
+            before.is_some() || why.starts_with("the SP1 server it runs: "),
+            "{why}"
+        );
+        assert!(why.contains("Authenticated Users (S-1-5-11)"), "{why}");
     }
 }

@@ -944,7 +944,12 @@ escape its executor:
   one Low worker from another (they are all the user at Low), so a directory per job cannot be
   kept from the others. A link planted there is removed as itself when the directory is emptied. Reach the GPU driver's kernel
   interface. It cannot read the key, the miner's memory or the journal, nor write a file a
-  Medium worker or the miner later runs. With the network it can also cut the miner off its RPC
+  Medium worker or the miner later runs: that holds where NTFS gives those files and directories
+  their implicit Medium label, so before the miner first starts a program it reads the label of
+  the program, the libraries beside it and every directory above it, and starts none that a Low
+  label (one an earlier build put on a directory named for workers to write in survives a changed
+  setting), a link others could re-point or a network drive leaves open (README: Install the
+  workers). With the network it can also cut the miner off its RPC
   without ending it (the host's ephemeral ports held open, or the uplink flooded), so nothing
   crashes and every held lock runs to a slash. The miner pages that (`PAGE: CHAIN-UNREACHABLE`),
   and once no chain read has succeeded for 10 minutes with locks held and workers running it counts

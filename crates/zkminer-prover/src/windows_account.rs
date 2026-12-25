@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub use zkminer_prover_protocol::trust::{
-    dacl_grantees, principal_name, replace_report, sid_string, Replacers, REPLACE_RIGHTS,
+    dacl_grantees, principal_name, replace_report, sid_string, Refusal, Replacers, REPLACE_RIGHTS,
     TRUSTED_WRITERS,
 };
 

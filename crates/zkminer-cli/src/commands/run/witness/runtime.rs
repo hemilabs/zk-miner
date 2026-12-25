@@ -1456,11 +1456,15 @@ impl WitnessRuntime {
         }
         let bin = |configured: Option<&Path>, name: &str| -> Result<PathBuf, String> {
             let p = paths::binary(configured, name).map_err(|e| format!("locating {name}: {e}"))?;
-            if p.is_file() {
-                Ok(p)
-            } else {
-                Err(format!("{} does not exist", p.display()))
+            if !p.is_file() {
+                return Err(format!("{} does not exist", p.display()));
             }
+            // Windows: held to the rule every program the miner starts is held to.
+            #[cfg(windows)]
+            if let Some(why) = zkminer_prover_protocol::trust::start_refusal(&p) {
+                return Err(format!("not running {}: {why}", p.display()));
+            }
+            Ok(p)
         };
         let binaries = (|| {
             Ok::<_, String>((
@@ -1561,6 +1565,16 @@ impl WitnessRuntime {
         };
         *lock(&self.sp1_execute_build) = None;
         let bin = match paths::binary(configured, paths::SP1_EXECUTE_BINARY) {
+            // Windows: held to the rule every program the miner starts is held to.
+            #[cfg(windows)]
+            Ok(bin)
+                if bin.is_file()
+                    && zkminer_prover_protocol::trust::start_refusal(&bin).is_some() =>
+            {
+                let why = zkminer_prover_protocol::trust::start_refusal(&bin).unwrap_or_default();
+                unserved(&format!("not running {}: {why}", bin.display()));
+                return None;
+            }
             Ok(bin) if bin.is_file() => bin,
             Ok(bin) => {
                 unserved(&format!("{} does not exist", bin.display()));
