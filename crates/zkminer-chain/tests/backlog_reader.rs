@@ -54,7 +54,7 @@ impl Chain {
             "transactionsRoot": z, "receiptsRoot": z,
             "logsBloom": format!("0x{}", "00".repeat(256)),
             "difficulty": "0x0", "number": format!("0x{n:x}"), "gasLimit": "0x1c9c380",
-            "gasUsed": "0x0", "timestamp": format!("0x{:x}", 1_800_000_000 + 12 * n),
+            "gasUsed": "0x0", "timestamp": format!("0x{:x}", 1_800_000_000u64.wrapping_add(12u64.wrapping_mul(n))),
             "extraData": "0x", "mixHash": z, "nonce": "0x0000000000000000",
             "baseFeePerGas": "0xfe", "transactions": [], "uncles": [],
         })
@@ -314,4 +314,24 @@ async fn a_long_lag_or_a_non_op_endpoint_reads_as_unknown() {
     let r = BacklogReader::default().read(&client).await;
     assert_eq!(r.backlog, Backlog::Unknown);
     assert!(r.note.as_deref().unwrap().contains("l1GasUsed"), "{r:?}");
+}
+
+/// Block numbers at the top of their range (no chain has them: a lying or broken endpoint). The
+/// window between them is empty and `safe + 1` does not exist: the reader says unknown, where the
+/// sum used to wrap to block 0 and the reader to list every block number there is.
+#[tokio::test]
+async fn block_numbers_at_the_top_of_their_range_read_as_unknown() {
+    let (chain, client) = setup(u64::MAX, u64::MAX).await;
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        BacklogReader::default().read(&client),
+    )
+    .await
+    .expect("the read ends");
+    assert_eq!(read.backlog, Backlog::Unknown);
+    assert!(
+        read.note.as_deref().unwrap().contains("out of range"),
+        "{read:?}"
+    );
+    assert!(chain.lock().unwrap().receipts_for.is_empty());
 }

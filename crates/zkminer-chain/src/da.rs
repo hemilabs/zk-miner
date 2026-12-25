@@ -556,6 +556,12 @@ impl BacklogReader {
                 ),
             );
         }
+        // The first unposted block. A safe head at the top of its range (no chain has one: a lying or
+        // broken endpoint) has none: `safe + 1` would wrap to block 0, and the ranges below to every
+        // block number there is.
+        let Some(unposted_from) = lag.safe.checked_add(1) else {
+            return unknown(r, format!("safe block {} is out of range", lag.safe));
+        };
         let mut cache = self.cache.lock().await;
         // Posted blocks no longer count; a changed head is a reorg.
         cache.retain(|n, _| *n > lag.safe);
@@ -566,7 +572,7 @@ impl BacklogReader {
         {
             cache.clear();
         }
-        let mut missing: Vec<u64> = (lag.safe + 1..=lag.head)
+        let mut missing: Vec<u64> = (unposted_from..=lag.head)
             .filter(|n| !cache.contains_key(n))
             .collect();
         // The new blocks must extend the cached ones.
@@ -584,7 +590,7 @@ impl BacklogReader {
                     Ok(Some(b)) if b.header.parent_hash == cached => {}
                     Ok(Some(_)) => {
                         cache.clear();
-                        missing = (lag.safe + 1..=lag.head).collect();
+                        missing = (unposted_from..=lag.head).collect();
                     }
                     Ok(None) => return unknown(r, format!("block {first} not served")),
                     Err(e) => return unknown(r, format!("block {first} read failed: {e:#}")),
@@ -619,7 +625,7 @@ impl BacklogReader {
             );
         }
         let mut sum: u64 = 0;
-        for n in lag.safe + 1..=lag.head {
+        for n in unposted_from..=lag.head {
             match cache.get(&n) {
                 Some(b) => {
                     if let Some(why) = &b.unreadable {
