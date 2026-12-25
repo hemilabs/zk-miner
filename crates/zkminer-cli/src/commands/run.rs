@@ -18888,6 +18888,9 @@ async fn process_job_lifecycle(
     // Counted once a worker accepts the proof (its `Started`), until the proof ends, however it
     // ends.
     let prove_start = ProveStart::new(journal, job_id);
+    // A start whose save failed is saved again on a clock too, not only on the worker's progress
+    // reports: an execute sends none for minutes.
+    ProveStart::save_again_every(&prove_start, PROVE_START_SAVE_RETRY);
 
     let pool = zkminer_prover::engine::worker_pool()
         .ok_or_else(|| anyhow::anyhow!("no worker pool available"))?;
@@ -25830,6 +25833,22 @@ impl ProveStart {
         }
     }
 
+    /// Calls [`Self::save_again`] every `every` until the proof start is dropped (the task holds
+    /// it only weakly). Needs a Tokio runtime.
+    fn save_again_every(start: &Arc<Self>, every: Duration) {
+        let start = Arc::downgrade(start);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(start) = start.upgrade() else {
+                    return;
+                };
+                // A few kilobytes, at most every `every`, as the lifecycle's other journal saves.
+                start.save_again();
+            }
+        });
+    }
+
     /// The proof completed: the runs that ended in the middle of this job's earlier proofs no
     /// longer count either.
     fn completed(&self) {
@@ -27316,6 +27335,33 @@ mod tests {
 
     /// A proof start whose save failed is saved again as the proof goes on, once the journal can
     /// be written: a crash after that counts towards the crash-loop limit.
+    #[test]
+    fn a_proof_start_that_could_not_be_saved_is_saved_again_on_a_clock() {
+        let _serial = JOURNAL_SAVE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let job = B256::repeat_byte(0x51);
+        let journal = journal_with(job);
+        TEST_JOURNAL_SAVES.set(Some(false));
+        let start = ProveStart::new(&journal, job);
+        start.count_now();
+        assert!(start.unsaved.lock().unwrap().is_some());
+        rt.block_on(async {
+            ProveStart::save_again_every(&start, Duration::from_millis(5));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(start.unsaved.lock().unwrap().is_some(), "still unwritable");
+            // No progress report arrives: the clock alone saves it once the journal can be written.
+            TEST_JOURNAL_SAVES.set(Some(true));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        });
+        assert!(start.unsaved.lock().unwrap().is_none(), "saved");
+        drop(start);
+        TEST_JOURNAL_SAVES.set(None);
+    }
+
+    /// A proof start whose save failed is saved again on its next progress report.
     #[test]
     fn a_proof_start_that_could_not_be_saved_is_saved_again() {
         let _serial = JOURNAL_SAVE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
