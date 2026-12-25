@@ -121,6 +121,39 @@ pub enum ClientError {
     /// more than the broker takes. Nothing was written and the channel is as it was.
     #[error("the request was not sent: {0}")]
     TooLarge(String),
+    /// The broker answered its self-test as another build's: it speaks another version of the
+    /// control channel than this miner (`zkminer_witness::ipc::CONTROL_VERSION`), 0 when it is
+    /// from before it reported one.
+    #[error(
+        "the witness broker is not from this miner's build (its control channel is version \
+         {broker}, the miner's {}): it would not take every request as the miner means it. \
+         Install the zkminer-witness-broker that came with this zkminer (beside it, or where \
+         [broker] binary points) and restart the miner",
+        zkminer_witness::ipc::CONTROL_VERSION
+    )]
+    Version { broker: u32 },
+}
+
+/// What the broker's answer to `SelfTest` is to the miner: its checks, if the broker is of this
+/// build's control version; an error otherwise, on which no witness job is served (the miner
+/// and the broker ship together, and a mismatched pair fails here, at the start, with what to
+/// do, rather than later and silently).
+fn self_test_answer(response: ControlResponse) -> Result<SelfTestResult, ClientError> {
+    match response {
+        ControlResponse::SelfTest {
+            ok,
+            checks,
+            control_version,
+        } if control_version == zkminer_witness::ipc::CONTROL_VERSION => {
+            Ok(SelfTestResult { ok, checks })
+        }
+        ControlResponse::SelfTest {
+            control_version, ..
+        } => Err(ClientError::Version {
+            broker: control_version,
+        }),
+        _ => Err(ClientError::Protocol),
+    }
 }
 
 #[cfg(unix)]
@@ -944,12 +977,14 @@ impl BrokerClient {
         }
     }
 
+    /// The broker's self-test, from a broker of this miner's build: one that reports another
+    /// control version (or none) is an error ([`ClientError::Version`]), whatever its checks say.
     pub async fn self_test(&self) -> Result<SelfTestResult, ClientError> {
         match self
             .call(ControlRequest::SelfTest, None, SELF_TEST_TIMEOUT)
             .await?
         {
-            (ControlResponse::SelfTest { ok, checks }, None) => Ok(SelfTestResult { ok, checks }),
+            (response, None) => self_test_answer(response),
             _ => Err(ClientError::Protocol),
         }
     }
@@ -1079,6 +1114,55 @@ async fn read_loop(
     }
     // Closed or cut off: every waiter sees its channel close.
     pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use zkminer_witness::ipc::{decode_control, CONTROL_VERSION};
+
+    /// A broker of this build passes with its checks; one from before the version was reported
+    /// (its answer as it was written then), or of any other version, is refused whatever its
+    /// checks say, in words that name the binary to replace.
+    #[test]
+    fn a_broker_of_another_build_fails_its_self_test() {
+        let answer = |control_version| ControlResponse::SelfTest {
+            ok: true,
+            checks: vec![(SelfTestCheck::SeccompActive, true)],
+            control_version,
+        };
+        let r = self_test_answer(answer(CONTROL_VERSION)).unwrap();
+        assert!(r.ok && r.checks.len() == 1);
+        let old: ControlResponse =
+            decode_control(br#"{"type":"self_test","ok":true,"checks":[["seccomp_active",true]]}"#)
+                .unwrap();
+        for (response, version) in [
+            (old, 0),
+            (answer(0), 0),
+            (answer(CONTROL_VERSION + 1), CONTROL_VERSION + 1),
+        ] {
+            let e = self_test_answer(response).unwrap_err();
+            assert!(
+                matches!(e, ClientError::Version { broker } if broker == version),
+                "{e:?}"
+            );
+            let text = e.to_string();
+            for part in [
+                format!("version {version}, the miner's {CONTROL_VERSION}"),
+                "zkminer-witness-broker that came with this zkminer".to_string(),
+                "[broker] binary".to_string(),
+                "restart the miner".to_string(),
+            ] {
+                assert!(text.contains(&part), "{part}: {text}");
+            }
+            assert!(!text.contains("  "), "{text}");
+        }
+        // Any other answer is the protocol error it was.
+        assert!(matches!(
+            self_test_answer(ControlResponse::Provisioned { ok: Vec::new() }),
+            Err(ClientError::Protocol)
+        ));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1686,6 +1770,37 @@ mod tests {
             client.check_provisioned(Vec::new()).await.unwrap(),
             Vec::<bool>::new()
         );
+        fake.await.unwrap();
+    }
+
+    /// A broker from another build answers its self-test with no control version: the client
+    /// fails the self-test with what to do, without counting it against the broker, and takes
+    /// the same answer from a broker of its own build.
+    #[tokio::test]
+    async fn a_self_test_from_another_builds_broker_is_an_error() {
+        let (client, broker) = pair();
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                for control_version in [0, zkminer_witness::ipc::CONTROL_VERSION] {
+                    let (msg, _) = request(&broker).await;
+                    assert_eq!(msg.body, ControlRequest::SelfTest);
+                    let body = ControlResponse::SelfTest {
+                        ok: true,
+                        checks: Vec::new(),
+                        control_version,
+                    };
+                    answer(&broker, msg.id, body, None).await.unwrap();
+                }
+            }
+        });
+        let r = client.self_test().await;
+        assert!(
+            matches!(r, Err(ClientError::Version { broker: 0 })),
+            "{r:?}"
+        );
+        assert!(client.violation().is_none());
+        assert!(client.self_test().await.unwrap().ok);
         fake.await.unwrap();
     }
 }
@@ -2381,5 +2496,36 @@ mod tests_windows {
             "registered after the end: killed at once"
         );
         assert_eq!(killed.load(Ordering::SeqCst), 2);
+    }
+
+    /// A broker from another build answers its self-test with no control version: the client
+    /// fails the self-test with what to do, without counting it against the broker, and takes
+    /// the same answer from a broker of its own build.
+    #[tokio::test]
+    async fn a_self_test_from_another_builds_broker_is_an_error() {
+        let (client, broker) = pair();
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                for control_version in [0, zkminer_witness::ipc::CONTROL_VERSION] {
+                    let (msg, _) = request(&broker).await;
+                    assert_eq!(msg.body, ControlRequest::SelfTest);
+                    let body = ControlResponse::SelfTest {
+                        ok: true,
+                        checks: Vec::new(),
+                        control_version,
+                    };
+                    answer(&broker, msg.id, body, None).await.unwrap();
+                }
+            }
+        });
+        let r = client.self_test().await;
+        assert!(
+            matches!(r, Err(ClientError::Version { broker: 0 })),
+            "{r:?}"
+        );
+        assert!(client.violation().is_none());
+        assert!(client.self_test().await.unwrap().ok);
+        fake.await.unwrap();
     }
 }

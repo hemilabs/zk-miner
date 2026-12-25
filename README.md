@@ -284,7 +284,9 @@ directory on your `PATH` such as `/usr/local/bin`), with the four witness binari
 `zkminer-witness-sandbox-probe`, `zkminer-witness-builder`, `zkminer-witness-broker` and
 `zkminer-prove-risc0-cpu` (and `zkminer-prove-sp1` again, for SP1 witness jobs). A miner serving
 witness jobs looks for them in its own directory, and without them serves none, saying which is
-missing.
+missing. Replace them together with `zkminer` when you upgrade: a `zkminer-witness-broker` of
+another build fails its self-test, and no witness job is served until it is the miner's own
+(`PAGE: WITNESS-DISABLED` says so).
 
 **Keep programs and secrets apart (Linux).** `~/.zkminer` itself holds the miner's own files (the
 key file, `config.toml`, `.env`, the lock journal, the logs). A worker that has run a requester's

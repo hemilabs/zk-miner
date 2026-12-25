@@ -1094,7 +1094,12 @@ no second one):
   socket the connector hands it for its first endpoint while `TCP_NODELAY` works, and that the
   connector refuses an index past the configuration; and, in the
   miner, that the connector refuses an address outside every role entry, a private address (public
-  mode) and a malformed request.
+  mode) and a malformed request. With its answer the broker reports the version of the control
+  channel it speaks. The miner and the broker ship together, and a broker of another build may
+  take a request otherwise than the miner means it (one from before long refreshes were sent in
+  parts would keep only the last part as the host's refused prefixes), so the miner fails the
+  self-test of a broker that reports another version, or none, and serves no witness job with
+  it: `PAGE: WITNESS-DISABLED` says to install the `zkminer-witness-broker` the miner came with.
 - **Keys** (`key_file`) travel only over `https` in public mode. In developer mode they may also
   go over `http` to an IP literal that is **not global** and is loopback or inside the endpoint's
   own `cidrs` (a global literal is never "the operator's own wire", whatever its `cidrs`).

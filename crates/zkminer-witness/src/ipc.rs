@@ -53,6 +53,14 @@ pub const REFRESH_ENTRIES_PER_FRAME: usize = 1_000;
 /// The most entries a whole `RefreshPrefixes` may carry, over all its parts: what the broker holds
 /// for the miner, and what its floor then compares every connection against.
 pub const MAX_REFRESH_ENTRIES: usize = 16_000;
+/// The version of the control channel, which a broker reports with its `SelfTest` answer and the
+/// miner requires to be its own before it serves a witness job
+/// (`zkminer_witness_broker::client::BrokerClient::self_test`): the two ship together, and a
+/// request one of them understands otherwise than the other is not always refused.
+/// 1: `RefreshPrefixes` in parts (`part`, `more`). A broker from before reports no version (read
+/// as 0), ignores both fields and takes every part for a whole list, so that its floor would end
+/// up with the last part only.
+pub const CONTROL_VERSION: u32 = 1;
 /// The fd at which the broker finds its end of the control socketpair.
 pub const BROKER_CONTROL_FD: i32 = 3;
 /// The fd at which the broker finds its end of the socketpair to the miner's connector, which
@@ -437,6 +445,9 @@ pub enum ControlResponse {
     SelfTest {
         ok: bool,
         checks: Vec<(SelfTestCheck, bool)>,
+        /// The broker's [`CONTROL_VERSION`]; 0 from a broker built before it reported one.
+        #[serde(default)]
+        control_version: u32,
     },
     Error {
         code: ControlErrorCode,
@@ -671,11 +682,24 @@ mod tests {
         let st = ControlResponse::SelfTest {
             ok: false,
             checks: vec![(SelfTestCheck::LoopbackDenied, false)],
+            control_version: CONTROL_VERSION,
         };
         assert_eq!(
             decode_control::<ControlResponse>(&encode_control(&st)).unwrap(),
             st
         );
+        // A broker from before the version was reported: its answer still decodes, as version 0,
+        // which no miner takes for its own.
+        let old = br#"{"type":"self_test","ok":true,"checks":[["loopback_denied",true]]}"#;
+        assert_eq!(
+            decode_control::<ControlResponse>(old).unwrap(),
+            ControlResponse::SelfTest {
+                ok: true,
+                checks: vec![(SelfTestCheck::LoopbackDenied, true)],
+                control_version: 0,
+            }
+        );
+        const _: () = assert!(CONTROL_VERSION != 0);
         assert!(decode_control::<ControlResponse>(
             br#"{"type":"self_test","ok":true,"checks":[["made_up",true]]}"#
         )

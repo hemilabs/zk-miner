@@ -281,7 +281,11 @@ pub(crate) async fn run(b: &Broker) -> ControlResponse {
             )),
     ));
     let ok = checks.iter().all(|(_, passed)| *passed);
-    ControlResponse::SelfTest { ok, checks }
+    ControlResponse::SelfTest {
+        ok,
+        checks,
+        control_version: zkminer_witness::ipc::CONTROL_VERSION,
+    }
 }
 
 /// Windows: the process runs in an AppContainer (reported as [`SelfTestCheck::LandlockActive`]; see
