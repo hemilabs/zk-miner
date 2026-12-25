@@ -1289,13 +1289,19 @@ Worth knowing:
   `~/.zkminer`), narrows the container further. Restart in place with
   `docker exec <container> zkminer stop --keep-locks` (not `--wait`, which ends with the
   container); for a new image, start the new container on the same volume promptly. On
-  Windows, the workers have consoles of their own, so Ctrl+C reaches only the miner.
-  Closing the console window gives the miner only seconds, so it stops as keep-locks: the locks
-  stay held for the next start (a lock too close to its deadline is released), and its workers end
-  with it. A dashboard that can no longer draw (its console's host process was ended, which sends
-  no event, or it failed) does not stop the miner on Windows: it carries on without it as a
-  headless miner would, mining and driving its locks, and pages `DASHBOARD-GONE`; stop it with
-  `zkminer stop`. With Low-integrity workers the miner labels its console's host as it labels
+  Windows, the workers have consoles of their own, so Ctrl+C reaches only the miner. In a console
+  you sit at (not a service), Ctrl+C is also the copy key (Windows Terminal sends it whenever
+  nothing is selected; copy with Ctrl+Shift+C), so there the ladder goes only as fast as you
+  deliberately take it: the first Ctrl+C or Ctrl+Break keeps the locks when any are held (a drain
+  when none are; for a drain with locks held, run `zkminer stop`), presses less than a second
+  apart count as one, and releasing the locks, then a force exit, each take another press between
+  3 and 30 s after the miner said so. A service wrapper's Ctrl+C only ever drains, however often
+  it comes. Closing the console window gives the miner only seconds, so it stops as keep-locks:
+  the locks stay held for the next start (a lock too close to its deadline is released), and its
+  workers end with it. A dashboard that can no longer draw (its console's host process was ended,
+  which sends no event, or it failed) does not stop the miner on Windows: it carries on without it
+  as a headless miner would, mining and driving its locks, and pages `DASHBOARD-GONE`; stop it
+  with `zkminer stop`. With Low-integrity workers the miner labels its console's host as it labels
   itself, so that no worker can end it. A classic console window (Console Host) holds a program's
   output while a selection is open, and one click in the window opens one: the miner turns
   QuickEdit off while it runs and puts it back as it exits. On any OS a console that takes no

@@ -4,7 +4,17 @@
 //! - Ctrl+C / Ctrl+Break: a person at the console, who can escalate. 1st DRAIN (stop claiming,
 //!   let in-flight proofs finish), 2nd ABANDON (release what can be released), 3rd force exit. In
 //!   the dashboard, Ctrl+C is a key (raw mode) that asks how to stop, like `q`; Ctrl+Break is still
-//!   a signal, and starts DRAIN. During a keep-locks stop, stage 2 keeps the locks.
+//!   a signal, and starts DRAIN. During a keep-locks stop, stage 2 keeps the locks. That ladder is
+//!   for what sends the miner its interrupts on purpose: a script. Under a service logon every
+//!   interrupt is a drain request that never escalates (`interrupt_is_drain_request`: a service
+//!   manager sends one Ctrl+C at every stop of the service).
+//! - At a console a person is at (stdin a console, not a service), Ctrl+C is also the copy key: in
+//!   Windows Terminal it interrupts whenever nothing is selected, and a habit of pressing it twice
+//!   used to drain the miner and then release every held lock at its penalty. There the ladder goes
+//!   only as fast as the operator deliberately takes it ([`console_press`]): the first interrupt
+//!   keeps the locks when any are held (a drain when none are), and says that the next step
+//!   (abandon, then force exit) needs another press between [`AGAIN_AFTER`] and [`AGAIN_WITHIN`]
+//!   after that message was shown; presses closer together than [`SAME_PRESS`] are one.
 //! - Closing the console window: nobody is there to press anything, and Windows ends the process
 //!   seconds later (tokio's handler holds it until then), enough for one release at most. A
 //!   keep-locks stop: the locks stay for the next start (as when a close killed the miner
@@ -27,7 +37,169 @@
 //! closing the window stranded every held lock until the next start.
 
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use zkminer_tui::state::SharedState;
+
+/// Interrupts closer together than this are one press: a copy chord pressed twice, a key held.
+const SAME_PRESS: Duration = Duration::from_secs(1);
+/// At a console the next step needs a press at least this long after the operator was told of
+/// it...
+const AGAIN_AFTER: Duration = Duration::from_secs(3);
+/// ...and at most this long after; another press only tells it again.
+const AGAIN_WITHIN: Duration = Duration::from_secs(30);
+
+/// What an interrupt does at a console a person is at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Press {
+    /// Nothing: the same press as the one before it.
+    Ignore,
+    /// Stop: keep the locks when any are held, else drain.
+    Begin,
+    /// Say what the next press does, and when it counts.
+    Explain,
+    /// The next step: abandon, then force exit.
+    Escalate,
+}
+
+/// What an interrupt at `now` does at a console a person is at, given the interrupt before it
+/// (`last`), when the operator was last told what the next press does and whether that message
+/// has been shown (`told`), and whether a stop is under way (`stopping`): the same press within
+/// [`SAME_PRESS`] of the one before; the next step only between [`AGAIN_AFTER`] and
+/// [`AGAIN_WITHIN`] after a message that was shown; else, once a stop is under way, the
+/// explanation again.
+fn console_press(
+    last: Option<Instant>,
+    told: Option<(Instant, bool)>,
+    stopping: bool,
+    now: Instant,
+) -> Press {
+    if last.is_some_and(|l| now.saturating_duration_since(l) < SAME_PRESS) {
+        return Press::Ignore;
+    }
+    match told {
+        Some((at, true))
+            if (AGAIN_AFTER..=AGAIN_WITHIN).contains(&now.saturating_duration_since(at)) =>
+        {
+            Press::Escalate
+        }
+        Some(_) => Press::Explain,
+        None if stopping => Press::Explain,
+        None => Press::Begin,
+    }
+}
+
+/// What the operator is told after an interrupt at a console: what the next press does (`next`)
+/// and when it counts, with the key to press (`key`).
+fn next_press_text(key: &str, next: &str) -> String {
+    format!(
+        "Press {key} again, no sooner than {} s and no later than {} s from now, {next}; presses \
+         closer together count as one.",
+        AGAIN_AFTER.as_secs(),
+        AGAIN_WITHIN.as_secs()
+    )
+}
+
+/// The state of a console's interrupts ([`console_press`]).
+#[derive(Default)]
+struct ConsoleLadder {
+    last: Option<Instant>,
+    /// When the operator was last told what the next press does, and that message's place in the
+    /// console queue (`crate::console::written_through`; `None`: it was dropped, never shown).
+    told: Option<(Instant, Option<u64>)>,
+}
+
+/// `msg`, as `run::shutdown_say` says it, and its place in the console queue to tell when it has
+/// been shown: on the dashboard's panel it is drawn within a second (`Some(0)`).
+async fn say_placed(state: &SharedState, msg: String) -> Option<u64> {
+    if super::run::tui_up() {
+        super::run::shutdown_say(state, msg).await;
+        Some(0)
+    } else {
+        crate::console::out_line_placed(&msg)
+    }
+}
+
+/// Whether the journal holds a lock a stop could keep or release (a live one).
+fn locks_held() -> bool {
+    let now = zkminer_chain::client::chain_now_floor();
+    crate::journal::JobJournal::peek()
+        .iter()
+        .any(|e| e.lock_deadline == 0 || e.lock_deadline > now)
+}
+
+/// An interrupt at a console a person is at ([`console_press`]).
+async fn console_interrupt(
+    sig_tx: &tokio::sync::watch::Sender<u8>,
+    state: &SharedState,
+    ladder: &mut ConsoleLadder,
+) {
+    let now = Instant::now();
+    let stage = *sig_tx.borrow();
+    let told = ladder
+        .told
+        .map(|(at, place)| (at, place.is_some_and(crate::console::written_through)));
+    let press = console_press(ladder.last, told, stage >= 1, now);
+    ladder.last = Some(now);
+    // On the dashboard Ctrl+C is a key: only Ctrl+Break reaches here.
+    let key = if super::run::tui_up() {
+        "Ctrl+Break"
+    } else {
+        "Ctrl+C"
+    };
+    let release = "to release the locks held now instead (abandon: a penalty of 5-30% of each)";
+    let force = "to force an exit (it stops waiting for the releases to land)";
+    let next = match press {
+        Press::Ignore => return,
+        Press::Begin => {
+            {
+                let mut st = state.write().await;
+                st.shutdown_requested = true;
+                st.paused = true;
+            }
+            if locks_held() && !super::run::watch_only() {
+                let _ = super::run::apply_stop_request(
+                    zkminer_tui::state::StopMode::KeepLocks,
+                    sig_tx,
+                    state,
+                )
+                .await;
+            } else {
+                super::run::shutdown_say(
+                    state,
+                    "\nDRAINING — finishing in-flight proofs, no new claims.",
+                )
+                .await;
+                super::run::raise_stage(sig_tx, 1);
+            }
+            release
+        }
+        Press::Escalate if stage >= 2 => super::run::force_exit(),
+        Press::Escalate => {
+            match super::run::begin_abandon() {
+                Ok(()) => {
+                    super::run::shutdown_say(
+                        state,
+                        "\nABANDONING — releasing jobs, nearest deadline first...",
+                    )
+                    .await
+                }
+                Err(why) => super::run::shutdown_say(state, why).await,
+            }
+            super::run::raise_stage(sig_tx, 2);
+            force
+        }
+        Press::Explain if stage >= 2 => force,
+        Press::Explain => release,
+    };
+    let mut text = next_press_text(key, next);
+    if key == "Ctrl+C" {
+        text.push_str(
+            " (In Windows Terminal, Ctrl+C with nothing selected is this key: copy with \
+             Ctrl+Shift+C.)",
+        );
+    }
+    ladder.told = Some((now, say_placed(state, text).await));
+}
 
 /// Which console event arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,8 +245,36 @@ fn interrupt_is_drain_request(service: bool, event: Event) -> bool {
     service && event == Event::Interrupt
 }
 
-/// Install the console handlers now and drive the shutdown ladder on `sig_tx`.
+/// Install the console handlers now and drive the shutdown ladder on `sig_tx`: at a console a
+/// person is at (stdin a console, and not a service logon: a check that fails counts as a service,
+/// whose wrapper's one Ctrl+C must stay a drain), interrupts only as the operator deliberately
+/// takes them ([`console_press`]).
 pub(crate) fn spawn(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState) {
+    spawn_ladder(sig_tx, state, at_console());
+}
+
+/// Whether a person is at this process's console: stdin is a console, and this is not a service
+/// logon (a check that fails counts as one).
+fn at_console() -> bool {
+    static AT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && !zkminer_prover::windows_account::is_service_logon().unwrap_or(true)
+    })
+}
+
+/// What the first Ctrl+C does, for the headless miner's first line.
+pub(crate) fn first_interrupt_does() -> &'static str {
+    if at_console() {
+        "it keeps the locks held for the next start; `zkminer stop` finishes the jobs in flight \
+         first instead"
+    } else {
+        "it finishes the jobs in flight first"
+    }
+}
+
+/// [`spawn`], at a console a person is at or not (`at_console`).
+fn spawn_ladder(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState, at_console: bool) {
     use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
     let service = zkminer_prover::windows_account::is_service_logon().unwrap_or(false);
     // Registered here, synchronously, so an event that arrives before the task first polls is
@@ -98,6 +298,7 @@ pub(crate) fn spawn(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState) 
     // The task holds `sig_tx` for the life of the process: dropping it would read as "shut down now".
     tokio::spawn(async move {
         let mut n = 0u8;
+        let mut console = ConsoleLadder::default();
         loop {
             let event = tokio::select! {
                 _ = recv_opt!(c) => Event::Interrupt,
@@ -115,6 +316,11 @@ pub(crate) fn spawn(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState) 
                     &state,
                 )
                 .await;
+                continue;
+            }
+            if event == Event::Interrupt && at_console {
+                console_interrupt(&sig_tx, &state, &mut console).await;
+                n = n.max(*sig_tx.borrow());
                 continue;
             }
             // From the stage the ladder is at, however it got there (the dashboard's quit prompt
@@ -264,6 +470,61 @@ mod tests {
         );
     }
 
+    /// At a console: the first press stops (keeping any locks); a second within a second is the
+    /// same press; the next step only between 3 and 30 s after a message that was shown; a press
+    /// too early, too late or after a message that was not shown only tells it again; a stop
+    /// begun elsewhere is explained first, never escalated by one press.
+    #[test]
+    fn at_a_console_the_ladder_goes_only_as_fast_as_the_operator_takes_it() {
+        use super::{console_press, Press};
+        let t0 = std::time::Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        assert_eq!(console_press(None, None, false, at(0.0)), Press::Begin);
+        // A copy chord pressed twice, a held key: one press.
+        assert_eq!(
+            console_press(Some(at(0.0)), Some((at(0.0), true)), true, at(0.4)),
+            Press::Ignore
+        );
+        // Too soon, but not the same press: told again.
+        assert_eq!(
+            console_press(Some(at(0.0)), Some((at(0.0), true)), true, at(2.0)),
+            Press::Explain
+        );
+        // Deliberate: the next step.
+        assert_eq!(
+            console_press(Some(at(0.0)), Some((at(0.0), true)), true, at(5.0)),
+            Press::Escalate
+        );
+        // The message was never shown (a console that took no output): told again.
+        assert_eq!(
+            console_press(Some(at(0.0)), Some((at(0.0), false)), true, at(5.0)),
+            Press::Explain
+        );
+        // Too late: told again, and that starts a new window.
+        assert_eq!(
+            console_press(Some(at(0.0)), Some((at(0.0), true)), true, at(31.0)),
+            Press::Explain
+        );
+        // A burst spread over seconds (a key held down) never escalates: each press is within a
+        // second of the one before it.
+        let mut last = at(0.0);
+        for step in 1..=50 {
+            let now = at(f64::from(step) * 0.1);
+            assert_eq!(
+                console_press(Some(last), Some((at(0.0), true)), true, now),
+                Press::Ignore
+            );
+            last = now;
+        }
+        // A stop begun elsewhere (`zkminer stop`, the dashboard): the first press only explains.
+        assert_eq!(console_press(None, None, true, at(0.0)), Press::Explain);
+        let text = super::next_press_text("Ctrl+C", "to force an exit");
+        assert!(
+            text.contains("3 s") && text.contains("30 s") && text.contains("force"),
+            "{text}"
+        );
+    }
+
     /// The stage arithmetic, both modes: the same values the unix task sends.
     #[test]
     fn stages_match_the_unix_ladder() {
@@ -289,7 +550,8 @@ mod tests {
             return;
         }
         let (tx, mut rx) = tokio::sync::watch::channel(0u8);
-        super::spawn(tx, zkminer_tui::state::new_shared_state());
+        // The ladder of what sends interrupts on purpose (a service wrapper, a script).
+        super::spawn_ladder(tx, zkminer_tui::state::new_shared_state(), false);
         println!("ready");
         loop {
             rx.changed().await.unwrap();

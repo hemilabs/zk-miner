@@ -1394,7 +1394,7 @@ mod stop_ladder_tests {
 /// starts.
 static WATCH_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn watch_only() -> bool {
+pub(crate) fn watch_only() -> bool {
     WATCH_ONLY.load(std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -7242,10 +7242,15 @@ pub async fn run(
     if headless {
         // Watch-only takes no stop requests (it may share a home with the real miner, which
         // `zkminer stop` would stop).
+        // Windows, at a console a person is at: the first Ctrl+C keeps the locks.
+        #[cfg(windows)]
+        let first = super::signals_windows::first_interrupt_does();
+        #[cfg(not(windows))]
+        let first = "it finishes the jobs in flight first";
         say_out(&format!(
-            "zkminer running in headless mode. Press Ctrl+C{} to stop (it finishes the jobs in \
-             flight first). SIGTERM (`kill`, `docker stop`, a plain systemd stop) releases every \
-             held job at once, at a 5-30% penalty each.",
+            "zkminer running in headless mode. Press Ctrl+C{} to stop ({first}). SIGTERM (`kill`, \
+             `docker stop`, a plain systemd stop) releases every held job at once, at a 5-30% \
+             penalty each.",
             if watch_only() {
                 ""
             } else {

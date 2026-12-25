@@ -10,8 +10,9 @@
 //! ([`out_line`], [`err_line`]) go through one bounded queue that a thread of its own writes out
 //! ([`ConsoleQueue`]): past its bound, lines are dropped and counted, and the count is written once
 //! output flows again. The log file and `pages.log` are not written through it, and keep every
-//! line. On Windows `zkminer run` also turns QuickEdit off for the run ([`quick_edit_off_for_run`]).
-//! [`before_exit`] writes out what is queued (for a bounded time) and puts the console's mode back.
+//! line. On Windows `zkminer run` also turns QuickEdit off for the run
+//! ([`quick_edit_off_for_run`]). [`before_exit`] writes out what is queued (for a bounded time)
+//! and puts the console's mode back.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -75,10 +76,13 @@ struct Shared {
     bytes: AtomicUsize,
     /// Lines dropped since the last one that got in.
     dropped: AtomicU64,
-    /// Lines that got in, and lines written out: what [`ConsoleQueue::flush`] waits on.
+    /// Lines that got in, and lines written out: what [`ConsoleQueue::flush`] waits on. A line's
+    /// count when it got in is its place in the queue ([`written_through`]).
     accepted: AtomicU64,
     written: Mutex<u64>,
     progress: Condvar,
+    /// Held across a line's send and its count, so the two are in the same order.
+    order: Mutex<()>,
 }
 
 /// Lines for the console, written out in order by a thread of their own. [`push`](Self::push)
@@ -106,6 +110,7 @@ impl ConsoleQueue {
             accepted: AtomicU64::new(0),
             written: Mutex::new(0),
             progress: Condvar::new(),
+            order: Mutex::new(()),
         });
         let sinks = Arc::new(Mutex::new(Sinks { out, err }));
         let (tx, rx) = sync_channel::<Item>(lines.max(1));
@@ -129,8 +134,10 @@ impl ConsoleQueue {
         }
     }
 
-    /// Queue `bytes` (one or more whole lines) for `stream`. Never waits.
-    pub fn push(&self, stream: Stream, bytes: Vec<u8>) {
+    /// Queue `bytes` (one or more whole lines) for `stream`. Never waits (but for the moment
+    /// another line's send takes). Its place in the queue when it got in, for [`Self::written`]
+    /// (0: written already), and `None` when it was dropped.
+    pub fn push(&self, stream: Stream, bytes: Vec<u8>) -> Option<u64> {
         let Some(tx) = &self.tx else {
             let item = Item {
                 stream,
@@ -141,7 +148,7 @@ impl ConsoleQueue {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .write(&item);
-            return;
+            return Some(0);
         };
         let shared = &self.shared;
         let len = bytes.len();
@@ -153,17 +160,16 @@ impl ConsoleQueue {
         {
             shared.bytes.fetch_sub(len, Ordering::AcqRel);
             shared.dropped.fetch_add(1, Ordering::AcqRel);
-            return;
+            return None;
         }
         let item = Item {
             stream,
             bytes,
             dropped_before: shared.dropped.swap(0, Ordering::AcqRel),
         };
+        let _order = shared.order.lock().unwrap_or_else(|p| p.into_inner());
         match tx.try_send(item) {
-            Ok(()) => {
-                shared.accepted.fetch_add(1, Ordering::AcqRel);
-            }
+            Ok(()) => Some(shared.accepted.fetch_add(1, Ordering::AcqRel) + 1),
             Err(TrySendError::Full(item) | TrySendError::Disconnected(item)) => {
                 shared.bytes.fetch_sub(len, Ordering::AcqRel);
                 // This one (unless it was only to tell of a count), and those it was to tell of.
@@ -171,8 +177,19 @@ impl ConsoleQueue {
                     item.dropped_before.saturating_add(u64::from(len > 0)),
                     Ordering::AcqRel,
                 );
+                None
             }
         }
+    }
+
+    /// Whether the line [`Self::push`] placed at `place` has been written out.
+    pub fn written(&self, place: u64) -> bool {
+        *self
+            .shared
+            .written
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            >= place
     }
 
     /// Wait until what was queued before this call is written out, for at most `timeout`; whether
@@ -231,7 +248,18 @@ fn run_queue() -> &'static ConsoleQueue {
 
 /// `line` and a line break on stdout, through the run's queue.
 pub fn out_line(line: &str) {
-    run_queue().push(Stream::Out, format!("{line}\n").into_bytes());
+    out_line_placed(line);
+}
+
+/// [`out_line`], and the line's place in the queue when it got in (`None`: dropped), which
+/// [`written_through`] tells when it has been written out.
+pub fn out_line_placed(line: &str) -> Option<u64> {
+    run_queue().push(Stream::Out, format!("{line}\n").into_bytes())
+}
+
+/// Whether the line [`out_line_placed`] placed at `place` has been written out.
+pub fn written_through(place: u64) -> bool {
+    place == 0 || QUEUE.get().is_some_and(|q| q.written(place))
 }
 
 /// `line` and a line break on stderr, through the run's queue.
@@ -528,11 +556,12 @@ pub(crate) mod tests {
 
     /// The same with an OS pipe nobody reads, as a service wrapper's stderr pipe is when it stalls
     /// (NSSM's on a full disk): once the pipe's buffer is full the queue's thread waits in its
-    /// write, every push still returns at once, and when the pipe is read again what fitted comes
-    /// out with the count of what did not.
+    /// write, every push still returns at once, and when the pipe is read again every line is
+    /// accounted for: written out, or counted in a note of dropped lines.
     #[test]
     fn a_pipe_nobody_reads_holds_no_producer() {
         use std::io::Read;
+        const LINES: u64 = 20_000;
         let (mut reader, writer) = std::io::pipe().unwrap();
         let queue: &'static ConsoleQueue = Box::leak(Box::new(ConsoleQueue::new(
             64,
@@ -540,24 +569,41 @@ pub(crate) mod tests {
             Box::new(std::io::sink()),
             Box::new(writer),
         )));
-        let line = format!("{}\n", "x".repeat(99));
+        let x = "x".repeat(99);
         let started = Instant::now();
         // 2 MB: far more than any pipe buffers.
-        for _ in 0..20_000 {
-            queue.push(Stream::Err, line.clone().into_bytes());
+        for _ in 0..LINES {
+            queue.push(Stream::Err, format!("{x}\n").into_bytes());
         }
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "a push waited for the pipe"
         );
-        let dropped = queue.shared.dropped.load(Ordering::Acquire);
-        assert!(dropped > 10_000, "{dropped}");
+        assert!(queue.shared.dropped.load(Ordering::Acquire) > 0);
         assert!(!queue.flush(Duration::from_millis(100)), "the pipe is full");
+        // Lines written out, and lines a note says were dropped, in `text`'s whole lines.
+        let tally = move |text: &str| {
+            let whole = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
+            whole.lines().fold((0u64, 0u64), |(shown, dropped), l| {
+                let noted = l
+                    .strip_prefix("zkminer: ")
+                    .and_then(|rest| rest.split(' ').next())
+                    .and_then(|n| n.parse::<u64>().ok());
+                match noted {
+                    Some(n) => (shown, dropped + n),
+                    None => (shown + u64::from(l.len() == 99), dropped),
+                }
+            })
+        };
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let mut got = Vec::new();
             let mut buf = [0u8; 65536];
-            while !String::from_utf8_lossy(&got).contains("line(s) of output were dropped") {
+            loop {
+                let (shown, dropped) = tally(&String::from_utf8_lossy(&got));
+                if shown + dropped >= LINES {
+                    break;
+                }
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => got.extend_from_slice(&buf[..n]),
@@ -567,12 +613,10 @@ pub(crate) mod tests {
         });
         assert!(queue.flush(Duration::from_secs(30)));
         let got = String::from_utf8(rx.recv_timeout(Duration::from_secs(30)).unwrap()).unwrap();
-        let note = got.lines().last().unwrap();
-        assert!(note.contains(&format!("{dropped} line(s)")), "{note}");
-        assert!(got
-            .lines()
-            .take(got.lines().count() - 1)
-            .all(|l| l == "x".repeat(99)));
+        let (shown, dropped) = tally(&got);
+        assert_eq!(shown + dropped, LINES, "every line written or counted");
+        assert!(shown > 0 && dropped > 0, "{shown} {dropped}");
+        assert!(got.lines().all(|l| l == x || l.starts_with("zkminer: ")));
     }
 
     /// QuickEdit off: the extended flags set (a change of QuickEdit needs them), every other flag
