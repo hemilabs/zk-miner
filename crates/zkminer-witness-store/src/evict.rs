@@ -6,11 +6,12 @@ use std::collections::{HashMap, HashSet};
 
 use alloy_primitives::{Address, B256};
 
-use crate::error::{Reject, StoreError, UnavailableKind};
+use crate::error::{FullReason, Reject, StoreError, UnavailableKind};
 use crate::fsutil::errc;
 use crate::layout::{b256_name, elf_name, parse_pin_name, version_name};
 use crate::store::{
-    BundleKey, BundleMeta, BundleRef, Inner, State, Store, TerminalProof, Usage, VersionInfo,
+    BundleKey, BundleMeta, BundleRef, Inner, PinStatus, State, Store, TerminalProof, Usage,
+    VersionInfo,
 };
 
 /// What [`Store::evict_to`] did.
@@ -184,10 +185,16 @@ impl Inner {
         Ok((info, removed.is_some()))
     }
 
-    /// Evicts `r` if it is still indexed and unprotected (re-checked under the lock), then the ELF
-    /// it leaves unreferenced. A removal something else refused before anything changed is skipped
-    /// and remembered ([`State::busy_versions`]).
-    fn evict_one(&self, st: &mut State, r: &BundleRef, pass: &mut Pass) -> Result<(), StoreError> {
+    /// Evicts `r` if it is still indexed and unprotected (re-checked under the lock), then (with
+    /// `collect`) the ELF it leaves unreferenced. A removal something else refused before anything
+    /// changed is skipped and remembered ([`State::busy_versions`]).
+    fn evict_one(
+        &self,
+        st: &mut State,
+        r: &BundleRef,
+        pass: &mut Pass,
+        collect: bool,
+    ) -> Result<(), StoreError> {
         let Some(info) = st.versions.get(r) else {
             return Ok(());
         };
@@ -209,10 +216,77 @@ impl Inner {
         if removed {
             pass.report.evicted.push(*r);
         }
-        if let Some(Ok(s)) = info.map(|i| i.record) {
+        if let Some(Ok(s)) = info.map(|i| i.record).filter(|_| collect) {
             self.collect_elfs_in(st, &[s.image_id], pass)?;
         }
         Ok(())
+    }
+
+    /// Makes room in `caller`'s share (`[retention] per_caller_bytes`) for a new version of `key` of
+    /// `room` bytes: evicts `caller`'s own versions, in the order `order` gives (asked only when
+    /// needed), until they and the new one fit. `Ok(true)` when they do, or when no share applies:
+    /// no cap set, or a key that is pinned (its new version is protected at once) or of a spared
+    /// job. `Ok(false)` when they cannot: the new version alone is over the share, eviction is not
+    /// enabled yet, or what holds the share is protected or held open by something else.
+    fn keep_caller_share(
+        &self,
+        st: &mut State,
+        key: &BundleKey,
+        caller: Address,
+        room: u64,
+        order: impl FnOnce(&State) -> Vec<BundleRef>,
+        collect: bool,
+    ) -> Result<bool, StoreError> {
+        let Some(cap) = st.caller_cap else {
+            return Ok(true);
+        };
+        if st.pin_status(key) != PinStatus::Unpinned || st.spared.contains(&key.job_id) {
+            return Ok(true);
+        }
+        let fits = |st: &State| st.caller_bytes(caller).saturating_add(room) <= cap;
+        if fits(st) {
+            return Ok(true);
+        }
+        if room > cap || !st.scan_complete {
+            return Ok(false);
+        }
+        let order = order(st);
+        let mut pass = Pass::new(st);
+        for r in &order {
+            if fits(st) || pass.stopped() {
+                break;
+            }
+            let of_caller = st
+                .versions
+                .get(r)
+                .is_some_and(|i| i.record.as_ref().is_ok_and(|s| s.caller == caller));
+            if of_caller {
+                self.evict_one(st, r, &mut pass, collect)?;
+            }
+        }
+        Ok(fits(st))
+    }
+
+    /// The share check of a version about to be published (`finish`, under the store lock, which
+    /// learns the caller from the record): evicts the caller's own versions, oldest block first,
+    /// leaving their ELFs to a later pass, and refuses with [`FullReason::CallerQuota`] when that
+    /// cannot make room.
+    pub(crate) fn keep_share_at_publish(
+        &self,
+        st: &mut State,
+        key: &BundleKey,
+        caller: Address,
+        bytes: u64,
+    ) -> Result<(), StoreError> {
+        let oldest_first = |st: &State| {
+            let by_block = |m: &BundleMeta| m.record.as_ref().map_or(0, |s| s.created_at_block);
+            rank(&st.metas(), &st.spared, &st.busy_versions, &by_block)
+        };
+        if self.keep_caller_share(st, key, caller, bytes, oldest_first, false)? {
+            Ok(())
+        } else {
+            Err(StoreError::RetentionFull(FullReason::CallerQuota))
+        }
     }
 
     /// [`Inner::collect_elfs`] within an eviction pass: an ELF whose removal something else holds
@@ -330,7 +404,7 @@ impl Store {
             if !short(&st)? || pass.stopped() {
                 break;
             }
-            inner.evict_one(&mut st, r, &mut pass)?;
+            inner.evict_one(&mut st, r, &mut pass, true)?;
         }
         if short(&st)? {
             inner.collect_elfs_in(&mut st, &held_before, &mut pass)?;
@@ -338,8 +412,57 @@ impl Store {
         pass.end(inner, &mut st, target_free_bytes)
     }
 
-    /// Bytes of retained versions per `BundleV1.caller` (readable versions; the per-caller cap of
-    /// plan §15.2 is applied by the miner to the bundles of Open jobs it may lock).
+    /// Sets each caller's share of the store (`[retention] per_caller_bytes`, plan §15.2): the most
+    /// bytes the cached versions of one caller (the requester a bundle's record names) may hold.
+    /// Only versions eviction may take count: pinned versions (held locks) and the jobs eviction
+    /// spares never do. A version whose publication would put its caller past the share first
+    /// evicts that caller's own cached versions, oldest first ([`crate::BundleWriter::finish`]), or
+    /// [`Store::begin_caller_bundle`] does so, lowest value first, before anything else is evicted
+    /// for it; when that cannot make room it is refused with [`FullReason::CallerQuota`] (nothing
+    /// is published). Until this is called there is no per-caller share.
+    pub fn set_per_caller_bytes(&self, bytes: u64) {
+        self.inner.state().caller_cap = Some(bytes);
+    }
+
+    /// Evicts `caller`'s own versions, lowest `value_fn` first, until its share has `room` for a
+    /// new version of `key`, before [`Store::begin_caller_bundle`] evicts anything else. Best
+    /// effort: when its share cannot be made here, [`crate::BundleWriter::finish`] decides with the
+    /// version's real size.
+    pub(crate) fn make_caller_room(
+        &self,
+        key: &BundleKey,
+        caller: Address,
+        room: u64,
+        value_fn: &dyn Fn(&BundleMeta) -> u64,
+    ) -> Result<(), StoreError> {
+        let inner = &self.inner;
+        inner.check_usable()?;
+        let (metas, spared, busy) = {
+            let st = inner.state();
+            match st.caller_cap {
+                Some(cap)
+                    if room <= cap
+                        && st.scan_complete
+                        && st.caller_bytes(caller).saturating_add(room) > cap => {}
+                _ => return Ok(()),
+            }
+            let metas: Vec<BundleMeta> = st
+                .metas()
+                .into_iter()
+                .filter(|m| m.caller() == Some(caller))
+                .collect();
+            (metas, st.spared.clone(), st.busy_versions.clone())
+        };
+        let order = rank(&metas, &spared, &busy, value_fn);
+        let mut st = inner.state();
+        inner.check_usable()?;
+        inner
+            .keep_caller_share(&mut st, key, caller, room, |_| order, true)
+            .map(drop)
+    }
+
+    /// Bytes of retained versions per `BundleV1.caller` (readable versions, pinned or not; the
+    /// share [`Store::set_per_caller_bytes`] keeps counts only the versions eviction may take).
     pub fn bytes_by_caller(&self) -> HashMap<Address, u64> {
         let st = self.inner.state();
         let mut m: HashMap<Address, u64> = HashMap::new();

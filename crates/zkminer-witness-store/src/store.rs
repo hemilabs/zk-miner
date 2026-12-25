@@ -363,6 +363,8 @@ pub(crate) struct State {
     /// ELFs whose removal an eviction pass found held by something else: later passes try them only
     /// once room is still short.
     pub busy_elfs: HashSet<B256>,
+    /// `[retention] per_caller_bytes` ([`Store::set_per_caller_bytes`]); `None`: no share.
+    pub caller_cap: Option<u64>,
 }
 
 impl State {
@@ -469,6 +471,35 @@ impl State {
         self.unknown_refs == 0
             && !self.elf_refs.contains_key(image_id)
             && !self.elf_holds.contains_key(image_id)
+    }
+
+    /// [`BundleMeta::protected`] for an indexed version, without building its meta.
+    pub(crate) fn protects(&self, r: &BundleRef) -> bool {
+        match self.pin_status(&r.key()) {
+            PinStatus::Unpinned => false,
+            PinStatus::Unreadable => true,
+            PinStatus::Pinned { version } => {
+                version == r.version
+                    || self
+                        .key_versions(&r.key())
+                        .next_back()
+                        .is_some_and(|(l, _)| l.version == r.version)
+            }
+        }
+    }
+
+    /// The bytes of `caller`'s versions that count against its share (`[retention]
+    /// per_caller_bytes`): readable versions naming it as their caller that eviction may take.
+    /// Protected versions (a pinned one, a held lock's) and those of spared jobs never count.
+    pub(crate) fn caller_bytes(&self, caller: Address) -> u64 {
+        self.versions
+            .iter()
+            .filter(|(r, info)| {
+                info.record.as_ref().is_ok_and(|s| s.caller == caller)
+                    && !self.spared.contains(&r.job_id)
+                    && !self.protects(r)
+            })
+            .fold(0u64, |n, (_, info)| n.saturating_add(info.usage.bytes))
     }
 
     /// Drops what eviction remembered as held for versions no longer indexed and ELFs no longer

@@ -191,6 +191,11 @@ pub enum FullReason {
     QuotaInodes,
     #[error("free-space floor")]
     FreeSpaceFloor,
+    /// The new version would put its caller's cached versions past their share
+    /// (`[retention] per_caller_bytes`, [`crate::Store::set_per_caller_bytes`]), and evicting
+    /// the caller's own could not make room.
+    #[error("per-caller quota")]
+    CallerQuota,
     #[error("filesystem full (ENOSPC/EDQUOT)")]
     Filesystem,
 }

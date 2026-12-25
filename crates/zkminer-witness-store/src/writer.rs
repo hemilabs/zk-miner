@@ -167,6 +167,28 @@ impl Store {
         self.begin_bundle(job_id, descriptor_hash, prover, max_w_bytes)
     }
 
+    /// [`Store::begin_bundle_evicting`] for a job of `caller` (the requester its record will name),
+    /// within its share of the store ([`Store::set_per_caller_bytes`]): when `caller`'s cached
+    /// versions and this one's room (`max_w_bytes` plus [`BUNDLE_JSON_ALLOWANCE`]) would pass the
+    /// share, `caller`'s own versions are evicted first (lowest `value_fn` first), and only then
+    /// anything else for room in the store, so another caller's bundles never go to make room in
+    /// this caller's share. [`BundleWriter::finish`] checks the share again with the version's real
+    /// size, and refuses it when the share cannot hold it.
+    pub fn begin_caller_bundle(
+        &self,
+        caller: Address,
+        job_id: B256,
+        descriptor_hash: B256,
+        prover: Address,
+        max_w_bytes: u64,
+        value_fn: &dyn Fn(&crate::BundleMeta) -> u64,
+    ) -> Result<BundleWriter, StoreError> {
+        let key = BundleKey::new(job_id, descriptor_hash, prover);
+        let room = max_w_bytes.saturating_add(BUNDLE_JSON_ALLOWANCE);
+        self.make_caller_room(&key, caller, room, value_fn)?;
+        self.begin_bundle_evicting(job_id, descriptor_hash, prover, max_w_bytes, value_fn)
+    }
+
     /// Starts a new version of `from`'s key whose `W` is `from`'s, shared by a hard link (never
     /// copied, never rewritten): for re-versioning a held lock after a journal divergence (plan
     /// §15.2, §15.3), always from the retained `W`. `from` is read as [`Store::read`] reads it, and
@@ -348,6 +370,11 @@ impl BundleWriter {
     /// parent), the directory is renamed to `v<n>`, and the key directory is fsynced. When this
     /// returns `Ok`, the version survives a crash. If that last fsync fails, the version is renamed
     /// back into `tmp/` (best effort), never indexed, and the store is poisoned.
+    ///
+    /// Before the rename the version must fit its caller's share ([`Store::set_per_caller_bytes`]):
+    /// the record's caller's own cached versions are evicted, oldest block first, until it does, and
+    /// [`StoreError::RetentionFull`] ([`crate::FullReason::CallerQuota`]) refuses it when they
+    /// cannot make room.
     pub fn finish(
         mut self,
         bundle: &BundleV1,
@@ -417,6 +444,10 @@ impl BundleWriter {
         // Publish under the store lock.
         let mut st = inner.state();
         inner.check_usable()?;
+        // Within its caller's share (a held lock's re-version is not a cached version).
+        if !self.exempt {
+            inner.keep_share_at_publish(&mut st, &self.key, bundle.caller, self.reserved.bytes)?;
+        }
         let elfs = inner.elfs()?;
         let elf = elf_name(&bundle.image_id);
         match elfs.stat_opt(&elf) {

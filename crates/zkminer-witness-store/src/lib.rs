@@ -94,7 +94,9 @@
 //! counts bytes admitted to concurrent writers but not yet written. What protects a held lock's
 //! stake (a pin, a post-lock failure's verdicts, a held lock's re-version by
 //! [`Store::begin_version_from`]) is never refused for the quota or the floor: only a full
-//! filesystem refuses it.
+//! filesystem refuses it. Each caller's cached versions also stay within its share
+//! ([`Store::set_per_caller_bytes`]): a version that would pass it evicts that caller's own first
+//! ([`Store::begin_caller_bundle`], [`BundleWriter::finish`]).
 //!
 //! # Concurrency
 //!
