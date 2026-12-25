@@ -391,6 +391,8 @@ pub struct UploaderPool {
     stats: Mutex<Stats>,
     funding: tokio::sync::Mutex<()>,
     reading: Mutex<Option<(Instant, Backlog)>>,
+    /// The last complete backlog reading, for when one is cut off ([`Self::backlog`]).
+    last_reading: Mutex<crate::da::LastReading>,
     /// One session per claim at a time: jobs sharing a claim (one statement) wait for the first
     /// one's fact instead of uploading a session each.
     claims: Mutex<HashMap<(Address, B256), ClaimGate>>,
@@ -584,6 +586,7 @@ impl UploaderPool {
             stats: Mutex::new(Stats::default()),
             funding: tokio::sync::Mutex::new(()),
             reading: Mutex::new(None),
+            last_reading: Mutex::new(crate::da::LastReading::default()),
             claims: Mutex::new(HashMap::new()),
             funded: Mutex::new(None),
             balances_seen: Mutex::new(vec![None; n as usize]),
@@ -2837,7 +2840,13 @@ impl UploaderPool {
         }
     }
 
-    /// A backlog reading at most a few seconds old.
+    /// A backlog reading at most a few seconds old. Read in the pacer's default lane, waiting at
+    /// most [`crate::da::FULFIL_DA_WAIT`]: the session's own transactions are a held lock's, but
+    /// its reading must neither take the held-lock lane's turn from a fulfil's (readings in one
+    /// lane take turns, and a cold window takes tens of seconds to read) nor hold the session on
+    /// such a window. A reading cut off gives way to the last complete one while that is recent
+    /// ([`crate::da::LastReading`]), else it is unknown (the deepest band); the rest of the window
+    /// is read in the background meanwhile.
     async fn backlog(&self) -> Backlog {
         {
             let r = self.reading.lock().unwrap_or_else(|p| p.into_inner());
@@ -2847,8 +2856,21 @@ impl UploaderPool {
                 }
             }
         }
-        let b = self.policy.backlog.read(&self.client).await.backlog;
-        *self.reading.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), b));
+        let fresh = crate::rpc_meter::with_lane(
+            crate::rpc_meter::Lane::Default,
+            self.policy
+                .backlog
+                .read_within(&self.client, crate::da::FULFIL_DA_WAIT),
+        )
+        .await;
+        let now = Instant::now();
+        let b = self
+            .last_reading
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .settle(fresh, now)
+            .backlog;
+        *self.reading.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, b));
         b
     }
 
@@ -3744,6 +3766,30 @@ mod stub_chain_tests {
         }
         let f = w.pool.refresh_funding(true).await.unwrap();
         assert_eq!((f.ready, f.stopped), (1, 0), "{f:?}");
+    }
+
+    /// The session's backlog reading goes out in the pacer's default lane, also from inside the
+    /// held-lock lane the session runs in: it never takes that lane's turn from a fulfil's reading.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sessions_backlog_reading_takes_the_default_lane() {
+        use crate::rpc_meter::{with_lane, Lane};
+        let reader = |p: &mut UploadPolicy| {
+            p.backlog = BacklogSource::Reader(Arc::new(crate::da::BacklogReader::default()))
+        };
+        let w = world_with(None, reader, |_, _| {}).await;
+        let before = w.client.rpc_lane_stats();
+        let b = with_lane(Lane::HeldLock, w.pool.backlog()).await;
+        assert_eq!(b, Backlog::Known(0));
+        let after = w.client.rpc_lane_stats();
+        assert_eq!(
+            after.dispatched(Lane::HeldLock),
+            before.dispatched(Lane::HeldLock),
+            "a request of the reading went out in the held-lock lane"
+        );
+        assert!(
+            after.dispatched(Lane::Default) >= before.dispatched(Lane::Default) + 2,
+            "{before:?} -> {after:?}"
+        );
     }
 
     /// The record of top-ups is there and cannot be read (another program holds it; here its path

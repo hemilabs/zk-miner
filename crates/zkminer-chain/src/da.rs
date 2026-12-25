@@ -976,6 +976,33 @@ pub fn block_da(receipts: &[serde_json::Value], number: u64) -> BlockDa {
     out
 }
 
+/// How old a complete backlog reading may be to stand in for one that was cut off
+/// ([`LastReading::settle`]): the backlog moves by blocks, not by seconds, and a reading this old
+/// is closer to the truth than "unknown".
+pub const STALE_READING: Duration = Duration::from_secs(120);
+
+/// The last complete reading of a caller that reads with a wait ([`BacklogSource::read_within`])
+/// and plans on what it reads (the session uploader's bands, the Keccak STARK claim gate), for
+/// when a fresh reading is cut off.
+#[derive(Debug, Clone, Default)]
+pub struct LastReading(Option<(std::time::Instant, BacklogReading)>);
+
+impl LastReading {
+    /// `fresh` as such a caller takes it at `now`: a complete reading is kept and returned as it
+    /// is; one cut off ([`BacklogReading::cut_off`]) gives way to the last complete reading while
+    /// that is at most [`STALE_READING`] old, else it stands (unknown).
+    pub fn settle(&mut self, fresh: BacklogReading, now: std::time::Instant) -> BacklogReading {
+        if !fresh.cut_off {
+            self.0 = Some((now, fresh.clone()));
+            return fresh;
+        }
+        match &self.0 {
+            Some((at, last)) if now.saturating_duration_since(*at) <= STALE_READING => last.clone(),
+            _ => fresh,
+        }
+    }
+}
+
 /// Where the fulfil path gets its backlog readings.
 #[derive(Clone)]
 pub enum BacklogSource {
@@ -1691,6 +1718,30 @@ mod tests {
                 Gate::Send
             );
         }
+    }
+
+    /// A reading cut off gives way to the last complete one while that is recent; a complete one,
+    /// unknown or not, replaces it.
+    #[test]
+    fn a_cut_off_reading_gives_way_to_a_recent_complete_one() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let cut = || {
+            let mut r = BacklogReading::fixed(Backlog::Unknown, None);
+            r.cut_off = true;
+            r
+        };
+        let mut last = LastReading::default();
+        // Nothing complete yet: the cut-off reading stands.
+        assert_eq!(last.settle(cut(), t0), cut());
+        let known = BacklogReading::fixed(Backlog::Known(1_234), Some(60));
+        assert_eq!(last.settle(known.clone(), at(10)), known);
+        assert_eq!(last.settle(cut(), at(10 + 120)), known);
+        assert_eq!(last.settle(cut(), at(10 + 121)), cut(), "too old");
+        // A complete unknown (a lag past the scan cap) is an answer: it replaces the last one.
+        let capped = BacklogReading::fixed(Backlog::Unknown, Some(3_000));
+        assert_eq!(last.settle(capped.clone(), at(200)), capped);
+        assert_eq!(last.settle(cut(), at(201)), capped);
     }
 
     /// The detector reads the backlog exactly where a trigger needs the evidence.
