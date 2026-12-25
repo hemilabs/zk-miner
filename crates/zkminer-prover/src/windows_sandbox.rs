@@ -2588,6 +2588,23 @@ pub fn secrets_closed_to_sandboxes() -> Result<(), String> {
                 .into(),
         );
     };
+    // A broker file an honest save replaced (it inherits its folder's DACL) is given the broker's
+    // DACL again first, whatever the workers' integrity: the miner owns those files, and otherwise
+    // every builder run and execute check were refused until the next re-check (with Low workers)
+    // or the next broker start (with Medium ones). One that cannot be is said by the look below.
+    let exposed: Vec<PathBuf> = broker_files_exposed(&guard.broker_files)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    if !exposed.is_empty() && protect_broker_files(&exposed).is_ok() {
+        for path in &exposed {
+            tracing::warn!(
+                "the witness broker's file {} had lost its DACL (a save that writes a new file, a \
+                 copy) and has it again",
+                path.display()
+            );
+        }
+    }
     sandbox_reach(
         &guard,
         zkminer_config::wallet::secret_file_exposure,
@@ -6874,6 +6891,18 @@ mod tests {
             .and_then(|h| label_of_handle(h.as_raw_handle()))
             .unwrap();
         assert!(same_label(&base, lowdir::MEDIUM_DIR_LABEL), "{base}");
+    }
+
+    /// Before a sandbox starts, a broker file a save replaced is given its DACL back, then the
+    /// look is made: never refused for what the miner itself repairs.
+    #[test]
+    fn a_replaced_broker_file_is_repaired_before_a_sandbox_is_judged() {
+        let source = include_str!("windows_sandbox.rs");
+        let at = source.find("pub fn secrets_closed_to_sandboxes(").unwrap();
+        let body = &source[at..at + source[at..].find("\n}\n").unwrap()];
+        let repair = body.find("protect_broker_files(").expect("a repair");
+        let look = body.find("sandbox_reach(").expect("a look");
+        assert!(repair < look);
     }
 
     /// An AppContainer reads this user's registry environment, so a witness sandbox's process is
