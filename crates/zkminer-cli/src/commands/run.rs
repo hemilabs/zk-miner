@@ -11125,7 +11125,6 @@ fn preferred_device(
         .or_else(|| planned.cloned())
 }
 
-/// Where the next attempt goes after one on `used_slot` failed: an SP1 out-of-memory that lowered
 /// How long a slot left out of a job for GPU memory another program held there stays out before
 /// the job tries it again (`readmit_after_memory_exclusion`).
 const GPU_MEMORY_EXCLUSION: Duration = Duration::from_secs(120);
@@ -11148,6 +11147,7 @@ fn readmit_after_memory_exclusion(
     });
 }
 
+/// Where the next attempt goes after one on `used_slot` failed: an SP1 out-of-memory that lowered
 /// the card's shard size (`sp1_smaller_here`, its benchmark device id) pins the retry there, at the
 /// smaller size; otherwise any failure but an invalid proof excludes the card, and an out-of-memory
 /// asks for a card with more VRAM than it (`used_slot_vram`), or the large-job floor when unknown.
