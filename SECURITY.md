@@ -1452,13 +1452,12 @@ no second one):
   ([docs/macos-beta.md](docs/macos-beta.md), "No confinement on a Mac").
 - **The jobs the miner sees are a bounded set that requesters can fill.** The miner keeps at most
   4,096 Open jobs, 512 per submitter address and 512 per program, and a job it drops is not seen
-  again until a restart. When the set is full the jobs it can least claim go first: those whose
-  program has no ELF source (or, for SP1, no `elf_hash` yet), then those of programs whose ELF it
-  has not fetched in this run, then the lowest priced; a job that could not be measured for six
-  hours is dropped. So a requester can still keep lower-priced jobs out with jobs it lets the miner
-  measure, priced above them, for as long as it leaves them open (its deposits come back when it
-  cancels them), and right after a start, before any program has been tried, the set is filled by
-  price alone.
+  again until a restart. When the set is full the jobs it cannot claim go first (those whose
+  program's registry entry lists no ELF source, or, for SP1, no `elf_hash` yet), then the lowest
+  priced, and between jobs of one price those of programs whose ELF it has not fetched in this run;
+  a job that could not be measured for six hours is dropped. So a requester can still keep
+  lower-priced jobs out with jobs priced above them that name a program it registered, for as long
+  as it leaves them open (its deposits come back when it cancels them).
 - **Measuring a job is free to its requester.** A requester with many addresses can keep the
   measure workers busy with jobs it never lets anyone claim. Submitters are served least-used
   first, so an address that measured nothing in the last hour goes before one that did; only a

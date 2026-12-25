@@ -7645,7 +7645,11 @@ impl PipelineHooks for Hooks {
             )
             .await;
             let elf = match fetched {
-                Ok(Ok(elf)) => elf,
+                Ok(Ok(elf)) => {
+                    // Its jobs rank as ones this miner can measure (`run::open_key`).
+                    run::note_program_fetched(self.program_id);
+                    elf
+                }
                 Ok(Err(e)) => return Err((SkipReason::ElfUnavailable, format!("{e:#}"))),
                 Err(_) => return Err((SkipReason::ElfUnavailable, "ELF fetch timed out".into())),
             };

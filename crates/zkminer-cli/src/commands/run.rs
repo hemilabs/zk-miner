@@ -2276,8 +2276,8 @@ fn enforce_per_program_cap(v: &mut Vec<TrackedJob>, per_program: usize) {
     enforce_per_key_cap(v, per_program, |j| j.info.program_id);
 }
 
-/// For each `key` holding more than `per_key` of `v`, drop all but its `per_key` best ranked
-/// ([`open_rank`]: a job that can be measured before one that cannot, then by price).
+/// For each `key` holding more than `per_key` of `v`, drop all but its `per_key` best ([`open_key`]:
+/// a job that can be measured before one that cannot, then by price).
 fn enforce_per_key_cap<K: std::hash::Hash + Eq + Copy>(
     v: &mut Vec<TrackedJob>,
     per_key: usize,
@@ -2292,13 +2292,14 @@ fn enforce_per_key_cap<K: std::hash::Hash + Eq + Copy>(
     if counts.values().all(|&c| c <= per_key) {
         return;
     }
-    let mut by_key: HashMap<K, Vec<(u128, usize, alloy::primitives::B256)>> = HashMap::new();
+    let mut by_key: HashMap<K, Vec<((u128, bool), usize, alloy::primitives::B256)>> =
+        HashMap::new();
     for (i, j) in v.iter().enumerate() {
         if counts[&key(j)] > per_key {
             by_key
                 .entry(key(j))
                 .or_default()
-                .push((open_rank(j), i, j.info.job_id));
+                .push((open_key(j), i, j.info.job_id));
         }
     }
     let mut to_drop: HashSet<alloy::primitives::B256> = HashSet::new();
@@ -2314,11 +2315,11 @@ fn enforce_per_key_cap<K: std::hash::Hash + Eq + Copy>(
 }
 
 /// The Open set's bounds, in the order they apply: each submitter's share, each program's share,
-/// then the whole set, the lowest ranked dropped ([`open_rank`]).
+/// then the whole set, the lowest dropped ([`open_key`]).
 fn cap_open_set(v: &mut Vec<TrackedJob>) {
     enforce_per_caller_cap(v, MAX_OPEN_JOBS_PER_CALLER);
     enforce_per_program_cap(v, MAX_OPEN_JOBS_PER_PROGRAM);
-    retain_top_by_key(v, MAX_OPEN_JOBS, open_rank);
+    retain_top_by_key(v, MAX_OPEN_JOBS, open_key);
 }
 
 /// Bound on the Open-candidate set (see the monitor ingest arm).
@@ -3601,26 +3602,24 @@ fn cut_candidates<T: Copy>(candidates: &mut Vec<T>, rotation: &mut usize) {
 /// out of the capped Open set. So does a job that cannot be measured now ([`open_unmeasurable`]:
 /// its program has no ELF source, or no registry `elf_hash` yet), which the candidate loop skips at
 /// no cost and at full price: jobs naming a program nobody registered, priced above honest work,
-/// held every lower-priced job out of the set for as long as their submitter left them Open. And a
-/// job of a program whose ELF this miner has fetched ranks above every job of a program it has not
-/// ([`KNOWN_SOURCE_TIER`]), so decoys that each name another unregistered program, not yet tried,
-/// cannot push out work it can measure. A job merely backing off a temporary refusal keeps its
-/// price: it is the one just put back, and eviction from the Open set is for good.
+/// held every lower-priced job out of the set for as long as their submitter left them Open. A job
+/// merely backing off a temporary refusal keeps its price: it is the one just put back, and
+/// eviction from the Open set is for good.
 fn open_rank(j: &TrackedJob) -> u128 {
     if job_is_bound(j.info.job_id) || job_set_aside(j.info.job_id) || open_unmeasurable(j) {
-        return 0;
-    }
-    let price = j.current_price.min(KNOWN_SOURCE_TIER - 1);
-    if program_has_known_source(j.info.program_id) {
-        KNOWN_SOURCE_TIER | price
+        0
     } else {
-        price
+        j.current_price
     }
 }
 
-/// The rank a job of a program whose ELF this miner has fetched starts from ([`open_rank`]): above
-/// any price a job can carry.
-const KNOWN_SOURCE_TIER: u128 = 1 << 127;
+/// The key the Open set is bounded by: [`open_rank`], and between jobs of one rank, a job of a
+/// program whose ELF this miner has fetched first. Price decides between jobs that can be measured:
+/// ranked above every price, a few fetched programs' cheapest jobs pushed out every new program's,
+/// at any price.
+fn open_key(j: &TrackedJob) -> (u128, bool) {
+    (open_rank(j), program_has_known_source(j.info.program_id))
+}
 
 /// Whether nothing of `j` can be measured now, so it cannot be claimed: its program's registry
 /// entry lists no ELF source, or (SP1) names no `elf_hash` yet ([`open_rank`]).
@@ -3629,7 +3628,7 @@ fn open_unmeasurable(j: &TrackedJob) -> bool {
 }
 
 /// Programs whose ELF this run fetched (`note_registry_fetch_ok`): ones it can measure, unless its
-/// source has gone since ([`open_rank`]). Bounded like the brain maps.
+/// source has gone since ([`open_key`]). Bounded like the brain maps.
 static PROGRAMS_WITH_SOURCE: std::sync::Mutex<Option<std::collections::HashMap<B256, ()>>> =
     std::sync::Mutex::new(None);
 
@@ -22418,8 +22417,14 @@ fn note_rollout_pending(program_id: B256) -> u32 {
     }
 }
 
+/// The witness path fetched `program_id`'s ELF ([`note_registry_fetch_ok`]): its jobs rank as ones
+/// this miner can measure too.
+pub(crate) fn note_program_fetched(program_id: B256) {
+    note_program_has_source(program_id);
+}
+
 /// A fetch of `program_id`'s ELF succeeded: its rollout is over, its back-off starts over, and its
-/// jobs rank as ones this miner can measure ([`open_rank`]).
+/// jobs rank as ones this miner can measure ([`open_key`]).
 fn note_registry_fetch_ok(program_id: B256) {
     note_program_has_source(program_id);
     let mut g = REGISTRY_ELF_HASH.lock().unwrap_or_else(|p| p.into_inner());
@@ -28482,16 +28487,37 @@ mod r2_sizing_tests {
         assert!(!by_price.iter().any(|j| j.info.job_id == honest.info.job_id));
 
         // Each decoy names another program, none tried yet: a job of a program whose ELF was
-        // fetched outranks them all.
+        // fetched goes first among jobs of its price, and only among them.
         let fetched = keccak256(b"w5-fetched");
         note_registry_fetch_ok(fetched);
-        let mut open: Vec<TrackedJob> = (0..full)
+        let untried: Vec<TrackedJob> = (0..full)
             .map(|n| job(n, n % 8, keccak256(format!("w5-untried-{n}")), 2))
             .collect();
-        let known = job(full + 1, 9_998, fetched, 1);
+        let mut open = untried.clone();
+        let known = job(full + 1, 9_998, fetched, 2);
         open.push(known.clone());
         cap_open_set(&mut open);
         assert!(open.iter().any(|j| j.info.job_id == known.info.job_id));
+        let mut open = untried;
+        open.push(job(full + 2, 9_997, fetched, 1));
+        cap_open_set(&mut open);
+        assert!(
+            !open.iter().any(|j| j.info.job_id == id(full + 2)),
+            "price decides"
+        );
+        // So the cheapest jobs of programs already fetched, 512 from each of eight addresses, no
+        // longer push out a new program's job priced above them.
+        let fetched_n = |n: u32| keccak256(format!("w5-fetched-{}", n % 8));
+        for n in 0..8 {
+            note_registry_fetch_ok(fetched_n(n));
+        }
+        let mut open: Vec<TrackedJob> = (0..full).map(|n| job(n, n % 8, fetched_n(n), 1)).collect();
+        let new_program = job(full + 3, 9_996, keccak256(b"w5-new-program"), 20);
+        open.push(new_program.clone());
+        cap_open_set(&mut open);
+        assert!(open
+            .iter()
+            .any(|j| j.info.job_id == new_program.info.job_id));
 
         // One program's jobs, from many addresses, hold no more than their share, the measurable
         // first.
