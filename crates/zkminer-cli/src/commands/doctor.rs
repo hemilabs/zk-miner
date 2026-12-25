@@ -1124,6 +1124,19 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
         // serves them is the AppContainer one, checked as the miner checks it.
         let (level, detail) = witness_sandbox_verdict(config.witness.enabled);
         report.say(level, "witness sandbox", detail);
+        use zkminer_prover_protocol::windows_program as program;
+        let findings = windows_paths_findings(
+            program::ansi_code_page(),
+            program::long_paths_on(),
+            super::windows_service::reg_dword(
+                r"SYSTEM\CurrentControlSet\Control\FileSystem",
+                "LongPathsEnabled",
+            ),
+            &dirs::home_dir().unwrap_or_default(),
+        );
+        for ((level, detail), what) in findings.into_iter().zip(["code page", "long paths"]) {
+            report.say(level, what, detail);
+        }
     }
     if super::run::stop_request_path().exists() {
         report.say(
@@ -1453,6 +1466,80 @@ fn witness_sandbox_verdict(enabled: bool) -> (Level, String) {
             ),
         ),
     }
+}
+
+/// Windows: how this process takes paths, from its code page (`code_page`, 65001 for UTF-8), whether
+/// long paths are on in it (`long_paths`, `None` before Windows 10 version 1607), the
+/// `LongPathsEnabled` policy (`policy`, `None` when unset) and the profile directory (`profile`).
+/// Every program of the miner asks for UTF-8 and long paths in its manifest
+/// (`zkminer_prover_protocol::windows_manifest`); Windows grants the first from version 1903, and
+/// the second only where the policy is on.
+#[cfg(any(windows, test))]
+fn windows_paths_findings(
+    code_page: u32,
+    long_paths: Option<bool>,
+    policy: Option<u32>,
+    profile: &Path,
+) -> Vec<(Level, String)> {
+    use zkminer_prover_protocol::windows_program::UTF8_CODE_PAGE;
+    let ascii = profile.as_os_str().as_encoded_bytes().is_ascii();
+    let code_page = match (code_page == UTF8_CODE_PAGE, ascii) {
+        (true, _) => (
+            Level::Pass,
+            "UTF-8: the GPU runtimes and the zkVMs' native code read every path as it is written"
+                .to_string(),
+        ),
+        (false, true) => (
+            Level::Info,
+            format!(
+                "{code_page}, not UTF-8 (this Windows predates version 1903, which honours the \
+                 miner's request for UTF-8): fine while the paths the miner uses are ASCII, as \
+                 the profile {} is",
+                profile.display()
+            ),
+        ),
+        (false, false) => (
+            Level::Warn,
+            format!(
+                "{code_page}, not UTF-8 (this Windows predates version 1903, which honours the \
+                 miner's request for UTF-8), and the profile {} has letters outside ASCII: the \
+                 RISC Zero Groth16 prover cannot open its files there, so no risc0 job can be \
+                 proven. Update Windows, or run the miner under an account whose profile path \
+                 is ASCII",
+                profile.display()
+            ),
+        ),
+    };
+    let turn_on = "an administrator turns it on with the DWORD LongPathsEnabled = 1 under \
+                   HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem (then restart Windows)";
+    let long = match (long_paths, policy) {
+        (Some(true), _) => (
+            Level::Pass,
+            "on (LongPathsEnabled = 1): configured paths of 260 characters or more work"
+                .to_string(),
+        ),
+        (Some(false), Some(1)) => (
+            Level::Warn,
+            "LongPathsEnabled is 1 but this zkminer is not long-path aware: its manifest is \
+             missing, so it was not built from this release's sources; reinstall it"
+                .to_string(),
+        ),
+        (Some(false), _) => (
+            Level::Info,
+            format!(
+                "off (Windows' LongPathsEnabled policy is not 1): a configured path of 260 \
+                 characters or more (a [retention] segment_dir, a store root) fails in the \
+                 miner's own Windows calls; keep them shorter, or {turn_on}"
+            ),
+        ),
+        (None, _) => (
+            Level::Info,
+            "not available (Windows before version 1607): keep configured paths under 260 \
+             characters"
+                .to_string(),
+        ),
+    };
+    vec![code_page, long]
 }
 
 /// The systemd unit the miner is documented to run as (`contrib/zkminer.service`).
@@ -2430,6 +2517,48 @@ mod tests {
         assert_eq!(tampered.len(), 2);
         assert_eq!(tampered[1].0, Level::Warn);
         assert!(tampered[1].1.contains("neo is a file"), "{}", tampered[1].1);
+    }
+
+    /// Windows paths as doctor reports them: UTF-8 passes; a legacy code page is only worth a warning
+    /// with a profile outside ASCII, which it names; long paths pass when on, are a warning when the
+    /// policy is on and this program does not take them (no manifest), and otherwise say how to turn
+    /// them on.
+    #[test]
+    fn doctor_reports_how_windows_takes_paths() {
+        let ascii = Path::new(r"C:\Users\miner");
+        let accented = Path::new(r"C:\Users\José");
+        let utf8 = windows_paths_findings(65001, Some(true), Some(1), accented);
+        assert_eq!(utf8[0].0, Level::Pass, "{}", utf8[0].1);
+        assert_eq!(utf8[1].0, Level::Pass, "{}", utf8[1].1);
+        let legacy = windows_paths_findings(1252, Some(false), None, ascii);
+        assert_eq!(legacy[0].0, Level::Info, "{}", legacy[0].1);
+        assert!(legacy[0].1.contains("1252"), "{}", legacy[0].1);
+        assert_eq!(legacy[1].0, Level::Info, "{}", legacy[1].1);
+        assert!(
+            legacy[1].1.contains("LongPathsEnabled = 1"),
+            "{}",
+            legacy[1].1
+        );
+        let named = windows_paths_findings(1252, Some(false), Some(0), accented);
+        assert_eq!(named[0].0, Level::Warn, "{}", named[0].1);
+        assert!(
+            named[0].1.contains("José") && named[0].1.contains("RISC Zero"),
+            "{}",
+            named[0].1
+        );
+        let unaware = windows_paths_findings(65001, Some(false), Some(1), ascii);
+        assert_eq!(unaware[1].0, Level::Warn, "{}", unaware[1].1);
+        assert!(unaware[1].1.contains("manifest"), "{}", unaware[1].1);
+        let old = windows_paths_findings(1252, None, None, ascii);
+        assert_eq!(old[1].0, Level::Info, "{}", old[1].1);
+    }
+
+    /// This test program, linked by the crate's build script as `zkminer.exe` is, embeds the
+    /// manifest and runs with UTF-8 as its code page.
+    #[cfg(windows)]
+    #[test]
+    fn zkminer_embeds_the_windows_manifest() {
+        zkminer_prover_protocol::windows_program::this_program_runs_as_built().unwrap();
     }
 
     #[test]

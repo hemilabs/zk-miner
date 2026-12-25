@@ -30,6 +30,16 @@ To run (a release, or a build of your own):
 `zkminer doctor` checks the parts it can on the host itself: the cards and their workers, disk space
 and, on Windows, commit.
 
+On Windows every zk-miner program asks, in the manifest it embeds, to run with UTF-8 as its code
+page and with long paths. Windows 10 version 1903 and later honour the first: the GPU runtimes and
+the zkVMs' native code then read a path with letters outside ASCII (a profile such as
+`C:\Users\José`) as it is written. On an older Windows such a profile stops every RISC Zero
+Groth16 wrap; `zkminer doctor`'s "code page" line says so. Long paths
+(260 characters or more, as a configured `[retention] segment_dir` or store root can be) work only
+where an administrator has turned on Windows' `LongPathsEnabled` policy (the DWORD
+`LongPathsEnabled = 1` under `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, then a restart).
+The miner does not change it; `zkminer doctor`'s "long paths" line reports it.
+
 To build from source:
 
 | | |

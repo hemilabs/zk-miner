@@ -12,7 +12,13 @@ const EMBEDDED_GUESTS: [&str; 7] = [
 #[path = "src/executor_rev.rs"]
 mod executor_rev;
 
+// Windows: the manifest every zk-miner program embeds (UTF-8 as its ANSI code page, long paths).
+#[path = "../zkminer-prover-protocol/src/windows_manifest.rs"]
+mod windows_manifest;
+
 fn main() {
+    windows_manifest::embed_in_this_crates_binaries();
+
     // The hemilabs/sp1 commit of this build's executor, for its build id (`WORKER_VERSION`).
     let lock = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
     println!("cargo:rerun-if-changed={}", lock.display());

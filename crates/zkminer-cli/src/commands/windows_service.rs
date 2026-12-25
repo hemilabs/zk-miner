@@ -443,7 +443,7 @@ pub(crate) const MIN_STOP_CONSOLE_MS: u32 = 3_900_000;
 const NSSM_DEFAULT_STOP_CONSOLE_MS: u32 = 1_500;
 
 /// A DWORD value of `HKLM\<sub_key>`.
-fn reg_dword(sub_key: &str, value: &str) -> Option<u32> {
+pub(crate) fn reg_dword(sub_key: &str, value: &str) -> Option<u32> {
     const RRF_RT_REG_DWORD: u32 = 0x10;
     let key = wide(sub_key);
     let name = wide(value);

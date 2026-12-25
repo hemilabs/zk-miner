@@ -2434,3 +2434,13 @@ mod profile_tests {
         container_folder_of(sid).is_none_or(|f| !f.exists())
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_manifest_tests {
+    /// This test program, linked by the crate's build script as the crate's program is, embeds the
+    /// manifest and runs with UTF-8 as its code page.
+    #[test]
+    fn this_program_embeds_the_windows_manifest() {
+        zkminer_prover_protocol::windows_program::this_program_runs_as_built().unwrap();
+    }
+}

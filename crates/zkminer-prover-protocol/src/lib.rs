@@ -15,6 +15,8 @@ pub mod sys_rand;
 pub mod threads;
 pub mod trust;
 pub mod types;
+pub mod windows_manifest;
+pub mod windows_program;
 
 pub use codec::{read_message, write_message, FrameError};
 pub use suite::{

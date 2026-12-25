@@ -3464,6 +3464,17 @@ fn serial_guest_execution() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[cfg(all(test, windows))]
+mod windows_manifest_tests {
+    /// This test program, linked by the crate's build script as the workers are, embeds the manifest
+    /// and runs with UTF-8 as its code page, so the Groth16 provers' narrow file calls take the
+    /// UTF-8 paths Rust hands them.
+    #[test]
+    fn this_worker_embeds_the_windows_manifest() {
+        zkminer_prover_protocol::windows_program::this_program_runs_as_built().unwrap();
+    }
+}
+
 #[cfg(test)]
 mod rss_self_guard_tests {
     /// The self-guard reads this process's RAM on every platform the miner runs proofs on, and the

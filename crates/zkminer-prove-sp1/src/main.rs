@@ -1423,6 +1423,16 @@ fn sdk_build_panic_detail(payload: &(dyn std::any::Any + Send), at: Option<Strin
     }
 }
 
+#[cfg(all(test, windows))]
+mod windows_manifest_tests {
+    /// This test program, linked by the crate's build script as the worker is, embeds the manifest
+    /// and runs with UTF-8 as its code page.
+    #[test]
+    fn this_worker_embeds_the_windows_manifest() {
+        zkminer_prover_protocol::windows_program::this_program_runs_as_built().unwrap();
+    }
+}
+
 #[cfg(test)]
 mod ks1f_build_panic_tests {
     use super::*;
