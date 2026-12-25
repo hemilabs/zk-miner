@@ -11493,6 +11493,17 @@ fn spawn_sp1_warmup() {
                             RUNNING[i].store(false, Ordering::Release);
                             return;
                         }
+                        // The card or the host was short of memory for the warm-up proof (or
+                        // its card started paging): a moment's state, not the setup's. Tried
+                        // again in a minute, and not counted toward a page.
+                        Err(e) if setup_waits_for_memory(&e) => {
+                            tracing::warn!(
+                                "{name}'s warm-up waits for memory, so {name} jobs are not \
+                                 claimed yet; retrying in {}: {e:#}",
+                                retry_wait_text(SETUP_RETRY_FIRST)
+                            );
+                            std::thread::sleep(SETUP_RETRY_FIRST);
+                        }
                         Err(e) => {
                             let why = format!("{e:#}");
                             let (delay, kind, page) = retry.after_failure(&why);
@@ -11523,6 +11534,14 @@ fn spawn_sp1_warmup() {
             );
         }
     }
+}
+
+/// Whether a warm-up failed for want of memory on its card or the host (refused, or stopped as its
+/// card paged out), which is waited out rather than counted as the setup's failure.
+fn setup_waits_for_memory(e: &anyhow::Error) -> bool {
+    use zkminer_prover_protocol::types::{GpuMemoryShortage, HostMemoryShortage};
+    e.chain()
+        .any(|cause| cause.is::<GpuMemoryShortage>() || cause.is::<HostMemoryShortage>())
 }
 
 /// The first wait before a backend's one-time setup is tried again.
@@ -11629,6 +11648,20 @@ mod setup_retry_tests {
         assert_eq!(retry.after_failure(&outage).0, SETUP_RETRY_PASSING_CAP);
         assert_eq!(retry.after_failure("CUDA error 700").0, SETUP_RETRY_PASSING_CAP);
         assert!(super::repeats_until_fixed(Kind::Disk));
+        use anyhow::Context as _;
+        let card = anyhow::Error::new(zkminer_prover_protocol::types::GpuMemoryShortage {
+            slot_key: "risc0:cuda:0".into(),
+            foreign_bytes: 0,
+            sibling_bytes: 0,
+            available_bytes: 0,
+            needed_bytes: None,
+            ours_in_the_way: false,
+            total_bytes: 0,
+            evicted_bytes: 1,
+        })
+        .context("no slot could run the one-time setup");
+        assert!(super::setup_waits_for_memory(&card));
+        assert!(!super::setup_waits_for_memory(&anyhow::anyhow!("CUDA error 700")));
         assert!(!super::repeats_until_fixed(Kind::Download));
         assert!(!super::repeats_until_fixed(Kind::Other));
         assert_eq!(retry_wait_text(SETUP_RETRY_CAP), "4.0 hours");
