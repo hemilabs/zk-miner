@@ -13,6 +13,7 @@ pub mod suite;
 pub mod sys_rand;
 #[cfg(windows)]
 pub mod threads;
+pub mod trust;
 pub mod types;
 
 pub use codec::{read_message, write_message, FrameError};

@@ -3218,20 +3218,18 @@ pub fn workers_on_path() -> Vec<PathBuf> {
 }
 
 /// Whether the worker binary `candidate`, found on `PATH`, may be run. Not on Windows when another
-/// user could have put it there: a `PATH` directory can be writable by more than its owner (a
-/// `C:\tools` made at the root of the drive inherits Modify for Authenticated Users), and what
+/// user could have put it there or could swap it: a `PATH` directory can be writable by more than
+/// its owner (a `C:\tools` made at the root of the drive inherits Modify for Authenticated Users),
+/// can be another user's own, or can stand below a directory another user may rename, and what
 /// discovery runs from there runs at the miner's integrity, with access to its key. So one that a
-/// principal other than this account, SYSTEM, Administrators or TrustedInstaller can write, or in a
-/// directory one can write (`windows_account::writers_of`), or whose access cannot be read, is
+/// principal other than this account, SYSTEM, Administrators or TrustedInstaller owns or can
+/// write, or in a directory one owns or can write, or below a directory one owns or can rename
+/// (`zkminer_prover_protocol::trust::replace_refusal`), or whose access cannot be read, is
 /// skipped, with a warning (once per path) naming who. Elsewhere always.
 fn trusted_path_hit(candidate: &Path) -> bool {
     #[cfg(windows)]
     {
-        let refusal = path_hit_refusal(candidate, |p| {
-            let own = zkminer_config::wallet::current_user_sid()?;
-            crate::windows_account::writers_of(p, &own)
-        });
-        if let Some(why) = refusal {
+        if let Some(why) = zkminer_prover_protocol::trust::replace_refusal(candidate) {
             static WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
                 std::sync::Mutex::new(std::collections::BTreeSet::new());
             if WARNED
@@ -3255,39 +3253,6 @@ fn trusted_path_hit(candidate: &Path) -> bool {
         let _ = candidate;
         true
     }
-}
-
-/// Why the worker binary `candidate`, found on `PATH`, is not to be run ([`trusted_path_hit`]):
-/// whom `writers` (`windows_account::writers_of`) says can write it or its directory, or that
-/// either one's access could not be read. `None` if no one else can.
-#[cfg(windows)]
-fn path_hit_refusal(
-    candidate: &Path,
-    writers: impl Fn(&Path) -> std::io::Result<Vec<String>>,
-) -> Option<String> {
-    let dir = candidate.parent().filter(|d| !d.as_os_str().is_empty());
-    for path in std::iter::once(candidate).chain(dir) {
-        match writers(path) {
-            Ok(w) if w.is_empty() => {}
-            Ok(w) => {
-                return Some(format!(
-                    "{} can be written by {}",
-                    path.display(),
-                    w.iter()
-                        .map(|s| crate::windows_account::principal_name(s))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            }
-            Err(e) => {
-                return Some(format!(
-                    "who can write {} could not be read ({e})",
-                    path.display()
-                ))
-            }
-        }
-    }
-    None
 }
 
 #[cfg(unix)]
@@ -4674,44 +4639,30 @@ mod tests {
         }
     }
 
-    /// Windows: a worker on `PATH` is refused when another principal can write it or its directory,
-    /// or when who can is unknown, naming them; run when only the trusted ones can.
+    /// Windows, on this host's file system: a worker on `PATH` is run only when no one else owns
+    /// or can replace it, its directory or a directory above (the rule's own cases are tested in
+    /// `zkminer_prover_protocol::trust`), and one in a directory Authenticated Users may write is
+    /// not.
     #[cfg(windows)]
     #[test]
     fn a_path_worker_others_can_write_is_refused() {
-        let exe = Path::new(r"C:\tools\zkminer-prove-risc0-rocm.exe");
-        assert_eq!(path_hit_refusal(exe, |_| Ok(Vec::new())), None);
-        let dir_open = |p: &Path| {
-            Ok(if p == Path::new(r"C:\tools") {
-                vec!["S-1-5-11".to_string()]
-            } else {
-                Vec::new()
-            })
-        };
-        let why = path_hit_refusal(exe, dir_open).unwrap();
-        assert!(
-            why.contains(r"C:\tools can be written by Authenticated Users (S-1-5-11)"),
-            "{why}"
-        );
-        let file_open = |p: &Path| {
-            Ok(if p == exe {
-                vec!["S-1-5-21-1-2-3-1001".to_string()]
-            } else {
-                Vec::new()
-            })
-        };
-        let why = path_hit_refusal(exe, file_open).unwrap();
-        assert!(why.contains("S-1-5-21-1-2-3-1001"), "{why}");
-        let unreadable = |_: &Path| Err(std::io::Error::other("denied"));
-        let why = path_hit_refusal(exe, unreadable).unwrap();
-        assert!(why.contains("could not be read (denied)"), "{why}");
-        // The real check: a file in a directory only its owner and the trusted principals can
-        // write is run.
+        use zkminer_prover_protocol::trust::replace_refusal;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("zkminer-prove-risc0-rocm.exe");
         std::fs::write(&file, b"").unwrap();
-        let own = zkminer_config::wallet::current_user_sid().unwrap();
-        let writers = crate::windows_account::writers_of(dir.path(), &own).unwrap();
-        assert_eq!(trusted_path_hit(&file), writers.is_empty(), "{writers:?}");
+        let before = replace_refusal(&file);
+        assert_eq!(trusted_path_hit(&file), before.is_none(), "{before:?}");
+        let out = std::process::Command::new("icacls")
+            .arg(dir.path())
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let why = replace_refusal(&file).unwrap();
+        assert!(
+            before.is_some() || why.contains("can be written by Authenticated Users (S-1-5-11)"),
+            "{why}"
+        );
+        assert!(!trusted_path_hit(&file));
     }
 }

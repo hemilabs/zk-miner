@@ -12,9 +12,11 @@
 //!   (an elevated console, or a service logon, which UAC never filters) or kept for deny only (an
 //!   administrator's console that is not elevated). `TokenElevation` is not used: a token holding
 //!   one of the privileges above counts as elevated without being an administrator's.
-//! - `zkminer doctor` reads who can write the miner's executable, its configuration, its workers,
-//!   and the service wrapper that starts it ([`writers_of`], [`services_running`]): on a PC with
-//!   other users, one who can replace any of them runs code as the miner's account, key and all.
+//! - `zkminer doctor` reads who can replace the miner's executable, its configuration, its workers,
+//!   and the service wrapper that starts it ([`replace_report`], [`services_running`]): on a PC
+//!   with other users, one who can replace any of them runs code as the miner's account, key and
+//!   all. The rule is the one a worker found on `PATH` is held to before it is run
+//!   (`zkminer_prover_protocol::trust`).
 
 use std::ffi::{c_void, OsStr, OsString};
 use std::io;
@@ -22,6 +24,11 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+pub use zkminer_prover_protocol::trust::{
+    dacl_grantees, principal_name, replace_report, sid_string, Replacers, REPLACE_RIGHTS,
+    TRUSTED_WRITERS,
+};
 
 type Handle = *mut c_void;
 
@@ -541,28 +548,6 @@ pub fn is_service_logon() -> io::Result<bool> {
     Ok(service_logon_of(&this_process_groups()?))
 }
 
-/// `S-1-…` for a binary SID, or `None` if `sid` is not one.
-pub fn sid_string(sid: &[u8]) -> Option<String> {
-    let count = usize::from(*sid.get(1)?);
-    if sid.len() < 8 + 4 * count || sid[0] != 1 {
-        return None;
-    }
-    let authority = sid[2..8].iter().fold(0u64, |a, b| (a << 8) | u64::from(*b));
-    let mut text = format!("S-1-{authority}");
-    for i in 0..count {
-        let at = 8 + 4 * i;
-        let sub = u32::from_le_bytes(sid[at..at + 4].try_into().ok()?);
-        text.push_str(&format!("-{sub}"));
-    }
-    Some(text)
-}
-
-/// The rights in a file or directory ACE that let its holder replace what is there, or put
-/// something new there: write or append (add a file or subdirectory), delete it or a child,
-/// change its DACL or owner, and the generic rights that include those.
-const REPLACE_RIGHTS: u32 =
-    0x2 | 0x4 | 0x40 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000;
-
 /// The SIDs that the DACL of the self-relative security descriptor `descriptor` grants any of
 /// [`REPLACE_RIGHTS`] on the object itself (an ACE only for what is made inside it does not
 /// count). Deny ACEs are not weighed: a SID listed here may in fact be denied. `Err` for a
@@ -574,97 +559,6 @@ pub fn dacl_writers(descriptor: &[u8]) -> Result<Vec<String>, &'static str> {
 /// The rights in a file or directory ACE that let its holder read a file's contents (or list a
 /// directory), and the generic rights that include them.
 pub const READ_RIGHTS: u32 = 0x1 | 0x8000_0000 | 0x1000_0000;
-
-/// The SIDs the DACL of `descriptor` (as [`dacl_writers`] reads it) grants any of `rights` on the
-/// object itself or, with `below`, on what is made inside it too (an ACE inherited by files or
-/// subdirectories counts, inherit-only or not): for a directory whose whole tree matters, as the
-/// retention store's. Deny ACEs are not weighed.
-pub fn dacl_grantees(
-    descriptor: &[u8],
-    rights: u32,
-    below: bool,
-) -> Result<Vec<String>, &'static str> {
-    const SE_DACL_PRESENT: u16 = 0x4;
-    const SE_SELF_RELATIVE: u16 = 0x8000;
-    const ACCESS_ALLOWED_ACE: u8 = 0;
-    const ACCESS_ALLOWED_CALLBACK_ACE: u8 = 9;
-    const OBJECT_INHERIT_ACE: u8 = 0x1;
-    const CONTAINER_INHERIT_ACE: u8 = 0x2;
-    const INHERIT_ONLY_ACE: u8 = 0x8;
-    let u16_at = |b: &[u8], at: usize| b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
-    let u32_at = |b: &[u8], at: usize| {
-        b.get(at..at + 4)
-            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-    };
-    let control = u16_at(descriptor, 2).ok_or("too short")?;
-    if control & SE_SELF_RELATIVE == 0 {
-        return Err("not self-relative");
-    }
-    let dacl_at = u32_at(descriptor, 16).ok_or("too short")? as usize;
-    if control & SE_DACL_PRESENT == 0 || dacl_at == 0 {
-        return Ok(vec!["S-1-1-0".to_string()]);
-    }
-    let acl = descriptor.get(dacl_at..).ok_or("DACL out of bounds")?;
-    let count = u16_at(acl, 4).ok_or("DACL too short")?;
-    let mut at = 8;
-    let mut grantees: Vec<String> = Vec::new();
-    for _ in 0..count {
-        let kind = *acl.get(at).ok_or("ACE out of bounds")?;
-        let flags = *acl.get(at + 1).ok_or("ACE out of bounds")?;
-        let size = usize::from(u16_at(acl, at + 2).ok_or("ACE out of bounds")?);
-        if size < 8 || at + size > acl.len() {
-            return Err("ACE out of bounds");
-        }
-        let applies = flags & INHERIT_ONLY_ACE == 0
-            || (below && flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) != 0);
-        if matches!(kind, ACCESS_ALLOWED_ACE | ACCESS_ALLOWED_CALLBACK_ACE)
-            && applies
-            && u32_at(acl, at + 4).ok_or("ACE out of bounds")? & rights != 0
-        {
-            let sid = sid_string(&acl[at + 8..at + size]).ok_or("an ACE with a bad SID")?;
-            if !grantees.contains(&sid) {
-                grantees.push(sid);
-            }
-        }
-        at += size;
-    }
-    Ok(grantees)
-}
-
-/// SYSTEM, Administrators and TrustedInstaller: the principals that may write what the miner runs,
-/// with the miner's own account.
-pub const TRUSTED_WRITERS: [&str; 3] = [
-    "S-1-5-18",
-    "S-1-5-32-544",
-    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
-];
-
-/// A name for a SID an operator knows, where there is a well-known one.
-pub fn principal_name(sid: &str) -> String {
-    let name = match sid {
-        "S-1-1-0" => "Everyone",
-        "S-1-5-11" => "Authenticated Users",
-        "S-1-5-32-545" => "Users",
-        "S-1-5-4" => "INTERACTIVE",
-        "S-1-5-32-546" => "Guests",
-        "S-1-3-0" => "CREATOR OWNER",
-        "S-1-3-4" => "OWNER RIGHTS",
-        "S-1-15-2-1" => "ALL APPLICATION PACKAGES",
-        _ => return sid.to_string(),
-    };
-    format!("{name} ({sid})")
-}
-
-/// The principals other than [`TRUSTED_WRITERS`] and `own` (the miner's account's SID) that can
-/// replace `path` or put something in it ([`dacl_writers`]).
-pub fn writers_of(path: &Path, own: &str) -> io::Result<Vec<String>> {
-    let descriptor = file_dacl(path)?;
-    let writers = dacl_writers(&descriptor).map_err(io::Error::other)?;
-    Ok(writers
-        .into_iter()
-        .filter(|sid| !TRUSTED_WRITERS.contains(&sid.as_str()) && !sid.eq_ignore_ascii_case(own))
-        .collect())
-}
 
 /// Who besides [`TRUSTED_WRITERS`], `own` and the creator of what is made inside can write and
 /// read the directory tree at `path` ([`dacl_grantees`] with what its files and subdirectories
@@ -1304,14 +1198,28 @@ mod tests {
         assert!(!zkminer_config::wallet::create_private_dir(&open).unwrap());
     }
 
-    /// The test binary's own directory is under this user's profile or the build directory: its
-    /// ACL can be read, and the user's own SID never counts.
+    /// The test binary's own directory is under this user's profile or the build directory: who
+    /// can replace it, its directory and each directory above can be read, and the user's own SID
+    /// never counts.
     #[test]
-    fn a_file_acl_can_be_read() {
+    fn who_can_replace_a_file_can_be_read() {
         let own = zkminer_config::wallet::current_user_sid().unwrap();
         let exe = std::env::current_exe().unwrap();
-        let writers = writers_of(&exe, &own).unwrap();
-        assert!(!writers.contains(&own));
+        let report = replace_report(std::slice::from_ref(&exe), &own);
+        // The file, its directory, and at least the volume's root.
+        assert!(report.len() >= 3, "{report:?}");
+        assert_eq!(report[0].0, exe);
+        for (path, found) in &report[..2] {
+            let found = found
+                .as_ref()
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(!found.above && !found.writers.contains(&own), "{found:?}");
+            assert_ne!(found.owner.as_deref(), Some(own.as_str()));
+        }
+        // Above them, only who may rename or delete matters.
+        assert!(report[2..]
+            .iter()
+            .any(|(_, found)| found.as_ref().is_ok_and(|f| f.above)));
     }
 
     #[test]

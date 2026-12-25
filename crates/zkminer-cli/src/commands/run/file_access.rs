@@ -10,7 +10,7 @@
 //!   escaped its executor cannot read the miner's files in `/etc`, whatever their mode
 //!   (`zkminer_witness_sandbox::confine::ETC_DENIED`).
 //! - **Who can replace the miner.** The Linux counterpart of the Windows check
-//!   (`windows_account::writers_of`) covers the miner's program, its configuration, its workers
+//!   (`windows_account::replace_report`) covers the miner's program, its configuration, its workers
 //!   (those configured and those in the directories searched for them), the witness jobs'
 //!   binaries (`doctor::witness_binaries`), `~/.sp1/bin`, and the unit's `ExecStart` and
 //!   environment files. Each of these, and every directory above it, must be owned by root or this

@@ -257,6 +257,11 @@ fn user_sid_of(token: &OwnedHandle) -> io::Result<String> {
     sid_string(entry.sid)
 }
 
+/// This process's user SID, as a string.
+pub fn own_user_sid() -> io::Result<String> {
+    user_sid_of(&own_token(TOKEN_QUERY)?)
+}
+
 /// The SDDL entry granting `rights` to the marker: a conditional one, for a token that is also this
 /// user's (`user`). The marker groups are in every local logon's token, so on its own the entry
 /// would grant `rights` to every other account of the PC as well; a Low worker of this user holds

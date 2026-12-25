@@ -697,43 +697,44 @@ fn low_il_findings(on: bool, misset: Option<&str>, tampered: &[String]) -> Vec<(
 }
 
 /// Windows: what to say of who can replace what the miner runs. `checked`: each file or directory
-/// (the miner's program, its configuration, its workers, a service wrapper, and their
-/// directories) with the principals other than SYSTEM, Administrators, TrustedInstaller and this
-/// account that can write it (`windows_account::writers_of`), or why its ACL could not be read.
+/// (the miner's program, its configuration, its workers, a service wrapper, their directories and
+/// every directory above them) with the principals other than SYSTEM, Administrators,
+/// TrustedInstaller and this account that own it, can write it or, above, can rename or delete
+/// what is in it (`windows_account::replace_report`), or why its ACL could not be read.
 /// `service`: the miner runs as a service (one runs this program, or this is a service logon),
 /// where any of them fails; on a console they warn. `services`: each service that runs this
 /// program, with its wrapper's path, whether that `ImagePath` is unquoted with a space, and
 /// whether `sc privs` was set.
 #[cfg(windows)]
 fn replaceable_findings(
-    checked: &[(PathBuf, Result<Vec<String>, String>)],
+    checked: &[(
+        PathBuf,
+        Result<zkminer_prover::windows_account::Replacers, String>,
+    )],
     service: bool,
     services: &[(String, PathBuf, bool, bool)],
 ) -> Vec<(Level, String)> {
-    use zkminer_prover::windows_account::{principal_name, KEPT_PRIVILEGES};
+    use zkminer_prover::windows_account::KEPT_PRIVILEGES;
     let mut findings = Vec::new();
     let level = if service { Level::Fail } else { Level::Warn };
-    for (path, writers) in checked {
-        match writers {
-            Ok(writers) if !writers.is_empty() => {
-                findings.push((
-                    level,
-                    format!(
-                    "{} can be written by {}: another user of this PC could replace it and run \
+    for (path, found) in checked {
+        match found.as_ref().map(|found| found.describe()) {
+            Ok(Some(what)) => findings.push((
+                level,
+                format!(
+                    "{} {what}: another user of this PC could replace it and run \
                      code as the miner's account, its key included. Keep the miner, its \
                      workers{}, and its configuration in a directory only administrators can \
                      write (C:\\Program Files\\zkminer, README: Windows service)",
                     path.display(),
-                    writers
-                        .iter()
-                        .map(|s| principal_name(s))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    if services.is_empty() { "" } else { ", nssm.exe" }
+                    if services.is_empty() {
+                        ""
+                    } else {
+                        ", nssm.exe"
+                    }
                 ),
-                ))
-            }
-            Ok(_) => {}
+            )),
+            Ok(None) => {}
             Err(e) => findings.push((
                 Level::Info,
                 format!("{}: its ACL could not be read ({e})", path.display()),
@@ -772,8 +773,9 @@ fn replaceable_findings(
             (
                 Level::Pass,
                 format!(
-                    "only SYSTEM, Administrators, TrustedInstaller and this account can write the \
-                     miner, its workers, its configuration and ~/.sp1/bin{}",
+                    "only SYSTEM, Administrators, TrustedInstaller and this account own or can \
+                     write the miner, its workers, its configuration and ~/.sp1/bin, or rename a \
+                     directory above them{}",
                     if services.is_empty() {
                         String::new()
                     } else {
@@ -850,7 +852,8 @@ fn retention_access_checks(report: &mut Report, config: &ZkMinerConfig) {
 /// Windows: who can replace what the miner runs ([`replaceable_findings`]): this program, the
 /// configuration file `config_file`, the worker binaries configured, those in the directories
 /// searched for them and those on PATH, the witness jobs' binaries ([`witness_binaries`]),
-/// `~/.sp1/bin` and what is in it, the wrapper of any service that runs this program, and each one's directory.
+/// `~/.sp1/bin` and what is in it, the wrapper of any service that runs this program, each one's
+/// directory and every directory above it.
 #[cfg(windows)]
 fn replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_file: &Path) {
     use zkminer_prover::windows_account as account;
@@ -902,23 +905,9 @@ fn replaceable_checks(report: &mut Report, config: &ZkMinerConfig, config_file: 
         }
         paths.push(sp1_bin);
     }
-    let mut all: Vec<PathBuf> = Vec::new();
-    for path in paths {
-        let parent = path.parent().map(Path::to_path_buf);
-        all.push(path);
-        all.extend(parent);
-    }
-    all.extend(searched);
+    paths.extend(searched);
     // Once each, and only what is there: a missing file is said elsewhere.
-    let mut seen = std::collections::BTreeSet::new();
-    all.retain(|p| p.exists() && seen.insert(p.to_string_lossy().to_lowercase()));
-    let checked: Vec<(PathBuf, Result<Vec<String>, String>)> = all
-        .into_iter()
-        .map(|p| {
-            let writers = account::writers_of(&p, &own).map_err(|e| e.to_string());
-            (p, writers)
-        })
-        .collect();
+    let checked = account::replace_report(&paths, &own);
     let service = !services.is_empty() || account::is_service_logon().unwrap_or(false);
     let services: Vec<(String, PathBuf, bool, bool)> = services
         .into_iter()
@@ -2225,27 +2214,58 @@ mod tests {
     #[test]
     fn doctor_reports_who_can_replace_the_miner() {
         let nssm = PathBuf::from(r"C:\tools\nssm.exe");
+        use zkminer_prover::windows_account::Replacers;
         let writable = vec![
-            (nssm.clone(), Ok(vec!["S-1-5-11".to_string()])),
-            (PathBuf::from(r"C:\Program Files\zkminer"), Ok(Vec::new())),
+            (
+                nssm.clone(),
+                Ok(Replacers {
+                    writers: vec!["S-1-5-11".to_string()],
+                    ..Replacers::default()
+                }),
+            ),
+            (
+                PathBuf::from(r"C:\Program Files\zkminer"),
+                Ok(Replacers::default()),
+            ),
             (PathBuf::from(r"C:\gone"), Err("denied".to_string())),
+            (
+                PathBuf::from(r"C:\tools"),
+                Ok(Replacers {
+                    owner: Some("S-1-5-21-1-2-3-1002".to_string()),
+                    above: true,
+                    ..Replacers::default()
+                }),
+            ),
         ];
         let service = vec![("zkminer".to_string(), nssm.clone(), false, true)];
         let found = replaceable_findings(&writable, true, &service);
-        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found.len(), 3, "{found:?}");
         assert_eq!(found[0].0, Level::Fail);
         assert!(
-            found[0].1.contains(r"C:\tools\nssm.exe")
-                && found[0].1.contains("Authenticated Users")
+            found[0]
+                .1
+                .contains(r"C:\tools\nssm.exe can be written by Authenticated Users")
                 && found[0].1.contains("nssm.exe, and its configuration"),
             "{}",
             found[0].1
         );
         assert_eq!(found[1].0, Level::Info);
+        // A directory above that another account owns fails like a file one can write.
+        assert_eq!(found[2].0, Level::Fail);
+        assert!(
+            found[2]
+                .1
+                .contains(r"C:\tools is owned by S-1-5-21-1-2-3-1002: another user"),
+            "{}",
+            found[2].1
+        );
         // On a console, with no service, the same file only warns.
         let found = replaceable_findings(&writable[..1], false, &[]);
         assert_eq!(found[0].0, Level::Warn);
-        let clean = vec![(PathBuf::from(r"C:\Program Files\zkminer"), Ok(Vec::new()))];
+        let clean = vec![(
+            PathBuf::from(r"C:\Program Files\zkminer"),
+            Ok(Replacers::default()),
+        )];
         let unquoted = vec![(
             "zkminer".to_string(),
             PathBuf::from(r"C:\Program Files\zkminer\nssm.exe"),
