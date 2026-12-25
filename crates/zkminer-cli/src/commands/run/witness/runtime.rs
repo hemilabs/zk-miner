@@ -280,6 +280,11 @@ enum Phase {
     Claiming,
     /// A lock is held (or being recovered): never aborted, driven to a terminal state or released.
     Locked,
+    /// A held lock whose proof is over: its Keccak STARK stage, fulfil and cleanup run on, never
+    /// aborted, but its card is free. Still booked there, it kept every other witness claim off the
+    /// card (and its queue, and an SP1 claim's warm-server credit) through a fulfil that can be held
+    /// for the whole window.
+    Proved,
     /// The brain's recovery is releasing the lock ([`WitnessRuntime::claim_release`]): nothing else
     /// drives it meanwhile. Holds no card.
     Releasing,
@@ -5796,6 +5801,7 @@ impl WitnessRuntime {
             }
         };
         card.release();
+        self.proof_over(jid);
         let proof = &proved.proof;
         tracing::info!(
             "WITNESS-LOCK {}: proved ({} cycles, {:.1} s)",
@@ -5804,6 +5810,20 @@ impl WitnessRuntime {
             proof.duration.as_secs_f64()
         );
         self.fulfil(l, proved).await
+    }
+
+    /// `jid`'s proof is over: its task holds no card from here ([`Phase::Proved`]), so a claim
+    /// waiting for one is looked at again.
+    fn proof_over(&self, jid: B256) {
+        if let Some(t) = lock(&self.tasks).get_mut(&jid) {
+            if t.phase == Phase::Locked {
+                t.phase = Phase::Proved;
+                t.card = None;
+                t.prove_secs = 0;
+                t.queued = false;
+            }
+        }
+        self.wake_card_waits();
     }
 
     /// A bundle problem on a held lock (§15.2): unavailable keeps the lock; missing or corrupt pages
@@ -9515,6 +9535,7 @@ mod tests {
             (Phase::Simulating, false),
             (Phase::Claiming, true),
             (Phase::Locked, true),
+            (Phase::Proved, true),
             (Phase::Releasing, true),
         ] {
             lock(&rt.tasks).insert(jid, task(phase));
@@ -10367,6 +10388,34 @@ mod tests {
         }
         assert_eq!(rt.job_backend(live), zkminer_prover_protocol::BACKEND_SP1);
         assert!(lock(&rt.job_systems).len() <= PER_JOB_CAP);
+    }
+
+    /// A held lock whose proof is over frees its card in the runtime's own book at once: kept there
+    /// through its fulfil (minutes for a Keccak STARK stage, the whole window for a held fulfil),
+    /// every other witness claim on a one-card host was refused meanwhile.
+    #[tokio::test]
+    async fn a_lock_whose_proof_is_over_frees_its_card_for_the_next_claim() {
+        let (rt, _s) = test_runtime(false).await;
+        let (held, next) = (B256::repeat_byte(0xd1), B256::repeat_byte(0xd2));
+        let one_card = Some((0, 1));
+        {
+            let mut tasks = lock(&rt.tasks);
+            let mut t = task(Phase::Locked);
+            t.card = Some("gpu0".into());
+            t.queued = true;
+            tasks.insert(held, t);
+            tasks.insert(next, task(Phase::Simulating));
+            assert!(!take_card(&mut tasks, one_card, &[], next, &[], None));
+        }
+        rt.proof_over(held);
+        let mut tasks = lock(&rt.tasks);
+        let t = &tasks[&held];
+        assert_eq!(
+            (t.phase, t.card.as_deref(), t.queued),
+            (Phase::Proved, None, false)
+        );
+        assert!(!t.phase.holds_card() && !t.phase.abortable());
+        assert!(take_card(&mut tasks, one_card, &[], next, &[], None));
     }
 
     /// Two simulations finished at once on a one-card host: both passed the advisory card check,
