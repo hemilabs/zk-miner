@@ -1019,17 +1019,6 @@ impl LockFailure {
             outside: true,
         }
     }
-
-    /// A failure on the chain side after a proof (gas, RPC, blockspace), counted for the caller as
-    /// every post-lock failure was.
-    fn chain() -> Self {
-        Self {
-            slot: None,
-            class: PostLockFailureClass::GasOrRpc,
-            caller: true,
-            outside: false,
-        }
-    }
 }
 
 /// The chain gates' inputs for one job (§5.3).
@@ -6886,7 +6875,12 @@ impl WitnessRuntime {
     ) -> Result<()> {
         use zkminer_chain::revert::{FulfilClass, FulfilFailure};
         let jid = l.job_id;
-        let chain = Some(LockFailure::chain());
+        // A fulfil that cannot land before the window closes (an endpoint down, fees above the
+        // ceiling, the DA throttle holding it, a send that is not mined) is the chain's or this
+        // host's: nothing of the caller's guest caused it (its levers on the fulfil, journal size,
+        // callback gas and extra data, were held to the operator's caps at the claim gate). Counted
+        // against the caller, one outage stranding three of its locks cut it off for a week.
+        let chain = Some(LockFailure::host(PostLockFailureClass::GasOrRpc));
         run::journal_update(&self.journal, |j| j.mark_fulfilling(jid));
         {
             let mut s = self.state.write().await;
@@ -9790,6 +9784,21 @@ mod tests {
         rt.shutdown();
         assert!(!rt.drive_recovered(B256::repeat_byte(0x61)));
         assert!(rt.owned_jobs().is_empty());
+    }
+
+    /// A fulfil that cannot land in its window (an endpoint down, fees above the ceiling, the DA
+    /// throttle, a send not mined) is not counted against the caller: nothing of its guest caused
+    /// it. Counted, one outage that stranded three of a caller's locks cut it off for a week.
+    #[test]
+    fn a_fulfil_that_cannot_land_is_not_the_callers() {
+        assert!(!LockFailure::host(PostLockFailureClass::GasOrRpc).caller);
+        let src = include_str!("runtime.rs");
+        let send = &src[src.find("    async fn send_fulfil(").unwrap()..];
+        let send = &send[..send.find("\n    }\n").unwrap()];
+        assert!(
+            send.contains("let chain = Some(LockFailure::host(PostLockFailureClass::GasOrRpc));")
+        );
+        assert!(send.matches("l.failure = chain.clone();").count() >= 3);
     }
 
     /// What a witness lock's worker returns is held to the bundle before anything is built on it:
