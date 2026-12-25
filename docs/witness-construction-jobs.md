@@ -2326,7 +2326,10 @@ key. The rows marked *(broker file)* below are keys of that file.
 `RATE-UNSET` / `RATE-EXPIRED`; `WITNESS-DISABLED` (self-test failed); `RETENTION-LOW` (80% of quota —
 a full store silently stops locks); `RETENTION-UNAVAILABLE`; `BUNDLE-MISSING`; `JOURNAL-DIVERGED`;
 `ARTIFACT-ENDPOINT` (wrong chain id, lag, pruned state); `WITNESS-DEVICE-QUARANTINED`;
-`WITNESS-BROKER-CUT-OFF` (the broker broke the connector protocol); `JOURNAL-UNUSABLE` (held locks only); `PROVIDER-QUOTA`; `PROBATION-STARVED`;
+`WITNESS-BROKER-CUT-OFF` (the broker broke the connector protocol); `WITNESS-BROKER-FACTS` (this
+host refuses more prefixes than the broker takes: it refuses every address until the list is
+shorter); `WITNESS-BROKER-REQUEST` (a request too long for the control channel was not sent);
+`JOURNAL-UNUSABLE` (held locks only); `PROVIDER-QUOTA`; `PROBATION-STARVED`;
 `COPY-RATE`; `CHAIN-RPC-STARVED` (held-lock read latency high while simulations run); for the
 publisher, `PENDING-UNMINED` and `BACKLOG-WAIT`.
 
@@ -2346,6 +2349,11 @@ provider units, retention bytes.
   never start a new host against an old journal without its store.
 - **Sizing:** retention ≥ concurrent simulations × `max_witness_bytes` + held locks × `|W|`; segment
   disk ≥ the largest concurrent proofs' segment bytes.
+- **A broker that exited** (a crash, an out-of-memory kill: `PAGE: WITNESS-DISABLED the witness
+  broker exited …`) is replaced without a restart of the miner: at once the first time, then after
+  a wait that doubles from one minute up to an hour while brokers keep exiting within an hour of
+  their start. A broker that was cut off (`WITNESS-BROKER-CUT-OFF`) is never replaced: restart the
+  miner once the cause is known.
 - **Kill switch:** set `[witness] enabled = false` (hot: the configuration file is read again every
   15 s): no new admissions, running simulations aborted, held locks continue, serving stays off;
   `true` again resumes after the self-tests for a miner started with serving enabled, else after a

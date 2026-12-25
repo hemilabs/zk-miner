@@ -16,7 +16,10 @@
 //!   self-test. Any failure leaves serving off with
 //!   `PAGE: WITNESS-DISABLED <reason>`; inline jobs are unaffected. Serving starts in the background
 //!   (the brain does not wait for it), each self-test is bounded, and they run again hourly and
-//!   switch serving off (aborting running simulations) and back on with their result.
+//!   switch serving off (aborting running simulations) and back on with their result. A broker
+//!   that exited on its own (a crash, an out-of-memory kill) is replaced by a new one, at once the
+//!   first time and after a growing wait when brokers keep exiting early; one the miner cut off
+//!   and killed for breaking a protocol is never replaced (serving stays off until a restart).
 //! - **Routing and single flight** ([`WitnessRuntime::route`]): one task per jobId, from the first
 //!   simulation to the terminal state; a job with a live verdict, or a pending or held claim of
 //!   ours, is not simulated again. A witness job this host does not serve is set aside by the brain
@@ -158,6 +161,15 @@ const EXECUTE_BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the sandbox and broker self-tests run again (and a serving start that failed is tried
 /// again).
 const SELF_TEST_EVERY: Duration = Duration::from_secs(3600);
+/// How often, between those rounds, the broker's process is looked at: one that exited on its own
+/// is replaced ([`WitnessRuntime::watch_broker`]).
+const BROKER_WATCH_EVERY: Duration = Duration::from_secs(15);
+/// A broker that had run this long when it exited is replaced at once; one that exited sooner,
+/// after a wait that grows with every such exit in a row ([`broker_restart_wait`]).
+const BROKER_STABLE_AFTER: Duration = SELF_TEST_EVERY;
+/// The wait before the second broker in a row that exited early is replaced; doubled for each one
+/// after it, up to [`SELF_TEST_EVERY`].
+const BROKER_RESTART_WAIT: Duration = Duration::from_secs(60);
 /// How often the configuration file is read again for `[witness] enabled` (the kill switch, §20.4).
 const CONFIG_CHECK_EVERY: Duration = Duration::from_secs(15);
 /// Bound on one self-test (sandbox or broker): one that does not finish is a failure, so a wedged
@@ -530,9 +542,47 @@ struct BrainLink {
     done: mpsc::UnboundedSender<B256>,
 }
 
+/// How long the miner waits before it starts a new broker in place of one that exited on its own,
+/// when `early_exits` brokers before it had exited early in a row: none for the first (one crash
+/// costs seconds of serving, not an hour), then [`BROKER_RESTART_WAIT`] doubling up to
+/// [`SELF_TEST_EVERY`], so a broker that cannot stay up is not restarted in a tight loop (each
+/// start runs the sandbox self-test and the broker's).
+fn broker_restart_wait(early_exits: u32) -> Duration {
+    match early_exits {
+        0 => Duration::ZERO,
+        n => BROKER_RESTART_WAIT
+            .saturating_mul(1u32 << (n - 1).min(16))
+            .min(SELF_TEST_EVERY),
+    }
+}
+
+/// The replacement of a broker that exited on its own. Never of one the miner cut off.
+#[derive(Debug, Default)]
+struct BrokerRestarts {
+    /// Brokers in a row that exited before they had run for [`BROKER_STABLE_AFTER`].
+    early_exits: u32,
+    /// When the next broker is started, while one is owed.
+    due: Option<Instant>,
+}
+
+impl BrokerRestarts {
+    /// A broker that had run for `ran` exited at `now`: how long until its replacement is started.
+    fn exited(&mut self, ran: Duration, now: Instant) -> Duration {
+        if ran >= BROKER_STABLE_AFTER {
+            self.early_exits = 0;
+        }
+        let wait = broker_restart_wait(self.early_exits);
+        self.early_exits = self.early_exits.saturating_add(1);
+        self.due = Some(now + wait);
+        wait
+    }
+}
+
 /// The started serving side: the spawner thread, the broker, the binaries.
 struct Serving {
     spawner: Spawner,
+    /// When its broker passed its first self-test.
+    started: Instant,
     broker: Mutex<BrokerProcess>,
     broker_client: Arc<BrokerClient>,
     /// The miner's connector: every connection the broker makes (review r2 F5).
@@ -905,6 +955,8 @@ pub(crate) struct WitnessRuntime {
     secret_path: PathBuf,
     store: Mutex<Option<Arc<Store>>>,
     serving: Mutex<Option<Arc<Serving>>>,
+    /// The replacement of a broker that exited on its own ([`Self::watch_broker`]).
+    restarts: Mutex<BrokerRestarts>,
     /// The last self-test passed (and serving started).
     enabled: AtomicBool,
     gov: GovernanceView,
@@ -1123,6 +1175,7 @@ impl WitnessRuntime {
             secret_path,
             store: Mutex::new(None),
             serving: Mutex::new(None),
+            restarts: Mutex::new(BrokerRestarts::default()),
             enabled: AtomicBool::new(false),
             gov,
             backlog,
@@ -1391,6 +1444,7 @@ impl WitnessRuntime {
         }
         *lock(&self.serving) = Some(Arc::new(Serving {
             spawner,
+            started: Instant::now(),
             broker: Mutex::new(broker),
             broker_client,
             connector,
@@ -1544,20 +1598,82 @@ impl WitnessRuntime {
         Ok(())
     }
 
-    /// Every hour, a [`Self::self_test_round`] (§10.3).
+    /// Every hour, a [`Self::self_test_round`] (§10.3); between them, every
+    /// [`BROKER_WATCH_EVERY`], a look at the broker's process ([`Self::watch_broker`]).
     async fn self_test_loop(self: Arc<Self>) {
+        let mut round_due = Instant::now() + SELF_TEST_EVERY;
         loop {
-            tokio::time::sleep(SELF_TEST_EVERY).await;
+            tokio::time::sleep(BROKER_WATCH_EVERY).await;
             if self.stopping() {
                 return;
             }
-            self.self_test_round().await;
+            if Instant::now() >= round_due {
+                self.self_test_round().await;
+                round_due = Instant::now() + SELF_TEST_EVERY;
+            } else {
+                self.watch_broker().await;
+            }
+        }
+    }
+
+    /// The broker of `s` exited with `status` without being cut off: it ended on its own (a crash,
+    /// an out-of-memory kill, its control channel lost), which is this host's failure and no sign
+    /// of a broker that broke a protocol. Serving goes off (paged, running simulations aborted),
+    /// `s` is dropped so that nothing more is asked of a broker that is gone, and a new one is owed
+    /// ([`BrokerRestarts`]). Nothing if `s` is no longer the serving side.
+    fn broker_exited(&self, s: &Arc<Serving>, status: std::process::ExitStatus) {
+        {
+            let mut serving = lock(&self.serving);
+            if !serving.as_ref().is_some_and(|now| Arc::ptr_eq(now, s)) {
+                return;
+            }
+            *serving = None;
+        }
+        let wait = lock(&self.restarts).exited(s.started.elapsed(), Instant::now());
+        self.disable(format!(
+            "the witness broker exited ({status}) after {} s: a new one is started {}",
+            s.started.elapsed().as_secs(),
+            match wait.as_secs() {
+                0 => "now".to_string(),
+                secs => format!("in {secs} s (brokers before it exited early too)"),
+            }
+        ));
+    }
+
+    /// Between self-test rounds: a broker that exited on its own is replaced, when its wait is
+    /// over ([`broker_restart_wait`]). A broker the miner cut off stays as it is: [`Self::serving`]
+    /// and the next round page it, and nothing replaces a broker killed as compromised. Nothing
+    /// while the configuration file switched serving off.
+    async fn watch_broker(self: &Arc<Self>) {
+        if self.switched_off.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(s) = lock(&self.serving).clone() {
+            let (exited, cut_off) = {
+                let mut b = lock(&s.broker);
+                (b.exited(), b.cut_off())
+            };
+            match exited {
+                Some(status) if !cut_off => self.broker_exited(&s, status),
+                _ => {
+                    // A broker is there (or was cut off): none is owed.
+                    lock(&self.restarts).due = None;
+                    return;
+                }
+            }
+        }
+        let due = lock(&self.restarts).due;
+        if due.is_some_and(|at| Instant::now() >= at) && self.try_start_serving().await {
+            // Started, or failed with its own page: a start that failed is tried again with the
+            // hourly round, as any other.
+            lock(&self.restarts).due = None;
         }
     }
 
     /// Serving follows the self-tests: a start that failed (or never finished) is tried again; once
-    /// started, both self-tests run again and switch serving off or back on with their result.
-    /// Nothing while the configuration file switched serving off.
+    /// started, both self-tests run again and switch serving off or back on with their result. A
+    /// broker found exited (and not cut off) is not tested: serving goes off and a new broker is
+    /// owed ([`Self::broker_exited`]). Nothing while the configuration file switched serving off.
     async fn self_test_round(self: &Arc<Self>) -> SelfTestRound {
         if self.switched_off.load(Ordering::SeqCst) {
             return SelfTestRound::SwitchedOff;
@@ -1582,7 +1698,11 @@ impl WitnessRuntime {
                 "the connector cut the broker off (it broke the connector protocol) and killed it"
                     .into(),
             ),
-            Some(status) => Err(format!("the broker exited ({status})")),
+            // Not left off for good: replaced (the next look at the broker starts the new one).
+            Some(status) => {
+                self.broker_exited(&s, status);
+                return SelfTestRound::BrokerExited;
+            }
             None => match bounded_self_test("sandbox", self.sandbox_self_test(&s.probe_binary))
                 .await
             {
@@ -7877,6 +7997,8 @@ enum SelfTestRound {
     StartRetried,
     /// Serving had not started, and a start is running.
     Starting,
+    /// The broker had exited on its own: serving went off and a new broker is owed.
+    BrokerExited,
     Passed,
     Failed,
 }
@@ -8888,6 +9010,72 @@ mod tests {
             SelfTestRound::Starting,
             "never two starts at once"
         );
+    }
+
+    /// A broker that exited on its own was never replaced: every hourly round found it gone and
+    /// switched serving off again, until the miner was restarted. The first one is replaced at
+    /// once; brokers that keep exiting early, after a wait that doubles up to the hourly round's;
+    /// one that had run for an hour starts the count over.
+    #[test]
+    fn a_broker_that_exited_is_replaced_with_a_growing_wait() {
+        let secs = |n: u32| broker_restart_wait(n).as_secs();
+        assert_eq!(
+            (0..9).map(secs).collect::<Vec<_>>(),
+            vec![0, 60, 120, 240, 480, 960, 1920, 3600, 3600]
+        );
+        assert_eq!(secs(u32::MAX), 3600, "never longer than the hourly round");
+
+        let t0 = Instant::now();
+        let mut r = BrokerRestarts::default();
+        assert!(r.due.is_none(), "nothing is owed while the broker runs");
+        // Ran for a day, then crashed: replaced now.
+        assert_eq!(r.exited(Duration::from_secs(86_400), t0), Duration::ZERO);
+        assert_eq!(r.due, Some(t0));
+        // Its replacement dies after five seconds, and the next ones too.
+        let early = Duration::from_secs(5);
+        assert_eq!(r.exited(early, t0), Duration::from_secs(60));
+        assert_eq!(r.due, Some(t0 + Duration::from_secs(60)));
+        assert_eq!(r.exited(early, t0), Duration::from_secs(120));
+        assert_eq!(r.exited(early, t0), Duration::from_secs(240));
+        // One that stayed up for the stable time starts over.
+        assert_eq!(r.exited(BROKER_STABLE_AFTER, t0), Duration::ZERO);
+        assert_eq!(r.exited(early, t0), Duration::from_secs(60));
+    }
+
+    /// The look between rounds starts the broker that is owed once its wait is over, and not
+    /// before, not beside a start that is running, and not while serving is switched off.
+    #[tokio::test]
+    async fn the_owed_broker_is_started_when_its_wait_is_over() {
+        let (rt, _s) = test_runtime(false).await;
+        // A start that fails at once (this configuration does not validate) still is a start.
+        *lock(&rt.serve) = Some(Arc::new(ZkMinerConfig::default()));
+        let owed = |rt: &WitnessRuntime| lock(&rt.restarts).due;
+
+        rt.watch_broker().await;
+        assert!(owed(&rt).is_none(), "nothing owed, nothing started");
+
+        let later = Instant::now() + Duration::from_secs(3600);
+        lock(&rt.restarts).due = Some(later);
+        rt.watch_broker().await;
+        assert_eq!(owed(&rt), Some(later), "not before its wait is over");
+
+        lock(&rt.restarts).due = Some(Instant::now());
+        rt.switched_off.store(true, Ordering::SeqCst);
+        rt.watch_broker().await;
+        assert!(owed(&rt).is_some(), "not while serving is switched off");
+        rt.switched_off.store(false, Ordering::SeqCst);
+
+        rt.starting.store(true, Ordering::SeqCst);
+        rt.watch_broker().await;
+        assert!(owed(&rt).is_some(), "not beside a start that is running");
+        rt.starting.store(false, Ordering::SeqCst);
+
+        rt.watch_broker().await;
+        assert!(
+            owed(&rt).is_none(),
+            "started (and failed, with its own page)"
+        );
+        assert!(!rt.enabled.load(Ordering::SeqCst));
     }
 
     /// A sandbox self-test that did not finish held the one spawner thread, so every later builder,

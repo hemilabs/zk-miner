@@ -30,6 +30,11 @@
 //! its own `[egress]` options and, when they changed (and once at start), sends them with
 //! `RefreshPrefixes` (every prefix they refuse plus the miner's `[egress] deny_cidrs`, and the own
 //! addresses, public NAT ones included). The broker unions them with what it read at startup.
+//! A list too long for one control frame is sent in several, unchanged. One longer than the broker
+//! takes ([`MAX_REFRESH_ENTRIES`]: a routing table with thousands of routes off the default path, a
+//! flood of router advertisements) is not sent and never trimmed: the broker is told to refuse
+//! every address instead (`PAGE: WITNESS-BROKER-FACTS`), so no builder fetch goes out until the
+//! host's list is shorter. The connector, in the miner, admits with the full facts either way.
 
 use std::io::{BufRead, BufReader};
 #[cfg(unix)]
@@ -48,6 +53,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use zkminer_config::ZkMinerConfig;
 use zkminer_netguard::NetMode;
+use zkminer_witness::ipc::{IpPrefix, MAX_REFRESH_ENTRIES};
 #[cfg(unix)]
 use zkminer_witness::ipc::{BROKER_CONNECTOR_FD, BROKER_CONTROL_FD};
 use zkminer_witness_broker::client::{BrokerClient, ClientError, SelfTestResult};
@@ -615,6 +621,25 @@ pub async fn self_test(
     Ok(r)
 }
 
+/// How often the miner pages that its facts are too long for the broker, while they stay so.
+const FACTS_PAGE_EVERY: Duration = Duration::from_secs(3600);
+
+/// What the broker is sent for the host's lists `prefixes` and `own_addresses`: the lists as they
+/// are, or, when they hold more than the broker takes, the refresh that has it refuse every address
+/// ([`zkminer_witness_broker::hostinfo::refuse_everything`]) and how many entries did not fit.
+/// Never a shortened list, which would have the broker's floor refuse less than the miner's facts.
+fn refresh_to_send(
+    prefixes: Vec<IpPrefix>,
+    own_addresses: Vec<std::net::IpAddr>,
+) -> (Vec<IpPrefix>, Vec<std::net::IpAddr>, Option<usize>) {
+    let entries = prefixes.len() + own_addresses.len();
+    if entries <= MAX_REFRESH_ENTRIES {
+        return (prefixes, own_addresses, None);
+    }
+    let (all, none) = zkminer_witness_broker::hostinfo::refuse_everything();
+    (all, none, Some(entries))
+}
+
 /// Sends the host's facts to the broker at start and whenever they change (see the module doc).
 async fn refresh_facts(
     client: Arc<BrokerClient>,
@@ -622,38 +647,60 @@ async fn refresh_facts(
     deny: Vec<zkminer_netguard::Prefix>,
 ) {
     let mut sent = None;
+    // When the too-long page was last raised, while the list is too long.
+    let mut paged: Option<tokio::time::Instant> = None;
     let mut tick = tokio::time::interval(BROKER_FACTS_REFRESH_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let o = opts.clone();
-        let facts = match tokio::task::spawn_blocking(move || {
+        let (o, d) = (opts.clone(), deny.clone());
+        // The lists are made off the runtime too: they may be thousands of entries long.
+        let lists = match tokio::task::spawn_blocking(move || {
             zkminer_netguard::HostFacts::gather_with(&o)
+                .map(|facts| zkminer_witness_broker::hostinfo::refresh_lists(&facts, &d))
         })
         .await
         {
-            Ok(Ok(f)) => f,
+            Ok(Ok(l)) => l,
             Ok(Err(e)) => {
                 tracing::warn!("network guard: re-reading this host's facts for the witness broker failed: {e}");
                 continue;
             }
             Err(_) => continue,
         };
-        let zkminer_witness::ipc::ControlRequest::RefreshPrefixes {
-            prefixes,
-            own_addresses,
-        } = zkminer_witness_broker::hostinfo::refresh_message_for(&facts, &deny)
-        else {
-            continue;
-        };
-        let now = Some((prefixes.clone(), own_addresses.clone()));
+        let now = Some(lists.clone());
         if now == sent {
             continue;
         }
+        let (prefixes, own_addresses, too_long) = refresh_to_send(lists.0, lists.1);
         match client.refresh_prefixes(prefixes, own_addresses).await {
             Ok(count) => {
-                tracing::debug!(count, "the witness broker's host facts refreshed");
                 sent = now;
+                match too_long {
+                    Some(entries) => {
+                        if paged.is_none_or(|t| t.elapsed() >= FACTS_PAGE_EVERY) {
+                            paged = Some(tokio::time::Instant::now());
+                            tracing::error!(
+                                "PAGE: WITNESS-BROKER-FACTS this host refuses {entries} prefixes and addresses \
+                                 (connected networks, routes off the default path, [egress] deny_cidrs and \
+                                 internal_ranges), more than the {MAX_REFRESH_ENTRIES} the witness broker takes. \
+                                 The broker was told to refuse every address instead, so witness builders \
+                                 fetch nothing until the list is shorter; inline jobs are unaffected. Look at \
+                                 the routing table (a VPN or overlay with a route per peer, router \
+                                 advertisements on the link) and use wider ranges in [egress] deny_cidrs"
+                            );
+                        }
+                    }
+                    None => {
+                        if paged.take().is_some() {
+                            tracing::warn!(
+                                "network guard: this host's refused prefixes fit the witness broker again \
+                                 ({count} in its floor)"
+                            );
+                        }
+                        tracing::debug!(count, "the witness broker's host facts refreshed");
+                    }
+                }
             }
             Err(ClientError::Closed | ClientError::Violation) => return,
             Err(e) => tracing::warn!(
@@ -797,6 +844,42 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(e.contains("chain_rpc_host"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    fn prefixes(n: usize) -> Vec<IpPrefix> {
+        (0..n)
+            .map(|i| IpPrefix {
+                addr: std::net::IpAddr::from([10, (i >> 16) as u8, (i >> 8) as u8, i as u8]),
+                len: 32,
+            })
+            .collect()
+    }
+
+    /// A list the broker takes is sent as it is; a longer one is never cut down to one that fits
+    /// (the broker's floor would then refuse less than the miner's facts): the broker is told to
+    /// refuse every address instead.
+    #[test]
+    fn a_list_too_long_for_the_broker_becomes_refuse_everything() {
+        let own = vec![std::net::IpAddr::from([192, 0, 2, 1])];
+        let fits = prefixes(MAX_REFRESH_ENTRIES - 1);
+        assert_eq!(
+            refresh_to_send(fits.clone(), own.clone()),
+            (fits, own.clone(), None)
+        );
+        let (sent, sent_own, too_long) = refresh_to_send(prefixes(MAX_REFRESH_ENTRIES), own);
+        assert_eq!(too_long, Some(MAX_REFRESH_ENTRIES + 1));
+        assert!(sent_own.is_empty());
+        assert_eq!(
+            sent.iter()
+                .map(|p| (p.addr.to_string(), p.len))
+                .collect::<Vec<_>>(),
+            vec![("0.0.0.0".to_string(), 0), ("::".to_string(), 0)]
+        );
     }
 }
 

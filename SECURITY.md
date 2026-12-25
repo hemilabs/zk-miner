@@ -876,7 +876,11 @@ connected TCP socket (`SCM_RIGHTS`) or a refusal. The connector:
   being served are aborted (nothing more is connected for it), the miner pages
   `WITNESS-BROKER-CUT-OFF`, kills the broker's cgroup and stops witness serving. So does a broker
   that closes its connector socket and is still running 5 seconds later (an honest broker closes
-  it only by exiting). However the session ends, every builder runner registered with the broker
+  it only by exiting). A cut-off is final until the miner is restarted: nothing replaces a broker
+  killed as compromised. A broker that exits on its own (a crash, an out-of-memory kill) is this
+  host's failure, not a protocol breach: serving goes off (`PAGE: WITNESS-DISABLED`), and a new
+  broker is started, at once the first time and after a wait that doubles from one minute to an
+  hour while brokers keep exiting early. However the session ends, every builder runner registered with the broker
   is killed with it, and one registered afterwards at once: the broker can pass a runner any
   descriptor it holds over the runner's job socket, a TCP socket from the connector included, and
   such a socket must not outlive the broker in the runner;
@@ -907,7 +911,13 @@ no second one):
   not public or the connector admits a private probe. The sandboxed broker cannot read the host
   itself, so the miner re-reads the host's facts every 5 seconds and sends them, with its
   `[egress] deny_cidrs`, whenever they change; the broker keeps the union of these and of what it
-  read at startup (a refresh never removes an address or prefix its own options found). The
+  read at startup (a refresh never removes an address or prefix its own options found). A list
+  too long for one 64 KiB control frame is sent in several and applied as one, unchanged; the
+  miner never writes a longer frame (the broker would end on it). A host that refuses more than
+  16,000 prefixes and addresses (a routing table with thousands of routes off the default path,
+  a flood of router advertisements) is not sent a shortened list, which could refuse less: the
+  broker is told to refuse every address (`PAGE: WITNESS-BROKER-FACTS`), so builders fetch
+  nothing until the list is shorter. The
   connector, in the miner, also asks the kernel per destination (netguard's `admit`); the broker
   cannot (its sandbox denies netlink), so its second-layer check judges by those prefixes alone,
   which refuse every route off the default path, every destination rule's prefix and every local

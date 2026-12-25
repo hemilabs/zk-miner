@@ -42,7 +42,17 @@ pub const KIND_FETCH: u8 = 0x01;
 pub const KIND_FETCH_RESULT: u8 = 0x02;
 /// Miner ↔ broker control frames (JSON payloads, at most `MAX_CONTROL_BYTES`).
 pub const KIND_CONTROL: u8 = 0x10;
+/// The largest control payload either side reads. A reader refuses a longer frame by its header and
+/// cannot find the next one, so its channel ends there: a sender must never write one (the miner's
+/// client refuses to, `zkminer_witness_broker::client`).
 pub const MAX_CONTROL_BYTES: u32 = 64 * 1024;
+/// The most entries (prefixes and own addresses together) one `RefreshPrefixes` frame carries. With
+/// each address in its longest spelling a full frame stays under [`MAX_CONTROL_BYTES`]; a longer
+/// list travels in several frames (`RefreshPrefixes::part`).
+pub const REFRESH_ENTRIES_PER_FRAME: usize = 1_000;
+/// The most entries a whole `RefreshPrefixes` may carry, over all its parts: what the broker holds
+/// for the miner, and what its floor then compares every connection against.
+pub const MAX_REFRESH_ENTRIES: usize = 16_000;
 /// The fd at which the broker finds its end of the control socketpair.
 pub const BROKER_CONTROL_FD: i32 = 3;
 /// The fd at which the broker finds its end of the socketpair to the miner's connector, which
@@ -303,10 +313,25 @@ pub enum ControlRequest {
     /// Replaces the broker's view of the host's connected prefixes and own addresses (plan §14.2),
     /// which it cannot read itself once sandboxed (no netlink). The miner sends it when interfaces
     /// change; answered by `PrefixesRefreshed`.
+    ///
+    /// A list of more than [`REFRESH_ENTRIES_PER_FRAME`] entries is sent in parts, numbered from 0,
+    /// each with `more` set but the last. The broker holds the parts and changes nothing until the
+    /// last one arrives, then applies them as one list; each earlier part is answered
+    /// `PrefixesRefreshed` with the entries held so far. Part 0 starts over (a sequence that was cut
+    /// short is dropped); a part that is not the next one, or a list above [`MAX_REFRESH_ENTRIES`],
+    /// is refused `Malformed` and dropped whole.
     RefreshPrefixes {
         prefixes: Vec<IpPrefix>,
         own_addresses: Vec<IpAddr>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        part: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
     },
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// An IPv4 or IPv6 prefix on the control channel (`len` ≤ 32 or ≤ 128).
@@ -647,6 +672,34 @@ mod tests {
         .is_err());
     }
 
+    /// A reader ends its channel on a frame over the limit, so a full `RefreshPrefixes` part must
+    /// fit whatever its addresses: each in its longest spelling, the largest id and part number.
+    #[test]
+    fn a_full_refresh_part_fits_a_control_frame() {
+        let longest: IpAddr = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap();
+        assert_eq!(longest.to_string().len(), 39, "no IP address prints longer");
+        for prefixes in [REFRESH_ENTRIES_PER_FRAME, REFRESH_ENTRIES_PER_FRAME / 2, 0] {
+            let m = ControlMessage {
+                id: u64::MAX,
+                body: ControlRequest::RefreshPrefixes {
+                    prefixes: vec![
+                        IpPrefix {
+                            addr: longest,
+                            len: 128,
+                        };
+                        prefixes
+                    ],
+                    own_addresses: vec![longest; REFRESH_ENTRIES_PER_FRAME - prefixes],
+                    part: u32::MAX,
+                    more: true,
+                },
+            };
+            let len = encode_control(&m).len();
+            assert!(len <= MAX_CONTROL_BYTES as usize, "{prefixes}: {len}");
+        }
+        assert_eq!(MAX_REFRESH_ENTRIES % REFRESH_ENTRIES_PER_FRAME, 0);
+    }
+
     #[test]
     fn control_messages_carry_ids() {
         let m = ControlMessage {
@@ -676,11 +729,29 @@ mod tests {
                     len: 24,
                 }],
                 own_addresses: vec!["2001:db8::1".parse().unwrap()],
+                part: 0,
+                more: false,
             },
         };
         assert_eq!(
             decode_control::<ControlMessage<ControlRequest>>(&encode_control(&r)).unwrap(),
             r
+        );
+        // A refresh in one frame is written as it always was: no `part`, no `more`.
+        let text = String::from_utf8(encode_control(&r)).unwrap();
+        assert!(!text.contains("part") && !text.contains("more"), "{text}");
+        let p = ControlMessage {
+            id: 11,
+            body: ControlRequest::RefreshPrefixes {
+                prefixes: vec![],
+                own_addresses: vec![],
+                part: 3,
+                more: true,
+            },
+        };
+        assert_eq!(
+            decode_control::<ControlMessage<ControlRequest>>(&encode_control(&p)).unwrap(),
+            p
         );
         assert!(!IpPrefix {
             addr: "192.0.2.0".parse().unwrap(),

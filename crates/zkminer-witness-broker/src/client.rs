@@ -23,6 +23,17 @@
 //! [`BrokerClient::violated`] resolves. The broker process cuts the broker off on it, as it does
 //! when the connector cuts it off.
 //!
+//! # What the client never sends
+//!
+//! The broker reads control frames of at most [`MAX_CONTROL_BYTES`] and ends its channel (and so
+//! itself) on a longer one, whose payload it never reads; a frame longer than the socket's buffer
+//! would also sit half written while the broker finishes what it was doing, which looks like a
+//! broker that takes no request. So a request whose frame would be over the limit is never
+//! written: it fails here with [`ClientError::TooLarge`] and a page, and the channel and the broker
+//! stay as they were. No request the miner makes is that long by design (a job's sources are
+//! bounded by its envelope); the one list without a bound of its own, the host's refused prefixes,
+//! is sent in as many frames as it needs ([`BrokerClient::refresh_prefixes`]).
+//!
 //! # Windows
 //!
 //! The channels are pipes ([`crate::winpipe::pair`]; the miner keeps the first, server, end) and
@@ -99,6 +110,10 @@ pub enum ClientError {
     Timeout,
     #[error("the broker broke the control protocol")]
     Violation,
+    /// The request was not sent: its frame would be over the control channel's limit, or it holds
+    /// more than the broker takes. Nothing was written and the channel is as it was.
+    #[error("the request was not sent: {0}")]
+    TooLarge(String),
 }
 
 #[cfg(unix)]
@@ -187,6 +202,8 @@ pub const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 pub const FETCH_SLACK: Duration = Duration::from_secs(30);
 /// The longest a fetch may take, whatever the broker's `artifact_fetch_secs`.
 pub const FETCH_MAX: Duration = Duration::from_secs(15 * 60);
+/// How often a request too long to send is paged at most (each one fails with its own error).
+const TOO_LARGE_PAGE_EVERY: Duration = Duration::from_secs(600);
 
 fn fetch_limit(broker: Duration) -> Duration {
     broker.saturating_add(FETCH_SLACK).min(FETCH_MAX)
@@ -483,6 +500,10 @@ pub struct BrokerClient {
     runners: Arc<RunnerCgroups>,
     violation: Arc<Violation>,
     fetch_limit: Duration,
+    /// Held over all the frames of one `RefreshPrefixes`, so two refreshes never interleave parts.
+    refresh: tokio::sync::Mutex<()>,
+    /// When a request too long to send was last paged.
+    too_large_paged: Mutex<Option<std::time::Instant>>,
     /// Windows: what the broker's silence is judged by ([`Silence`]).
     #[cfg(windows)]
     silence: Arc<Mutex<Silence>>,
@@ -518,6 +539,8 @@ impl BrokerClient {
             runners: Arc::default(),
             violation,
             fetch_limit: fetch_limit(crate::config::TimeoutConfig::default().artifact_fetch()),
+            refresh: tokio::sync::Mutex::new(()),
+            too_large_paged: Mutex::new(None),
         })
     }
 
@@ -548,6 +571,8 @@ impl BrokerClient {
             runners: Arc::default(),
             violation,
             fetch_limit: fetch_limit(crate::config::TimeoutConfig::default().artifact_fetch()),
+            refresh: tokio::sync::Mutex::new(()),
+            too_large_paged: Mutex::new(None),
             silence,
         })
     }
@@ -587,9 +612,13 @@ impl BrokerClient {
     }
 
     /// Writes one request frame within [`SEND_TIMEOUT`]; a broker that does not take it in time
-    /// has broken the protocol.
+    /// has broken the protocol. A frame the broker would not read ([`MAX_CONTROL_BYTES`]) is not
+    /// written at all (see the module doc).
     async fn send(&self, id: u64, body: ControlRequest, fd: Attach<'_>) -> Result<(), ClientError> {
         let payload = encode_control(&ControlMessage { id, body });
+        if payload.len() > MAX_CONTROL_BYTES as usize {
+            return Err(self.too_large(payload.len()));
+        }
         let sent = tokio::time::timeout(SEND_TIMEOUT, async {
             let _g = self.write.lock().await;
             send_with_fd_async(&self.sock, KIND_CONTROL, &payload, fd).await
@@ -603,6 +632,27 @@ impl BrokerClient {
                 Err(ClientError::Violation)
             }
         }
+    }
+
+    /// The error for a request of `len` encoded bytes, which is not sent; paged at most every
+    /// [`TOO_LARGE_PAGE_EVERY`].
+    fn too_large(&self, len: usize) -> ClientError {
+        let mut paged = self
+            .too_large_paged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if paged.is_none_or(|t| t.elapsed() >= TOO_LARGE_PAGE_EVERY) {
+            *paged = Some(std::time::Instant::now());
+            tracing::error!(
+                "PAGE: WITNESS-BROKER-REQUEST a {len}-byte request to the witness broker was not sent: the \
+                 broker reads at most {MAX_CONTROL_BYTES} bytes and would have ended on it. The work that \
+                 needed it fails as this host's own (no caller is blamed) and the broker keeps serving. \
+                 No request should be this long: please report it with this line"
+            );
+        }
+        ClientError::TooLarge(format!(
+            "a {len}-byte control frame, over the {MAX_CONTROL_BYTES} bytes the broker reads"
+        ))
     }
 
     /// Sends a request and returns its entry in `pending` and the channel its answers arrive on.
@@ -898,25 +948,27 @@ impl BrokerClient {
     }
 
     /// `RefreshPrefixes` (see [`crate::hostinfo::refresh_message`]): returns the prefix count.
+    ///
+    /// A list too long for one frame is sent in parts ([`crate::hostinfo::refresh_parts`]), which
+    /// the broker applies as one list when the last is in; if a part fails, the broker's view is
+    /// unchanged and the next refresh starts over. A list above
+    /// [`zkminer_witness::ipc::MAX_REFRESH_ENTRIES`] is not sent: [`ClientError::TooLarge`].
     pub async fn refresh_prefixes(
         &self,
         prefixes: Vec<IpPrefix>,
         own_addresses: Vec<IpAddr>,
     ) -> Result<u32, ClientError> {
-        match self
-            .call(
-                ControlRequest::RefreshPrefixes {
-                    prefixes,
-                    own_addresses,
-                },
-                None,
-                CALL_TIMEOUT,
-            )
-            .await?
-        {
-            (ControlResponse::PrefixesRefreshed { count }, None) => Ok(count),
-            _ => Err(ClientError::Protocol),
+        let parts = crate::hostinfo::refresh_parts(prefixes, own_addresses)
+            .map_err(|e| ClientError::TooLarge(e.to_string()))?;
+        let _one_at_a_time = self.refresh.lock().await;
+        let mut count = 0;
+        for part in parts {
+            match self.call(part, None, CALL_TIMEOUT).await? {
+                (ControlResponse::PrefixesRefreshed { count: c }, None) => count = c,
+                _ => return Err(ClientError::Protocol),
+            }
         }
+        Ok(count)
     }
 }
 
@@ -1405,6 +1457,167 @@ mod tests {
         fake.await.unwrap();
         assert!(client.violation().is_none());
         assert!(all_copies_closed(&probe).await);
+    }
+
+    /// A request whose frame would be over the limit ended the broker: its reader refuses the
+    /// frame by its header and its channel ends there. It is not written; the channel carries the
+    /// next request as if nothing had happened.
+    #[tokio::test]
+    async fn a_request_too_long_for_a_frame_is_not_sent() {
+        let (client, broker) = pair();
+        // No envelope names this many sources (8 at most): about 130 KiB of JSON.
+        let long: Vec<(B256, Vec<u8>)> = (0..32).map(|_| (B256::ZERO, vec![0xab; 1024])).collect();
+        let r = client.check_provisioned(long).await;
+        assert!(matches!(r, Err(ClientError::TooLarge(_))), "{r:?}");
+        assert!(client.violation().is_none());
+        assert_eq!(client.pending.lock().unwrap().len(), 0);
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                // The first frame the broker ever sees is the next request, whole.
+                let (msg, _) = request(&broker).await;
+                assert_eq!(
+                    msg.body,
+                    ControlRequest::CheckProvisioned {
+                        sources: Vec::new()
+                    }
+                );
+                answer(
+                    &broker,
+                    msg.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        });
+        assert_eq!(
+            client.check_provisioned(Vec::new()).await.unwrap(),
+            Vec::<bool>::new()
+        );
+        fake.await.unwrap();
+    }
+
+    fn many_prefixes(n: u32) -> Vec<IpPrefix> {
+        (0..n)
+            .map(|i| IpPrefix {
+                addr: IpAddr::V6(std::net::Ipv6Addr::from(
+                    (0xfd12_3456_789a_0000_u128 | u128::from(i)) << 64,
+                )),
+                len: 64,
+            })
+            .collect()
+    }
+
+    /// A refresh too long for one frame goes out in parts, each a frame the broker reads, and
+    /// together the list as it was given.
+    #[tokio::test]
+    async fn a_long_refresh_goes_out_in_parts() {
+        let (client, broker) = pair();
+        let prefixes = many_prefixes(2_500);
+        let own: Vec<IpAddr> = vec!["192.0.2.7".parse().unwrap(), "2001:db8::7".parse().unwrap()];
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (mut got, mut got_own, mut frames) = (Vec::new(), Vec::new(), 0u32);
+                loop {
+                    let (msg, _) = request(&broker).await;
+                    let ControlRequest::RefreshPrefixes {
+                        prefixes,
+                        own_addresses,
+                        part,
+                        more,
+                    } = msg.body
+                    else {
+                        panic!("{:?}", msg.body);
+                    };
+                    assert_eq!(part, frames);
+                    frames += 1;
+                    got.extend(prefixes);
+                    got_own.extend(own_addresses);
+                    let count = (got.len() + got_own.len()) as u32;
+                    answer(
+                        &broker,
+                        msg.id,
+                        ControlResponse::PrefixesRefreshed { count },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    if !more {
+                        return (got, got_own, frames);
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            client
+                .refresh_prefixes(prefixes.clone(), own.clone())
+                .await
+                .unwrap(),
+            2_502
+        );
+        assert_eq!(fake.await.unwrap(), (prefixes, own, 3));
+        // More than the broker takes: refused here, nothing sent.
+        let r = client
+            .refresh_prefixes(
+                many_prefixes(zkminer_witness::ipc::MAX_REFRESH_ENTRIES as u32 + 1),
+                Vec::new(),
+            )
+            .await;
+        assert!(matches!(r, Err(ClientError::TooLarge(_))), "{r:?}");
+        assert!(client.violation().is_none());
+    }
+
+    /// A part the broker refuses ends the refresh: no later part is sent after it.
+    #[tokio::test]
+    async fn a_refused_part_ends_the_refresh() {
+        let (client, broker) = pair();
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (first, _) = request(&broker).await;
+                answer(
+                    &broker,
+                    first.id,
+                    ControlResponse::Error {
+                        code: ControlErrorCode::Malformed,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+                // The next frame is the next request, not the refresh's second part.
+                let (next, _) = request(&broker).await;
+                assert_eq!(
+                    next.body,
+                    ControlRequest::CheckProvisioned {
+                        sources: Vec::new()
+                    }
+                );
+                answer(
+                    &broker,
+                    next.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let r = client
+            .refresh_prefixes(many_prefixes(1_500), Vec::new())
+            .await;
+        assert!(
+            matches!(r, Err(ClientError::Refused(ControlErrorCode::Malformed))),
+            "{r:?}"
+        );
+        assert_eq!(
+            client.check_provisioned(Vec::new()).await.unwrap(),
+            Vec::<bool>::new()
+        );
+        fake.await.unwrap();
     }
 }
 
@@ -1915,6 +2128,167 @@ mod tests_windows {
         fake.await.unwrap();
         assert!(client.violation().is_none());
         assert!(closed(&probe).await);
+    }
+
+    /// A request whose frame would be over the limit ended the broker: its reader refuses the
+    /// frame by its header and its channel ends there. It is not written; the channel carries the
+    /// next request as if nothing had happened.
+    #[tokio::test]
+    async fn a_request_too_long_for_a_frame_is_not_sent() {
+        let (client, broker) = pair();
+        // No envelope names this many sources (8 at most): about 130 KiB of JSON.
+        let long: Vec<(B256, Vec<u8>)> = (0..32).map(|_| (B256::ZERO, vec![0xab; 1024])).collect();
+        let r = client.check_provisioned(long).await;
+        assert!(matches!(r, Err(ClientError::TooLarge(_))), "{r:?}");
+        assert!(client.violation().is_none());
+        assert_eq!(client.pending.lock().unwrap().len(), 0);
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                // The first frame the broker ever sees is the next request, whole.
+                let (msg, _) = request(&broker).await;
+                assert_eq!(
+                    msg.body,
+                    ControlRequest::CheckProvisioned {
+                        sources: Vec::new()
+                    }
+                );
+                answer(
+                    &broker,
+                    msg.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        });
+        assert_eq!(
+            client.check_provisioned(Vec::new()).await.unwrap(),
+            Vec::<bool>::new()
+        );
+        fake.await.unwrap();
+    }
+
+    fn many_prefixes(n: u32) -> Vec<IpPrefix> {
+        (0..n)
+            .map(|i| IpPrefix {
+                addr: IpAddr::V6(std::net::Ipv6Addr::from(
+                    (0xfd12_3456_789a_0000_u128 | u128::from(i)) << 64,
+                )),
+                len: 64,
+            })
+            .collect()
+    }
+
+    /// A refresh too long for one frame goes out in parts, each a frame the broker reads, and
+    /// together the list as it was given.
+    #[tokio::test]
+    async fn a_long_refresh_goes_out_in_parts() {
+        let (client, broker) = pair();
+        let prefixes = many_prefixes(2_500);
+        let own: Vec<IpAddr> = vec!["192.0.2.7".parse().unwrap(), "2001:db8::7".parse().unwrap()];
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (mut got, mut got_own, mut frames) = (Vec::new(), Vec::new(), 0u32);
+                loop {
+                    let (msg, _) = request(&broker).await;
+                    let ControlRequest::RefreshPrefixes {
+                        prefixes,
+                        own_addresses,
+                        part,
+                        more,
+                    } = msg.body
+                    else {
+                        panic!("{:?}", msg.body);
+                    };
+                    assert_eq!(part, frames);
+                    frames += 1;
+                    got.extend(prefixes);
+                    got_own.extend(own_addresses);
+                    let count = (got.len() + got_own.len()) as u32;
+                    answer(
+                        &broker,
+                        msg.id,
+                        ControlResponse::PrefixesRefreshed { count },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    if !more {
+                        return (got, got_own, frames);
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            client
+                .refresh_prefixes(prefixes.clone(), own.clone())
+                .await
+                .unwrap(),
+            2_502
+        );
+        assert_eq!(fake.await.unwrap(), (prefixes, own, 3));
+        // More than the broker takes: refused here, nothing sent.
+        let r = client
+            .refresh_prefixes(
+                many_prefixes(zkminer_witness::ipc::MAX_REFRESH_ENTRIES as u32 + 1),
+                Vec::new(),
+            )
+            .await;
+        assert!(matches!(r, Err(ClientError::TooLarge(_))), "{r:?}");
+        assert!(client.violation().is_none());
+    }
+
+    /// A part the broker refuses ends the refresh: no later part is sent after it.
+    #[tokio::test]
+    async fn a_refused_part_ends_the_refresh() {
+        let (client, broker) = pair();
+        let fake = tokio::spawn({
+            let broker = broker.clone();
+            async move {
+                let (first, _) = request(&broker).await;
+                answer(
+                    &broker,
+                    first.id,
+                    ControlResponse::Error {
+                        code: ControlErrorCode::Malformed,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+                // The next frame is the next request, not the refresh's second part.
+                let (next, _) = request(&broker).await;
+                assert_eq!(
+                    next.body,
+                    ControlRequest::CheckProvisioned {
+                        sources: Vec::new()
+                    }
+                );
+                answer(
+                    &broker,
+                    next.id,
+                    ControlResponse::Provisioned { ok: Vec::new() },
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let r = client
+            .refresh_prefixes(many_prefixes(1_500), Vec::new())
+            .await;
+        assert!(
+            matches!(r, Err(ClientError::Refused(ControlErrorCode::Malformed))),
+            "{r:?}"
+        );
+        assert_eq!(
+            client.check_provisioned(Vec::new()).await.unwrap(),
+            Vec::<bool>::new()
+        );
+        fake.await.unwrap();
     }
 
     #[test]
