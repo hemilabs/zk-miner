@@ -1797,10 +1797,13 @@ Worth knowing:
   still fulfilled or released. The page repeats every 30 minutes while it holds; `zkminer status`
   shows it and exits 2, `zkminer doctor` fails on it, and the dashboard shows `SLASHED`. Find out
   why the lock was lost (the link, the RPC, the card) before resuming: see the cut-off point below.
-  The record is the home's, one entry per chain and key, and losing it never resumes claims: a
+  The record is the home's, one entry per chain and key, and losing it resumes no claims that a
+  slash the chain counts stopped (a `STAKE-DROP` trip of a key the chain counts no slash of is
+  lost with the file, so copy it when you move): a
   `slash_latch.json` that cannot be read (or that a newer zkminer wrote) holds every chain and key
   of the home, and the miner does not write over it; `resume-claims` then moves it aside (to
-  `slash_latch.json.unusable-<time>`, kept) and writes a clear one. A key with no record in the
+  `slash_latch.json.unusable-<time>`, kept) and writes a clear one, after which a key whose chain counts
+  a slashed lock trips again at its next reading (no record of it) and needs a second `resume-claims`. A key with no record in the
   home (a new home, a key moved from another account or PC, a deleted record) trips at the first
   reading if the chain already counts a slashed lock of it, since nothing here says whether that
   slash was looked into: when you move a miner to another home, copy `slash_latch.json` with the

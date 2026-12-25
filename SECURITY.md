@@ -1431,7 +1431,8 @@ no second one):
   while the cause remains allows another round. The latch is the home's: a latch file the miner
   cannot read (or a newer build's) holds every chain and key of the home and is never written over,
   and a key with no record in the home whose chain count of slashed locks is above zero (a key moved
-  from another account or PC) starts tripped. None of this prevents the slash. Size the stake to
+  from another account or PC) starts tripped; a `STAKE-DROP` trip of a key the chain counts no
+  slash of is lost with the file. None of this prevents the slash. Size the stake to
   what you accept losing, and run on a DDoS-protected link where you can. These bounds hold against
   an honest chain endpoint only (next).
 - **The chain endpoint is trusted for everything it says.** The miner reads each job's terms (its

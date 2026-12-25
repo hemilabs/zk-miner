@@ -26,7 +26,9 @@
 //!
 //! The record is `~/.zkminer/slash_latch.json`, one entry per chain and prover, written atomically
 //! (tmp + rename) and, on Windows, labelled like the journal so a Low-integrity worker cannot clear
-//! it. Losing the record never resumes claims:
+//! it. Losing the record resumes no claims a slash counted on chain stopped (a trip the chain
+//! does not count, a `STAKE-DROP` or a lock lost past its deadline on a key with `jobsSlashed` 0, is
+//! lost with the file):
 //! - a file that cannot be read, or that a newer build wrote (`format_version`), counts as tripped
 //!   for every chain and prover of the home and is never written over (it holds their latches too):
 //!   a run keeps its latch in memory and reads the file again every few seconds, and `zkminer
@@ -967,6 +969,9 @@ impl Live {
                 self.path.display(),
                 if self.latch.tripped.is_some() {
                     "tripped: claims stay stopped"
+                } else if self.no_record {
+                    "none for it: its next reading trips if the chain counts a slashed lock of it, \
+                     else claiming resumes"
                 } else {
                     "not tripped: claiming resumes"
                 }
@@ -1556,7 +1561,9 @@ fn resume_at(path: &Path, yes: bool) -> Result<()> {
             println!(
                 "{} cannot be used ({e:#}). It holds the slash latch of every chain and prover of \
                  this home, any of them tripped; it will be moved to {} as it is, and a clear \
-                 record written.",
+                 record written. The clear record knows no key: a key whose chain counts a \
+                 slashed lock of it trips again at its next reading (\"no slash-latch record\"), \
+                 and needs `{RESUME_COMMAND}` once more after you have checked it.",
                 path.display(),
                 aside.display()
             );
@@ -1574,8 +1581,10 @@ fn resume_at(path: &Path, yes: bool) -> Result<()> {
             save(&path, &LatchFile::default())?;
             println!(
                 "Moved to {}; a clear record is written, and the next refresh records a new \
-                 baseline. Look at the old file before starting a miner of another chain or key \
-                 of this home: its latch there is cleared too.",
+                 baseline. A key whose chain counts a slashed lock of it trips again then (no \
+                 record of it here): run `{RESUME_COMMAND}` a second time once checked. Look at \
+                 the old file before starting a miner of another chain or key of this home: its \
+                 latch there is cleared too.",
                 aside.display()
             );
             return Ok(());
