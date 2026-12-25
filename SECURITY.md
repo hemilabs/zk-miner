@@ -1018,7 +1018,12 @@ connected TCP socket (`SCM_RIGHTS`) or a refusal. The connector:
   being served are aborted (nothing more is connected for it), the miner pages
   `WITNESS-BROKER-CUT-OFF`, kills the broker's cgroup and stops witness serving. So does a broker
   that closes its connector socket and is still running 5 seconds later (an honest broker closes
-  it only by exiting). A cut-off is final until the miner is restarted: nothing replaces a broker
+  it only by exiting), and one that breaks the rules of its control channel. Among those: a
+  frame carries at most one file descriptor, with its header, and must be whole within 30 seconds
+  of its first byte. A descriptor is in the miner's process as soon as the byte it came with is
+  read, so the read that brings one where none may be ends the channel, with everything the
+  frame brought closed; a frame the broker begins and never finishes leaves the miner one
+  descriptor at most, for those 30 seconds (it could leave a thousand, without end). A cut-off is final until the miner is restarted: nothing replaces a broker
   killed as compromised. A broker that exits on its own (a crash, an out-of-memory kill) is this
   host's failure, not a protocol breach: serving goes off (`PAGE: WITNESS-DISABLED`), and a new
   broker is started, at once the first time and after a wait that doubles from one minute to an

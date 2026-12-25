@@ -27,6 +27,7 @@ pub mod fdpass;
 #[cfg(windows)]
 #[path = "fdpass_windows.rs"]
 pub mod fdpass;
+pub(crate) mod frame_fds;
 pub mod hooks;
 pub mod hostinfo;
 pub(crate) mod job;

@@ -23,6 +23,13 @@
 //! [`BrokerClient::violated`] resolves. The broker process cuts the broker off on it, as it does
 //! when the connector cuts it off.
 //!
+//! Descriptors are no way around that (Linux, where one is in this process as soon as the byte
+//! it rode on is read): a frame carries at most one, with its header, and the read that brings
+//! another, or one with payload bytes, ends the frame and the channel with everything it brought
+//! closed; a frame begun must be whole within `fdpass::FRAME_TIMEOUT`, or it is given up the same
+//! way. An unfinished frame so leaves one descriptor here at most, for that long, where it could
+//! leave a thousand for good (`crate::frame_fds`). Each is a violation.
+//!
 //! # What the client never sends
 //!
 //! The broker reads control frames of at most [`MAX_CONTROL_BYTES`] and ends its channel (and so
@@ -999,6 +1006,13 @@ async fn read_loop(
         // A received fd is owned by the frame: closed with it unless handed on.
         let frame = match read {
             Ok(Some(f)) => f,
+            // A frame the reader gave up on: more descriptors on one message than a frame may
+            // carry, or a frame begun and not finished in its time (`crate::frame_fds`). What it
+            // brought is closed, the stream is out of frame, and it is the broker's doing: not a
+            // channel that closed.
+            Err(FrameError::Io(e)) if crate::frame_fds::refusal(&e).is_some() => {
+                break Some(e.to_string())
+            }
             Ok(None) | Err(FrameError::Io(_)) => break None,
             Err(e) => break Some(format!("a malformed frame ({e})")),
         };
@@ -1296,6 +1310,61 @@ mod tests {
             all_copies_closed(&probe).await,
             "the miner kept a passed descriptor"
         );
+    }
+
+    /// A frame begun and never finished used to leave every descriptor attached to its payload
+    /// bytes in this process (28 a byte: 36 bytes for a thousand, against a limit of 1,024), with
+    /// no end. The first such byte is now a violation, and none of them stays open.
+    #[tokio::test]
+    async fn descriptors_on_an_unfinished_frame_are_a_violation_at_once_and_none_is_kept() {
+        use std::os::fd::AsRawFd;
+        let (client, broker) = pair();
+        let (probe, passed) = passed_fd();
+        // A header announcing the longest payload a control frame may have, one byte of it with
+        // 28 descriptors attached, and nothing more.
+        let len = (MAX_CONTROL_BYTES - 1).to_be_bytes();
+        let header = [KIND_CONTROL, len[0], len[1], len[2], len[3]];
+        let raw = broker.as_raw_fd();
+        assert_eq!(crate::fdpass::sendmsg_fds(raw, &header, &[]).unwrap(), 5);
+        let fds = [passed.as_raw_fd(); 28];
+        assert_eq!(crate::fdpass::sendmsg_fds(raw, b"x", &fds).unwrap(), 1);
+        drop(passed);
+        let why = violated_soon(&client).await;
+        assert!(why.contains("malformed frame"), "{why}");
+        assert!(
+            all_copies_closed(&probe).await,
+            "the miner kept a descriptor of a frame it refused"
+        );
+        // More than its control buffer takes on one message: refused as well, by its own name.
+        let (client, broker) = pair();
+        let (probe, passed) = passed_fd();
+        let raw = broker.as_raw_fd();
+        let fds = [passed.as_raw_fd(); 64];
+        assert_eq!(crate::fdpass::sendmsg_fds(raw, &header, &fds).unwrap(), 5);
+        drop(passed);
+        let why = violated_soon(&client).await;
+        assert!(why.contains("ancillary data truncated"), "{why}");
+        assert!(all_copies_closed(&probe).await);
+    }
+
+    /// A frame has `FRAME_TIMEOUT` from its first byte to its last: a broker that begins one (its
+    /// one descriptor on the header, as the convention has it) and stops is cut off for it, and
+    /// the descriptor is closed.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_left_unfinished_is_a_violation_and_its_descriptor_is_closed() {
+        use std::os::fd::AsRawFd;
+        let (client, broker) = pair();
+        let (probe, passed) = passed_fd();
+        let header = [KIND_CONTROL, 0, 0, 0, 64];
+        let sent = crate::fdpass::sendmsg_fds(broker.as_raw_fd(), &header, &[passed.as_raw_fd()]);
+        assert_eq!(sent.unwrap(), 5);
+        drop(passed);
+        let limit = crate::fdpass::FRAME_TIMEOUT + Duration::from_secs(5);
+        let why = tokio::time::timeout(limit, client.violated())
+            .await
+            .expect("a violation");
+        assert!(why.contains("left unfinished"), "{why}");
+        assert!(all_copies_closed(&probe).await);
     }
 
     #[tokio::test]

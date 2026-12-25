@@ -2,8 +2,9 @@
 //! with [`ControlMessage`] JSON (at most `MAX_CONTROL_BYTES`), fds by `SCM_RIGHTS` (see
 //! [`crate::fdpass`]). Requests are served concurrently; one writer task sends every response, so a
 //! frame and its fd are never interleaved with another. A frame the broker cannot read in full (too
-//! large, cut short) ends the channel; a malformed one is answered `Error{Malformed}` with id 0 (or
-//! its own id when that much parsed). A request whose id belongs to a request still being served
+//! large, cut short, or refused by the reader for a descriptor where none may be: nothing is read
+//! of a frame past that) ends the channel; one it read but cannot make sense of is answered
+//! `Error{Malformed}` with id 0 (or its own id when that much parsed). A request whose id belongs to a request still being served
 //! (`EndJob`, `FetchArtifact`, `SelfTest`) is refused the same way, with id 0, so it cannot take
 //! over the pending request's answer or its `ChargeDecision`; an id may be reused once its request
 //! was answered. When the channel closes, every job is cancelled and [`run`] returns.
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use zkminer_witness::ipc::{
     decode_control, encode_control, ControlErrorCode, ControlMessage, ControlRequest,
-    ControlResponse, FrameError, IpPrefix, KIND_CONTROL, MAX_CONTROL_BYTES, MAX_REFRESH_ENTRIES,
+    ControlResponse, IpPrefix, KIND_CONTROL, MAX_CONTROL_BYTES, MAX_REFRESH_ENTRIES,
 };
 
 use crate::artifact::{ArtifactRequest, ChargeFn};
@@ -133,13 +134,12 @@ pub(crate) async fn run(b: Arc<Broker>, sock: Sock) -> anyhow::Result<()> {
     let in_flight: InFlight = Arc::default();
     let mut refresh_parts = RefreshParts::default();
     let result = loop {
+        // A frame the reader refused (too large, cut short, a descriptor or handle value where
+        // none may be) is refused before it is read whole: the stream is out of frame from there,
+        // so the channel ends. (What it could read but not make sense of is answered below.)
         let frame = match recv_with_fd_async(&sock, MAX_CONTROL_BYTES).await {
             Ok(Some(f)) => f,
             Ok(None) => break Ok(()),
-            Err(FrameError::Malformed) => {
-                let _ = tx.send((0, error(ControlErrorCode::Malformed), None)).await;
-                continue;
-            }
             Err(e) => break Err(anyhow::anyhow!("control channel: {e}")),
         };
         // Owned at once, so a frame refused below closes its descriptor.
