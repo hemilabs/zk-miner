@@ -1156,12 +1156,15 @@ source scan (`crates/zkminer-prover/src/unix_path_scan.rs`) fails the tests if a
 root is built for Windows again, outside a short list of literals that are no read there. The
 exception is the pinned SP1 fork's final-wrap (Groth16) code, which the SP1 worker and its server
 run: on Windows it still reads `/proc/meminfo` and the cgroup files (`/proc/self/cgroup`,
-`/sys/fs/cgroup`) for its memory figures, and a file planted there can send a wrap down its slower
-path, until a change to the fork, not yet made, builds those reads for Unix only. The fork's
+`/sys/fs/cgroup`) for its memory figures, until a change to the fork, not yet made, builds those
+reads for Unix only. A file planted there can lower those figures, which sends a wrap down its
+slower path, or raise them: the server then turns on the settings of a large host (8 core workers
+instead of 4, a larger program cache), which need several GB more host memory. The fork's
 `\dev\shm` at the drive root, where its wrap would otherwise put a proof's files and its GPU cache,
 is not used: the SP1 worker names its server a directory of its own for each proof's files
-(`SP1_SHM_DIR`: `zkminer-sp1-shm-<pid>-<random>` in the worker's temporary directory, made new and
-removed with the worker, or by the next one once its process is gone), and that temporary
+(`SP1_SHM_DIR`: `zkminer-sp1-shm-<pid>-<start time>-<random>` in the worker's temporary
+directory, made new and removed with the worker, or by the next one once no process of that pid
+and start time runs; an `SP1_SHM_DIR` set without a drive is warned about), and that temporary
 directory for the caches, where they were. No other worker uses that directory, but, like every
 directory a Low worker writes, it is not private from another Low worker.
 
