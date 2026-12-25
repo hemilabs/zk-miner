@@ -62,6 +62,11 @@ mod chain_watch;
 /// started again; a job's lifecycle that panics hands its lock back to recovery.
 pub(crate) mod supervise;
 
+/// What a recovery pass reads of the chain's history: none of it before a start has decided the
+/// journal's own locks, then newest first, a bounded part per pass.
+mod recovery_scan;
+use recovery_scan::RecoveryScan;
+
 /// A miner run as root: a `PAGE:` on a bare host (review r4 LD2).
 #[cfg(target_os = "linux")]
 pub(crate) mod privilege;
@@ -21764,8 +21769,9 @@ struct RecoveryPass {
     /// The pass was cut short (a rate-limit storm, a failed chain scan, a transient descriptor
     /// failure): retry SOONER than the periodic cadence.
     deferred: bool,
-    /// The on-chain locked-job scan covered the whole lookback window by this pass: every lock of
-    /// ours is among the ids the pass considered (decided, or in `undecided`).
+    /// The on-chain locked-job scan has covered the whole lookback window by this pass (a start's
+    /// pass never has: the window is read by the passes after it): every lock of ours is among the
+    /// ids the pass considered (decided, or in `undecided`).
     scan_ok: bool,
     /// Ids the pass considered but left without a decision (unreadable, a claim that may still be
     /// pending, cut short): a later pass decides them.
@@ -21778,20 +21784,12 @@ struct RecoveryPass {
     ended: Vec<(B256, zkminer_tui::state::MinerJobStatus, u64)>,
 }
 
-/// Incremental discovery of locks we hold. Only the startup pass scans the whole lookback window;
-/// later passes scan the blocks since `cursor` and re-read only `known` (ids last seen locked to us,
-/// or whose claim may still be pending) plus the journal — so a pass costs O(locks held), not
-/// O(every job claimed in the window).
-struct RecoveryScan {
-    cursor: u64,
-    known: std::collections::HashSet<B256>,
-}
-
-/// The full recovery scan logs its progress every this many chunks (of 9,000 blocks).
+/// The recovery scan of the lookback window logs its progress every this many chunks (of 9,000
+/// blocks).
 const RECOVERY_PROGRESS_EVERY: u64 = 4;
 
-/// The INFO line for a full recovery scan at `p`: its start (with the block range), then every
-/// [`RECOVERY_PROGRESS_EVERY`] chunks before the last; `None` otherwise.
+/// The INFO line for the recovery scan of the lookback window at `p`: its start (with the block
+/// range), then every [`RECOVERY_PROGRESS_EVERY`] chunks before the last; `None` otherwise.
 fn recovery_progress_line(p: &zkminer_chain::stake_logs::ScanProgress) -> Option<String> {
     if p.chunks_done == 0 {
         return Some(format!(
@@ -21886,71 +21884,85 @@ async fn recover_claimed_jobs(
     }
     let mut scan_failed = false;
     let mut next_scan = scan;
-    let scanned = match client.head_block_cached().await {
-        Ok(head) => match &next_scan {
-            None => {
-                // The full scan: up to ~12 chunks of 9,000 blocks at the default lookback, which
-                // on a slow or rate-limited RPC takes a while. Said as it goes, in the log and on
-                // the dashboard's status bar, so a start does not look hung.
-                let progress = |p: zkminer_chain::stake_logs::ScanProgress| {
-                    if let Some(line) = recovery_progress_line(&p) {
-                        tracing::info!("{line}");
-                    }
-                    if let Ok(mut s) = state.try_write() {
-                        s.recovery_scan = (p.chunks_done < p.chunks).then(|| {
-                            format!(
-                                "Recovering locks: blocks {}..{} ({}/{})",
-                                p.from, p.to, p.chunks_done, p.chunks
-                            )
-                        });
-                    }
-                };
-                let found = client
-                    .find_locked_jobs_in_with_progress(
-                        head.saturating_sub(lookback_blocks),
-                        head,
-                        &progress,
-                    )
-                    .await;
-                state.write().await.recovery_scan = None;
-                if let Ok((ids, _)) = &found {
-                    tracing::info!(
-                        "recovery scan done: {} job(s) this miner locked in the window",
-                        ids.len()
-                    );
-                }
-                found.map(|(ids, to)| (ids, to, true))
-            }
-            // Overlapping the last RECOVERY_SCAN_OVERLAP blocks: the cursor moves to the head we
-            // asked for, and a lagging replica can answer for less without an error.
-            Some(sc) if head > sc.cursor => client
-                .find_locked_jobs_in((sc.cursor + 1).saturating_sub(RECOVERY_SCAN_OVERLAP), head)
-                .await
-                .map(|(ids, to)| (ids, to, false)),
-            Some(sc) => Ok((Vec::new(), sc.cursor, false)),
-        },
-        Err(e) => Err(e),
-    };
-    match scanned {
-        Ok((onchain, to, full)) => {
-            let sc = next_scan.get_or_insert_with(|| RecoveryScan {
-                cursor: to,
-                known: Default::default(),
+    let window_was_read = next_scan.as_ref().is_some_and(RecoveryScan::window_read);
+    // A start with locks in the journal reads nothing of the window in this pass: it decides those
+    // locks, which the brain drives as soon as it returns, and the passes that follow read the
+    // window (see `recovery_scan`). Read here first, with the state of every job this miner claimed
+    // in it, the window could take longer than a lock kept across the restart had left.
+    let journal_first = recovery_scan::journal_first(next_scan.as_ref(), job_ids.len());
+    match client.head_block_cached().await {
+        Ok(head) => {
+            let sc = next_scan.get_or_insert_with(|| {
+                let floor = head
+                    .saturating_sub(lookback_blocks)
+                    .max(client.scan_from_block.min(head));
+                RecoveryScan::at_start(floor, head)
             });
-            if full {
-                sc.known.clear();
+            // The blocks since the last pass, overlapping the last RECOVERY_SCAN_OVERLAP: the cursor
+            // moves to the head we asked for, and a lagging replica can answer for less without an
+            // error.
+            if head > sc.cursor {
+                match client
+                    .find_locked_jobs_in(
+                        (sc.cursor + 1).saturating_sub(RECOVERY_SCAN_OVERLAP),
+                        head,
+                    )
+                    .await
+                {
+                    Ok((ids, to)) => {
+                        sc.cursor = to;
+                        sc.known.extend(ids);
+                    }
+                    Err(e) => {
+                        tracing::warn!("recover: on-chain locked-job scan failed: {e:#}");
+                        scan_failed = true;
+                    }
+                }
             }
-            sc.cursor = to;
-            sc.known.extend(onchain);
+            // The window from before the start, newest first: a bounded part of it per pass, and a
+            // bounded number of the jobs found in it.
+            let mut slices = 0;
+            while !journal_first
+                && !scan_failed
+                && slices < recovery_scan::BACKLOG_SLICES_PER_PASS
+                && sc.unread.len() < recovery_scan::BACKLOG_IDS_PER_PASS
+            {
+                let Some(backlog) = sc.backlog else {
+                    break;
+                };
+                // Said as it goes, in the log and (below) on the dashboard's status bar.
+                if let Some(line) = recovery_progress_line(&backlog.progress()) {
+                    tracing::info!("{line}");
+                }
+                let (from, to) = backlog.slice();
+                match client.find_locked_jobs_in(from, to).await {
+                    Ok((ids, _)) => {
+                        sc.note_slice(ids);
+                        slices += 1;
+                    }
+                    Err(e) => {
+                        tracing::warn!("recover: scan of blocks {from}..={to} failed: {e:#}");
+                        scan_failed = true;
+                    }
+                }
+            }
+            sc.admit_unread();
+            if !window_was_read && sc.window_read() {
+                tracing::info!(
+                    "recovery scan done: every block of the lookback window has been read"
+                );
+            }
         }
         // A window that could not be scanned may hide a lock we must settle or release before D+G:
         // drive the journal's jobs now, but report the pass DEFERRED so the brain re-scans soon
-        // (with its back-off) instead of waiting for the next periodic pass. The cursor stays put.
+        // (with its back-off) instead of waiting for the next periodic pass. The cursor and the
+        // part of the window left stay put.
         Err(e) => {
             tracing::warn!("recover: on-chain locked-job scan failed: {e:#}");
             scan_failed = true;
         }
     }
+    state.write().await.recovery_scan = next_scan.as_ref().and_then(RecoveryScan::left_line);
     if let Some(sc) = &next_scan {
         let mut discovered = 0usize;
         for jid in &sc.known {
@@ -22113,7 +22125,7 @@ async fn recover_claimed_jobs(
             if let Some(end) = lock_end(journal, *jid, Some((v.status, v.prover)), client.address) {
                 ended.push((*jid, end, lock_block_of(journal, *jid)));
             }
-            journal_update(journal, |j| j.remove(*jid));
+            // Its entry, if it has one, goes with the others' in one save after this loop.
             take_pause_kept(*jid);
             // Dropping the breadcrumb means no `release_job` will ever run for this job again,
             // and that is the ONLY consumer of the abandoned-nonce stash. Leaking one leaves a
@@ -22124,6 +22136,9 @@ async fn recover_claimed_jobs(
         // View unreadable (RPC miss / lagging node) → keep and re-read per-job (lag-tolerant).
         None => true,
     });
+    // Every id dropped above (`settled` holds no other yet): one journal save, and none when none of
+    // them had an entry, which is the case for nearly every job the window's scan finds.
+    recovery_scan::forget(journal, &settled);
     for jid in stash_drains {
         client.settle_abandoned_nonce(jid).await;
     }
@@ -22231,7 +22246,7 @@ async fn recover_claimed_jobs(
             ) {
                 ended.push((jid, end, lock_block_of(journal, jid)));
             }
-            journal_update(journal, |j| j.remove(jid));
+            recovery_scan::forget(journal, &[jid]);
             take_pause_kept(jid);
             client.settle_abandoned_nonce(jid).await;
             continue;
@@ -22253,7 +22268,7 @@ async fn recover_claimed_jobs(
             ) {
                 ended.push((jid, end, lock_block_of(journal, jid)));
             }
-            journal_update(journal, |j| j.remove(jid));
+            recovery_scan::forget(journal, &[jid]);
             take_pause_kept(jid);
             client.settle_abandoned_nonce(jid).await;
             continue;
@@ -22481,9 +22496,16 @@ async fn recover_claimed_jobs(
         .copied()
         .chain(actions.iter().map(|(j, _)| *j))
         .collect();
+    // The whole lookback window read, and every job found in it handed to a pass.
+    let window_read = next_scan.as_ref().is_some_and(RecoveryScan::window_read);
+    // More of it to read, or more of its jobs to check: the next pass soon, not at the periodic
+    // cadence. (After a failed scan the pass is deferred instead, with the brain's back-off.)
+    if !window_read && !scan_failed {
+        request_recovery();
+    }
     RecoveryPass {
         deferred: deferred || scan_failed || open_intent,
-        scan_ok: !scan_failed && next_scan.is_some(),
+        scan_ok: !scan_failed && window_read,
         undecided: considered
             .into_iter()
             .filter(|j| !decided.contains(j))

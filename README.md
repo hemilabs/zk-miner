@@ -1107,9 +1107,11 @@ Worth knowing:
   **To change the config**, edit it, then `zkminer stop --keep-locks` and start the miner again
   (a supervisor with `Restart=on-failure` does that for you): the miner reads its config at start
   (only `[witness] enabled` is read again while it runs), and a keep-locks stop hands the held jobs to the next start instead of releasing them.
-  At start it scans the chain for the jobs it locked (`recovery scan: blocks A..=B` in the log,
-  progress every few chunks, and `Recovering locks` on the dashboard's status bar), then drives
-  them on. `zkminer status --locks` lists what the journal holds meanwhile.
+  At start it first drives on the locks its journal names. Then it reads the chain for jobs it
+  locked that the journal does not know, newest blocks first and a part every half minute while
+  it mines (`recovery scan: blocks A..=B` in the log, progress every few chunks, and `Recovering
+  locks` on the dashboard's status bar until all of it is read). `zkminer status --locks` lists
+  what the journal holds meanwhile.
 
   Signals, for headless and supervised runs: SIGINT (Ctrl+C) drains, a second one abandons,
   a third exits at once. A signal during a drain already under way counts as the second: a
