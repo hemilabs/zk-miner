@@ -677,10 +677,15 @@ fn label_open_process(process: Handle) -> Result<(), String> {
 
 /// Label the process `pid` that started the process `child` is open on (its recorded parent, with
 /// `PROCESS_QUERY_LIMITED_INFORMATION`) as the console host is: `Ok(true)` once it carries the label,
-/// `Ok(false)` with nothing to label (no parent, this process, one that has ended, or a pid
-/// another process took since: one created after `child`), why not otherwise (another account's,
-/// an elevated one). The label only: its DACL and owner are left as they are.
+/// `Ok(false)` with nothing to protect (no parent, this process, one that has ended, a pid another
+/// process took since: one created after `child`, or one this account may not even end, which no
+/// Low process of this account may end either: another account's, an elevated one), why not
+/// otherwise (one this account, and so a Low worker, may end but this account may not label). The
+/// label only: its DACL and owner are left as they are.
 fn label_owner(child: Handle, pid: u32) -> Result<bool, String> {
+    // `ERROR_INVALID_PARAMETER` (no such process) and `ERROR_ACCESS_DENIED`.
+    const GONE: i32 = 87;
+    const REFUSED: i32 = 5;
     // SAFETY: a plain kernel32 call.
     if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
         return Ok(false);
@@ -691,8 +696,15 @@ fn label_owner(child: Handle, pid: u32) -> Result<bool, String> {
     ) {
         Ok(owner) => owner,
         // Gone: nothing to label.
-        Err(e) if e.raw_os_error() == Some(87) => return Ok(false),
-        Err(e) => return Err(format!("this account may not change its label ({e})")),
+        Err(e) if e.raw_os_error() == Some(GONE) => return Ok(false),
+        // Not this account's to label. Where it may not end it either, no Low process of this
+        // account may (its token gets no right this one is refused): nothing to protect.
+        Err(e) => {
+            return match open_pid(pid, PROCESS_TERMINATE) {
+                Err(again) if matches!(again.raw_os_error(), Some(GONE | REFUSED)) => Ok(false),
+                _ => Err(format!("this account may not change its label ({e})")),
+            };
+        }
     };
     // Ended already (its object kept by a handle someone still holds): nothing to protect.
     const STILL_ACTIVE: u32 = 259;
@@ -4316,6 +4328,40 @@ mod tests {
         assert_eq!(label_owner(younger.as_raw_handle(), older_pid), Ok(false));
         let _ = younger.kill();
         let _ = younger.wait();
+    }
+
+    /// An owner this account may not label is reported only where this account may end it (and so
+    /// a Low worker of it): one it may not even end (another account's, an elevated one) is
+    /// nothing to protect.
+    #[test]
+    fn an_owner_this_account_may_not_end_is_nothing_to_protect() {
+        let spawn = || {
+            std::process::Command::new("cmd")
+                .args(["/c", "set /p X="])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let sealed = spawn();
+        let endable = spawn();
+        let younger = spawn();
+        // Everyone: SYNCHRONIZE only, and SYNCHRONIZE with PROCESS_TERMINATE. Neither grants
+        // WRITE_OWNER; the handles from their creation keep every right.
+        for (child, sddl) in [
+            (&sealed, "D:P(A;;0x100000;;;WD)"),
+            (&endable, "D:P(A;;0x100001;;;WD)"),
+        ] {
+            let dacl = Descriptor::from_sddl(sddl).unwrap();
+            set_dacl(child.as_raw_handle(), dacl.0).unwrap();
+        }
+        assert_eq!(label_owner(younger.as_raw_handle(), sealed.id()), Ok(false));
+        let why = label_owner(younger.as_raw_handle(), endable.id()).unwrap_err();
+        assert!(why.contains("may not change its label"), "{why}");
+        for mut child in [sealed, endable, younger] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     /// A process without a console has no console host, and nothing is labelled for it; the label
