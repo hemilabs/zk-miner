@@ -3229,6 +3229,10 @@ mod stub_chain_tests {
         taken_then_refused: BTreeSet<(Address, u64)>,
         /// The block parameter of every simulated session call (`null` when none was given).
         simulated_at: Vec<serde_json::Value>,
+        /// Every send reaches the pool and its answer is lost (`lost_answers`: a transport
+        /// error), or is refused with this message (`refuse`).
+        lost_answers: bool,
+        refuse: Option<&'static str>,
     }
 
     impl Chain {
@@ -3398,6 +3402,13 @@ mod stub_chain_tests {
                 let hash = keccak256(&raw);
                 let mut c = stub.chain();
                 c.sent.push((from, nonce, hash, tip, tx.input().clone()));
+                if let Some(m) = c.refuse {
+                    return error(id, m);
+                }
+                if c.lost_answers {
+                    c.pooled.insert((from, nonce), (hash, tip));
+                    return error(id, "request timed out");
+                }
                 let count = c.counts.get(&from).copied().unwrap_or(0);
                 if nonce < count {
                     return error(id, "nonce too low");
@@ -4227,6 +4238,44 @@ mod stub_chain_tests {
             w.stub.chain().facts.get(&s.claim).copied(),
             Some(up.fact_block)
         );
+    }
+
+    /// A job-path send is recorded as ours at its nonce before it goes out: one whose answer is lost
+    /// (it may be pooled) is the key's live send there at once, for the gap watchdog to send again
+    /// rather than replace; one the node refuses leaves what was recorded there before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_whose_answer_is_lost_is_already_recorded_as_ours() {
+        let w = world(|c, _| c.lost_answers = true).await;
+        let me = w.client.address;
+        let send = |n: u64, tip: u128| {
+            TransactionRequest::default()
+                .from(me)
+                .to(me)
+                .nonce(n)
+                .gas_limit(21_000)
+                .max_fee_per_gas(2_000_000_000)
+                .max_priority_fee_per_gas(tip)
+                .value(U256::ZERO)
+        };
+        let n = w.client.reserve_nonce().await.unwrap();
+        assert!(w.client.send_call(n, send(n, 1_000_000)).await.is_err());
+        let first = w
+            .client
+            .live_send(n)
+            .expect("recorded before the answer")
+            .hash;
+        // A re-bid the node refuses: the first bid stays the record.
+        {
+            let mut c = w.stub.chain();
+            c.lost_answers = false;
+            c.refuse = Some("replacement transaction underpriced");
+        }
+        assert!(w.client.send_call(n, send(n, 1_050_000)).await.is_err());
+        assert_eq!(w.client.live_send(n).map(|s| s.hash), Some(first));
+        // A refused first send at a nonce leaves nothing recorded there.
+        let m = w.client.reserve_nonce().await.unwrap();
+        assert!(w.client.send_call(m, send(m, 1_000_000)).await.is_err());
+        assert!(w.client.live_send(m).is_none());
     }
 
     /// A recorded session transaction of a lock already past its exit point (a start long after

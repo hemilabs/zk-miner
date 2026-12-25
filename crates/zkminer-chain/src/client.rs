@@ -2291,7 +2291,7 @@ impl ChainClient {
         if let Some(j) = journal {
             j.signed(job, kind, nonce, &raw);
         }
-        if let Err(e) = self.provider.send_raw_transaction(&raw).await {
+        if let Err(e) = self.broadcast_recorded(nonce, hash, raw.clone()).await {
             // Refused outright: the record goes back to what the node took before at this nonce
             // for the lock, or goes. An ambiguous answer (a timeout) keeps it: the send may have
             // landed.
@@ -2314,8 +2314,7 @@ impl ChainClient {
         self.accepted_sends
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert((job, kind), (nonce, raw.clone()));
-        self.nonce_mgr.note_signed(nonce, hash, Some(raw));
+            .insert((job, kind), (nonce, raw));
         Ok(hash)
     }
 
@@ -2434,10 +2433,34 @@ impl ChainClient {
         nonce: u64,
         request: alloy::rpc::types::TransactionRequest,
     ) -> std::result::Result<alloy::primitives::B256, alloy::contract::Error> {
-        let SignedSend { hash, raw, answer } = self.sign_and_send(request).await?;
-        answer?;
-        self.nonce_mgr.note_signed(nonce, hash, Some(raw));
+        let (hash, raw) = self.sign(request).await?;
+        self.broadcast_recorded(nonce, hash, raw).await?;
         Ok(hash)
+    }
+
+    /// Broadcast our signed `raw` at `nonce`, its bytes recorded as our send there BEFORE it goes
+    /// out: an answer that is lost (a timeout) may still have put it in the pool, and until the
+    /// next rung the gap watchdog must find it ours, to send again, never to replace. A refusal
+    /// puts back what was recorded at the nonce before (an earlier bid the node still holds), or
+    /// nothing.
+    async fn broadcast_recorded(
+        &self,
+        nonce: u64,
+        hash: alloy::primitives::B256,
+        raw: alloy::primitives::Bytes,
+    ) -> std::result::Result<(), alloy::transports::TransportError> {
+        let before = self.nonce_mgr.sent_tx(nonce);
+        self.nonce_mgr.note_signed(nonce, hash, Some(raw.clone()));
+        let answer = self.provider.send_raw_transaction(&raw).await.map(|_| ());
+        if let Err(e) = &answer {
+            if crate::staking::send_error_is_refusal(e) {
+                match before {
+                    Some(b) => self.nonce_mgr.note_signed(nonce, b.hash, b.raw),
+                    None => self.nonce_mgr.forget_sent(nonce),
+                }
+            }
+        }
+        answer
     }
 
     /// Record a transaction of ours the node took at `nonce` (or may have): what the gap watchdog
