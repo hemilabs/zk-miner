@@ -317,11 +317,13 @@ impl ProverLatch {
             },
             None => self.marks.newest.or(self.block_seen),
         };
-        // A reading with no block before it to place it against while a baseline is kept (the
-        // first after `resume-claims`, which forgets the block) may come from a replica behind the
-        // baseline: it only trips on a rise in `jobsSlashed` (no replica shows one) and sets the
-        // mark; the reading after it is placed, and judged in full.
-        let unplaced = after.is_none()
+        // A reading at a block, with no block before it to place it against while a baseline is
+        // kept (the first after `resume-claims`, which forgets the block), may come from a replica
+        // behind the baseline: it only trips on a rise in `jobsSlashed` (no replica shows one) and
+        // sets the mark; the reading after it is placed, and judged in full. (One without a block
+        // cannot be placed at all, and is judged as it comes.)
+        let unplaced = obs.block.is_some()
+            && after.is_none()
             && (self.jobs_slashed_seen.is_some() || self.total_staked_seen.is_some());
         if let Some(n) = obs.jobs_slashed {
             if let Some(seen) = self.jobs_slashed_seen {
@@ -2314,6 +2316,25 @@ mod tests {
         live.observe(&reading(0, H, 0, 101));
         assert!(live.latch.marks.moved_down.is_none(), "taken by the page");
         assert_eq!(live.latch.block_seen, Some(100));
+    }
+
+    /// A reading that carries no block number cannot be placed and is judged as it comes, whatever
+    /// the marks: its fall is held for the chain's events.
+    #[test]
+    fn a_reading_without_a_block_is_judged_as_it_comes() {
+        let mut l = ProverLatch {
+            jobs_slashed_seen: Some(0),
+            total_staked_seen: Some(1_000 * H),
+            unstake_seen: Some(0),
+            ..ProverLatch::default()
+        };
+        let obs = Observation {
+            block: None,
+            ..reading(0, 900 * H, 0, 0)
+        };
+        assert_eq!(l.observe(&obs, 100), None);
+        assert!(l.pending_fall.is_some());
+        assert_eq!(l.total_staked_seen, Some(900 * H));
     }
 
     /// W7-PR-1: `resume-claims` forgets the mark (a wrong one must not outlive it), and the first
