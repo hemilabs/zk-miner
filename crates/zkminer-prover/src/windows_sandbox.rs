@@ -3837,6 +3837,10 @@ thread_local! {
     /// And whether each one it started on this thread was at Low.
     pub(crate) static TEST_SPAWNS: std::cell::RefCell<Vec<bool>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Run once, by the next [`spawn`] on this thread, while the new worker's pipe ends are
+    /// inheritable.
+    static TEST_IN_INHERIT_WINDOW: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// SP1 at Low integrity: the worker installs the `sp1-gpu-server` shipped beside it into
@@ -4240,8 +4244,10 @@ fn pipe_client(name: &str, child_reads: bool) -> io::Result<OwnedHandle> {
 /// A pipe: the end the child gets and the miner's. The miner's is opened for overlapped I/O, as
 /// std's own pipes are: `ChildStdin`/`ChildStdout` read and write with `ReadFileEx`/`WriteFileEx`,
 /// which wait forever on an anonymous pipe from `CreatePipe`. Neither end is inheritable yet: the
-/// child's is made so only for the `CreateProcess` call (see [`spawn`]), so a process another
-/// thread starts with std (which inherits every inheritable handle) does not get a copy.
+/// child's is made so only for the `CreateProcess` call (see [`spawn`]), under the lock every child
+/// the miner starts with std is started under (`zkminer_prover_protocol::proc::inherit_lock`), so a
+/// process another thread starts that way (which inherits every inheritable handle) does not get a
+/// copy.
 pub(crate) fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let name = pipe_name();
     let ours = pipe_server(&name, child_reads)?;
@@ -4412,9 +4418,15 @@ fn spawn(
             | EXTENDED_STARTUPINFO_PRESENT
             | CREATE_NO_WINDOW;
         let mut info: ProcessInformation = std::mem::zeroed();
-        // Inheritable for this call only (the handle list keeps everything else out of it).
+        // Inheritable for this call only (the handle list keeps everything else out of it), and
+        // no child of the miner's started with std meanwhile, which would get them too.
+        let window = zkminer_prover_protocol::proc::inherit_lock();
         for handle in [&stdin_child, &stdout_child, &stderr_child] {
             set_inheritable(handle, true)?;
+        }
+        #[cfg(test)]
+        if let Some(hook) = TEST_IN_INHERIT_WINDOW.with(|h| h.borrow_mut().take()) {
+            hook();
         }
         // At this process's integrity: a Low worker is lowered below, before it runs. A Low worker
         // gets this process's token with the marker group deny-only (`worker_token`).
@@ -4449,6 +4461,7 @@ fn spawn(
         for handle in [&stdin_child, &stdout_child, &stderr_child] {
             let _ = set_inheritable(handle, false);
         }
+        drop(window);
         if ok == 0 {
             return Err(created);
         }
@@ -4749,6 +4762,105 @@ mod tests {
         assert!(
             !worker_has_it,
             "a worker inherited a handle not on its list"
+        );
+    }
+
+    /// A worker as the workers start (`zkminer_prover_protocol::ipc::take_ipc_stdout`) that starts
+    /// a child with std, as the SP1 worker starts its server, and says on its IPC stream whether
+    /// that child holds the worker's own stdin (the miner's command pipe) or stderr under their
+    /// handle values, as an inherited handle is held.
+    #[test]
+    #[ignore = "run by a_child_a_worker_starts_holds_none_of_its_pipe_ends"]
+    fn std_child_helper() {
+        if std::env::var(HELPER).as_deref() != Ok("std-child") {
+            return;
+        }
+        use std::io::Write;
+        const DUPLICATE_SAME_ACCESS: u32 = 2;
+        const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+        const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+        // As `windows_crash` and the test above declare them (one signature per symbol in a crate).
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(which: u32) -> isize;
+            fn DuplicateHandle(
+                sp: Handle,
+                s: Handle,
+                tp: Handle,
+                t: *mut Handle,
+                access: u32,
+                inherit: i32,
+                options: u32,
+            ) -> i32;
+        }
+        #[link(name = "kernelbase", kind = "raw-dylib")]
+        extern "system" {
+            fn CompareObjectHandles(a: Handle, b: Handle) -> i32;
+        }
+        let mut ipc = zkminer_prover_protocol::ipc::take_ipc_stdout();
+        // SAFETY: plain kernel32 calls.
+        let (stdin, stderr) = unsafe {
+            (
+                GetStdHandle(STD_INPUT_HANDLE) as Handle,
+                GetStdHandle(STD_ERROR_HANDLE) as Handle,
+            )
+        };
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let mut child = std::process::Command::new(cmd)
+            .args(["/c", "set /p X="])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = child.as_raw_handle();
+        let holds = |ours: Handle| -> bool {
+            let mut out: Handle = std::ptr::null_mut();
+            // SAFETY: plain kernel32 calls on live handles; a handle duplicated is closed at once.
+            unsafe {
+                if DuplicateHandle(
+                    process,
+                    ours,
+                    GetCurrentProcess(),
+                    &mut out,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                ) == 0
+                {
+                    return false;
+                }
+                let out = OwnedHandle::from_raw_handle(out);
+                CompareObjectHandles(out.as_raw_handle(), ours) != 0
+            }
+        };
+        let alive = child.try_wait().unwrap().is_none();
+        let (stdin_held, stderr_held) = (holds(stdin), holds(stderr));
+        let _ = child.kill();
+        let _ = child.wait();
+        writeln!(
+            ipc,
+            "CHILD alive={alive} stdin_held={stdin_held} stderr_held={stderr_held}"
+        )
+        .unwrap();
+    }
+
+    /// A child a worker starts with std (SP1's `sp1-gpu-server`, a probe) holds none of the
+    /// worker's own ends of the miner's pipes: another Low worker that opens such a child could
+    /// otherwise read the first worker's commands out of it, or write into its stderr.
+    #[test]
+    fn a_child_a_worker_starts_holds_none_of_its_pipe_ends() {
+        let mut worker = low_helper_child(
+            "windows_sandbox::tests::std_child_helper",
+            &[(HELPER, "std-child".into())],
+        );
+        let out = read_all(&mut worker);
+        let status = worker.wait().unwrap();
+        assert!(status.success(), "{status:?}\n{out}");
+        assert!(
+            out.contains("CHILD alive=true stdin_held=false stderr_held=false"),
+            "{out}"
         );
     }
 
@@ -5900,6 +6012,49 @@ mod tests {
             .read_to_string(&mut out)
             .unwrap();
         out
+    }
+
+    /// A process the miner starts with std on another thread while a worker is being created
+    /// (`nvidia-smi`, the Medium install step) gets none of the worker's pipe ends: the worker's
+    /// death is the end of its stream at once, not when that process exits.
+    #[test]
+    fn a_child_started_while_a_worker_is_created_holds_none_of_its_pipes() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        TEST_IN_INHERIT_WINDOW.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let other = std::thread::spawn(|| {
+                    let mut sleeper = std::process::Command::new("ping");
+                    sleeper
+                        .args(["-n", "8", "127.0.0.1"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    zkminer_prover_protocol::proc::spawn(&mut sleeper)
+                });
+                // Long enough for the other thread's spawn to fall inside this moment.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                tx.send(other).unwrap();
+            }));
+        });
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let env = vec![("SystemRoot".into(), std::env::var_os("SystemRoot").unwrap())];
+        let mut worker = spawn(&cmd, &["/c", "set /p X="].map(OsStr::new), &env, false).unwrap();
+        let mut sleeper = rx.recv().unwrap().join().unwrap().unwrap();
+        worker.kill().unwrap();
+        let started = std::time::Instant::now();
+        let mut out = Vec::new();
+        let read = worker.stdout.take().unwrap().read_to_end(&mut out);
+        let waited = started.elapsed();
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        let _ = worker.wait();
+        read.unwrap();
+        assert!(
+            waited < std::time::Duration::from_secs(2),
+            "the dead worker's stream ended only {waited:?} later, when the other child exited"
+        );
     }
 
     /// A worker's pipe exists for a moment before the miner connects its own end, and has one

@@ -225,6 +225,25 @@ pub fn is_transient_spawn_error(err: &io::Error) -> bool {
     }
 }
 
+/// Windows: held across every moment a handle of this process is inheritable for a
+/// `CreateProcess` of its own (a worker's pipe ends in `zkminer-prover`'s `windows_sandbox::spawn`,
+/// the witness sandboxes' handles), and by [`spawn`] around each child started with std. std starts
+/// a child with every handle of the process inheritable at that moment, and its own lock covers
+/// only its own spawns: a child started in such a moment held another child's pipe ends, and that
+/// child's death was then no end of its stream until this one exited.
+#[cfg(windows)]
+pub fn inherit_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// `cmd.spawn()`, under [`inherit_lock`] on Windows: how this process starts a child with std.
+pub fn spawn(cmd: &mut Command) -> io::Result<std::process::Child> {
+    #[cfg(windows)]
+    let _window = inherit_lock();
+    cmd.spawn()
+}
+
 /// Owns a spawned child so that NO exit path can leave it running.
 ///
 /// Every early return and every unwind (`thread::spawn` can panic under pid/memory pressure,
@@ -324,7 +343,7 @@ fn run(
     let mut child = None;
     let mut last_err = None;
     for attempt in 0..SPAWN_ATTEMPTS {
-        match cmd.spawn() {
+        match spawn(cmd) {
             Ok(c) => {
                 child = Some(c);
                 break;

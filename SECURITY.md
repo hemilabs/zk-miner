@@ -964,7 +964,12 @@ escape its executor:
   descriptor that grants them to SYSTEM and their owner only, under a Medium label that refuses
   read, write and execute up: neither a Low worker nor another account can connect to one in the
   moment before the miner does, which would keep the worker from starting. The worker inherits
-  its ends as handles and never opens them by name.
+  its ends as handles and never opens them by name. They are inheritable only for the moment the
+  worker is created, while the miner starts no other process, and the worker makes them not
+  inheritable before it starts anything (SP1's `sp1-gpu-server`, a probe), so no other process
+  holds a copy that another Low worker could take from it: a process a worker starts gets only
+  what it is given as its own standard input and output (the SP1 server gets the worker's stderr
+  for its log).
 - **The key.** The key file, `~/.zkminer/.env`, the job journal and the config file (its
   `[chain]` and `[artifacts]` RPC URLs may carry a provider's key; `zkminer init` writes it
   labelled) carry a Medium label with no-write-up, no-read-up and no-execute-up, read back after

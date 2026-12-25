@@ -372,16 +372,18 @@ pub(crate) fn install_artifacts_at_medium(
         }
         command
     };
-    let mut child = command
-        .arg(zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG)
-        .env_clear()
-        .envs(env.iter().map(|(k, v)| (k, v)))
-        .env_remove(zkminer_prover_protocol::types::LOW_INTEGRITY_WORKER_ENV)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("cannot run {} to install its artifacts", path.display()))?;
+    // Through `proc::spawn`: on Windows no worker's pipe ends are inheritable meanwhile.
+    let mut child = zkminer_prover_protocol::proc::spawn(
+        command
+            .arg(zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env_remove(zkminer_prover_protocol::types::LOW_INTEGRITY_WORKER_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .with_context(|| format!("cannot run {} to install its artifacts", path.display()))?;
     let pid = child.id();
     let started = crate::memory::pid_starttime(pid);
     // Its last lines, for a failure; read to the end, so it never blocks on a full pipe: the first

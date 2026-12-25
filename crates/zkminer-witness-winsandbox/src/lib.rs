@@ -1879,7 +1879,9 @@ pub fn spawn_with_stderr(
     }
 
     // Inheritable duplicates of the handles to pass, for this child only (the handle list below
-    // names them; nothing else of the miner's is inherited).
+    // names them; nothing else of the miner's is inherited), while no child of the miner's is
+    // started with std, which would get them too.
+    let window = zkminer_prover_protocol::proc::inherit_lock();
     let mut dups: Vec<OwnedHandle> = Vec::with_capacity(inherit.len());
     for &h in inherit {
         let mut d: HANDLE = std::ptr::null_mut();
@@ -2095,6 +2097,7 @@ pub fn spawn_with_stderr(
     };
     drop(dups);
     drop(stderr_dup);
+    drop(window);
     let mut child = SandboxedChild {
         process,
         job,
