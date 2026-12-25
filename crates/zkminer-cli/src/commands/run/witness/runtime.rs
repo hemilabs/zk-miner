@@ -6605,9 +6605,12 @@ impl WitnessRuntime {
                 Ok(()) => break,
                 Err(e) => e,
             };
+            // A fulfil of ours may still be pending (broadcast, not seen mined). Not so after a
+            // mined revert: nothing is out then, the next round is a new transaction, and the two
+            // the chain client allows on a guess are for a cause that has passed, which takes time.
             let published_unconfirmed = e
                 .downcast_ref::<FulfilFailure>()
-                .is_some_and(|f| f.published && f.class == FulfilClass::Unknown);
+                .is_some_and(FulfilFailure::pending_unconfirmed);
             let (class, reason) = match e.downcast_ref::<FulfilFailure>() {
                 Some(f) => (f.class, f.reason.clone()),
                 None => (
@@ -10164,6 +10167,53 @@ mod tests {
             check_sp1_fulfil_seal(&good[..260], None),
             Err(Sp1SealMismatch::Length(260))
         );
+    }
+
+    /// A witness fulfil that was MINED and reverted leaves nothing pending: its loop waits the
+    /// ordinary retry interval, as the inline loop does, never the one second it gives a pooled
+    /// transaction it is about to re-publish. (The chain client allows two more sends after such a
+    /// revert, for a cause that has passed: a second apart, all three would be spent within three
+    /// blocks and the lock then held unsent to its release.)
+    #[test]
+    fn a_mined_revert_waits_the_ordinary_interval() {
+        use zkminer_chain::revert::{FulfilClass, FulfilFailure};
+        let src = include_str!("runtime.rs");
+        let from = src
+            .find("\n    async fn send_fulfil(")
+            .expect("send_fulfil moved; move this with it");
+        let f = &src[from..];
+        let f = &f[..f.find("        // Settled.").expect("the loop's end")];
+        assert!(
+            f.contains(".is_some_and(FulfilFailure::pending_unconfirmed);"),
+            "the loop no longer asks the failure whether a send is pending"
+        );
+        assert!(
+            !f.contains("f.published && f.class"),
+            "published + Unknown is also what a mined revert with no readable reason looks like"
+        );
+        // The one-second arm is that flag's alone, and it comes after the release-point check.
+        let release_point = f
+            .find("Some(b) if b <= run::FULFIL_RETRY_WAIT + min => {")
+            .expect("the release-point check");
+        let at_once = f
+            .find("_ if published_unconfirmed => tokio::time::sleep(Duration::from_secs(1)).await,")
+            .expect("the resume-at-once arm");
+        let ordinary = f
+            .find("_ => tokio::time::sleep(run::FULFIL_RETRY_WAIT).await,")
+            .expect("the ordinary wait");
+        assert!(release_point < at_once && at_once < ordinary);
+        assert_eq!(f.matches("Duration::from_secs(1)").count(), 1);
+        // What the flag says of the failures the chain client returns: a mined revert with no
+        // readable reason is published and unclassified, and is not a pending send.
+        let failure = |mined_revert| FulfilFailure {
+            class: FulfilClass::Unknown,
+            error_name: String::new(),
+            reason: String::new(),
+            published: true,
+            mined_revert,
+        };
+        assert!(failure(false).pending_unconfirmed());
+        assert!(!failure(true).pending_unconfirmed());
     }
 
     #[test]
