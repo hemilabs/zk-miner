@@ -1690,6 +1690,11 @@ mod stop_ladder_tests {
         ]
         .join("\n                ");
         assert!(src.contains(&needle));
+        // A lock whose lifecycle task is alive (a recovered re-drive before its row) is not idle.
+        let drain = &src[src.find(&needle).unwrap()..];
+        assert!(drain
+            .find(".filter(|id| !supervise::lifecycle_alive(*id))")
+            .is_some_and(|at| at < 400));
     }
 
     /// A one-time page is due once for a key, again for another one, and every time when the
@@ -9249,7 +9254,9 @@ pub async fn run(
         // A witness task works on its lock without a claimed row until its claim's receipt is in
         // (the claim is sent, and the drain must wait for it and then for its proof, as for an
         // inline claim in flight): a lock a witness task owns is never idle. Read here, not from
-        // the kept list, which the brain refreshes a tick late.
+        // the kept list, which the brain refreshes a tick late. Nor is one whose lifecycle task is
+        // alive without its row yet (recovery re-driving a kept lock reads its record and view
+        // first): abandoned, it was released at the penalty while its lifecycle went on proving it.
         let idle_held: std::collections::HashSet<B256> = {
             let s = state.read().await;
             idle_locks(
@@ -9257,6 +9264,9 @@ pub async fn run(
                 |id| s.active_jobs.iter().any(|j| j.info.job_id == id),
                 |id| witness_rt.as_ref().is_some_and(|w| w.drives_lock(id)),
             )
+            .into_iter()
+            .filter(|id| !supervise::lifecycle_alive(*id))
+            .collect()
         };
         let now_s = zkminer_chain::client::chain_now();
         // "Already past" decisions use the LOWER estimate, and only ABANDON can re-read the live
