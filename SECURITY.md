@@ -980,16 +980,22 @@ Each GPU runtime must work at Low: a worker that fails there is paged with its b
 its last output (`PAGE: LOW-IL-WORKER-FAILED`, `PAGE: LOW-IL-WARMUP-FAILED`) and never falls back
 to Medium on its own.
 
-No Linux system file is read on Windows (`/proc`, `/sys`, `/etc/resolv.conf`, `/dev/tty`): there
-a path that starts with `/` is relative to the root of the current drive, where any local account
-may create folders, so such a file would be another account's, taken for the system's (a memory
-brake held shut, phantom or mis-targeted GPUs, a discarded benchmark, DNS servers asked first).
-Each such read is built for Unix only, and Windows gets the answer it gets with no such file; the
-SP1 worker, which on Linux checks an NVIDIA card nvidia-smi did not report against the driver's
-`/proc` entry, takes the miner's discovery for that on Windows (a worker started for a card the
-miner listed is not declined because one nvidia-smi run did not answer). A source scan
-(`crates/zkminer-prover/src/unix_path_scan.rs`) fails the tests if a `/proc` or `/sys` path is
-built for Windows again.
+zk-miner's own code reads no Linux system file on Windows (`/proc`, `/sys`, `/etc/resolv.conf`,
+`/dev/tty`): there a path that starts with `/` is relative to the root of the current drive, where
+any local account may create folders, so such a file would be another account's, taken for the
+system's (a memory brake held shut, phantom or mis-targeted GPUs, a discarded benchmark, DNS
+servers asked first). Each such read is built for Unix only, and Windows gets the answer it gets
+with no such file; the SP1 worker, which on Linux checks an NVIDIA card nvidia-smi did not report
+against the driver's `/proc` entry, takes the miner's discovery for that on Windows (a worker
+started for a card the miner listed is not declined because one nvidia-smi run did not answer). A
+source scan (`crates/zkminer-prover/src/unix_path_scan.rs`) fails the tests if a path under a Unix
+root is built for Windows again, outside a short list of literals that are no read there. The
+exception is the pinned SP1 fork's final-wrap (Groth16) code, which the SP1 worker and its server
+run: on Windows it still reads `/proc/meminfo` and the cgroup files (`/proc/self/cgroup`,
+`/sys/fs/cgroup`) for its memory figures, and uses a `\dev\shm` folder at the drive root, if there
+is one, for its GPU cache and a proof's working files. A file or folder planted there can send a
+wrap down its slower path. A change to the fork, not yet made, will build those reads for Unix
+only.
 
 ## Witness jobs: the broker
 
