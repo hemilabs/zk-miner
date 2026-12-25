@@ -1425,6 +1425,13 @@ Worth knowing:
   locked figure (while that read is fresh) plus the claims that figure does not show yet, so locks
   not yet found again after a restart count too. A job that would take them over the cap waits. `zkminer status` and the startup log show
   the cap in HEMI.
+- **Anyone can assign a job to this miner.** A requester may name one prover for a job with no
+  journal binding, and only that prover can ever lock it, again after every release. With the
+  default settings such a job is claimed on its merits like any other. With `[chain]
+  claim_predicate_jobs = false` (journal-bound jobs, which is every open-market job, turned off)
+  the miner claims a job assigned to it only when the job's submitter is listed in `[chain]
+  assigned_job_callers = ["0x…"]`. The list is empty by default, so a miner that turned the open
+  market off does not work for whoever names it: list the addresses you submit your own jobs from.
 - **A miner cut off from the chain is slashed for every lock it holds.** A lock that is neither
   fulfilled nor released by its deadline (plus grace) is slashed in full, and the miner reaches the
   chain through one `[chain] rpc_url`. A submitter can single a miner out (a job assigned to it, or

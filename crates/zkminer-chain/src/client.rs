@@ -63,6 +63,9 @@ pub struct ChainClient {
     /// `maxPriorityFeePerGas` any transaction this key signs carries, whatever the endpoint
     /// reports. A fixed `gas_price_gwei` above it raises it to itself ([`fee_ceiling_wei`]).
     pub fee_ceiling: u128,
+    /// `[chain] assigned_job_callers`: the submitters whose unbound jobs assigned to this prover
+    /// are claimed while journal-bound jobs are turned off (the claim gate reads it).
+    pub assigned_job_callers: Arc<[Address]>,
     /// A watch-only client (see [`Self::new_watch_only`]): its transport refuses every send.
     watch_only: bool,
     /// Unix seconds of the last send the node refused for insufficient ETH (0 = none). Read by the
@@ -720,6 +723,7 @@ impl ChainClient {
             fulfill_gas_limit,
             scan_from_block,
             fee_ceiling,
+            assigned_job_callers: config.chain.assigned_job_callers.clone().into(),
             watch_only,
             funds_short_at: Arc::new(AtomicU64::new(0)),
             last_max_fee: Arc::new(AtomicU64::new(0)),

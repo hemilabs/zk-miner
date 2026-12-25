@@ -2702,6 +2702,26 @@ fn program_vkey_mismatched_for(
     resolve_backend(proof_system_id).is_some_and(|b| program_vkey_mismatched(program_id, b))
 }
 
+/// Whether an unbound (NONE) job assigned to this prover may be claimed. A NONE job names its one
+/// prover, anyone can name any prover, and only the prover named can ever lock the job. While
+/// journal-bound jobs are claimed (`claim_predicate_jobs`, the default) such a job is one more job
+/// of the market, claimed on its merits. With them turned off the operator serves no stranger's
+/// work, so a job assigned to this prover is claimed only from a submitter the operator listed
+/// (`[chain] assigned_job_callers`, none by default): otherwise whoever names this prover would
+/// still have it measure, lock collateral for and prove their jobs, again after every reopen.
+fn assigned_job_admitted(
+    claim_predicate_jobs: bool,
+    assigned_job_callers: &[alloy::primitives::Address],
+    submitter: alloy::primitives::Address,
+) -> bool {
+    claim_predicate_jobs || assigned_job_callers.contains(&submitter)
+}
+
+/// What is said of a job `claim_predicate_jobs = false` holds back.
+const HELD_BY_CLAIM_PREDICATE_OFF: &str =
+    "not claimed while claim_predicate_jobs is off (journal-bound, or assigned by a submitter not \
+     in assigned_job_callers)";
+
 /// Whether a job names no program: a zero `programId`. No ELF is that program (an image id or a
 /// verifying-key hash is never zero), and the workers are handed no program id for one, so
 /// neither the measuring execute nor the prove would hold its ELF to the job. Such a job is not
@@ -3022,10 +3042,13 @@ fn divergence_blocks_claim(
     st.distinct_recent() >= DIVERGENCE_HOLD_COUNT && !st.proven.contains(&key)
 }
 
-/// FULL/FIELDS-bound jobs seen while bound-job claiming is off. A property of the job's immutable
-/// descriptor, cached by jobId after its ONE descriptor fetch: the candidate loop then skips the job
-/// before the price-ordered measure budget, so a pile of high-priced bound decoys cannot starve an
-/// honest job's measurement. Consulted with the live setting (fixed for a run today: the config's).
+/// Jobs seen while bound-job claiming is off that it holds back: FULL/FIELDS-bound ones, and NONE
+/// ones assigned to this prover by a submitter the operator did not list (see
+/// [`assigned_job_admitted`]). A property of the job's immutable descriptor and submitter, cached
+/// by jobId after its ONE descriptor fetch: the candidate loop then skips the job
+/// before the price-ordered measure budget, so a pile of high-priced decoys of either kind cannot
+/// starve an honest job's measurement. Consulted with the live setting (fixed for a run today: the
+/// config's).
 static BOUND_JOBS: std::sync::Mutex<
     Option<(
         std::collections::HashSet<B256>,
@@ -11210,7 +11233,7 @@ async fn miner_brain(
                 let why = if let Some(why) = claim_backoff_reason(jid) {
                     Some(why)
                 } else if !claim_predicate_now && job_is_bound(jid) {
-                    Some("bound job (claim_predicate_jobs is off)")
+                    Some(HELD_BY_CLAIM_PREDICATE_OFF)
                 } else if program_has_no_elf_source(j.info.program_id) {
                     Some("its program's ELF has no source or could not be downloaded (tried again later, after longer each time it fails)")
                 } else {
@@ -11494,7 +11517,7 @@ async fn miner_brain(
             }
             // FULL/FIELDS-bound with bound-job claiming off: settled by its one descriptor fetch.
             if !claim_predicate_now && job_is_bound(jid) {
-                declines.note(jid, "bound job (claim_predicate_jobs is off)");
+                declines.note(jid, HELD_BY_CLAIM_PREDICATE_OFF);
                 continue;
             }
             // Proving-time budget if we claim now. getJobStatusView.timeRemaining is
@@ -14319,6 +14342,22 @@ async fn watch_inspect(
             format!("{head}: journal-bound, and claim_predicate_jobs is off"),
         );
     }
+    if d.expectedJournalHash == B256::ZERO
+        && !assigned_job_admitted(
+            state.read().await.runtime_settings.claim_predicate_jobs,
+            &client.assigned_job_callers,
+            job.info.caller,
+        )
+    {
+        return Inspected::Done(
+            "assigned, submitter not listed",
+            format!(
+                "{head}: assigned to this prover by {}, which is not in [chain] \
+                 assigned_job_callers, and claim_predicate_jobs is off",
+                job.info.caller
+            ),
+        );
+    }
     let dh = view.descriptorHash;
     // At the size of every card here that proves risc0 jobs, as the brain measures it; on a host with
     // no risc0 card at all (watch-only reports whatever this host's GPUs), at the default size.
@@ -14838,6 +14877,22 @@ async fn process_job_lifecycle(
             // NONE job: reserved for its assigned prover for the job's whole life.
             if d.assignedProver != client.address {
                 skip("a NONE-bound job reserved for another prover".into(), true).await;
+                return Ok(());
+            }
+            // Assigned to this prover, which anyone can do: with bound jobs turned off, claimed
+            // only for a submitter the operator listed. Recorded and put back like a bound job
+            // (the setting is read live).
+            if !assigned_job_admitted(claim_predicate, &client.assigned_job_callers, submitter) {
+                mark_job_bound(job_id);
+                requeue_open_job(state, requeue_job.clone()).await;
+                skip(
+                    format!(
+                        "assigned to this prover by {submitter}, which is not in [chain] \
+                         assigned_job_callers (claim_predicate_jobs=false)"
+                    ),
+                    false,
+                )
+                .await;
                 return Ok(());
             }
         } else {
@@ -18340,6 +18395,22 @@ async fn measure_cycles(
                     descriptor.assignedProver
                 );
                 mark_job_undecodable(job_id);
+                return;
+            }
+            // Assigned to this prover, with bound jobs turned off: sized only for a submitter the
+            // operator listed (see `assigned_job_admitted`). Recorded per jobId like a bound job.
+            if !assigned_job_admitted(
+                state.read().await.runtime_settings.claim_predicate_jobs,
+                &client.assigned_job_callers,
+                submitter,
+            ) {
+                tracing::debug!(
+                    "measure {}: job {} is assigned to this prover by {submitter}, which is not in \
+                     [chain] assigned_job_callers, and claim_predicate_jobs is off — not measured",
+                    short_id(program_id),
+                    short_id(job_id)
+                );
+                mark_job_bound(job_id);
                 return;
             }
         } else if !state.read().await.runtime_settings.claim_predicate_jobs {
@@ -23130,6 +23201,62 @@ mod tests {
             .unwrap()..];
         assert!(deferred.contains("return;"));
         assert!(!deferred.contains("mark_program_vkey_mismatch"));
+    }
+
+    /// With journal-bound jobs turned off, a NONE job assigned to this prover is claimed only for
+    /// a submitter the operator listed: anyone can assign one. With them on (the default) it is
+    /// claimed for anyone, as before. The measure path and the lifecycle both ask, before the
+    /// guest is fetched and before anything is done for a claim.
+    #[test]
+    fn an_assigned_job_is_claimed_with_bound_jobs_off_only_from_a_listed_submitter() {
+        use alloy::primitives::Address;
+        let (listed, stranger) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        // The default: every submitter, whatever the list.
+        assert!(assigned_job_admitted(true, &[], stranger));
+        assert!(assigned_job_admitted(true, &[listed], stranger));
+        // Bound jobs off: nobody by default, and then only the listed.
+        assert!(!assigned_job_admitted(false, &[], stranger));
+        assert!(!assigned_job_admitted(false, &[], listed));
+        assert!(!assigned_job_admitted(false, &[listed], stranger));
+        assert!(assigned_job_admitted(false, &[listed], listed));
+
+        let src = include_str!("run.rs");
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let gate = job
+            .find("if !assigned_job_admitted(claim_predicate, &client.assigned_job_callers, submitter) {")
+            .expect("the lifecycle asks");
+        let arm = &job[gate..job[gate..].find("\n            }\n").unwrap() + gate];
+        assert!(arm.contains("mark_job_bound(job_id);"));
+        assert!(arm.contains("requeue_open_job(state, requeue_job.clone()).await;"));
+        assert!(arm.contains("return Ok(());"));
+        // In the NONE branch, after the job is known to be assigned to this prover.
+        let none = job
+            .find("if d.expectedJournalHash == alloy_primitives::B256::ZERO {")
+            .expect("the NONE branch");
+        assert!(none < gate);
+        assert!(job[none..gate].contains("if d.assignedProver != client.address {"));
+        for later in [
+            "match preclaim_elf_action(&fetched",
+            "if watch_only() {",
+            "j.record_claim_intent(job_id",
+            ".claim_job_idempotent(job_id",
+        ] {
+            let at = job.find(later).unwrap_or_else(|| panic!("{later} moved"));
+            assert!(gate < at, "asked before `{later}`");
+        }
+        let measure = body(src, "\nasync fn measure_cycles(");
+        let gate = measure
+            .find("if !assigned_job_admitted(")
+            .expect("the measure path asks");
+        let arm = &measure[gate..measure[gate..].find("\n            }\n").unwrap() + gate];
+        assert!(arm.contains("&client.assigned_job_callers,"));
+        assert!(arm.contains("mark_job_bound(job_id);\n                return;"));
+        for later in ["fetch_elf_before_claim(", "pool.execute_cycles("] {
+            let at = measure
+                .find(later)
+                .unwrap_or_else(|| panic!("{later} moved"));
+            assert!(gate < at, "asked before `{later}`");
+        }
     }
 
     /// A job with a zero programId is evicted before any measurement is looked up or started,

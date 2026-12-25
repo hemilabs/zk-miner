@@ -389,9 +389,17 @@ pub struct ChainConfig {
     /// reverts `JournalMismatch` after the lock, so such a job is claimed only when the journal its
     /// (program, input) measured satisfies the binding, and the proof's journal is checked again
     /// before the fulfil. None = built-in default (TRUE). `false` claims only NONE jobs assigned to
-    /// this prover.
+    /// this prover, and of those only the ones from `assigned_job_callers`.
     #[serde(default)]
     pub claim_predicate_jobs: Option<bool>,
+    /// The submitters whose unbound (NONE) jobs assigned to this prover are claimed while
+    /// `claim_predicate_jobs` is `false`. A NONE job names its one prover, anyone can name any
+    /// prover, and only the prover named can ever lock the job: without a list, a prover that
+    /// turned journal-bound jobs off would still work for whoever names it. Empty (the default):
+    /// none of them is claimed. Not read while `claim_predicate_jobs` is on, where a job assigned
+    /// to this prover is claimed on its merits like any other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assigned_job_callers: Vec<alloy_primitives::Address>,
     /// Ceiling on JSON-RPC requests per second to `rpc_url`, so a burst cannot trip the endpoint's
     /// per-IP rate limit. None = built-in default: 4, or 1 for `run --watch-only`, which shares the
     /// limit with any miner on the same host and IP.
@@ -427,6 +435,7 @@ impl Default for ChainConfig {
             fee_ceiling_gwei: None,
             scan_from_block: None,
             claim_predicate_jobs: None,
+            assigned_job_callers: Vec::new(),
             max_requests_per_sec: None,
             preclaim_read_share: None,
             unknown: BTreeMap::new(),
@@ -887,6 +896,7 @@ const CHAIN_KEYS: &[&str] = &[
     "fee_ceiling_gwei",
     "scan_from_block",
     "claim_predicate_jobs",
+    "assigned_job_callers",
     "max_requests_per_sec",
     "preclaim_read_share",
 ];
@@ -1347,6 +1357,7 @@ impl ZkMinerConfig {
         c.fulfill_gas_limit = o.fulfill_gas_limit;
         c.fee_ceiling_gwei = o.fee_ceiling_gwei;
         c.claim_predicate_jobs = o.claim_predicate_jobs;
+        c.assigned_job_callers = o.assigned_job_callers.clone();
         c.max_requests_per_sec = o.max_requests_per_sec;
         c.preclaim_read_share = o.preclaim_read_share;
         self.witness = old.witness.clone();
@@ -2703,6 +2714,37 @@ mod validation_tests {
         assert!(c.key_issues().is_empty());
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(text.contains("refuse_nonactive_programs = true"), "{text}");
+    }
+
+    /// `[chain] assigned_job_callers`: empty unless set, not written while empty, read back as
+    /// addresses, and anything that is not a list of addresses is refused.
+    #[test]
+    fn assigned_job_callers_default_to_none_and_are_written_only_when_set() {
+        let c = ZkMinerConfig::default();
+        assert!(c.chain.assigned_job_callers.is_empty());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("assigned_job_callers"), "{text}");
+        let a = "0x00000000000000000000000000000000000000a1";
+        let c = parse(&format!(
+            "[chain]\nclaim_predicate_jobs = false\nassigned_job_callers = [\"{a}\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            c.chain.assigned_job_callers,
+            vec![a.parse::<alloy_primitives::Address>().unwrap()]
+        );
+        assert!(c.key_issues().is_empty());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("assigned_job_callers"), "{text}");
+        assert!(parse("[chain]\nassigned_job_callers = [\"not an address\"]\n").is_err());
+        assert!(parse(&format!("[chain]\nassigned_job_callers = \"{a}\"\n")).is_err());
+        // A re-run of `init` keeps the list.
+        let mut fresh = ZkMinerConfig::default();
+        fresh.carry_tuning_from(&c);
+        assert_eq!(
+            fresh.chain.assigned_job_callers,
+            c.chain.assigned_job_callers
+        );
     }
 
     /// The guard must not reject a genuine value — it is easy to write one that rejects all.
