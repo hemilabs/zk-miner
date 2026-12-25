@@ -216,6 +216,7 @@ pub(crate) fn end_with_this_process(process: RawHandle, pid: u32) {
 /// No limit on processes (the SP1 worker starts `sp1-gpu-server`, the risc0 one its Groth16 helper
 /// and `nvidia-smi`) nor on memory: Windows charges a process's VRAM to its commit, so a commit
 /// limit would fail GPU allocations.
+#[cfg(test)]
 pub(crate) fn new_worker_job() -> std::io::Result<OwnedHandle> {
     worker_job(true)
 }

@@ -202,6 +202,15 @@ fn row_ports(
     }
 }
 
+/// Whether the last socket table counted only-bound TCP sockets (both bound-endpoint tables read):
+/// without them a look cannot tell whether a worker holds the host's ports.
+static BOUND_COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the last [`socket_table`] counted only-bound TCP sockets (always `false` off Windows).
+pub fn bound_sockets_counted() -> bool {
+    BOUND_COUNTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a bound-endpoint table of `n` rows of `width` 32-bit words, after its 4-byte count, fits
 /// a heap block of `size` bytes (`usize::MAX`: `HeapSize` failed).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -403,8 +412,11 @@ mod sys {
         // offload state.
         // Failing open: a table that cannot be read leaves only-bound sockets uncounted (the port
         // probe still sees an exhaustion), never the whole look.
+        let mut counted = true;
         for (v6, width, pid_at, port_at) in [(false, 7, 5, 2), (true, 15, 13, 5)] {
-            match bound_table(v6, width) {
+            let table = bound_table(v6, width);
+            counted &= matches!(table, Some(Ok(_)));
+            match table {
                 Some(Ok(t)) => count_bound(&t, width, pid_at, port_at, &connected, &mut out),
                 Some(Err(e)) => {
                     static WARNED: std::sync::atomic::AtomicBool =
@@ -419,6 +431,7 @@ mod sys {
                 None => {}
             }
         }
+        super::BOUND_COUNTED.store(counted, std::sync::atomic::Ordering::Relaxed);
         for (family, width, pid_at) in [(AF_INET, 3, 2), (AF_INET6, 7, 6)] {
             // SAFETY: as above.
             let t = table(|p, s| unsafe {

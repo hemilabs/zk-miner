@@ -1257,8 +1257,10 @@ escape its executor:
   connection tables do not list: from the table `Get-NetTCPConnection` shows as `Bound`, read
   through an undocumented iphlpapi export, not counted where Windows has none), after one bind
   of its own: if no ephemeral port is free, the host's ports are gone, which no link outage does,
-  and every worker is stopped, busy or not (`PAGE: PORTS-EXHAUSTED`; another account's process
-  can hold them too, which nothing here stops). A worker's sockets are its job's: a child it
+  and the workers holding sockets past the limits are stopped, busy or not; with none of them
+  holding any, no proof is stopped (another program holds the ports, which nothing here stops),
+  unless the only-bound sockets could not be counted, when every worker is
+  (`PAGE: PORTS-EXHAUSTED` says which). A worker's sockets are its job's: a child it
   starts as its own is counted, one it starts naming another process as the parent is not. A worker past
   the limits (more than 8 TCP or 4 UDP after its first 2 minutes; an honest one holds none while it
   proves) is stopped, busy or not (`PAGE: WORKERS-RECYCLED`, with its slot, pids and sockets), and

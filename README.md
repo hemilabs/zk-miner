@@ -1932,9 +1932,11 @@ Worth knowing:
   also checks the sockets each
   worker holds (its job's processes included; TCP sockets that are only bound count too, from the
   table `Get-NetTCPConnection` shows as `Bound`). First the miner binds one TCP port of its own:
-  if none is free, this PC's ephemeral ports are gone, which no link outage does, so every worker
-  is stopped, busy or not, and `PAGE: PORTS-EXHAUSTED` says so with the command that names the
-  holder (another program, of any account, can hold them too; the miner cannot stop that one).
+  if none is free, this PC's ephemeral ports are gone, which no link outage does: the workers
+  holding sockets past the limits are stopped, busy or not; if none of them does, no proof is
+  stopped (another program, of any account, holds them, which the miner cannot stop), unless the
+  only-bound sockets could not be counted, when every worker is. `PAGE: PORTS-EXHAUSTED` says
+  which, with the command that names the holder.
   Otherwise only a worker holding more than 8 TCP or 4 UDP
   sockets after its first 2 minutes is stopped, busy or not: `PAGE: WORKERS-RECYCLED` names the
   slot, its pids and its sockets. It starts again on demand, and a proof stopped this way is
