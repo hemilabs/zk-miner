@@ -2097,6 +2097,9 @@ fn sp1_circuit_installed() -> bool {
 struct WatchdogClock {
     last: Arc<Mutex<crate::slept::AwakeMark>>,
     deadline: Option<(Instant, crate::slept::SleepMark)>,
+    /// Set by the caller when the job's release point has passed on the chain's clock
+    /// ([`ReleasePointScope`]): what `Instant` misses while a virtual machine is paused.
+    passed: Option<Arc<AtomicBool>>,
 }
 
 impl WatchdogClock {
@@ -2104,11 +2107,17 @@ impl WatchdogClock {
         Self {
             last: Arc::new(Mutex::new(crate::slept::AwakeMark::now())),
             deadline: None,
+            passed: None,
         }
     }
 
-    /// Also run out at `deadline` (see the type's docs).
+    /// Also run out at `deadline` (see the type's docs), or once the caller says the job's release
+    /// point has passed on the chain's clock (a [`ReleasePointScope`] on this thread).
     fn with_deadline(mut self, deadline: Option<(Instant, crate::slept::SleepMark)>) -> Self {
+        self.passed = deadline
+            .is_some()
+            .then(|| RELEASE_POINT_PASSED.with(|p| p.borrow().clone()))
+            .flatten();
         self.deadline = deadline;
         self
     }
@@ -2128,6 +2137,10 @@ impl WatchdogClock {
             || self
                 .deadline
                 .is_some_and(|(at, mark)| mark.now_counting_sleep() >= at)
+            || self
+                .passed
+                .as_ref()
+                .is_some_and(|p| p.load(Ordering::SeqCst))
     }
 }
 
@@ -6081,6 +6094,33 @@ pub fn with_job_tag<R>(tag: u64, f: impl FnOnce() -> R) -> R {
     JOB_TAG.with(|t| t.set(Some(tag)));
     let _clear = Clear;
     f()
+}
+
+thread_local! {
+    /// The flag of the job being dispatched on this thread that says its release point has passed
+    /// on the chain's clock (`ReleasePointScope`).
+    static RELEASE_POINT_PASSED: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, the job being dispatched on this thread (a `prove_min_vram` call) is cut, as at
+/// its `abort_at`, once `passed` is set. `abort_at` is an `Instant`, and the clock behind it stops
+/// while a virtual machine is paused or saved: a proof resumed after that would run on past the
+/// job's release point, to a slash instead of a release. The caller watches the chain's clock and
+/// sets `passed`.
+pub struct ReleasePointScope(());
+
+impl ReleasePointScope {
+    pub fn enter(passed: Arc<AtomicBool>) -> Self {
+        RELEASE_POINT_PASSED.with(|p| *p.borrow_mut() = Some(passed));
+        Self(())
+    }
+}
+
+impl Drop for ReleasePointScope {
+    fn drop(&mut self) {
+        RELEASE_POINT_PASSED.with(|p| p.borrow_mut().take());
+    }
 }
 
 thread_local! {
@@ -26021,6 +26061,46 @@ mod tests {
         drop(watchdog);
         // intentional_kill SHOULD be set (kill was attempted, PID unchanged)
         assert!(ik.load(Ordering::Acquire));
+    }
+
+    /// A proof whose release point passed on the chain's clock (a paused virtual machine: `Instant`
+    /// stood still) is cut like one at its `abort_at`: its watchdog fires once the caller says so,
+    /// and not before; one set up outside the scope never reads the flag.
+    #[test]
+    fn a_watchdog_fires_once_the_release_point_passed_on_the_chains_clock() {
+        let ik = Arc::new(AtomicBool::new(false));
+        let passed = Arc::new(AtomicBool::new(false));
+        let far = Some((
+            Instant::now() + Duration::from_secs(3600),
+            crate::slept::SleepMark::now(),
+        ));
+        let watchdog = {
+            let _scope = ReleasePointScope::enter(passed.clone());
+            ProvingWatchdog::with_deadline(
+                Arc::new(AtomicU32::new(99999)),
+                Arc::new(AtomicU64::new(0)),
+                Duration::from_secs(3600),
+                "test:generic".to_string(),
+                ik.clone(),
+                far,
+            )
+        };
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(
+            !ik.load(Ordering::Acquire),
+            "fired before the release point"
+        );
+        passed.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(30);
+        while !ik.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(watchdog);
+        assert!(
+            ik.load(Ordering::Acquire),
+            "did not fire past the release point"
+        );
+        assert!(WatchdogClock::new().with_deadline(far).passed.is_none());
     }
 
     /// A watchdog on a clock fires its timeout after the clock's last touch, not after it started:

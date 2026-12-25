@@ -4098,6 +4098,63 @@ fn note_post_claim_divergence_for(
     slash_latch::save_breaker(record);
 }
 
+/// How often [`ReleasePointWatch`] reads the chain's clock.
+const RELEASE_POINT_POLL: Duration = Duration::from_secs(5);
+
+/// One proof attempt's `abort_at` held to the chain's clock as well: `abort_at` is an `Instant`,
+/// which stands still while a virtual machine is paused or saved (Hyper-V documents it), so a proof
+/// resumed after that runs on past the job's release point, to a slash instead of a release. This
+/// sets [`Self::passed`] (read by the dispatcher's watchdog, `ReleasePointScope`) once the LOWER
+/// chain-time estimate is past the same point: both the wall clock and the chain's headers must say
+/// so, so a wall clock stepped forward alone cuts nothing. Ends with the attempt (drop).
+struct ReleasePointWatch {
+    passed: Arc<std::sync::atomic::AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ReleasePointWatch {
+    fn start(abort_at: Option<std::time::Instant>, job_id: B256) -> Self {
+        let passed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = abort_at.map(|at| {
+            let point = release_point_on_chain(
+                zkminer_chain::client::chain_now(),
+                at.saturating_duration_since(std::time::Instant::now()),
+            );
+            let passed = passed.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(RELEASE_POINT_POLL).await;
+                    if zkminer_chain::client::chain_now_floor() >= point {
+                        tracing::warn!(
+                            "job {}: the chain's clock is past this proof's release point though \
+                             this machine's monotonic clock is not (was it paused or saved?): \
+                             stopping the proof while the lock can still be released",
+                            short_id(job_id)
+                        );
+                        passed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                }
+            })
+        });
+        Self { passed, task }
+    }
+}
+
+impl Drop for ReleasePointWatch {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+}
+
+/// The chain time (unix seconds) an attempt started at `chain_now` with `left` before its
+/// `abort_at` must stop at.
+fn release_point_on_chain(chain_now: u64, left: Duration) -> u64 {
+    chain_now.saturating_add(left.as_secs())
+}
+
 /// The jobs of `journal` whose proof is still ahead: an entry not yet at its fulfil.
 fn proofs_ahead(journal: &crate::journal::JobJournal) -> std::collections::HashSet<B256> {
     journal
@@ -20321,7 +20378,13 @@ async fn process_job_lifecycle(
             let backend_at_start = backend.to_string();
             // For the out-of-memory arm, which steps a slot down a size (see `po2_caps`).
             let sizes_this_attempt = job_sizes.clone();
+            // `abort_at` is on `Instant`, whose clock stops while a virtual machine is paused or
+            // saved: the same point on the chain's clock cuts the proof too.
+            let release_point = ReleasePointWatch::start(abort_at, job_id);
+            let passed_for_prove = release_point.passed.clone();
             let (proof_result, used_slot) = match tokio::task::spawn_blocking(move || {
+                let _release_point =
+                    zkminer_prover::dispatcher::ReleasePointScope::enter(passed_for_prove);
                 let mut used = None;
                 // Flip Queued -> Proving the moment the dispatcher actually starts
                 // work. Until now `on_progress` was unused and the status was set to
@@ -20474,6 +20537,7 @@ async fn process_job_lifecycle(
                 Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
                 Err(e) => return Err(anyhow::anyhow!("prove task ended: {e}")),
             };
+            drop(release_point);
 
             // The miner's own check of what the worker returned, before anything is built on it
             // (the Keccak STARK stage, the fulfil): a worker ran the requester's guest, and its word
@@ -31692,6 +31756,38 @@ mod r2_sizing_tests {
             journal < bench && bench < brain,
             "journal, then benchmark, then the brain"
         );
+    }
+
+    /// A proof attempt's `abort_at` is held to the chain's clock too: the same budget from the
+    /// chain time at its start, handed to the dispatcher's watchdog through its scope on the prove
+    /// thread, and the watch ends with the attempt.
+    #[tokio::test]
+    async fn a_proof_attempt_is_cut_at_its_release_point_on_the_chains_clock() {
+        assert_eq!(
+            release_point_on_chain(1_000, Duration::from_secs(600)),
+            1_600
+        );
+        assert_eq!(
+            release_point_on_chain(u64::MAX, Duration::from_secs(1)),
+            u64::MAX
+        );
+        let none = ReleasePointWatch::start(None, B256::ZERO);
+        assert!(none.task.is_none());
+        let watch = ReleasePointWatch::start(
+            Some(std::time::Instant::now() + Duration::from_secs(3600)),
+            B256::ZERO,
+        );
+        assert!(!watch.passed.load(std::sync::atomic::Ordering::SeqCst));
+        drop(watch);
+        let src = include_str!("run.rs");
+        let at = src
+            .find("let release_point = ReleasePointWatch::start(abort_at, job_id);")
+            .unwrap();
+        let scope = src
+            .find("zkminer_prover::dispatcher::ReleasePointScope::enter(passed_for_prove);")
+            .unwrap();
+        let ends = src.find("            drop(release_point);").unwrap();
+        assert!(at < scope && scope < ends);
     }
 
     /// The breaker's marks, its failures and its hold come back after a restart (kept in the slash
