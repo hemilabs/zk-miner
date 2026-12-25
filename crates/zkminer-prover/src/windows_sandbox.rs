@@ -3345,8 +3345,9 @@ fn label_env_dirs(env: &[(OsString, OsString)], home: Option<&Path>) -> Result<(
         {
             continue;
         }
+        // A setting the miner refuses (it stays so until the operator changes it): a decline.
         if let Some(why) = low_writable_dir_refusal_in(&dir, home) {
-            return Err(why);
+            return Err(declined(&why));
         }
         let what = if segments {
             "the segment directory ([retention] segment_dir)"
@@ -3359,7 +3360,7 @@ fn label_env_dirs(env: &[(OsString, OsString)], home: Option<&Path>) -> Result<(
         }
         if queue {
             if let Some(why) = queue_dir_exposure(&dir) {
-                return Err(why);
+                return Err(declined(&why));
             }
             lowdir::prepare_named(&dir, &low_dir_descriptor()?, what)?;
             continue;
@@ -3660,10 +3661,7 @@ pub(crate) fn spawn_worker(
                 // A decline of this host, not a failed start: the backend is not offered for new
                 // jobs while it lasts, its slots are tried again on the decline's back-off, and a
                 // held lock waits for them as for any declined backend ([`HELD_LOCKS_WAIT`]).
-                io::Error::other(format!(
-                    "{}: {why}",
-                    zkminer_prover_protocol::types::WORKER_DECLINED
-                ))
+                io::Error::other(declined(&why))
             })?;
         }
         let home = match &test_root {
@@ -3782,6 +3780,13 @@ fn application_control_refused(backend: &str, program: &Path, feature: &str, e: 
         program.display(),
         zkminer_prover_protocol::windows_program::APPLICATION_CONTROL_REMEDY,
     );
+}
+
+/// A spawn refusal the dispatcher reads as a decline (`WORKER_DECLINED`): it is not tried again
+/// at once, the backend is not offered while every slot of it is so refused, and a lock held for
+/// it waits for its release point rather than spending its attempts.
+fn declined(why: &str) -> String {
+    format!("{}: {why}", zkminer_prover_protocol::types::WORKER_DECLINED)
 }
 
 #[cfg(test)]
@@ -7386,6 +7391,28 @@ mod tests {
             comparable_dir(&upper(&tools.join("not-yet"))),
             comparable_dir(&tools).join("not-yet")
         );
+    }
+
+    /// A directory setting the miner refuses for Low workers stops their spawn as a decline: it
+    /// lasts until the operator changes the setting, so a held lock waits instead of spending its
+    /// attempts on respawns that cannot start.
+    #[test]
+    fn a_refused_worker_directory_is_a_decline() {
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let env = vec![(
+            OsString::from(zkminer_prover_protocol::types::WITNESS_SEGMENT_DIR_ENV),
+            exe_dir.clone().into_os_string(),
+        )];
+        let why = label_env_dirs(&env, Some(&exe_dir)).expect_err("the miner's own directory");
+        assert!(
+            why.starts_with(zkminer_prover_protocol::types::WORKER_DECLINED),
+            "{why}"
+        );
+        assert!(declined("x").starts_with(zkminer_prover_protocol::types::WORKER_DECLINED));
     }
 
     /// What the miner runs of a worker binary at Medium outside `spawn` (discovery's GPU listings,
