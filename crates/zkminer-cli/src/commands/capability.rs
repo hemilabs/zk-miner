@@ -257,6 +257,28 @@ fn running_verdict(
     }
 }
 
+/// The verdict for a card-less SP1 slot that would start where no NVIDIA card was listed: its worker
+/// declines at its handshake (`sp1_usability`: the server it runs is CUDA's, and nvidia-smi names no
+/// card), which only `run` sees, as only `run` starts it. `doctor` starts none, so without this it
+/// read the slot as proving on a host with no usable GPU (an Arm PC, a PC with an integrated GPU
+/// only, a VM without passthrough), where every Windows zip ships that worker. `None` otherwise: a
+/// worker that has started passed its handshake, and on a Mac the card-less entry is the Metal
+/// switch's, whose worker says why.
+fn card_less_sp1_verdict(slot: &SlotCheck, survey: &WorkerSurvey) -> Option<Verdict> {
+    (slot.backend == BACKEND_SP1
+        && slot.gpu_tag == "generic"
+        && slot.outcome == SlotOutcome::WouldStart
+        && !cfg!(target_os = "macos")
+        && !survey.gpus.iter().any(|g| g.gpu_tag == "cuda"))
+    .then(|| {
+        Verdict::Missing(
+            "the SP1 worker proves on NVIDIA cards (AMD and Intel ones through their own servers, \
+             beside it), and nvidia-smi named none here, so its worker declines at start"
+                .to_string(),
+        )
+    })
+}
+
 /// Why `selection` leaves `backend` on `device` out, or `None` when it keeps it.
 fn left_out_by(selection: &DeviceSelection, backend: &str, device: &str) -> Option<String> {
     if selection.keeps(backend, device) {
@@ -381,28 +403,39 @@ pub fn rows(
             });
         }
     }
+    // The workers with no card: generic ones, and explicit binaries not pinned to a card.
+    let (mut card_less, mut card_less_ready) = (0, false);
     for slot in survey.slots.iter().filter(|s| s.device_index.is_none()) {
         let mut pairs = vec![(slot.device_id(), slot.backend.clone())];
         if zkminer_prover::discovery::lands_on_cuda_device_0(&slot.backend, &slot.gpu_tag) {
             pairs.push(("gpu0".to_string(), slot.backend.clone()));
         }
+        let verdict = card_less_sp1_verdict(slot, survey).unwrap_or_else(|| verdict_of(slot));
+        card_less += 1;
+        card_less_ready |= verdict.is_ready();
         rows.push(Row {
             card: card_label(&slot.gpu_tag, None, None, None),
             zkvm: zkvm_name(&slot.backend),
-            verdict: verdict_of(slot),
+            verdict,
             pairs,
         });
     }
-    if survey.gpus.is_empty() && !survey.slots.iter().any(|s| s.device_index.is_none()) {
+    // No GPU, and no worker without one proves either: say what was asked.
+    if survey.gpus.is_empty() && !card_less_ready {
+        let asked = if cfg!(windows) {
+            "nvidia-smi, the ROCm worker's HIP listing and the PnP display devices were asked"
+        } else {
+            "nvidia-smi, the amdgpu driver and the Intel xe driver were asked"
+        };
         rows.push(Row {
             card: "this machine".to_string(),
             zkvm: "any",
             pairs: Vec::new(),
-            verdict: Verdict::Missing(
-                "no GPU found (nvidia-smi, the amdgpu driver and the Intel xe driver were asked) \
-                 and no CPU worker configured"
-                    .to_string(),
-            ),
+            verdict: Verdict::Missing(if card_less == 0 {
+                format!("no GPU found ({asked}) and no CPU worker configured")
+            } else {
+                format!("no GPU found ({asked})")
+            }),
         });
     }
     rows
@@ -674,6 +707,72 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert!(!anything_proves(&rows));
+        let Verdict::Missing(why) = verdict(&rows, "this machine", "any") else {
+            panic!("{rows:#?}")
+        };
+        assert!(why.contains("no CPU worker configured"), "{why}");
+        assert_eq!(why.contains("PnP display devices"), cfg!(windows), "{why}");
+    }
+
+    /// W11-e-arm64-1: on a host with no NVIDIA card (an Arm PC, a PC with only an integrated GPU, a
+    /// VM without passthrough) the card-less SP1 worker every Windows zip ships declines at its
+    /// handshake. `doctor` starts no worker, and called it proving, with no FAIL. Its worker is not
+    /// counted where nvidia-smi named no card, and still is where it did, and once it has started.
+    #[test]
+    fn a_card_less_sp1_worker_proves_nothing_without_an_nvidia_card() {
+        let sp1 = SlotCheck {
+            backend: BACKEND_SP1.into(),
+            gpu_tag: "generic".into(),
+            device_index: None,
+            gpu_name: None,
+            vram_bytes: None,
+            path: PathBuf::from("/x"),
+            outcome: SlotOutcome::WouldStart,
+        };
+        let table = |gpus: Vec<DetectedGpu>, slot: &SlotCheck| {
+            let survey = WorkerSurvey {
+                gpus,
+                slots: vec![slot.clone()],
+                searched: vec![],
+            };
+            rows(
+                &survey,
+                &[BACKEND_RISC0, BACKEND_SP1],
+                &HashMap::new(),
+                None,
+                &DeviceSelection::default(),
+            )
+        };
+        let r = table(vec![], &sp1);
+        if cfg!(target_os = "macos") {
+            // The card-less entry is the Metal switch's there, and its worker says why.
+            assert!(anything_proves(&r), "{r:#?}");
+            return;
+        }
+        assert!(!anything_proves(&r), "{r:#?}");
+        let Verdict::Missing(why) = verdict(&r, "this machine", "SP1") else {
+            panic!("{r:#?}")
+        };
+        assert!(why.contains("nvidia-smi named none"), "{why}");
+        // The no-GPU row says what was asked, and no longer that no worker was configured.
+        let Verdict::Missing(why) = verdict(&r, "this machine", "any") else {
+            panic!("{r:#?}")
+        };
+        assert!(why.starts_with("no GPU found ("), "{why}");
+        assert!(!why.contains("no CPU worker"), "{why}");
+        // An AMD card the SP1 worker has no server for leaves it card-less too.
+        let mut amd = gpu(0, "RX 9070 XT");
+        amd.gpu_tag = "rocm".into();
+        assert!(!anything_proves(&table(vec![amd], &sp1)));
+        // nvidia-smi named a card: as before.
+        let r = table(vec![gpu(0, "RTX 4090")], &sp1);
+        assert!(verdict(&r, "this machine", "SP1").is_ready(), "{r:#?}");
+        // A worker that started passed its handshake.
+        let started = SlotCheck {
+            outcome: SlotOutcome::Started,
+            ..sp1.clone()
+        };
+        assert!(anything_proves(&table(vec![], &started)));
     }
 
     /// A card the config leaves out says so, by the list that does it, not "no worker".
