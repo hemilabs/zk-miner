@@ -337,7 +337,9 @@ async fn a_self_slash_confirmed_by_state_poll_spends_its_nonce() {
     assert_eq!(client.reserve_nonce().await.unwrap(), N + 1);
 }
 
-/// And when nothing at our nonce mined (the lock went another way), the nonce is still refilled.
+/// And when nothing at our nonce mined, the nonce is refilled. A record read where our send is not
+/// in is no proof the lock is gone (a replica behind our claim shows the job's earlier state), so
+/// the slash is "not confirmed": the caller keeps the lock and recovery reads it again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_self_slash_whose_nonce_did_not_mine_recycles_it() {
     let client = client_for(Scenario {
@@ -350,7 +352,7 @@ async fn a_self_slash_whose_nonce_did_not_mine_recycles_it() {
     assert!(client
         .slash_own_expired_lock(B256::repeat_byte(0x45))
         .await
-        .expect("the state poll shows the lock gone"));
+        .is_err());
     assert!(client.nonce_is_freed(N), "nonce {N} never mined");
     assert_eq!(client.reserve_nonce().await.unwrap(), N);
 }
