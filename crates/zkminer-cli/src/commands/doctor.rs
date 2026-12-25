@@ -1996,6 +1996,7 @@ fn service_checks(report: &mut Report) {
     use super::windows_service as service;
     let mut findings = service::service_password_findings();
     findings.extend(service::service_nssm_findings());
+    findings.extend(service::service_logon_right_findings());
     if findings.is_empty() {
         return;
     }

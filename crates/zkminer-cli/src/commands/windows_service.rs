@@ -14,6 +14,11 @@
 //!   whether NSSM rotates that file while the miner runs (`AppRotateOnline`, review 7 LD-2), whose
 //!   rotated copies a headless start prunes to the newest ten (NSSM deletes none).
 //!
+//! - The service account's "Log on as a service" right. On a domain PC a Group Policy that defines
+//!   the right replaces the local list (NSSM's grant to the account) at its next refresh: the
+//!   service runs on, and fails to log on at its next start (SCM error 1069), slashing every lock
+//!   kept for it. Read with `LsaEnumerateAccountRights` for the account itself.
+//!
 //! Only the service's own key and its NSSM `Parameters` values named here are read, never
 //! `AppEnvironmentExtra`, which may hold a key.
 
@@ -386,7 +391,7 @@ fn password_findings(
 /// For `zkminer run` under a service logon: page its own account's password if the next logon
 /// can fail on it, now and then once a day while it runs (when within two weeks of expiring).
 pub(crate) fn watch_own_password() {
-    fn check(first: bool) {
+    fn check_password(first: bool) {
         let Some(user) = this_user() else {
             return;
         };
@@ -419,6 +424,29 @@ pub(crate) fn watch_own_password() {
             tracing::warn!("{text}");
         }
     }
+    // The logon right, read for this account at start and once a day: a policy refresh takes it
+    // away while the service runs.
+    fn check_logon_right(first: bool) {
+        let Some(user) = this_user() else {
+            return;
+        };
+        match account_rights(&user) {
+            Ok(rights) => {
+                if let Some(text) = logon_right_finding(&user, &rights) {
+                    tracing::error!("PAGE: SERVICE-LOGON-RIGHT — {text}");
+                }
+            }
+            Err(why) if first => tracing::warn!(
+                "whether {user} holds \"Log on as a service\" could not be told ({why}): if a \
+                 policy takes it away, the service's next start fails to log on"
+            ),
+            Err(_) => {}
+        }
+    }
+    fn check(first: bool) {
+        check_password(first);
+        check_logon_right(first);
+    }
     check(true);
     let _ = std::thread::Builder::new()
         .name("password-watch".into())
@@ -426,6 +454,244 @@ pub(crate) fn watch_own_password() {
             std::thread::sleep(std::time::Duration::from_secs(86_400));
             check(false);
         });
+}
+
+// ---- The service account's "Log on as a service" right ----
+
+/// The right a service's account needs to log on as one, and the right that refuses it.
+const SERVICE_LOGON_RIGHT: &str = "SeServiceLogonRight";
+const DENY_SERVICE_LOGON_RIGHT: &str = "SeDenyServiceLogonRight";
+
+/// `LSA_UNICODE_STRING`.
+#[repr(C)]
+struct LsaUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+/// `LSA_OBJECT_ATTRIBUTES`, all zero but its length.
+#[repr(C)]
+struct LsaObjectAttributes {
+    length: u32,
+    root_directory: *mut c_void,
+    object_name: *mut c_void,
+    attributes: u32,
+    security_descriptor: *mut c_void,
+    security_quality_of_service: *mut c_void,
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn LookupAccountNameW(
+        system: *const u16,
+        name: *const u16,
+        sid: *mut c_void,
+        sid_len: *mut u32,
+        domain: *mut u16,
+        domain_len: *mut u32,
+        sid_use: *mut u32,
+    ) -> i32;
+    fn LsaOpenPolicy(
+        system: *const LsaUnicodeString,
+        attributes: *const LsaObjectAttributes,
+        access: u32,
+        policy: *mut *mut c_void,
+    ) -> i32;
+    fn LsaEnumerateAccountRights(
+        policy: *mut c_void,
+        sid: *const c_void,
+        rights: *mut *mut LsaUnicodeString,
+        count: *mut u32,
+    ) -> i32;
+    fn LsaFreeMemory(buffer: *mut c_void) -> i32;
+    fn LsaClose(policy: *mut c_void) -> i32;
+    fn LsaNtStatusToWinError(status: i32) -> u32;
+}
+
+/// `POLICY_LOOKUP_NAMES`: enough to read an account's rights.
+const POLICY_LOOKUP_NAMES: u32 = 0x800;
+/// `STATUS_OBJECT_NAME_NOT_FOUND`: the account holds no right of its own.
+const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
+
+/// The rights the local security policy grants `account` itself (`.\name`, `PC\name` or
+/// `DOMAIN\name`), as the service controller will find them at the service's next logon: what a
+/// domain policy that defines a right leaves after its refresh. Rights held through a group are not
+/// listed.
+pub(crate) fn account_rights(account: &str) -> Result<Vec<String>, String> {
+    let name = match account.trim().split_once('\\') {
+        Some((".", user)) => format!("{}\\{user}", computer_name()),
+        _ => account.trim().to_string(),
+    };
+    let wide_name = wide(&name);
+    let (mut sid_len, mut domain_len, mut sid_use) = (0u32, 0u32, 0u32);
+    // SAFETY: a size query: null buffers with zero lengths, the lengths written back.
+    unsafe {
+        LookupAccountNameW(
+            std::ptr::null(),
+            wide_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut sid_len,
+            std::ptr::null_mut(),
+            &mut domain_len,
+            &mut sid_use,
+        )
+    };
+    if sid_len == 0 {
+        return Err(format!(
+            "the account {name} could not be found ({})",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut sid = vec![0u64; (sid_len as usize).div_ceil(8)];
+    let mut domain = vec![0u16; domain_len.max(1) as usize];
+    // SAFETY: buffers of the sizes the query returned, which outlive the call.
+    if unsafe {
+        LookupAccountNameW(
+            std::ptr::null(),
+            wide_name.as_ptr(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut sid_use,
+        )
+    } == 0
+    {
+        return Err(format!(
+            "the account {name} could not be found ({})",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let attributes = LsaObjectAttributes {
+        length: std::mem::size_of::<LsaObjectAttributes>() as u32,
+        root_directory: std::ptr::null_mut(),
+        object_name: std::ptr::null_mut(),
+        attributes: 0,
+        security_descriptor: std::ptr::null_mut(),
+        security_quality_of_service: std::ptr::null_mut(),
+    };
+    let mut policy: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the local system (null), zeroed attributes of the right length, an out pointer.
+    let status = unsafe {
+        LsaOpenPolicy(
+            std::ptr::null(),
+            &attributes,
+            POLICY_LOOKUP_NAMES,
+            &mut policy,
+        )
+    };
+    if status != 0 {
+        // SAFETY: converts a status code.
+        let code = unsafe { LsaNtStatusToWinError(status) };
+        return Err(format!(
+            "the local security policy could not be opened (LsaOpenPolicy: {})",
+            std::io::Error::from_raw_os_error(code as i32)
+        ));
+    }
+    let mut rights: *mut LsaUnicodeString = std::ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: an open policy handle, the SID looked up above, out pointers.
+    let status =
+        unsafe { LsaEnumerateAccountRights(policy, sid.as_ptr().cast(), &mut rights, &mut count) };
+    let out = if status == STATUS_OBJECT_NAME_NOT_FOUND {
+        Ok(Vec::new())
+    } else if status != 0 {
+        // SAFETY: converts a status code.
+        let code = unsafe { LsaNtStatusToWinError(status) };
+        Err(format!(
+            "its rights could not be read (LsaEnumerateAccountRights: {})",
+            std::io::Error::from_raw_os_error(code as i32)
+        ))
+    } else {
+        // SAFETY: LSA returned `count` strings at `rights`, each `length` bytes long.
+        let list = unsafe { std::slice::from_raw_parts(rights, count as usize) };
+        Ok(list
+            .iter()
+            .map(|s| {
+                // SAFETY: as above; `length` is in bytes.
+                let units =
+                    unsafe { std::slice::from_raw_parts(s.buffer, usize::from(s.length) / 2) };
+                String::from_utf16_lossy(units)
+            })
+            .collect())
+    };
+    if !rights.is_null() {
+        // SAFETY: memory LSA allocated for this call, freed once.
+        unsafe { LsaFreeMemory(rights.cast()) };
+    }
+    // SAFETY: the handle opened above, closed once.
+    unsafe { LsaClose(policy) };
+    out
+}
+
+/// The built-in accounts a service may run as, which need no logon right (and which `run`
+/// refuses anyway).
+fn builtin_service_account(object_name: &str) -> bool {
+    let o = object_name.trim().to_ascii_lowercase();
+    o == "localsystem" || o.starts_with("nt authority\\") || o.starts_with("nt service\\")
+}
+
+/// What `account`'s rights (`rights`) mean for the service's next start: `None` when it may log on
+/// as a service, else (fails, text).
+pub(crate) fn logon_right_finding(account: &str, rights: &[String]) -> Option<String> {
+    let has = |r: &str| rights.iter().any(|x| x.eq_ignore_ascii_case(r));
+    if has(DENY_SERVICE_LOGON_RIGHT) {
+        Some(format!(
+            "{account} is denied \"Log on as a service\" (SeDenyServiceLogonRight): the service \
+             will not start again (SCM error 1069), and every lock kept for that start is \
+             slashed. Have the administrator take the account off the policy's deny list, or \
+             drain first (`zkminer stop`)"
+        ))
+    } else if !has(SERVICE_LOGON_RIGHT) {
+        Some(format!(
+            "{account} does not hold \"Log on as a service\" (SeServiceLogonRight) itself: the \
+             service will not start again (SCM error 1069), and every lock kept for that start \
+             is slashed. On a domain PC a Group Policy that defines the right replaces the grant \
+             NSSM made at its next refresh: have the administrator add the account to that \
+             policy's list (`gpresult /h` shows which policy defines it), or drain first \
+             (`zkminer stop`). If a group the account is in holds the right, this can be ignored"
+        ))
+    } else {
+        None
+    }
+}
+
+/// For `zkminer doctor`: each service's account and "Log on as a service", as (level, what, text).
+pub(crate) fn service_logon_right_findings() -> Vec<(Finding, String, String)> {
+    services_of_this_exe()
+        .into_iter()
+        .map(|name| {
+            let object = reg_string(&format!(r"{SERVICES}\{name}"), Some("ObjectName"))
+                .unwrap_or_else(|| "LocalSystem".to_string());
+            let what = format!("service {name}: logon right");
+            if builtin_service_account(&object) {
+                return (
+                    Finding::Info,
+                    what,
+                    format!("{object}: a built-in account, which needs no logon right"),
+                );
+            }
+            match account_rights(&object) {
+                Ok(rights) => match logon_right_finding(&object, &rights) {
+                    None => (
+                        Finding::Pass,
+                        what,
+                        format!("{object} holds \"Log on as a service\""),
+                    ),
+                    Some(text) => (Finding::Fail, what, text),
+                },
+                Err(why) => (
+                    Finding::Warn,
+                    what,
+                    format!(
+                        "{object}: whether it holds \"Log on as a service\" could not be told \
+                         ({why}); check it in secpol.msc (Local Policies, User Rights Assignment)"
+                    ),
+                ),
+            }
+        })
+        .collect()
 }
 
 // ---- NSSM's exit and stop settings (OJ-2) ----
@@ -1101,6 +1367,35 @@ mod tests {
         for bad in [Password::Expired, Password::Disabled, Password::LockedOut] {
             assert!(password_finding("zkminer", bad, now).unwrap().0, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_service_accounts_logon_right_is_weighed() {
+        let held = vec!["SeServiceLogonRight".to_string()];
+        assert_eq!(logon_right_finding(r".\zkminer", &held), None);
+        let none: Vec<String> = Vec::new();
+        let text = logon_right_finding(r".\zkminer", &none).unwrap();
+        assert!(text.contains("1069") && text.contains("gpresult"), "{text}");
+        let denied = vec![
+            "SeServiceLogonRight".to_string(),
+            "SeDenyServiceLogonRight".to_string(),
+        ];
+        assert!(logon_right_finding("D\\m", &denied)
+            .unwrap()
+            .contains("denied"));
+        assert!(builtin_service_account("LocalSystem"));
+        assert!(builtin_service_account(r"NT AUTHORITY\LocalService"));
+        assert!(!builtin_service_account(r".\zkminer"));
+        // This account's rights read (a standard account may read its own; none is an empty list).
+        if let Some(user) = this_user() {
+            match account_rights(&user) {
+                Ok(_) => {}
+                Err(why) => assert!(why.contains("could not"), "{why}"),
+            }
+        }
+        // `run` pages it with the password.
+        let src = include_str!("windows_service.rs");
+        assert!(src.contains("PAGE: SERVICE-LOGON-RIGHT"));
     }
 
     #[test]

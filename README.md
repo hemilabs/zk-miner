@@ -1559,7 +1559,11 @@ Worth knowing:
   start with its fee ceiling and gas price held to the built-in 4 gwei; and it signs only with a
   key from the environment, a key file that passes, or the key the locks belong to (otherwise it
   ends the start, and the locks wait for one that can drive them). NSSM grants the account "Log on
-  as a service". Its home is `C:\Users\zkminer`, so the
+  as a service". On a domain PC a Group Policy that defines that right replaces NSSM's grant at
+  its next refresh, and the service then fails to log on at its next start (error 1069) with
+  every lock it kept: ask the administrator to add the account to that policy (`gpresult /h`
+  shows which one defines it). `zkminer doctor` checks the right, and a service miner pages
+  `SERVICE-LOGON-RIGHT` at start and daily when the account does not hold it. Its home is `C:\Users\zkminer`, so the
   miner keeps its `.zkminer` there; run `zkminer` commands for it as that account (`runas
   /user:zkminer cmd`, then `zkminer init`, `zkminer doctor`, `zkminer stop`). Give it its key in
   a key file (`key_source = "file"`), never in its environment: NSSM keeps `AppEnvironmentExtra`
