@@ -571,10 +571,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 tracing::info!("Host closed stdin, shutting down");
                 break;
             }
-            Err(e) => {
-                tracing::error!("Failed to read command: {e}");
-                break;
-            }
+            // Not a shutdown: the exit code says so (0 is what a worker asked to stop returns).
+            Err(e) => anyhow::bail!("cannot read the miner's command: {e}"),
         };
 
         match cmd {

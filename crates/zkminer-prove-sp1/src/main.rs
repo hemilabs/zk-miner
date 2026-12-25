@@ -194,6 +194,22 @@ impl std::fmt::Display for ServerLost {
 
 impl std::error::Error for ServerLost {}
 
+/// This worker declined the miner's handshake (and said why in its answer): it exits with
+/// [`WORKER_EXIT_DECLINED`], which is how a worker says it cannot run its backend here, never with
+/// a clean shutdown's 0.
+///
+/// [`WORKER_EXIT_DECLINED`]: zkminer_prover_protocol::types::WORKER_EXIT_DECLINED
+#[derive(Debug)]
+struct HandshakeDeclined;
+
+impl std::fmt::Display for HandshakeDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "declined the handshake")
+    }
+}
+
+impl std::error::Error for HandshakeDeclined {}
+
 /// Whether the text of a [`SdkError`] says the client can no longer be used: a read or a write on
 /// its one connection failed, which also leaves a part-read reply in the stream, or a reply was
 /// not one its request can have, so replies no longer line up with requests.
@@ -948,6 +964,10 @@ fn main() {
         tracing::info!("removed the server's socket {}", socket.display());
     }
     if let Err(e) = result {
+        // Said, and answered, when it was decided.
+        if e.is::<HandshakeDeclined>() {
+            std::process::exit(zkminer_prover_protocol::types::WORKER_EXIT_DECLINED);
+        }
         tracing::error!("Worker fatal error: {e}");
         std::process::exit(if e.is::<ServerLost>() {
             zkminer_prover_protocol::types::WORKER_EXIT_SERVER_LOST
@@ -4273,10 +4293,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 tracing::info!("Host closed stdin, shutting down");
                 break;
             }
-            Err(e) => {
-                tracing::error!("Failed to read command: {e}");
-                break;
-            }
+            // Not a shutdown: the exit code says so (0 is what a worker asked to stop returns).
+            Err(e) => anyhow::bail!("cannot read the miner's command: {e}"),
         };
         // macOS (ZS3): a CPU prover the previous command flagged is built by now, or not coming.
         #[cfg(target_os = "macos")]
@@ -4316,7 +4334,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         message: format!("sp1 unavailable on this host: {reason}"),
                     };
                     write_message(&mut stdout, &resp)?;
-                    return Ok(());
+                    return Err(HandshakeDeclined.into());
                 }
                 let resp = WorkerResponse::HelloAck {
                     protocol_version: PROTOCOL_VERSION,
@@ -6683,7 +6701,11 @@ mod macos_zs9_tests {
     fn the_handshake_starts_the_prewarm_only_after_it_passed() {
         let hello = arm_of(worker_loop(), "WorkerCommand::Hello {");
         assert!(before(hello, "sp1_usability()", "WorkerResponse::HelloAck"));
-        assert!(before(hello, "return Ok(());", "WorkerResponse::HelloAck"));
+        assert!(before(
+            hello,
+            "return Err(HandshakeDeclined.into());",
+            "WorkerResponse::HelloAck"
+        ));
         assert!(before(hello, "WorkerResponse::HelloAck", "start_prewarm("));
         // Only as the lifecycle and the knob allow, never in a measuring worker, and only into
         // the memory available then.

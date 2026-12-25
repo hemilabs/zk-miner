@@ -1165,6 +1165,8 @@ pub const WORKER_EXIT_SERVER_LOST: i32 = 75;
 /// share memory with its runner process there, say). It answers nothing and exits; the dispatcher
 /// then declines the slot as it does a worker that declines its handshake (`WORKER_DECLINED`) and
 /// reports [`WorkerDeclined`]. An exit code, not a message, because no guest's text can produce it.
+/// A worker that declines the handshake itself exits with it too, after its answer (the answer is
+/// what the dispatcher acts on there), so that no decline exits as a clean shutdown's 0.
 /// A guest that took its worker over can produce the exit code, though, so the dispatcher believes
 /// it only from a worker it has sent no guest: the check runs on a command of the miner's own (an
 /// SP1 measure worker's set-up, a benchmark). 78 is `EX_CONFIG`.
