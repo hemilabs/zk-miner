@@ -933,7 +933,11 @@ escape its executor:
   put there is removed, never followed). What a warm-up downloads or builds in the profile (the
   SP1 server, the Groth16 artifacts) the worker binary installs first at Medium
   (`--install-artifacts`), so no Low process writes anything a worker later runs or reads from
-  there. Every SP1 worker's server is told to keep and read its stripped Groth16 circuit only
+  there. The Groth16 installs keep their lock, download and unpacked staging tree in a directory
+  labelled so that no Low process can open anything in it, not even to hold it open
+  (`~/.sp1/circuits/groth16/.zkminer-install`, `~/.risc0/tmp/zkminer-install`): a Low process
+  can neither stall an install nor make its rename into place fail. Every SP1 worker's server is
+  told to keep and read its stripped Groth16 circuit only
   beside the installed circuit (`SP1_GROTH16_R1CS_CACHE`), never in the temporary directory all
   Low workers share, so no Low process can plant the circuit the cards prove with; one that holds
   the installed copy's marker open only makes the wraps read the full circuit.

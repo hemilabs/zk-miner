@@ -90,9 +90,12 @@ proving key of the 2026-12-01.1 setup; 6.5 GB installed), but not `rzup`: the ri
 it in its one-time setup, before the miner claims any risc0 job, when
 `~/.risc0/extensions/v0.3.0-risc0-groth16` (or `RISC0_GROTH16_DIR`) does not hold it. It downloads
 the 2.6 GB archive rzup itself uses from RISC Zero's artifact store and checks its SHA-256
-(`crates/zkminer-prove-risc0/src/groth16_component.rs`). `rzup install risc0-groth16` installs the
-same files. risc0 3.2 refuses the 3.1 and 3.0 components (`v0.2.0-risc0-groth16`,
-`v0.1.0-risc0-groth16`), which can be deleted. Then one GPU worker of each kind (CUDA, ROCm,
+(`crates/zkminer-prove-risc0/src/groth16_component.rs`). The verified download is kept until the
+install is in place, so an attempt that fails after it (too little disk to unpack 5.8 GB beside it)
+unpacks the kept copy next time; on Windows the install works in `~/.risc0/tmp/zkminer-install`,
+which no Low-integrity process can open. `rzup install risc0-groth16` installs the same files.
+risc0 3.2 refuses the 3.1 and 3.0 components (`v0.2.0-risc0-groth16`, `v0.1.0-risc0-groth16`),
+which can be deleted. Then one GPU worker of each kind (CUDA, ROCm,
 Metal; every Intel card) proves one small Groth16 receipt and verifies it, holding its card
 meanwhile, so a host that cannot wrap is found before the miner claims a risc0 job, not by a claimed
 job's failure.

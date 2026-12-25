@@ -354,9 +354,10 @@ fn storage_full_code(n: i32) -> bool {
     n == 28
 }
 
-/// Bytes available to this user on the filesystem holding `dir`, where they can be read.
+/// Bytes available to this user on the filesystem holding `dir`, where they can be read (also for
+/// the Groth16 component's install, `groth16_component`).
 #[cfg(unix)]
-fn free_bytes(dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     // SAFETY: statvfs fills a plain struct, and `c` is a NUL-terminated path.
@@ -369,7 +370,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-fn free_bytes(_dir: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 
