@@ -24740,9 +24740,11 @@ async fn release_and_clean_with_nonce(
         if let Ok(v) = &view_read {
             let d = effective_cutoff(v);
             if v.prover == client.address && d != 0 {
+                // Raised only: a credited deadline moves out, and a lower read is of an earlier
+                // lock or a lagging replica.
                 journal_update(journal, |j| {
                     if let Some(e) = j.entries.get_mut(&job_id) {
-                        e.lock_deadline = d;
+                        e.lock_deadline = e.lock_deadline.max(d);
                     }
                 });
             }
@@ -24999,17 +25001,41 @@ async fn release_and_clean_with_nonce(
         // stranded case; only a slash frees the collateral now.) Judged with the LOWER chain-time
         // estimate: skipping a release that could still land rides the lock to a 100% slash.
         let now = zkminer_chain::client::chain_now_floor();
-        let lock_deadline = effective_cutoff(&view);
+        // A read that lags behind our lock (it names the job's previous holder, and a read pinned
+        // at our lock block showed the lock ours) carries THAT lock's deadline fields, not ours:
+        // read them where our lock is on record. If that read fails, no field of it is used: the
+        // recorded deadline stands and no self-slash is tried.
+        let view = if pinned_ours {
+            match client
+                .get_job_status_view_at(job_id, lock_block_of(journal, job_id))
+                .await
+            {
+                Ok(v) if v.prover == client.address && v.status == JOB_STATUS_LOCKED => Some(v),
+                _ => None,
+            }
+        } else {
+            Some(view)
+        };
+        let read_deadline = view.as_ref().map_or(0, effective_cutoff);
+        // A lock's effective deadline only moves out (pause credit), and a read can only
+        // understate it: one below the recorded deadline is of an earlier lock or from a lagging
+        // replica. The recorded one stands; skipping a release that could still land rides the
+        // lock to a 100% slash.
+        let recorded = {
+            let j = journal.lock().unwrap_or_else(|p| p.into_inner());
+            j.entries.get(&job_id).map_or(0, |e| e.lock_deadline)
+        };
+        let lock_deadline = read_deadline.max(recorded);
         // Persist the authoritative deadline into the breadcrumb. A fresh claim records intent
         // with the PRE-claim snapshot (0 for an open job) and `mark_claimed` never runs if the
         // lifecycle died before its post-claim view read, so an entry can sit at 0 forever —
         // and once the lifecycle is gone nothing else ever writes it. Every shutdown decision
         // keys off this field (the drain's stranded filter, the nearest-deadline cut, the
         // abandon ordering, the EX_TEMPFAIL gate), and all of them mis-handle 0.
-        if lock_deadline != 0 {
+        if read_deadline > recorded {
             journal_update(journal, |j| {
                 if let Some(e) = j.entries.get_mut(&job_id) {
-                    e.lock_deadline = lock_deadline;
+                    e.lock_deadline = e.lock_deadline.max(read_deadline);
                 }
             });
         }
@@ -25017,10 +25043,15 @@ async fn release_and_clean_with_nonce(
             // It can be neither fulfilled nor released any more: once the slash opens, slash it
             // ourselves (`slash_own_expired_lock`). The collateral is lost whoever slashes; done
             // here, the keeper share comes back to this prover instead of a stranger, and the lock
-            // is cleared now. Judged on the LOWER chain-time estimate, and only on a lock the view
-            // shows as ours and Locked (checked above); an early send just reverts "Not expired
-            // yet" and is tried again on a later pass.
-            let slash_opens = view.slashOpensAt.to::<u64>();
+            // is cleared now. Judged on the LOWER chain-time estimate, and only on the fields of a
+            // view that shows the lock ours and Locked (directly, or read pinned at our lock block
+            // above); an early send just reverts "Not expired yet" and is tried again later.
+            let slash_opens = view.as_ref().map_or(0, |v| v.slashOpensAt.to::<u64>());
+            if view.is_none() {
+                // Its own fields could not be read: look again soon rather than at the periodic
+                // cadence.
+                request_recovery();
+            }
             if slash_opens != 0 && now >= slash_opens {
                 match client.slash_own_expired_lock(job_id).await {
                     Ok(true) => {
@@ -25091,6 +25122,10 @@ async fn release_and_clean_with_nonce(
                 if slash_opens != 0 && now >= slash_opens {
                     "past its deadline, so it cannot be released; its slash is open and this miner \
                      sends it on the next recovery pass"
+                        .to_string()
+                } else if slash_opens == 0 {
+                    "past its deadline, so it cannot be released; this miner slashes it itself once \
+                     its slash opens"
                         .to_string()
                 } else {
                     format!(
@@ -29320,8 +29355,22 @@ async fn release_and_clean_with_nonce(",
                         journal_update(journal, |j| j.remove(job_id));"
         ));
         assert!(f[page..release].contains("cannot release; this miner slashes it itself once"));
-        assert!(f.contains("let slash_opens = view.slashOpensAt.to::<u64>();"));
         assert!(f.contains("let now = zkminer_chain::client::chain_now_floor();"));
+        // The deadline fields are a view's that shows the lock ours: a read that lagged behind our
+        // lock (pinned_ours) is replaced by one pinned at our lock block, and none is used when
+        // that read fails. The recorded deadline is never lowered by a read.
+        let fields = f
+            .find("let view = if pinned_ours {")
+            .expect("the pinned view");
+        assert!(not_ours < fields && fields < cutoff);
+        assert!(f[fields..cutoff]
+            .contains(".get_job_status_view_at(job_id, lock_block_of(journal, job_id))"));
+        assert!(f[fields..cutoff].contains("let lock_deadline = read_deadline.max(recorded);"));
+        assert!(f[fields..cutoff].contains("e.lock_deadline = e.lock_deadline.max(read_deadline);"));
+        assert!(!f[fields..].contains("effective_cutoff(&view)"));
+        assert!(f.contains(
+            "let slash_opens = view.as_ref().map_or(0, |v| v.slashOpensAt.to::<u64>());"
+        ));
     }
 
     /// A release's reads go out in the held-lock lane: nothing calls the release's body but
