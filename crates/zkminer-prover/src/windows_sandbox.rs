@@ -2148,21 +2148,44 @@ fn lower_to_low_integrity(process: Handle) -> io::Result<()> {
     }
 }
 
-/// A pipe: the end the child gets and the miner's. The miner's is opened for overlapped I/O, as
-/// std's own pipes are: `ChildStdin`/`ChildStdout` read and write with `ReadFileEx`/`WriteFileEx`,
-/// which wait forever on an anonymous pipe from `CreatePipe`. Neither end is inheritable yet: the
-/// child's is made so only for the `CreateProcess` call (see [`spawn`]), so a process another
-/// thread starts with std (which inherits every inheritable handle) does not get a copy.
-pub(crate) fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
+/// A name for a worker's pipe that no other process can guess before the pipe exists: this
+/// process's id and a count (so no two of its pipes share one), then 128 bits from the randomness
+/// std keys its hash maps with (the system's generator). A predictable name could be created
+/// first by anyone, and the miner's own creation then fails.
+fn pipe_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let random = || {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    };
+    format!(
+        r"\\.\pipe\zkminer-worker-{}-{}-{:016x}{:016x}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed),
+        random(),
+        random()
+    )
+}
+
+/// The miner's end of a worker's pipe named `name`, which the child reads from (`child_reads`) or
+/// writes to: one instance, the first of its name (a name taken already fails), opened for
+/// overlapped I/O.
+///
+/// With the descriptor the witness sandbox gives its pipes (`PIPE_SDDL`): every right to SYSTEM
+/// and to its owner, this user, and to no one else, under a Medium label that refuses write, read
+/// and execute up. The default descriptor lets Everyone read, and a pipe has this one instance:
+/// between its creation and the miner's own connection, a Low worker a guest broke out of, or
+/// another account, could connect first (asking only to read its attributes is enough), the
+/// miner's connection then failed, and the worker was not started. Now neither can open it at
+/// all. The worker's end is inherited as a handle, never opened by name.
+fn pipe_server(name: &str, child_reads: bool) -> io::Result<OwnedHandle> {
     const PIPE_ACCESS_INBOUND: u32 = 0x1;
     const PIPE_ACCESS_OUTBOUND: u32 = 0x2;
     const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x8;
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-    const OPEN_EXISTING: u32 = 3;
     const CAPACITY: u32 = 64 * 1024;
     #[link(name = "kernel32")]
     extern "system" {
@@ -2177,41 +2200,56 @@ pub(crate) fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> 
             attributes: *const SecurityAttributes,
         ) -> Handle;
     }
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    // One instance, the first of its name: a name taken already fails, and a process that connected
-    // before the miner makes the miner's own connection fail rather than share the pipe.
-    let name = wide(OsStr::new(&format!(
-        r"\\.\pipe\zkminer-worker-{}-{}-{nanos}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    )));
-    let (ours_mode, theirs_access) = if child_reads {
-        (PIPE_ACCESS_OUTBOUND, GENERIC_READ | FILE_WRITE_ATTRIBUTES)
+    let mode = if child_reads {
+        PIPE_ACCESS_OUTBOUND
     } else {
-        (PIPE_ACCESS_INBOUND, GENERIC_WRITE)
+        PIPE_ACCESS_INBOUND
     };
-    // SAFETY: a NUL-terminated name; both handles are owned at once.
+    let descriptor = Descriptor::from_sddl(zkminer_witness_winsandbox::pipe::PIPE_SDDL)?;
+    let attributes = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: descriptor.0,
+        inherit_handle: 0,
+    };
+    let name = wide(OsStr::new(name));
+    // SAFETY: a NUL-terminated name and a SECURITY_ATTRIBUTES that outlives the call; the handle
+    // is owned at once.
     unsafe {
         let ours = CreateNamedPipeW(
             name.as_ptr(),
-            ours_mode | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+            mode | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
             PIPE_REJECT_REMOTE_CLIENTS,
             1,
             CAPACITY,
             CAPACITY,
             0,
-            std::ptr::null(),
+            &attributes,
         );
         if ours as isize == -1 {
             return Err(io::Error::last_os_error());
         }
-        let ours = OwnedHandle::from_raw_handle(ours);
+        Ok(OwnedHandle::from_raw_handle(ours))
+    }
+}
+
+/// The child's end of the pipe named `name` ([`pipe_server`]), opened by the miner itself: the
+/// pipe's one instance is then taken.
+fn pipe_client(name: &str, child_reads: bool) -> io::Result<OwnedHandle> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const OPEN_EXISTING: u32 = 3;
+    let access = if child_reads {
+        GENERIC_READ | FILE_WRITE_ATTRIBUTES
+    } else {
+        GENERIC_WRITE
+    };
+    let name = wide(OsStr::new(name));
+    // SAFETY: a NUL-terminated name; the handle is owned at once.
+    unsafe {
         let theirs = CreateFileW(
             name.as_ptr(),
-            theirs_access,
+            access,
             0,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -2221,8 +2259,20 @@ pub(crate) fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> 
         if theirs as isize == -1 {
             return Err(io::Error::last_os_error());
         }
-        Ok((OwnedHandle::from_raw_handle(theirs), ours))
+        Ok(OwnedHandle::from_raw_handle(theirs))
     }
+}
+
+/// A pipe: the end the child gets and the miner's. The miner's is opened for overlapped I/O, as
+/// std's own pipes are: `ChildStdin`/`ChildStdout` read and write with `ReadFileEx`/`WriteFileEx`,
+/// which wait forever on an anonymous pipe from `CreatePipe`. Neither end is inheritable yet: the
+/// child's is made so only for the `CreateProcess` call (see [`spawn`]), so a process another
+/// thread starts with std (which inherits every inheritable handle) does not get a copy.
+pub(crate) fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let name = pipe_name();
+    let ours = pipe_server(&name, child_reads)?;
+    let theirs = pipe_client(&name, child_reads)?;
+    Ok((theirs, ours))
 }
 
 /// Make `handle` inheritable, or not.
@@ -2850,6 +2900,25 @@ mod tests {
         };
         let held = pin(var("ZKMINER_TEST_JOURNAL"));
         println!("PIN_JOURNAL {:?}", held.as_ref().map(|_| ()));
+        // A pipe of the miner's not yet connected: any open takes its one instance.
+        if let Ok(pipe) = std::env::var("ZKMINER_TEST_PIPE") {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_EXECUTE: u32 = 0x20;
+            const FILE_READ_ATTRIBUTES: u32 = 0x80;
+            const GENERIC_READ: u32 = 0x8000_0000;
+            for (what, access) in [
+                ("ATTRIBUTES", FILE_READ_ATTRIBUTES | SYNCHRONIZE),
+                ("EXECUTE", FILE_EXECUTE),
+                ("READ", GENERIC_READ),
+            ] {
+                let taken = std::fs::OpenOptions::new()
+                    .access_mode(access)
+                    .open(&pipe)
+                    .map(|_| ())
+                    .map_err(|e| e.raw_os_error());
+                println!("PIPE_{what} {taken:?}");
+            }
+        }
         if let Ok(old) = std::env::var("ZKMINER_TEST_OLD_LABEL") {
             let held = pin(old);
             println!("PIN_OLD_LABEL {:?}", held.as_ref().map(|_| ()));
@@ -3383,6 +3452,46 @@ mod tests {
             .read_to_string(&mut out)
             .unwrap();
         out
+    }
+
+    /// A worker's pipe exists for a moment before the miner connects its own end, and has one
+    /// instance: whoever opens it first has it, and the worker is then not started. A Low process
+    /// of this user (another worker) cannot open it with any access, and its name cannot be
+    /// guessed; the miner still connects.
+    #[test]
+    fn a_workers_pipe_cannot_be_taken_by_a_low_process() {
+        let (a, b) = (pipe_name(), pipe_name());
+        assert_ne!(a, b);
+        let random = |name: &str| name.rsplit('-').next().unwrap().to_string();
+        assert!(
+            random(&a).len() == 32 && random(&a) != random(&b),
+            "{a} {b}"
+        );
+        for child_reads in [false, true] {
+            let name = pipe_name();
+            let _ours = pipe_server(&name, child_reads).unwrap();
+            // The name is used: a second pipe of it is refused.
+            assert!(pipe_server(&name, child_reads).is_err());
+            let mut low = low_helper_child(
+                "windows_sandbox::tests::low_helper",
+                &[
+                    (HELPER, "low".into()),
+                    ("ZKMINER_TEST_PARENT", std::process::id().to_string()),
+                    ("ZKMINER_TEST_SECRET", "absent".into()),
+                    ("ZKMINER_TEST_JOURNAL", "absent".into()),
+                    ("ZKMINER_TEST_LOW_DIR", "absent".into()),
+                    ("ZKMINER_TEST_MEDIUM_DIR", "absent".into()),
+                    ("ZKMINER_TEST_PIPE", name.clone()),
+                ],
+            );
+            let out = read_all(&mut low);
+            assert!(low.wait().unwrap().success(), "{out}");
+            assert!(out.contains("LEVEL 0x1000"), "not at Low:\n{out}");
+            for what in ["ATTRIBUTES", "EXECUTE", "READ"] {
+                assert!(out.contains(&format!("PIPE_{what} Err(Some(5))")), "{out}");
+            }
+            pipe_client(&name, child_reads).unwrap();
+        }
     }
 
     /// A Low worker that waits for its stdin to close.

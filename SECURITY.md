@@ -837,6 +837,12 @@ escape its executor:
   local logon holds the marker groups, other accounts' included, so the grant is conditional on
   this user's SID as well (`Member_of`): another account of the PC holds the marker but not the
   user, and gets nothing either.
+- **A worker's pipes.** A worker's stdin, stdout and stderr are named pipes the miner creates
+  and connects itself, one instance each. They get names no other process can guess and a
+  descriptor that grants them to SYSTEM and their owner only, under a Medium label that refuses
+  read, write and execute up: neither a Low worker nor another account can connect to one in the
+  moment before the miner does, which would keep the worker from starting. The worker inherits
+  its ends as handles and never opens them by name.
 - **The key.** The key file, `~/.zkminer/.env`, the job journal and the config file (its
   `[chain]` and `[artifacts]` RPC URLs may carry a provider's key; `zkminer init` writes it
   labelled) carry a Medium label with no-write-up, no-read-up and no-execute-up, read back after
