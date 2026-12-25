@@ -373,7 +373,7 @@ impl PqUnit {
         // Armed before the command is written: a unit that does not read its pipe (the receipt is
         // more than a pipe holds) would otherwise hold that write, and every Rewrap queued behind
         // it, for good.
-        let watchdog = Watchdog::arm(handle.pid(), handle.start_time(), remaining);
+        let watchdog = Watchdog::arm(handle.pid(), handle.start_time(), remaining)?;
         let sent = handle.send(&WorkerCommand::Rewrap {
             request_id,
             succinct: succinct.to_vec(),
@@ -457,7 +457,7 @@ fn alloy_hex(b: &[u8]) -> String {
 fn ask_params(handle: &mut WorkerHandle) -> Result<[u8; 32]> {
     let request_id = next_id();
     // Armed before the command is written, as a Rewrap's is.
-    let watchdog = Watchdog::arm(handle.pid(), handle.start_time(), PARAMS_TIMEOUT);
+    let watchdog = Watchdog::arm(handle.pid(), handle.start_time(), PARAMS_TIMEOUT)?;
     let answer = match handle.send(&WorkerCommand::PqParams { request_id }) {
         Ok(()) => recv_for(handle, request_id),
         Err(e) => Err(e.context("sending PqParams to the CPU unit")),
@@ -568,42 +568,48 @@ struct Watchdog {
 
 impl Watchdog {
     /// `started`: the worker's start time as its handle recorded it (`WorkerHandle::start_time`).
-    fn arm(pid: u32, started: Option<u64>, timeout: Duration) -> Self {
+    /// A watchdog whose thread cannot be started is an error: what it would guard is not sent, as
+    /// a unit that never answered would hold the unit, and every Rewrap queued behind it, for good.
+    fn arm(pid: u32, started: Option<u64>, timeout: Duration) -> Result<Self> {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let fired = Arc::new(AtomicBool::new(false));
         let starttime = started;
         let thread = {
             let done = done.clone();
             let fired = fired.clone();
-            std::thread::Builder::new()
-                .name("pq-unit-watchdog".into())
-                .spawn(move || {
-                    let (lock, cv) = &*done;
-                    // A sleep of the machine counts against it (`crate::slept`): the Rewrap's timeout
-                    // is the Keccak stage's time left, which a closed lid spends too. Woken at least
-                    // every second, so the wake is noticed.
-                    let deadline = crate::slept::Deadline::after(timeout);
-                    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while !*finished {
-                        let left = deadline.remaining();
-                        if left.is_zero() {
-                            fired.store(true, Ordering::SeqCst);
-                            kill_unit(pid, starttime);
-                            return;
-                        }
-                        finished = cv
-                            .wait_timeout(finished, left.min(Duration::from_secs(1)))
-                            .unwrap_or_else(|e| e.into_inner())
-                            .0;
+            crate::worker::guard_thread("pq-unit-watchdog".into(), move || {
+                let (lock, cv) = &*done;
+                // A sleep of the machine counts against it (`crate::slept`): the Rewrap's timeout
+                // is the Keccak stage's time left, which a closed lid spends too. Woken at least
+                // every second, so the wake is noticed.
+                let deadline = crate::slept::Deadline::after(timeout);
+                let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*finished {
+                    let left = deadline.remaining();
+                    if left.is_zero() {
+                        fired.store(true, Ordering::SeqCst);
+                        kill_unit(pid, starttime);
+                        return;
                     }
-                })
-                .ok()
+                    finished = cv
+                        .wait_timeout(finished, left.min(Duration::from_secs(1)))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            })
+            .map_err(|e| {
+                crate::worker::guard_thread_refused(
+                    "the CPU unit's watchdog, so its Keccak stage was not asked for",
+                    &e,
+                );
+                anyhow::anyhow!("no thread to watch the CPU unit ({e})")
+            })?
         };
-        Self {
+        Ok(Self {
             done,
             fired,
-            thread,
-        }
+            thread: Some(thread),
+        })
     }
 
     /// Stop the watchdog; whether it had fired.
@@ -661,7 +667,7 @@ mod tests {
             .unwrap();
         // Held as a worker is from its spawn: what the watchdog ends it by.
         let held = crate::stop::StandIn::of(&stuck);
-        let watchdog = Watchdog::arm(stuck.id(), held.start, Duration::from_millis(200));
+        let watchdog = Watchdog::arm(stuck.id(), held.start, Duration::from_millis(200)).unwrap();
         let started = Instant::now();
         let status = loop {
             if let Some(status) = stuck.try_wait().unwrap() {
@@ -770,6 +776,17 @@ mod tests {
         );
         // Neither kept the turn.
         assert!(unit.take_turn(&stage, MIN_REWRAP_RUN).is_ok());
+    }
+
+    /// A watchdog whose thread cannot be started (as at the commit limit) is an error, so the
+    /// Rewrap it would guard is not sent: it is never armed silently without one.
+    #[test]
+    fn a_watchdog_without_its_thread_is_refused() {
+        crate::worker::REFUSE_GUARD_THREADS.with(|refuse| refuse.set(true));
+        let armed = Watchdog::arm(std::process::id(), None, Duration::from_secs(60));
+        crate::worker::REFUSE_GUARD_THREADS.with(|refuse| refuse.set(false));
+        let e = armed.err().expect("armed without its thread");
+        assert!(format!("{e:#}").contains("no thread to watch"), "{e:#}");
     }
 
     #[test]

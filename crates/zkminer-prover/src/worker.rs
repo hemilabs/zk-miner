@@ -1624,6 +1624,48 @@ fn reap_or_keep(child: &mut Child, backend: &str, slot: Option<&str>) -> bool {
     false
 }
 
+/// Starts a thread named `name` that guards something the miner does (a worker's handshake, a
+/// Keccak Rewrap, a proof's memory on its card) or does it for every caller (the spawner). Its
+/// callers do not go on without it: what it would have guarded is not done ([`guard_thread_refused`]).
+pub(crate) fn guard_thread<F, T>(name: String, f: F) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    #[cfg(test)]
+    if REFUSE_GUARD_THREADS.with(|refuse| refuse.get()) {
+        return Err(std::io::Error::other(
+            "refused by the test, as at the commit limit",
+        ));
+    }
+    std::thread::Builder::new().name(name).spawn(f)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`guard_thread`] fails on this thread, as `CreateThread` does on Windows at the
+    /// commit limit (error 1455).
+    pub(crate) static REFUSE_GUARD_THREADS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// A guard thread could not be started (`e`), so `what` (what was not done for want of it).
+/// Windows refuses a new thread when the PC is out of commit (RAM plus page file), while small
+/// allocations still succeed: nothing else may say so. Paged once a run, logged every time.
+pub(crate) fn guard_thread_refused(what: &str, e: &std::io::Error) {
+    static PAGED: AtomicBool = AtomicBool::new(false);
+    if PAGED.swap(true, Ordering::SeqCst) {
+        tracing::warn!("a thread could not be started ({e}): {what}");
+    } else {
+        tracing::error!(
+            "PAGE: THREAD-REFUSED — the miner could not start a thread ({e}): {what}. A thread is \
+             refused when the PC is out of memory to commit (RAM plus page file): close programs, \
+             or let Windows grow the page file (System properties, Advanced, Performance, Virtual \
+             memory). Later refusals are logged, not paged"
+        );
+    }
+}
+
 /// Request to the spawner thread: build a worker, hand back the handle.
 struct SpawnRequest {
     backend: String,
@@ -1632,16 +1674,16 @@ struct SpawnRequest {
     reply: std::sync::mpsc::Sender<Result<WorkerHandle>>,
 }
 
-/// Channel to the single, long-lived thread that forks EVERY worker.
-static SPAWNER: std::sync::OnceLock<std::sync::mpsc::Sender<SpawnRequest>> =
-    std::sync::OnceLock::new();
+/// Channel to the single, long-lived thread that forks EVERY worker, once it is up.
+static SPAWNER: Mutex<Option<std::sync::mpsc::Sender<SpawnRequest>>> = Mutex::new(None);
 
 /// Get (or start) the spawner thread.
 ///
-/// A failed thread creation yields a live channel with no reader, so `spawn` fails cleanly with
-/// "worker-spawner thread is gone" rather than panicking out of whatever called it. Panicking here
-/// would unwind through `ensure_alive` into `prove_on_slot` WITH THE SLOT GUARD HELD, poisoning the
-/// mutex. `is_backend_healthy` then reads a poisoned slot as healthy forever while every `try_lock`
+/// A thread that cannot be started fails this spawn with an error rather than panicking out of
+/// whatever called it, and is tried again at the next spawn (it used to be kept as a channel with
+/// no reader, which failed every spawn for the life of the process). Panicking here would unwind
+/// through `ensure_alive` into `prove_on_slot` WITH THE SLOT GUARD HELD, poisoning the mutex.
+/// `is_backend_healthy` then reads a poisoned slot as healthy forever while every `try_lock`
 /// fails, so the miner keeps claiming for a backend it can never dispatch to.
 ///
 /// WHY THIS EXISTS: workers are forked with `PR_SET_PDEATHSIG, SIGKILL` so they can't
@@ -1660,38 +1702,46 @@ static SPAWNER: std::sync::OnceLock<std::sync::mpsc::Sender<SpawnRequest>> =
 /// Forking from one thread that lives for the whole process keeps the crash-cleanup
 /// guarantee (PDEATHSIG still fires if the miner dies, because this thread dies with it)
 /// while removing the spurious kills.
-fn spawner() -> &'static std::sync::mpsc::Sender<SpawnRequest> {
-    SPAWNER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<SpawnRequest>();
-        std::thread::Builder::new()
-            .name("worker-spawner".to_string())
-            .spawn(move || {
-                // Deliberately never returns: exiting would SIGKILL every worker this
-                // thread forked. It parks on the channel for the process lifetime.
-                for req in rx {
-                    // `catch_unwind`, because this thread exiting is unrecoverable: `rx` drops,
-                    // and every subsequent spawn in the process fails with "worker-spawner thread
-                    // is gone" — no restart, no backoff, nothing. A panic anywhere inside
-                    // `spawn_on_this_thread` (an allocation failure, a poisoned lock, a thread
-                    // the OS refuses) would otherwise take the whole pool down with it, and it is
-                    // reached under exactly the memory pressure this project documents. Report the
-                    // panic to the ONE caller waiting on it and keep serving the next request.
-                    let backend = req.backend.clone();
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        WorkerHandle::spawn_on_this_thread(&req.backend, &req.path, &req.env)
-                    }))
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(
-                            "panic while spawning worker {backend}; the spawner thread \
-                             survived and later spawns will still be served"
-                        ))
-                    });
-                    let _ = req.reply.send(res);
-                }
-            })
-            .ok();
-        tx
+fn spawner() -> Result<std::sync::mpsc::Sender<SpawnRequest>> {
+    let mut spawner = SPAWNER.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(tx) = spawner.as_ref() {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<SpawnRequest>();
+    guard_thread("worker-spawner".to_string(), move || {
+        // Deliberately never returns: exiting would SIGKILL every worker this
+        // thread forked. It parks on the channel for the process lifetime.
+        for req in rx {
+            // `catch_unwind`, because this thread exiting is unrecoverable: `rx` drops,
+            // and every subsequent spawn in the process fails with "worker-spawner thread
+            // is gone" — no restart, no backoff, nothing. A panic anywhere inside
+            // `spawn_on_this_thread` (an allocation failure, a poisoned lock, a thread
+            // the OS refuses) would otherwise take the whole pool down with it, and it is
+            // reached under exactly the memory pressure this project documents. Report the
+            // panic to the ONE caller waiting on it and keep serving the next request.
+            let backend = req.backend.clone();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                WorkerHandle::spawn_on_this_thread(&req.backend, &req.path, &req.env)
+            }))
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "panic while spawning worker {backend}; the spawner thread \
+                     survived and later spawns will still be served"
+                ))
+            });
+            let _ = req.reply.send(res);
+        }
     })
+    .map_err(|e| {
+        guard_thread_refused(
+            "the thread that starts every worker, so this worker was not started (tried again \
+             at the next start)",
+            &e,
+        );
+        anyhow::anyhow!("no thread to start workers on ({e}); tried again at the next start")
+    })?;
+    *spawner = Some(tx.clone());
+    Ok(tx)
 }
 
 impl WorkerHandle {
@@ -1711,14 +1761,18 @@ impl WorkerHandle {
             unexited::wait_for(&slot_of(backend, path, env_overrides), UNEXITED_WAIT)?;
         }
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        spawner()
+        spawner()?
             .send(SpawnRequest {
                 backend: backend.to_string(),
                 path: path.to_path_buf(),
                 env: env_overrides.clone(),
                 reply: reply_tx,
             })
-            .map_err(|_| anyhow::anyhow!("worker-spawner thread is gone"))?;
+            .map_err(|_| {
+                // Started again at the next spawn.
+                *SPAWNER.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                anyhow::anyhow!("worker-spawner thread is gone")
+            })?;
         reply_rx
             .recv()
             .map_err(|_| anyhow::anyhow!("worker-spawner thread dropped the request"))?
@@ -2271,49 +2325,57 @@ impl WorkerHandle {
     }
 
     fn handshake(&mut self) -> Result<()> {
-        let cmd = WorkerCommand::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        };
-        self.send(&cmd)?;
-
-        // Spawn a watchdog thread that ends the worker if the handshake doesn't complete within
+        // A watchdog thread that ends the worker if the handshake doesn't complete within
         // HANDSHAKE_TIMEOUT: `recv()` waits on the pipe for as long as nothing arrives. Ended by
         // what the miner holds of it (`crate::stop::end`: its pipes, so the `recv()` below returns
         // whatever becomes of the processes, then its cgroup or job and its process group, so a
-        // child it started goes with it).
+        // child it started goes with it). Started before Hello is sent, and no handshake is
+        // begun without it: a worker that never answered would hold this thread, the one that
+        // starts every worker, for good.
         let child_pid = self.child.id();
         let started = self.started;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_clone = cancel.clone();
         let backend = self.backend.clone();
 
-        let watchdog = std::thread::Builder::new()
-            .name(format!("handshake-watchdog-{backend}"))
-            .spawn(move || {
-                let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-                while Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(100));
-                    if cancel_clone.load(Ordering::Relaxed) {
-                        return;
-                    }
+        let watchdog = guard_thread(format!("handshake-watchdog-{backend}"), move || {
+            let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                if cancel_clone.load(Ordering::Relaxed) {
+                    return;
                 }
-                if !cancel_clone.load(Ordering::Relaxed) {
-                    tracing::error!(
-                        "Handshake watchdog: worker {backend} (PID {child_pid}) did not respond \
-                         within {HANDSHAKE_TIMEOUT:?}, killing"
-                    );
-                    crate::stop::end(&backend, child_pid, started);
-                }
-            })
-            .ok();
+            }
+            if !cancel_clone.load(Ordering::Relaxed) {
+                tracing::error!(
+                    "Handshake watchdog: worker {backend} (PID {child_pid}) did not respond \
+                     within {HANDSHAKE_TIMEOUT:?}, killing"
+                );
+                crate::stop::end(&backend, child_pid, started);
+            }
+        })
+        .map_err(|e| {
+            guard_thread_refused(
+                &format!(
+                    "the watchdog of worker {}'s handshake, so the worker was ended before it",
+                    self.backend
+                ),
+                &e,
+            );
+            anyhow::anyhow!(
+                "Handshake with worker {} not begun: no thread to watch it ({e})",
+                self.backend
+            )
+        })?;
 
-        let result = self.recv();
+        let cmd = WorkerCommand::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let result = self.send(&cmd).and_then(|()| self.recv());
 
         // Cancel the watchdog regardless of outcome
         cancel.store(true, Ordering::Relaxed);
-        if let Some(handle) = watchdog {
-            let _ = handle.join();
-        }
+        let _ = watchdog.join();
 
         let resp = result.map_err(|e| {
             anyhow::anyhow!(
@@ -4908,5 +4970,28 @@ mod low_integrity_tests {
         let unprepared = format!("{:#}", unprepared.err().expect("started without its dirs"));
         assert!(unprepared.contains("could not be prepared"), "{unprepared}");
         assert!(spawned_after.is_empty(), "{spawned_after:?}");
+    }
+
+    /// A worker whose handshake watchdog cannot be started (as at the commit limit, where Windows
+    /// refuses new threads) is not sent its handshake at all: the spawn fails, rather than waiting
+    /// with nothing to end a worker that never answers, on the thread that starts every worker.
+    #[test]
+    fn a_handshake_without_its_watchdog_is_not_begun() {
+        let root = std::env::temp_dir().join(format!("zkminer-low-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        TEST_LOW_ROOT.with(|r| *r.borrow_mut() = Some(root.clone()));
+        let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("where.exe");
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(true));
+        let refused = WorkerHandle::spawn_on_this_thread("mock", &program, &HashMap::new());
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(false));
+        TEST_LOW_ROOT.with(|r| *r.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&root);
+        let refused = format!(
+            "{:#}",
+            refused.err().expect("a handshake without its watchdog")
+        );
+        assert!(refused.contains("not begun"), "{refused}");
     }
 }

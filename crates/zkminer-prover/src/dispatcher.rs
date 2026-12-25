@@ -1858,10 +1858,22 @@ impl SpillWatch {
                         others_grew_mib: others_grew_mib.clone(),
                         spills: spills.clone(),
                     };
-                    std::thread::Builder::new()
-                        .name(format!("spill-watch-{slot_key}"))
-                        .spawn(move || watched.watch())
-                        .ok()
+                    // Not fatal to the proof, which its proving watchdog still ends at its
+                    // deadline; but not silent.
+                    crate::worker::guard_thread(format!("spill-watch-{slot_key}"), move || {
+                        watched.watch()
+                    })
+                    .map_err(|e| {
+                        crate::worker::guard_thread_refused(
+                            &format!(
+                                "the watch on {slot_key}'s memory on its card, so that proof runs \
+                                 on if Windows moves its memory off the card (it is still ended \
+                                 at its deadline)"
+                            ),
+                            &e,
+                        )
+                    })
+                    .ok()
                 }
                 _ => None,
             }
@@ -2214,12 +2226,11 @@ impl ProvingWatchdog {
         // Don't spawn a watchdog thread if there's no process to watch.
         // pid == 0 means no live worker; libc::kill(0, SIGKILL) would kill
         // the entire process group, which is catastrophic.
+        let named = slot_key.clone();
         let thread = if original_pid == 0 {
             None
         } else {
-            std::thread::Builder::new()
-                .name(format!("prove-watchdog-{slot_key}"))
-                .spawn(move || {
+            crate::worker::guard_thread(format!("prove-watchdog-{slot_key}"), move || {
                     while !clock.ran_out(timeout) {
                         std::thread::sleep(Duration::from_secs(1));
                         if cancel_clone.load(Ordering::Relaxed) {
@@ -2267,6 +2278,12 @@ impl ProvingWatchdog {
                             );
                         }
                     }
+                })
+                .map_err(|e| {
+                    crate::worker::guard_thread_refused(
+                        &format!("the watchdog of {named}'s request, which runs without it"),
+                        &e,
+                    )
                 })
                 .ok()
         };
