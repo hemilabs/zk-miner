@@ -936,6 +936,18 @@ no second one):
   connector hands it) and in every other HTTP client of the workspace; nothing links OpenSSL
   (inside the sandbox OpenSSL could not read a CA store). The chain RPC client therefore trusts
   the webpki roots, not the system's CA store.
+- **Files.** The broker's one file grant is a directory of its own inside the broker file's
+  `spool_dir` (`<spool_dir>/zkminer-witness-broker`), where `blob/v1` bodies are spooled: made
+  mode 0700 by the broker on Linux and granted to Landlock through the descriptor it was checked
+  on (a link there is refused, not followed); made anew by the miner on Windows with an ACL of
+  its account alone and granted to the broker's AppContainer. Nothing else below `spool_dir` is
+  the broker's. `spool_dir` is still to be a directory of the broker's own: the file is refused
+  when `spool_dir` is, or contains, the directory of the broker file or of a key file it names,
+  and a running miner switches witness serving off (`PAGE: WITNESS-DISABLED`, with the directory
+  and what to do) when it is, contains or lies inside the miner's own directory (`~/.zkminer`),
+  `[retention] dir`, `[retention] segment_dir` or a temporary directory (`/tmp`, `/var/tmp`,
+  `/dev/shm`, `%TEMP%`), or is or contains the directory of the miner's configuration file or
+  key file.
 - **Cached RPC answers are per requester.** Answers to pinned queries are cached by the job's
   requester (its trust domain), so one requester's builder cannot tell, from how fast an answer
   comes back, whether another requester asked the same query.
@@ -1211,7 +1223,8 @@ no second one):
   So an endpoint's own exposure (an operator node with admin APIs, a provider account's quota)
   is reachable by a broker compromise; keep endpoint nodes minimal (§11.1 of the design: `eth`,
   `net`, `web3` only) and keys scoped. It can lie to the miner about fetch results (the guest
-  re-checks everything it uses) and read its spool directory. It cannot reach any other host,
+  re-checks everything it uses) and read and write its own directory inside `spool_dir`
+  (nothing else there, or anywhere). It cannot reach any other host,
   port, or address, private or public, nor resolve a name: every socket it holds was connected
   by the miner to an admitted address, and it can neither reconnect one (no `connect`) nor
   re-route one (no socket option but `TCP_NODELAY`, IP-level control messages ignored by TCP, no

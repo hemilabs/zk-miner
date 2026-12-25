@@ -4,7 +4,7 @@
 //! ```toml
 //! # The miner's `chain.rpc_url` host (or the URL itself): an endpoint on this host is refused (§11.1).
 //! chain_rpc_host = "rpc.hemi.network"
-//! spool_dir = "/var/lib/zkminer-broker/spool"   # absolute; blob/v1 bodies are spooled here
+//! spool_dir = "/var/lib/zkminer-broker/spool"   # absolute, the broker's alone; see "The spool"
 //! spool_quota_bytes = 1073741824                 # all spooled bodies at once
 //!
 //! [budget]
@@ -130,6 +130,19 @@
 //! A key travels only over `https` in public mode. In developer mode it may also travel over
 //! `http` to an IP literal that is not global and is loopback or inside the endpoint's own
 //! `cidrs` (a node on the operator's own wire).
+//!
+//! # The spool
+//!
+//! `blob/v1` bodies are spooled to files. The broker's only file grant (Landlock on Linux, its
+//! AppContainer's capability on Windows) is read and write on a directory of its own **inside**
+//! `spool_dir`, [`BrokerConfig::spool_work_dir`] (`<spool_dir>/zkminer-witness-broker`, mode 0700
+//! on Linux, an ACL of the miner's account alone on Windows), never on `spool_dir` itself: so a
+//! `spool_dir` that names a directory with other things in it does not hand them to a compromised
+//! broker. It is still meant to be a directory of the broker's own, and both loads refuse one
+//! that is, or contains, the directory of this file or of a key file it names (and one with a
+//! `..` in it). The miner refuses more before it starts the broker, with what only it knows (its
+//! own directory, the retention store, the segment directory, the temporary directories):
+//! `zkminer_witness_host::broker_proc::check_spool_dir`.
 //!
 //! # Who loads this file
 //!
@@ -695,6 +708,12 @@ impl BrokerConfig {
         check_roles_public(self, &facts, &self.effective_deny_for(host))
     }
 
+    /// The directory the broker spools in, and the only one it is granted: its own, inside
+    /// `spool_dir` (see the module doc).
+    pub fn spool_work_dir(&self) -> PathBuf {
+        crate::spool::work_dir(&self.spool_dir)
+    }
+
     /// Every endpoint, in a fixed order: evm-rpc, blob mirrors, the artifact endpoint, its mirror.
     pub fn endpoints(&self) -> impl Iterator<Item = &EndpointSpec> {
         self.evm_rpc
@@ -778,6 +797,97 @@ fn read_file(path: &Path) -> Result<(String, &Path), ConfigError> {
     Ok((text, path.parent().unwrap_or(Path::new("/"))))
 }
 
+/// How one directory stands to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirOverlap {
+    Same,
+    /// The first holds the second.
+    Contains,
+    /// The first lies inside the second.
+    Inside,
+}
+
+/// A path as the names that lead to it: made absolute, `.` dropped, and on Windows without case,
+/// with one kind of separator and no `\\?\` prefix.
+fn path_names(p: &Path) -> Vec<String> {
+    let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut s = p.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s = s.to_lowercase().replace('/', "\\");
+        if let Some(rest) = s.strip_prefix(r"\\?\unc\") {
+            s = format!(r"\\{rest}");
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_string();
+        }
+    }
+    let separators: &[char] = if cfg!(windows) { &['\\', '/'] } else { &['/'] };
+    s.split(separators)
+        .filter(|c| !c.is_empty() && *c != ".")
+        .map(str::to_string)
+        .collect()
+}
+
+/// How the directory `a` stands to the directory `b`: the same, holding it or inside it; `None`
+/// when they are apart. Judged by their names ([`path_names`]) and, where both exist, once more
+/// with links resolved.
+pub fn dir_overlap(a: &Path, b: &Path) -> Option<DirOverlap> {
+    let by_names = |a: &Path, b: &Path| {
+        let (a, b) = (path_names(a), path_names(b));
+        if a == b {
+            Some(DirOverlap::Same)
+        } else if b.starts_with(&a) {
+            Some(DirOverlap::Contains)
+        } else if a.starts_with(&b) {
+            Some(DirOverlap::Inside)
+        } else {
+            None
+        }
+    };
+    by_names(a, b).or_else(
+        || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => by_names(&a, &b),
+            _ => None,
+        },
+    )
+}
+
+/// What a load refuses of `spool_dir` by this file alone: a `..`, and a spool that is, or holds,
+/// the directory of the file (`base`) or of a key file it names (`key_files`, with their
+/// endpoints' aliases). The broker is granted only its own directory inside `spool_dir`, but that
+/// directory should not sit among the broker's secrets either.
+fn check_spool_dir(
+    spool_dir: &Path,
+    base: &Path,
+    key_files: &[(String, PathBuf)],
+) -> Result<(), ConfigError> {
+    if spool_dir
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return invalid("spool_dir must not have a `..` in it: write the directory out");
+    }
+    let mut kept = vec![("this configuration file".to_string(), base.to_path_buf())];
+    for (alias, file) in key_files {
+        if let Some(dir) = file.parent() {
+            kept.push((format!("the key file of {alias}"), dir.to_path_buf()));
+        }
+    }
+    for (what, dir) in kept {
+        let how = match dir_overlap(spool_dir, &dir) {
+            Some(DirOverlap::Same) => "is",
+            Some(DirOverlap::Contains) => "contains",
+            Some(DirOverlap::Inside) | None => continue,
+        };
+        return invalid(format!(
+            "spool_dir {} {how} the directory of {what} ({}): the broker writes below spool_dir, so give \
+             it a directory of its own that holds nothing else (a subdirectory of that one will do)",
+            spool_dir.display(),
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 fn validate(
     f: FileConfig,
     base: &Path,
@@ -789,6 +899,17 @@ fn validate(
     if !f.spool_dir.is_absolute() {
         return invalid("spool_dir must be an absolute path");
     }
+    let key_files: Vec<(String, PathBuf)> = f
+        .evm_rpc
+        .iter()
+        .map(|e| (&e.alias, &e.key_file))
+        .chain(f.artifacts.iter().map(|a| (&a.alias, &a.key_file)))
+        .filter_map(|(alias, file)| {
+            let file = file.as_ref()?;
+            Some((alias.clone(), base.join(file)))
+        })
+        .collect();
+    check_spool_dir(&f.spool_dir, base, &key_files)?;
     if f.spool_quota_bytes == 0 {
         return invalid("spool_quota_bytes must be positive");
     }
@@ -1677,6 +1798,100 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
         assert!(err(&twice, d).contains("twice"));
         assert!(err("chain_rpc_host = \"x\"\nspool_dir = \"rel\"", d).contains("absolute"));
         assert!(err(&minimal("[artifacts]\nalias = \"a\"\nurl = \"https://a.example\"\nchain_id = 1\n[artifacts.mirror]\nalias = \"m\"\nurl_template = \"https://m.example/{id}\""), d).contains("{type}"));
+    }
+
+    /// `spool_dir` was taken as written, and everything below it was the broker's to read and
+    /// write: named as the folder of the broker's own files, a compromised broker had its keys.
+    /// Both loads refuse a spool that is, or holds, the directory of the file or of a key file.
+    #[test]
+    fn a_spool_dir_over_the_brokers_own_files_is_refused_by_both_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let keys = d.join("keys");
+        std::fs::create_dir(&keys).unwrap();
+        write_key(&keys, "k", "k1", 0o600);
+        let text = |spool: &Path| {
+            format!(
+                "chain_rpc_host = \"rpc.hemi.network\"\nspool_dir = \"{}\"\n[[evm_rpc]]\nalias = \"a\"\n\
+                 url = \"https://x.example/{{key}}\"\nchain_id = 1\nmethod_sets = [\"state-read\"]\n\
+                 key_file = \"{}\"\n",
+                crate::testkit::toml_path(spool),
+                crate::testkit::toml_path(&keys.join("k"))
+            )
+        };
+        let loads = |spool: &Path| {
+            let t = text(spool);
+            [
+                BrokerConfig::from_toml(&t, d, NetMode::DevPrivate).map(drop),
+                BrokerConfig::from_toml_for_connector(&t, d, NetMode::DevPrivate).map(drop),
+            ]
+        };
+        let parent = d.parent().unwrap();
+        for (spool, why) in [
+            (
+                d.to_path_buf(),
+                "is the directory of this configuration file",
+            ),
+            (
+                parent.to_path_buf(),
+                "contains the directory of this configuration file",
+            ),
+            (keys.clone(), "is the directory of the key file of a"),
+            (d.join("spool").join(".."), "`..`"),
+        ] {
+            for r in loads(&spool) {
+                let e = r
+                    .expect_err(&format!("{} was accepted", spool.display()))
+                    .to_string();
+                assert!(e.contains(why), "{}: {e}", spool.display());
+            }
+        }
+        // Its own directory beside the files, or apart from them, loads.
+        for spool in [d.join("spool"), parent.join("zkminer-test-spool-elsewhere")] {
+            for r in loads(&spool) {
+                r.unwrap_or_else(|e| panic!("{}: {e}", spool.display()));
+            }
+        }
+        // And the broker's own directory is inside it.
+        let c = BrokerConfig::from_toml(&text(&d.join("spool")), d, NetMode::DevPrivate).unwrap();
+        assert_eq!(
+            c.spool_work_dir(),
+            d.join("spool").join("zkminer-witness-broker")
+        );
+    }
+
+    #[test]
+    fn directories_overlap_by_name_and_by_what_they_resolve_to() {
+        use DirOverlap::*;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (a, b) = (d.join("a"), d.join("a").join("b"));
+        std::fs::create_dir_all(&b).unwrap();
+        assert_eq!(dir_overlap(&a, &a), Some(Same));
+        assert_eq!(dir_overlap(&a, &b), Some(Contains));
+        assert_eq!(dir_overlap(&b, &a), Some(Inside));
+        assert_eq!(
+            dir_overlap(&a, &d.join("ab")),
+            None,
+            "a name is not a prefix"
+        );
+        assert_eq!(dir_overlap(&a.join("."), &a), Some(Same));
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(a.to_string_lossy().to_uppercase());
+            assert_eq!(dir_overlap(&upper, &b), Some(Contains), "case is ignored");
+            let verbatim = std::fs::canonicalize(&a).unwrap();
+            assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+            assert_eq!(dir_overlap(&verbatim, &a), Some(Same));
+        }
+        // A link to a directory is that directory.
+        #[cfg(unix)]
+        {
+            let link = d.join("link");
+            std::os::unix::fs::symlink(&a, &link).unwrap();
+            assert_eq!(dir_overlap(&link, &b), Some(Contains));
+            assert_eq!(dir_overlap(&link, &a), Some(Same));
+        }
     }
 
     #[test]

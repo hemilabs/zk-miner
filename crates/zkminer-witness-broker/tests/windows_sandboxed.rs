@@ -54,9 +54,10 @@ async fn start_sandboxed(
     let config = dir.join("broker.toml");
     std::fs::write(&config, text).unwrap();
     grant(&config, &sid, Access::Read).unwrap();
-    let spool = dir.join("spool");
-    std::fs::create_dir_all(&spool).unwrap();
-    grant(&spool, &sid, Access::ReadWriteTree).unwrap();
+    // As the miner does: the broker's own directory inside `spool_dir`, and that alone, granted.
+    let work = zkminer_witness_broker::spool::work_dir(&dir.join("spool"));
+    std::fs::create_dir_all(&work).unwrap();
+    grant(&work, &sid, Access::ReadWriteTree).unwrap();
 
     let (control_miner, control_broker) = winpipe::pair().unwrap();
     let (connector_miner, connector_broker) = winpipe::pair().unwrap();
@@ -195,11 +196,16 @@ async fn the_broker_binary_serves_in_its_app_container() {
         b.recv().await.is_none(),
         "the broker closed its end of the job pipe"
     );
-    // Nothing is left in the spool directory (delete-on-close).
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("spool")).unwrap().count(),
-        0
-    );
+    // Nothing is left in the broker's directory (delete-on-close), and nothing was made beside it:
+    // the rest of `spool_dir` is not the broker's.
+    let spool = dir.path().join("spool");
+    let work = zkminer_witness_broker::spool::work_dir(&spool);
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+    let beside: Vec<_> = std::fs::read_dir(&spool)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(beside, vec![work]);
     stop(s).await;
 }
 

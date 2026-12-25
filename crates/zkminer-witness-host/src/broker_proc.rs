@@ -149,6 +149,135 @@ pub fn check_chain_rpc_host(broker: &BrokerConfig, miner: &ZkMinerConfig) -> Res
     )
 }
 
+/// A directory the broker's `spool_dir` must keep apart from, as a running miner knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeptApart {
+    /// In the operator's words, for the refusal.
+    what: String,
+    dir: std::path::PathBuf,
+    /// Whether a spool inside it is refused too (always one that is it, or holds it).
+    inside_too: bool,
+}
+
+/// The directories a running miner keeps the broker's spool apart from: its own directory
+/// (`~/.zkminer`), the retention store and the segment directory and every temporary directory
+/// (a spool that is one, holds one or lies inside one is refused), and the directories of its
+/// configuration file and of its key file (a spool that is one or holds one).
+fn kept_apart(miner: &ZkMinerConfig, miner_config: &Path) -> Vec<KeptApart> {
+    let kept = |what: &str, dir: &Path, inside_too| KeptApart {
+        what: what.to_string(),
+        dir: dir.to_path_buf(),
+        inside_too,
+    };
+    let mut v = vec![kept(
+        "the miner's own directory",
+        &ZkMinerConfig::default_dir(),
+        true,
+    )];
+    if let Some(dir) = miner_config.parent().filter(|d| !d.as_os_str().is_empty()) {
+        v.push(kept(
+            "the directory of the miner's configuration file",
+            dir,
+            false,
+        ));
+    }
+    if let Some(dir) = miner
+        .wallet
+        .key_file_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+        .and_then(Path::parent)
+    {
+        v.push(kept("the directory of the miner's key file", dir, false));
+    }
+    if let Some(r) = &miner.retention {
+        v.push(kept("the retention store ([retention] dir)", &r.dir, true));
+        v.push(kept(
+            "the segment directory ([retention] segment_dir)",
+            &r.segment_dir,
+            true,
+        ));
+    }
+    let mut temp = vec![std::env::temp_dir()];
+    if cfg!(unix) {
+        temp.extend(["/tmp", "/var/tmp", "/dev/shm"].map(std::path::PathBuf::from));
+    } else if let Some(root) = std::env::var_os("SystemRoot") {
+        temp.push(Path::new(&root).join("Temp"));
+    }
+    for dir in temp {
+        v.push(kept("a temporary directory", &dir, true));
+    }
+    v
+}
+
+/// Why `spool_dir` is refused among `kept`, in the operator's words; `None` when it stands apart
+/// from all of them.
+fn spool_dir_refusal(spool_dir: &Path, kept: &[KeptApart]) -> Option<String> {
+    use zkminer_witness_broker::config::{dir_overlap, DirOverlap};
+    kept.iter().find_map(|k| {
+        let how = match dir_overlap(spool_dir, &k.dir)? {
+            DirOverlap::Same => "is",
+            DirOverlap::Contains => "contains",
+            DirOverlap::Inside if k.inside_too => "is inside",
+            DirOverlap::Inside => return None,
+        };
+        Some(format!(
+            "spool_dir {} {how} {} ({}): the witness broker, which parses what requesters and \
+             endpoints send, writes below spool_dir. Give it a directory of its own that holds \
+             nothing else, outside the miner's directories and off the temporary directories (for \
+             example a new directory beside the broker's configuration file), and set spool_dir \
+             to it",
+            spool_dir.display(),
+            k.what,
+            k.dir.display()
+        ))
+    })
+}
+
+/// What a running miner refuses of the broker file's `spool_dir` before it starts the broker
+/// (besides what every load of the file refuses, `zkminer_witness_broker::config`): a spool that
+/// is, holds or lies inside the miner's own directory, the retention store, the segment directory
+/// or a temporary directory, or that is or holds the directory of the miner's configuration file
+/// or key file ([`kept_apart`]). `zkminer simulate` does not come here: it never uses the
+/// operator's `spool_dir`, each of its brokers gets a directory of the run's own.
+pub fn check_spool_dir(
+    broker_config: &Path,
+    miner: &ZkMinerConfig,
+    miner_config: &Path,
+) -> Result<()> {
+    let cfg = BrokerConfig::load_for_connector(broker_config, miner.net_mode())
+        .with_context(|| format!("the broker config {}", broker_config.display()))?;
+    match spool_dir_refusal(&cfg.spool_dir, &kept_apart(miner, miner_config)) {
+        Some(why) => anyhow::bail!("the broker config {}: {why}", broker_config.display()),
+        None => Ok(()),
+    }
+}
+
+/// Windows: makes the broker's own directory `work` (inside `spool_dir`) anew, with an ACL of this
+/// account alone, for the grant to the broker's AppContainer that follows. Whatever has that name
+/// is removed first, as itself: an empty directory, or a link (never what it names). So the grant
+/// lands on a directory this call made, not on one somebody put there, and not on the target of a
+/// junction. Anything else there (a file, a directory with files) is the operator's to look at.
+#[cfg(windows)]
+fn fresh_work_dir(work: &Path) -> Result<()> {
+    match std::fs::remove_dir(work) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => anyhow::bail!(
+            "it exists and could not be removed ({e}): it must be an empty directory; move what is in it away"
+        ),
+    }
+    if !zkminer_config::wallet::create_private_dir(work)? {
+        anyhow::bail!("something made it again while the miner was making it");
+    }
+    let meta = std::fs::symlink_metadata(work)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        anyhow::bail!("it is not a plain directory");
+    }
+    Ok(())
+}
+
 impl BrokerProcess {
     /// Spawns the broker with its config file `config`, in the network mode of `miner` (the miner's
     /// own config: [`ZkMinerConfig::net_mode`]), and serves its connector. Must be called inside a
@@ -358,8 +487,10 @@ impl BrokerProcess {
     /// As on Linux (see the Linux `start`), with the broker in its AppContainer: its binary (the
     /// program file only: it links the C runtime statically and loads no DLL from beside it), its
     /// config file and every key file the config names are granted to its role's capability for
-    /// reading (with Low workers, in a DACL that keeps them out), and its `spool_dir` (created if
-    /// missing) for reading and writing.
+    /// reading (with Low workers, in a DACL that keeps them out), and its own directory inside
+    /// `spool_dir` (`zkminer_witness_broker::spool::work_dir`, made anew with an ACL of this
+    /// account alone: [`fresh_work_dir`]) for reading and writing. Nothing else of `spool_dir` is
+    /// granted.
     /// `cgroup_root` is unused; `spawner` too (the job object, not the spawning thread, ties the
     /// broker's life to the miner's).
     pub fn start(
@@ -421,8 +552,13 @@ impl BrokerProcess {
         }
         std::fs::create_dir_all(&spool_dir)
             .with_context(|| format!("creating the broker's spool {}", spool_dir.display()))?;
-        ws::grant(&spool_dir, &sid, ws::Access::ReadWriteTree)
-            .context("granting the spool to the broker's AppContainer")?;
+        // Only its own directory inside it, made here: what else `spool_dir` holds stays closed
+        // to the broker.
+        let work = zkminer_witness_broker::spool::work_dir(&spool_dir);
+        fresh_work_dir(&work)
+            .with_context(|| format!("the broker's own directory {}", work.display()))?;
+        ws::grant(&work, &sid, ws::Access::ReadWriteTree)
+            .context("granting the broker's own spool directory to its AppContainer")?;
 
         let (miner_end, broker_end) = winpipe::pair().context("control pipe")?;
         let (connector_end, broker_connector_end) = winpipe::pair().context("connector pipe")?;
@@ -844,6 +980,175 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(e.contains("chain_rpc_host"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod spool_dir_tests {
+    use super::*;
+
+    fn kept(what: &str, dir: &Path, inside_too: bool) -> KeptApart {
+        KeptApart {
+            what: what.to_string(),
+            dir: dir.to_path_buf(),
+            inside_too,
+        }
+    }
+
+    /// `spool_dir` was taken as written: the miner's own directory, the retention store or the
+    /// temporary directory could be named, and everything below was the broker's. A running miner
+    /// refuses a spool that is one of them, holds one or lies inside one, saying which and what to
+    /// do; beside the configuration or key file's directory a spool may lie inside, never over it.
+    #[test]
+    fn a_spool_dir_among_the_miners_directories_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        let (home, store, segments, conf) = (
+            r.join("home").join(".zkminer"),
+            r.join("store"),
+            r.join("segments"),
+            r.join("conf"),
+        );
+        let list = [
+            kept("the miner's own directory", &home, true),
+            kept("the retention store ([retention] dir)", &store, true),
+            kept(
+                "the segment directory ([retention] segment_dir)",
+                &segments,
+                true,
+            ),
+            kept(
+                "the directory of the miner's configuration file",
+                &conf,
+                false,
+            ),
+        ];
+        for (spool, how, what) in [
+            (home.clone(), " is ", "the miner's own directory"),
+            (r.join("home"), " contains ", "the miner's own directory"),
+            (
+                home.join("spool"),
+                " is inside ",
+                "the miner's own directory",
+            ),
+            (store.clone(), " is ", "the retention store"),
+            (store.join("bundles"), " is inside ", "the retention store"),
+            (segments.join("x"), " is inside ", "the segment directory"),
+            (conf.clone(), " is ", "the miner's configuration file"),
+            (r.to_path_buf(), " contains ", "the miner's own directory"),
+        ] {
+            let why = spool_dir_refusal(&spool, &list)
+                .unwrap_or_else(|| panic!("{} was accepted", spool.display()));
+            assert!(
+                why.contains(how) && why.contains(what),
+                "{}: {why}",
+                spool.display()
+            );
+            assert!(why.contains("Give it a directory of its own"), "{why}");
+        }
+        for spool in [
+            r.join("broker-spool"),
+            r.join("home").join("broker-spool"),
+            r.join("store-2"),
+            conf.join("spool"),
+        ] {
+            assert_eq!(
+                spool_dir_refusal(&spool, &list),
+                None,
+                "{}",
+                spool.display()
+            );
+        }
+    }
+
+    /// What a miner keeps the spool apart from: its own directory, its key file's, its
+    /// configuration file's, the retention store, the segment directory, the temporary directory.
+    #[test]
+    fn the_miners_directories_are_all_kept_apart() {
+        let mut c = ZkMinerConfig::default();
+        let base = std::path::absolute(Path::new("zkminer-spool-test")).unwrap();
+        c.wallet.key_file_path = Some(base.join("keys").join("prover.key").display().to_string());
+        c.retention = Some(zkminer_config::witness::RetentionConfig {
+            dir: base.join("store"),
+            store_uuid: "u".into(),
+            quota_bytes: 1,
+            quota_inodes: 1,
+            per_caller_bytes: 1,
+            free_floor_pct: 0.0,
+            segment_dir: base.join("segments"),
+            require_dedicated_mount: false,
+            allow_any_filesystem: false,
+        });
+        let list = kept_apart(&c, &base.join("etc").join("config.toml"));
+        let refused = |spool: &Path| spool_dir_refusal(spool, &list);
+        for (spool, what) in [
+            (ZkMinerConfig::default_dir(), "the miner's own directory"),
+            (
+                ZkMinerConfig::default_dir().join("broker").join("spool"),
+                "the miner's own directory",
+            ),
+            (base.join("keys"), "the miner's key file"),
+            (base.join("etc"), "the miner's configuration file"),
+            (base.join("store").join("x"), "the retention store"),
+            (base.join("segments"), "the segment directory"),
+            (std::env::temp_dir(), "a temporary directory"),
+            (
+                std::env::temp_dir().join("zkminer-spool"),
+                "a temporary directory",
+            ),
+        ] {
+            let why = refused(&spool).unwrap_or_else(|| panic!("{} accepted", spool.display()));
+            assert!(why.contains(what), "{}: {why}", spool.display());
+        }
+        #[cfg(unix)]
+        for spool in ["/tmp", "/tmp/spool", "/var/tmp/x", "/dev/shm/x"] {
+            assert!(refused(Path::new(spool)).is_some(), "{spool}");
+        }
+        // (Where this test runs from is itself apart from all of them, unless the checkout is in
+        // a temporary directory.)
+        if refused(&base).is_none() {
+            assert_eq!(refused(&base.join("broker-spool")), None);
+            assert_eq!(refused(&base.join("etc").join("spool")), None);
+        }
+    }
+
+    /// Windows: the broker's own directory is made anew and private; what stood there is removed
+    /// only as itself (an empty directory, a link), and a directory holding files is refused.
+    #[cfg(windows)]
+    #[test]
+    fn the_brokers_directory_is_made_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = zkminer_witness_broker::spool::work_dir(&dir.path().join("spool"));
+        std::fs::create_dir_all(work.parent().unwrap()).unwrap();
+        fresh_work_dir(&work).unwrap();
+        assert!(work.is_dir());
+        // Again over the empty one it left.
+        fresh_work_dir(&work).unwrap();
+        // A junction in its place is removed as a link: what it names keeps its files and gets
+        // no grant.
+        let target = dir.path().join("secrets");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("key"), b"k").unwrap();
+        std::fs::remove_dir(&work).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&work)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        fresh_work_dir(&work).unwrap();
+        assert!(!std::fs::symlink_metadata(&work)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+        assert_eq!(std::fs::read(target.join("key")).unwrap(), b"k");
+        // Files in it: not removed, refused.
+        std::fs::write(work.join("stray"), b"x").unwrap();
+        let e = format!("{:#}", fresh_work_dir(&work).unwrap_err());
+        assert!(e.contains("must be an empty directory"), "{e}");
+        assert!(work.join("stray").exists());
     }
 }
 

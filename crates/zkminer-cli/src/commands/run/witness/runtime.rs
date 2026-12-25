@@ -1418,6 +1418,14 @@ impl WitnessRuntime {
             Err(e) => return self.disable(format!("the execute worker's build handshake: {e}")),
         }
         let sp1_execute_binary = self.sp1_execute_worker(&root).await;
+        // The broker writes below its `spool_dir`: never among the miner's own directories.
+        if let Err(e) = zkminer_witness_host::broker_proc::check_spool_dir(
+            &broker_section.config,
+            config,
+            &self.secret_path,
+        ) {
+            return self.disable(format!("{e:#}"));
+        }
         let broker = match BrokerProcess::start(
             &spawner,
             &broker_binary,
