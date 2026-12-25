@@ -66,6 +66,61 @@ struct File {
     sent: Vec<TopUp>,
 }
 
+/// Why the record is there and cannot be read ([`Ledger::unreadable`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unreadable {
+    /// Reading the file failed (another program holds it, its permissions changed).
+    Io(String),
+    /// A newer zkminer wrote it: its format version is above [`VERSION`].
+    Newer(u64),
+    /// It says it is of this format, and this release cannot read it: an entry state it does not
+    /// know (a newer release's that kept the version), or a damaged file.
+    Damaged(String),
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unreadable::Io(e) => f.write_str(e),
+            Unreadable::Newer(v) => write!(
+                f,
+                "a newer zkminer wrote it: its format version is {v}, this release reads {VERSION}"
+            ),
+            Unreadable::Damaged(e) => {
+                write!(f, "it does not read as a version-{VERSION} record: {e}")
+            }
+        }
+    }
+}
+
+/// Why a file at the ledger's path gives no transfers to go by.
+enum NotRead {
+    /// It is a record (it says its format version), and this release cannot read it.
+    Record(Unreadable),
+    /// It is not a record at all.
+    NotARecord(String),
+}
+
+/// The transfers a file at the ledger's path holds. Its format version is read first, so that a
+/// newer release's record is known as one, whatever else in it this release cannot parse.
+fn parse(body: &[u8]) -> Result<Vec<TopUp>, NotRead> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| NotRead::NotARecord(e.to_string()))?;
+    let Some(version) = value.get("version").and_then(serde_json::Value::as_u64) else {
+        return Err(NotRead::NotARecord("it has no format version".into()));
+    };
+    match version.cmp(&u64::from(VERSION)) {
+        std::cmp::Ordering::Greater => Err(NotRead::Record(Unreadable::Newer(version))),
+        // No release wrote one.
+        std::cmp::Ordering::Less => Err(NotRead::NotARecord(format!(
+            "its format version is {version}"
+        ))),
+        std::cmp::Ordering::Equal => serde_json::from_value::<File>(value)
+            .map(|f| f.sent)
+            .map_err(|e| NotRead::Record(Unreadable::Damaged(e.to_string()))),
+    }
+}
+
 /// The transfers of the last [`WINDOW_SECS`], kept on disk when the pool has a records root.
 #[derive(Debug, Default)]
 pub struct Ledger {
@@ -74,7 +129,7 @@ pub struct Ledger {
     /// Why the file could not be read, while it cannot ([`Ledger::unreadable`]): it may hold
     /// pending transfers and the day's totals, so nothing is written over it, and the pool sends
     /// no top-up.
-    unreadable: Option<String>,
+    unreadable: Option<Unreadable>,
 }
 
 /// Where the ledger of chain `chain_id` lives under the records root.
@@ -88,10 +143,12 @@ fn in_window(t: &TopUp, now: u64) -> bool {
 }
 
 impl Ledger {
-    /// The ledger at `path` (`None`: in memory only), as of `now` (unix seconds). A file that
-    /// does not read as one is set aside and the ledger starts empty: the bounds then count from
-    /// this start. A file that is there but cannot be read (another program holds it, its
-    /// permissions changed) is neither: see [`Self::unreadable`].
+    /// The ledger at `path` (`None`: in memory only), as of `now` (unix seconds). A file that is
+    /// not a record at all is set aside (under a name of its own) and the ledger starts empty: the
+    /// bounds then count from this start. A record this release cannot read is neither: one that
+    /// cannot be read at all (another program holds it, its permissions changed), one a newer
+    /// zkminer wrote, and one of this format with an entry this release cannot parse; see
+    /// [`Self::unreadable`].
     pub fn open(path: Option<PathBuf>, now: u64) -> Self {
         let mut ledger = Self {
             path,
@@ -115,32 +172,39 @@ impl Ledger {
             return;
         };
         match std::fs::read(&p) {
-            Ok(body) => {
-                self.unreadable = None;
-                self.sent = match serde_json::from_slice::<File>(&body) {
-                    Ok(f) if f.version == VERSION => f.sent,
-                    other => {
-                        let why = match other {
-                            Ok(f) => format!("its version is {}", f.version),
-                            Err(e) => e.to_string(),
-                        };
-                        let aside = p.with_extension("unreadable");
-                        let _ = std::fs::rename(&p, &aside);
-                        tracing::warn!(
-                            "Keccak STARK: the record of uploader top-ups {} is unreadable \
-                             ({why}): set aside as {}; the 24 h totals count from now",
-                            p.display(),
-                            aside.display()
-                        );
-                        Vec::new()
-                    }
-                };
-            }
+            Ok(body) => match parse(&body) {
+                Ok(sent) => {
+                    self.unreadable = None;
+                    self.sent = sent;
+                }
+                // What it holds bounds the transfers (a rollback from a newer release finds that
+                // release's pending transfer and day's totals here): not forgotten, not written
+                // over.
+                Err(NotRead::Record(why)) => self.unreadable = Some(why),
+                Err(NotRead::NotARecord(why)) => {
+                    // Under a name of its own, so an earlier one set aside stays.
+                    let aside = p.with_extension(format!("{now}.unreadable"));
+                    let moved = match std::fs::rename(&p, &aside) {
+                        Ok(()) => format!("set aside as {}", aside.display()),
+                        Err(e) => format!(
+                            "it could not be set aside ({e}) and is written over at the next \
+                             top-up"
+                        ),
+                    };
+                    tracing::warn!(
+                        "Keccak STARK: {} is not a record of uploader top-ups ({why}): {moved}; \
+                         the 24 h totals count from now",
+                        p.display()
+                    );
+                    self.unreadable = None;
+                    self.sent = Vec::new();
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.unreadable = None;
                 self.sent = Vec::new();
             }
-            Err(e) => self.unreadable = Some(e.to_string()),
+            Err(e) => self.unreadable = Some(Unreadable::Io(e.to_string())),
         }
         self.sent.retain(|t| in_window(t, now));
     }
@@ -154,7 +218,26 @@ impl Ledger {
         if self.unreadable.is_some() {
             self.load(now);
         }
-        self.unreadable.clone()
+        self.unreadable.as_ref().map(ToString::to_string)
+    }
+
+    /// What the operator can do about a record that cannot be read ([`Self::unreadable`]).
+    pub fn remedy(&self) -> &'static str {
+        match self.unreadable {
+            Some(Unreadable::Newer(_)) => {
+                "Run the newer release that wrote it again, or move the file away to start this \
+                 release's record afresh: the 24 h totals then count from then, and a transfer \
+                 the newer release sent that the key's balance does not show yet may be sent again"
+            }
+            Some(Unreadable::Damaged(_)) => {
+                "Restore the file, or move it away to start the record afresh: the 24 h totals \
+                 then count from then"
+            }
+            _ => {
+                "Check that no other program keeps the file open and that this account may read \
+                 it"
+            }
+        }
     }
 
     /// Wei sent to `key` in the window ending at `now`, whatever became of each transfer.
@@ -323,11 +406,76 @@ mod tests {
             U256::ZERO
         );
 
-        // A file that is not a ledger is set aside, not trusted and not deleted.
+        // A file that is not a record at all is set aside under a name of its own, not trusted
+        // and not deleted; one set aside later does not replace it.
         std::fs::write(&path, b"{ not json").unwrap();
         let l = Ledger::open(Some(path.clone()), t0);
         assert_eq!(l.total(a, t0), U256::ZERO);
-        assert!(!path.exists() && path.with_extension("unreadable").exists());
+        let aside = |at: u64| path.with_extension(format!("{at}.unreadable"));
+        assert!(!path.exists() && aside(t0).exists());
+        std::fs::write(&path, b"[]").unwrap();
+        let mut l = Ledger::open(Some(path.clone()), t0 + 1);
+        assert_eq!(l.unreadable(t0 + 1), None);
+        assert!(aside(t0).exists() && aside(t0 + 1).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record a newer zkminer wrote (a format version above this release's, whatever it holds)
+    /// is not taken for an empty one, nor set aside: nothing is written over it, so no transfer is
+    /// recorded (none is sent), and it is read again at every look, so the release that wrote it
+    /// finds it as it left it. A record of this version with an entry this release cannot read is
+    /// not forgotten either.
+    #[test]
+    fn a_record_of_a_newer_format_is_neither_set_aside_nor_written_over() {
+        let dir = std::env::temp_dir().join(format!("pq-top-ups-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = ledger_path(&dir, 743_111);
+        let (a, t0) = (Address::repeat_byte(1), 1_800_000_000);
+        let record = |version: u32, seen: &str| {
+            let mut v = serde_json::to_value(File {
+                version,
+                sent: vec![top_up(1, t0, 100, 0xa1)],
+            })
+            .unwrap();
+            v["sent"][0]["seen"] = serde_json::json!(seen);
+            serde_json::to_vec(&v).unwrap()
+        };
+        let mut l = Ledger::default();
+        for body in [
+            br#"{"version":2,"sent":[]}"#.to_vec(),
+            record(2, "pending"),
+            record(3, "queued"),
+        ] {
+            std::fs::write(&path, &body).unwrap();
+            l = Ledger::open(Some(path.clone()), t0);
+            let why = l
+                .unreadable(t0)
+                .expect("a newer record is read as unreadable");
+            assert!(why.contains("a newer zkminer wrote it"), "{why}");
+            assert!(l.remedy().starts_with("Run the newer release"));
+            assert!(l.add(top_up(1, t0, 7, 0xa2), t0).is_err());
+            l.set(B256::repeat_byte(0xa1), |t| t.seen = Seen::Gone);
+            l.remove(B256::repeat_byte(0xa1));
+            assert_eq!(std::fs::read(&path).unwrap(), body, "written over");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "set aside");
+        }
+        // A record of this version with a state this release does not know: the same.
+        let damaged = record(1, "queued");
+        std::fs::write(&path, &damaged).unwrap();
+        let mut d = Ledger::open(Some(path.clone()), t0);
+        let why = d.unreadable(t0).expect("not forgotten");
+        assert!(why.contains("does not read as a version-1 record"), "{why}");
+        assert!(d.remedy().starts_with("Restore the file"));
+        assert!(d.add(top_up(1, t0, 7, 0xa2), t0).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), damaged, "written over");
+        // A record this release reads in its place (here: one it writes): read at the next look.
+        std::fs::remove_file(&path).unwrap();
+        Ledger::open(Some(path.clone()), t0)
+            .add(top_up(1, t0, 7, 0xa2), t0)
+            .unwrap();
+        assert_eq!(l.unreadable(t0 + 1), None);
+        assert_eq!(l.total(a, t0 + 1), U256::from(7));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

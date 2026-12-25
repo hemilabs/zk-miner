@@ -1798,7 +1798,10 @@ impl UploaderPool {
         let _one_at_a_time = self.funding.lock().await;
         // The record of what was sent must be readable before anything more is: it holds the
         // pending transfers and the day's totals (read again at every look).
-        let unreadable = self.ledger().unreadable(now);
+        let (unreadable, remedy) = {
+            let mut ledger = self.ledger();
+            (ledger.unreadable(now), ledger.remedy())
+        };
         if let Some(why) = unreadable {
             if self.say_now(i, "PQ-TOPUP-RECORD") {
                 let path = self
@@ -1808,9 +1811,8 @@ impl UploaderPool {
                 tracing::error!(
                     "PAGE: PQ-TOPUP-RECORD: the record of uploader top-ups ({}) cannot be read \
                      ({why}): uploader key {i} ({key}) holds {} and is not topped up until it can \
-                     be, since that record holds what was sent in the last 24 h. Check that no \
-                     other program keeps the file open and that this account may read it; it is \
-                     read again at every look. No Keccak STARK job is claimed while no key can \
+                     be, since that record holds what was sent in the last 24 h. {remedy}; it \
+                     is read again at every look. No Keccak STARK job is claimed while no key can \
                      pay for a session, and a held lock whose session finds none is released at \
                      the penalty; you may send ETH to the key yourself",
                     path.map_or_else(|| "?".to_string(), |p| p.display().to_string()),
@@ -3809,6 +3811,39 @@ mod stub_chain_tests {
             top_ups_to(&w.stub.chain(), w.key),
             vec![U256::from(w.policy.top_up_wei)]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The record of top-ups was written by a newer release (a rollback): it may hold that
+    /// release's pending transfer and the day's totals, so it is neither set aside nor written
+    /// over, and no top-up is sent while it is there. Before, it was set aside and replaced by an
+    /// empty record, and the key was sent another transfer at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_top_up_is_sent_while_the_record_is_a_newer_releases() {
+        let root = std::env::temp_dir().join(format!("pq-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = top_ups::ledger_path(&root, CHAIN_ID);
+        let newer = br#"{"version":2,"sent":[]}"#;
+        std::fs::write(&path, newer).unwrap();
+        let w = world_with(Some(root.clone()), funding_policy, |c, key| {
+            c.set_balance(key, 0, U256::ZERO)
+        })
+        .await;
+        for _ in 0..2 {
+            let f = w.pool.refresh_funding(true).await.unwrap();
+            assert_eq!((f.ready, f.stopped), (0, 1), "{f:?}");
+        }
+        assert!(top_ups_to(&w.stub.chain(), w.key).is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), newer, "written over");
+        let ledgers = std::fs::read_dir(&root)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("top-ups-")
+            })
+            .count();
+        assert_eq!(ledgers, 1, "set aside");
         let _ = std::fs::remove_dir_all(&root);
     }
 

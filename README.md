@@ -1196,7 +1196,8 @@ so a restart does not forget them. When a bound stops a top-up the miner pages a
 show: check the RPC), `PQ-TOPUP-RESERVE` (send ETH to the prover key), `PQ-TOPUP-CAPPED` (fees above
 what four top-ups cover), `PQ-TOPUP-PENDING` (a transfer neither mined nor replaced, or unreadable,
 for ten minutes), `PQ-TOPUP-RECORD` (the record of transfers is there and cannot be read, for example
-while another program holds it open: nothing is sent, nor written over it, until it reads again). A
+while another program holds it open, or after going back from a newer release that wrote it in a
+newer format: nothing is sent, nor written over it, until it reads again; the page says what to do). A
 transfer the node answers with an error stays on the record unless the error refuses the
 transfer itself (nonce, fee, funds, gas): an answer such as a forwarding endpoint's timeout may come
 after the transfer was taken. Every transfer the node may have taken counts toward the 24-hour
