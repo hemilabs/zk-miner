@@ -1231,7 +1231,12 @@ no second one):
   is reachable by a broker compromise; keep endpoint nodes minimal (§11.1 of the design: `eth`,
   `net`, `web3` only) and keys scoped. It can lie to the miner about fetch results (the guest
   re-checks everything it uses) and read and write its own directory inside `spool_dir`
-  (nothing else there, or anywhere). It cannot reach any other host,
+  (nothing else there, or anywhere). It can fill the filesystem that directory is on: the spool
+  quota is a count the broker keeps itself, and its cgroup (its job object on Windows) caps
+  memory and processes, not disk. Keep `spool_dir` on a filesystem of its own or under a quota,
+  apart from the miner's logs, its journal, `[retention] dir` and `[retention] segment_dir`,
+  which a full disk would stop. What it writes to its log reaches the miner's log files only up
+  to 256 KiB a minute (the rest is dropped and counted in one line). It cannot reach any other host,
   port, or address, private or public, nor resolve a name: every socket it holds was connected
   by the miner to an admitted address, and it can neither reconnect one (no `connect`) nor
   re-route one (no socket option but `TCP_NODELAY`, IP-level control messages ignored by TCP, no

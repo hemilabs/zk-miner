@@ -96,6 +96,95 @@ fn bounded_lines(r: impl std::io::Read, mut f: impl FnMut(&[u8])) {
         f(&line);
     }
 }
+/// The most broker log the miner forwards to its own log in one [`LOG_BUDGET_WINDOW`], each line
+/// counted with [`LOG_LINE_OVERHEAD`]: the broker is not trusted, the miner's log files have no
+/// size cap of their own, and a broker that wrote without end would fill the filesystem they
+/// share with the journal. An honest broker under a hostile builder writes a few lines per fetch.
+const LOG_BUDGET_BYTES: usize = 256 << 10;
+const LOG_BUDGET_WINDOW: Duration = Duration::from_secs(60);
+/// What a forwarded line costs besides its own bytes (the miner's timestamp and target), so that
+/// empty lines are not free.
+const LOG_LINE_OVERHEAD: usize = 64;
+
+/// The byte budget of the broker's forwarded log lines.
+#[derive(Debug)]
+struct LogBudget {
+    window_started: std::time::Instant,
+    used: usize,
+    dropped: u64,
+}
+
+impl LogBudget {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            window_started: now,
+            used: 0,
+            dropped: 0,
+        }
+    }
+
+    /// Whether a line of `len` bytes read at `now` is forwarded; and, when a window in which
+    /// lines were dropped ended before it, the bytes that window dropped.
+    fn take(&mut self, len: usize, now: std::time::Instant) -> (bool, Option<u64>) {
+        let mut ended = None;
+        if now.duration_since(self.window_started) >= LOG_BUDGET_WINDOW {
+            ended = Some(self.dropped).filter(|d| *d > 0);
+            *self = Self::new(now);
+        }
+        let cost = len + LOG_LINE_OVERHEAD;
+        if self.used + cost <= LOG_BUDGET_BYTES {
+            self.used += cost;
+            (true, ended)
+        } else {
+            self.dropped += len as u64;
+            (false, ended)
+        }
+    }
+}
+
+/// Each line of the broker's log `r` ([`bounded_lines`]) to `forward`, within [`LogBudget`]; what a
+/// minute dropped is reported once to `suppressed`, when the next minute's first line arrives or
+/// the log ends.
+fn budgeted_lines(
+    r: impl std::io::Read,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut forward: impl FnMut(&[u8]),
+    mut suppressed: impl FnMut(u64),
+) {
+    let mut budget = LogBudget::new(now());
+    bounded_lines(r, |line| {
+        let (forwarded, ended) = budget.take(line.len(), now());
+        if let Some(dropped) = ended {
+            suppressed(dropped);
+        }
+        if forwarded {
+            forward(line);
+        }
+    });
+    if budget.dropped > 0 {
+        suppressed(budget.dropped);
+    }
+}
+
+/// Forwards the broker's log `r` to the miner's (sanitized, target `zkminer::broker`), at most
+/// [`LOG_BUDGET_BYTES`] a minute.
+fn forward_broker_log(r: impl std::io::Read) {
+    budgeted_lines(
+        r,
+        std::time::Instant::now,
+        |line| {
+            tracing::info!(target: "zkminer::broker", "{}", sanitize_log(line, MAX_LOG_LINE));
+        },
+        |dropped| {
+            tracing::warn!(
+                target: "zkminer::broker",
+                "{dropped} bytes of the witness broker's log were dropped: it wrote more than {} KiB within a minute",
+                LOG_BUDGET_BYTES >> 10
+            );
+        },
+    );
+}
+
 /// Makes each broker's cgroup name unique within the delegated root (one broker per miner, but tests
 /// run several in one process).
 #[cfg(unix)]
@@ -361,11 +450,7 @@ impl BrokerProcess {
         if let Some(stderr) = child.stderr.take() {
             std::thread::Builder::new()
                 .name("broker-log".into())
-                .spawn(move || {
-                    bounded_lines(stderr, |line| {
-                        tracing::info!(target: "zkminer::broker", "{}", sanitize_log(line, MAX_LOG_LINE));
-                    });
-                })
+                .spawn(move || forward_broker_log(stderr))
                 .ok();
         }
         let client = Arc::new(
@@ -596,11 +681,7 @@ impl BrokerProcess {
         let child = Arc::new(child);
         std::thread::Builder::new()
             .name("broker-log".into())
-            .spawn(move || {
-                bounded_lines(log_read, |line| {
-                    tracing::info!(target: "zkminer::broker", "{}", sanitize_log(line, MAX_LOG_LINE));
-                });
-            })
+            .spawn(move || forward_broker_log(log_read))
             .ok();
         let peer = BrokerPeer::new(child.process_handle(), child.pid())
             .context("the broker's process handle")?;
@@ -1203,5 +1284,58 @@ mod bounded_lines_tests {
         assert_eq!(lines[0].len(), MAX_LOG_LINE);
         assert_eq!(lines[1], b"short");
         assert_eq!(lines[2], b"tail");
+    }
+
+    /// A broker writing to its log without end filled the miner's log files, which have no size
+    /// cap, and with them the filesystem the journal may share. Its lines are forwarded up to a
+    /// budget a minute; the rest is dropped and counted in one line. Empty lines are not free.
+    #[test]
+    fn a_flood_of_broker_log_lines_is_forwarded_up_to_its_budget() {
+        let t0 = std::time::Instant::now();
+        // 16 MiB of 1 KiB lines within one minute.
+        let line = [b'x'; 1023];
+        let mut flood = Vec::new();
+        for _ in 0..(16 << 10) {
+            flood.extend_from_slice(&line);
+            flood.push(b'\n');
+        }
+        let (mut forwarded, mut reports) = (0usize, Vec::new());
+        budgeted_lines(
+            &flood[..],
+            || t0,
+            |l| forwarded += l.len(),
+            |d| reports.push(d),
+        );
+        assert!(forwarded <= LOG_BUDGET_BYTES, "{forwarded}");
+        assert!(forwarded > LOG_BUDGET_BYTES / 2, "{forwarded}");
+        assert_eq!(
+            reports,
+            vec![(16 << 10) * 1023 - forwarded as u64],
+            "what was dropped, said once"
+        );
+        // A million empty lines: each costs its overhead, so few are forwarded.
+        let empty = vec![b'\n'; 1 << 20];
+        let (mut lines, mut reports) = (0usize, 0usize);
+        budgeted_lines(&empty[..], || t0, |_| lines += 1, |_| reports += 1);
+        assert_eq!(lines, LOG_BUDGET_BYTES / LOG_LINE_OVERHEAD);
+        assert_eq!(reports, 0, "nothing but line ends was dropped");
+
+        // The budget is per minute: the next minute forwards again, after saying what the last
+        // one dropped; an honest broker's few lines are never touched.
+        let mut b = LogBudget::new(t0);
+        let big = LOG_BUDGET_BYTES - LOG_LINE_OVERHEAD;
+        assert_eq!(b.take(big, t0), (true, None));
+        assert_eq!(b.take(100, t0), (false, None));
+        assert_eq!(b.take(50, t0 + Duration::from_secs(59)), (false, None));
+        assert_eq!(
+            b.take(100, t0 + LOG_BUDGET_WINDOW),
+            (true, Some(150)),
+            "a new minute"
+        );
+        assert_eq!(
+            b.take(100, t0 + LOG_BUDGET_WINDOW * 3),
+            (true, None),
+            "nothing was dropped in that one"
+        );
     }
 }
