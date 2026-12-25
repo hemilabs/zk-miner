@@ -3350,6 +3350,15 @@ pub fn worker_refusal(candidate: &Path) -> Option<String> {
 /// installed and run from, with what is there. Nothing for any other binary.
 #[cfg(windows)]
 fn sp1_server_paths(worker: &Path) -> Vec<PathBuf> {
+    sp1_server_paths_in(worker, dirs::home_dir().as_deref())
+}
+
+/// [`sp1_server_paths`] with the home `home`. Where `~/.sp1/bin` is not there yet (a first run),
+/// the nearest of `~/.sp1` and the home that is: the server is installed below it, at Medium,
+/// before it first runs, and what the miner makes there gets who may change it from there (a
+/// `~/.sp1` that is a junction to another drive is caught here, before anything is installed).
+#[cfg(windows)]
+fn sp1_server_paths_in(worker: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     let name = worker
         .file_name()
         .and_then(|n| n.to_str())
@@ -3380,11 +3389,16 @@ fn sp1_server_paths(worker: &Path) -> Vec<PathBuf> {
         found
     };
     let mut paths = worker.parent().map(servers_in).unwrap_or_default();
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home {
         let bin = home.join(".sp1").join("bin");
         if bin.is_dir() {
             paths.push(bin.clone());
             paths.extend(servers_in(&bin));
+        } else if let Some(nearest) = [home.join(".sp1"), home.to_path_buf()]
+            .into_iter()
+            .find(|path| std::fs::symlink_metadata(path).is_ok())
+        {
+            paths.push(nearest);
         }
     }
     paths
@@ -4987,5 +5001,45 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("Authenticated Users (S-1-5-11)"), "{why}");
+    }
+
+    /// Windows: before `~/.sp1/bin` is there (a first run), an SP1 worker brings the nearest of
+    /// `~/.sp1` and the home into its check, so a `~/.sp1` that is a junction to a directory others
+    /// can write refuses the worker before the server is installed through it.
+    #[cfg(windows)]
+    #[test]
+    fn a_first_run_checks_where_the_sp1_server_will_be_installed() {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("home");
+        let elsewhere = base.path().join("big-drive-sp1");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let worker = base.path().join("zkminer-prove-sp1.exe");
+        std::fs::write(&worker, b"MZ").unwrap();
+        // Nothing yet: the home itself.
+        assert!(sp1_server_paths_in(&worker, Some(&home)).contains(&home));
+        let out = std::process::Command::new("icacls")
+            .arg(&elsewhere)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let sp1 = home.join(".sp1");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&sp1)
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let paths = sp1_server_paths_in(&worker, Some(&home));
+        let why = zkminer_prover_protocol::trust::start_refusal(&sp1);
+        let _ = std::fs::remove_dir(&sp1);
+        assert!(paths.contains(&sp1), "{paths:?}");
+        // Whatever stands above the temporary directory on this host is not this test's.
+        if zkminer_prover_protocol::trust::start_refusal(&home).is_none() {
+            let why = why.expect("a ~/.sp1 that leads where others can write");
+            assert!(why.contains("Authenticated Users (S-1-5-11)"), "{why}");
+        }
     }
 }
