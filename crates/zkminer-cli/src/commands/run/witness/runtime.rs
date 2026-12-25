@@ -20,6 +20,10 @@
 //!   that exited on its own (a crash, an out-of-memory kill) is replaced by a new one, at once the
 //!   first time and after a growing wait when brokers keep exiting early; one the miner cut off
 //!   and killed for breaking a protocol is never replaced (serving stays off until a restart).
+//!   A broker self-test that failed only because an endpoint did not answer (after the broker
+//!   asked it three times) switches serving off like any other, but the self-tests run again
+//!   after 5 minutes (doubling up to the hour), not at the next hourly round; a wrong chain id,
+//!   a sandbox check or a floor check waits for the hourly round as before.
 //! - **Routing and single flight** ([`WitnessRuntime::route`]): one task per jobId, from the first
 //!   simulation to the terminal state; a job with a live verdict, or a pending or held claim of
 //!   ours, is not simulated again. A witness job this host does not serve is set aside by the brain
@@ -109,6 +113,7 @@ use zkminer_prover::engine::ProofOutput;
 use zkminer_prover_protocol::{WitnessProve, GUEST_EXIT_HALTED};
 use zkminer_tui::state::{LogLevel, MinerJobStatus, SharedState, TrackedJob};
 use zkminer_witness::bundle::{BundleV1, GuestExit, PinRecord, Po2Result};
+use zkminer_witness::ipc::SelfTestCheck;
 use zkminer_witness::verdict::{PostLockFailureClass, SkipReason, VerdictRecord};
 use zkminer_witness_broker::client::{ArtifactCharge, BrokerClient};
 use zkminer_witness_host::abort::{AbortReason, AbortToken};
@@ -170,6 +175,9 @@ const BROKER_STABLE_AFTER: Duration = SELF_TEST_EVERY;
 /// The wait before the second broker in a row that exited early is replaced; doubled for each one
 /// after it, up to [`SELF_TEST_EVERY`].
 const BROKER_RESTART_WAIT: Duration = Duration::from_secs(60);
+/// The wait before the self-tests run again after the broker's failed only because an endpoint did
+/// not answer; doubled for each such failure in a row, up to [`SELF_TEST_EVERY`].
+const ENDPOINT_RETRY_WAIT: Duration = Duration::from_secs(300);
 /// How often the configuration file is read again for `[witness] enabled` (the kill switch, §20.4).
 const CONFIG_CHECK_EVERY: Duration = Duration::from_secs(15);
 /// Bound on one self-test (sandbox or broker): one that does not finish is a failure, so a wedged
@@ -556,16 +564,77 @@ fn broker_restart_wait(early_exits: u32) -> Duration {
     }
 }
 
-/// The replacement of a broker that exited on its own. Never of one the miner cut off.
+/// How long until the self-tests run again after `unanswered` broker self-tests in a row before
+/// this one failed only because an endpoint did not answer: [`ENDPOINT_RETRY_WAIT`], doubling up
+/// to [`SELF_TEST_EVERY`]. An endpoint that is down for hours is then tested (and paged) hourly, as
+/// before; one that was throttled for a moment costs minutes of serving, not an hour.
+fn endpoint_retry_wait(unanswered: u32) -> Duration {
+    ENDPOINT_RETRY_WAIT
+        .saturating_mul(1u32 << unanswered.min(16))
+        .min(SELF_TEST_EVERY)
+}
+
+/// Whether every check that failed (and one did) says only that an endpoint did not answer: the
+/// sandbox, the floor, the connector and the chain ids the endpoints gave all passed.
+fn only_unanswered(checks: &[(SelfTestCheck, bool)]) -> bool {
+    let mut failed = checks.iter().filter(|(_, ok)| !ok).map(|(c, _)| *c);
+    let unanswered = |c: SelfTestCheck| {
+        matches!(
+            c,
+            SelfTestCheck::EndpointsReachable | SelfTestCheck::ArtifactEndpointReachable
+        )
+    };
+    failed.next().is_some_and(unanswered) && failed.all(unanswered)
+}
+
+/// Why the broker's self-test failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrokerTestFailure {
+    why: String,
+    /// Only because an endpoint did not answer ([`only_unanswered`]).
+    unanswered_only: bool,
+}
+
+/// What serving does sooner than the hourly round: the replacement of a broker that exited on its
+/// own (never of one the miner cut off), and the self-tests again after one that failed only
+/// because an endpoint did not answer.
 #[derive(Debug, Default)]
 struct BrokerRestarts {
     /// Brokers in a row that exited before they had run for [`BROKER_STABLE_AFTER`].
     early_exits: u32,
     /// When the next broker is started, while one is owed.
     due: Option<Instant>,
+    /// Broker self-tests in a row that failed only because an endpoint did not answer.
+    unanswered: u32,
+    /// When the self-tests run again ahead of the hourly round, after such a failure.
+    round_due: Option<Instant>,
 }
 
 impl BrokerRestarts {
+    /// The broker's self-test failed at `now` only because an endpoint did not answer: how long
+    /// until the self-tests run again.
+    fn endpoints_unanswered(&mut self, now: Instant) -> Duration {
+        let wait = endpoint_retry_wait(self.unanswered);
+        self.unanswered = self.unanswered.saturating_add(1);
+        self.round_due = Some(now + wait);
+        wait
+    }
+
+    /// The broker's self-test passed, or failed for another reason: the hourly round is next.
+    fn endpoints_settled(&mut self) {
+        self.unanswered = 0;
+        self.round_due = None;
+    }
+
+    /// Whether a round ahead of the hourly one is due at `now`; it is then no longer owed.
+    fn early_round(&mut self, now: Instant) -> bool {
+        let due = self.round_due.is_some_and(|at| now >= at);
+        if due {
+            self.round_due = None;
+        }
+        due
+    }
+
     /// A broker that had run for `ran` exited at `now`: how long until its replacement is started.
     fn exited(&mut self, ran: Duration, now: Instant) -> Duration {
         if ran >= BROKER_STABLE_AFTER {
@@ -1439,11 +1508,10 @@ impl WitnessRuntime {
         };
         let broker_client = broker.client.clone();
         let connector = broker.connector.clone();
-        if let Err(why) =
-            bounded_self_test("broker", broker_self_test(&broker_client, &connector)).await
-        {
-            return self.disable(why);
+        if let Err(failure) = broker_self_test(&broker_client, &connector).await {
+            return self.broker_test_failed(failure);
         }
+        lock(&self.restarts).endpoints_settled();
         if self.switched_off.load(Ordering::SeqCst) {
             tracing::warn!(
                 "witness serving did not start: [witness] enabled = false in the configuration now"
@@ -1615,13 +1683,33 @@ impl WitnessRuntime {
             if self.stopping() {
                 return;
             }
-            if Instant::now() >= round_due {
+            // The hourly round, or one owed sooner (an endpoint did not answer the last one).
+            let early = lock(&self.restarts).early_round(Instant::now());
+            if early || Instant::now() >= round_due {
                 self.self_test_round().await;
                 round_due = Instant::now() + SELF_TEST_EVERY;
             } else {
                 self.watch_broker().await;
             }
         }
+    }
+
+    /// Serving goes off for a failed broker self-test (paged, running simulations aborted). When
+    /// the only checks that failed say an endpoint did not answer, the self-tests run again after
+    /// [`endpoint_retry_wait`] instead of at the next hourly round: nothing is wrong with the
+    /// sandbox or the floor, and a provider that throttled one request is back in minutes.
+    fn broker_test_failed(&self, failure: BrokerTestFailure) {
+        if !failure.unanswered_only {
+            lock(&self.restarts).endpoints_settled();
+            return self.disable(failure.why);
+        }
+        let wait = lock(&self.restarts).endpoints_unanswered(Instant::now());
+        self.disable(format!(
+            "{}: an endpoint did not answer when asked three times (the sandbox and network-floor checks \
+             passed); the self-tests run again in {} min",
+            failure.why,
+            wait.as_secs() / 60
+        ));
     }
 
     /// The broker of `s` exited with `status` without being cut off: it ended on its own (a crash,
@@ -1701,6 +1789,8 @@ impl WitnessRuntime {
             let mut b = lock(&s.broker);
             (b.exited(), b.cut_off())
         };
+        // Set when the broker's self-test failed only because an endpoint did not answer.
+        let mut unanswered_only = false;
         let result = match exited {
             _ if cut_off => Err(
                 "the connector cut the broker off (it broke the connector protocol) and killed it"
@@ -1711,15 +1801,17 @@ impl WitnessRuntime {
                 self.broker_exited(&s, status);
                 return SelfTestRound::BrokerExited;
             }
-            None => match bounded_self_test("sandbox", self.sandbox_self_test(&s.probe_binary))
-                .await
-            {
-                Err(why) => Err(why),
-                Ok(()) => {
-                    bounded_self_test("broker", broker_self_test(&s.broker_client, &s.connector))
+            None => {
+                match bounded_self_test("sandbox", self.sandbox_self_test(&s.probe_binary)).await {
+                    Err(why) => Err(why),
+                    Ok(()) => broker_self_test(&s.broker_client, &s.connector)
                         .await
+                        .map_err(|failure| {
+                            unanswered_only = failure.unanswered_only;
+                            failure.why
+                        }),
                 }
-            },
+            }
         };
         // The execute worker's build again (its binary may have been replaced in place): new bundles
         // record it, and retained ones are revalidated against it.
@@ -1767,6 +1859,7 @@ impl WitnessRuntime {
         }
         match result {
             Ok(()) => {
+                lock(&self.restarts).endpoints_settled();
                 // Not over a kill switch thrown while the tests ran.
                 if !self.switched_off.load(Ordering::SeqCst)
                     && !self.enabled.swap(true, Ordering::SeqCst)
@@ -1776,8 +1869,15 @@ impl WitnessRuntime {
                 SelfTestRound::Passed
             }
             Err(why) => {
-                self.disable(why);
-                SelfTestRound::Failed
+                self.broker_test_failed(BrokerTestFailure {
+                    why,
+                    unanswered_only,
+                });
+                if unanswered_only {
+                    SelfTestRound::EndpointsUnanswered
+                } else {
+                    SelfTestRound::Failed
+                }
             }
         }
     }
@@ -8009,6 +8109,9 @@ enum SelfTestRound {
     BrokerExited,
     Passed,
     Failed,
+    /// Failed only because an endpoint did not answer the broker's self-test: serving went off
+    /// and the self-tests run again within minutes.
+    EndpointsUnanswered,
 }
 
 /// `[witness] enabled` as the configuration file at `path` says it now; an error when the file is gone
@@ -8041,21 +8144,37 @@ async fn bounded_self_test(
 }
 
 /// The broker's self-test from inside its sandbox and its connector's in this process (both must
-/// pass).
+/// pass), bounded by [`SELF_TEST_TIMEOUT`] as [`bounded_self_test`] bounds the sandbox's. A failure
+/// says whether it was only an endpoint that did not answer ([`only_unanswered`]); one that did
+/// not finish, or that the broker could not report, never is.
 async fn broker_self_test(
     client: &BrokerClient,
     connector: &Arc<zkminer_witness_broker::connector::Connector>,
-) -> Result<(), String> {
-    match zkminer_witness_host::broker_proc::self_test(client, connector).await {
-        Ok(r) if r.ok => Ok(()),
-        Ok(r) => Err(r
-            .checks
-            .iter()
-            .filter(|(_, ok)| !ok)
-            .map(|(c, _)| format!("{c:?}"))
-            .collect::<Vec<_>>()
-            .join(", ")),
-        Err(e) => Err(format!("{e}")),
+) -> Result<(), BrokerTestFailure> {
+    let failed = |why: String, unanswered_only| BrokerTestFailure {
+        why: format!("the broker self-test failed: {why}"),
+        unanswered_only,
+    };
+    let test = zkminer_witness_host::broker_proc::self_test(client, connector);
+    match tokio::time::timeout(SELF_TEST_TIMEOUT, test).await {
+        Ok(Ok(r)) if r.ok => Ok(()),
+        Ok(Ok(r)) => Err(failed(
+            r.checks
+                .iter()
+                .filter(|(_, ok)| !ok)
+                .map(|(c, _)| format!("{c:?}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            only_unanswered(&r.checks),
+        )),
+        Ok(Err(e)) => Err(failed(e.to_string(), false)),
+        Err(_) => Err(BrokerTestFailure {
+            why: format!(
+                "the broker self-test did not finish in {} s",
+                SELF_TEST_TIMEOUT.as_secs()
+            ),
+            unanswered_only: false,
+        }),
     }
 }
 
@@ -9048,6 +9167,79 @@ mod tests {
         // One that stayed up for the stable time starts over.
         assert_eq!(r.exited(BROKER_STABLE_AFTER, t0), Duration::ZERO);
         assert_eq!(r.exited(early, t0), Duration::from_secs(60));
+    }
+
+    /// One `eth_chainId` that an endpoint did not answer at the hourly self-test switched all
+    /// witness serving off until the next hourly round. When that is all that failed, the
+    /// self-tests run again after 5 minutes (doubling up to the hour); any other failed check, a
+    /// wrong chain id among them, waits for the hourly round as before.
+    #[tokio::test]
+    async fn a_self_test_that_only_found_an_endpoint_silent_runs_again_within_minutes() {
+        use SelfTestCheck::*;
+        let passed = [(LoopbackDenied, true), (SeccompActive, true)];
+        let with = |failed: &[SelfTestCheck]| {
+            let mut c = passed.to_vec();
+            c.extend(failed.iter().map(|f| (*f, false)));
+            c.push((ConnectorRefusesBadIndex, true));
+            c
+        };
+        assert!(only_unanswered(&with(&[EndpointsReachable])));
+        assert!(only_unanswered(&with(&[ArtifactEndpointReachable])));
+        assert!(only_unanswered(&with(&[
+            EndpointsReachable,
+            ArtifactEndpointReachable
+        ])));
+        assert!(!only_unanswered(&with(&[])), "nothing failed");
+        for other in [
+            EndpointsChainId,
+            ArtifactEndpointChainId,
+            SeccompActive,
+            LandlockActive,
+            LoopbackDenied,
+            RoleEntriesPublic,
+            ConnectedPrefixDenied,
+            SocketOptionsDenied,
+            ConnectorRefusesPrivate,
+        ] {
+            assert!(!only_unanswered(&with(&[other])), "{other:?}");
+            assert!(
+                !only_unanswered(&with(&[EndpointsReachable, other])),
+                "{other:?} beside a silent endpoint"
+            );
+        }
+        assert_eq!(
+            (0..6)
+                .map(|n| endpoint_retry_wait(n).as_secs() / 60)
+                .collect::<Vec<_>>(),
+            vec![5, 10, 20, 40, 60, 60]
+        );
+        assert_eq!(endpoint_retry_wait(u32::MAX), SELF_TEST_EVERY);
+
+        let (rt, _s) = test_runtime(false).await;
+        rt.enabled.store(true, Ordering::SeqCst);
+        let failure = |unanswered_only| BrokerTestFailure {
+            why: "the broker self-test failed: EndpointsReachable".into(),
+            unanswered_only,
+        };
+        let t0 = Instant::now();
+        rt.broker_test_failed(failure(true));
+        assert!(
+            !rt.enabled.load(Ordering::SeqCst),
+            "serving is off meanwhile"
+        );
+        let due = lock(&rt.restarts).round_due.expect("a round is owed");
+        assert!(due >= t0 + ENDPOINT_RETRY_WAIT && due < t0 + ENDPOINT_RETRY_WAIT * 2);
+        assert!(!lock(&rt.restarts).early_round(t0), "not yet");
+        assert!(lock(&rt.restarts).early_round(due), "then, once");
+        assert!(!lock(&rt.restarts).early_round(due));
+        // Still silent at the next round: twice as long.
+        rt.broker_test_failed(failure(true));
+        let due = lock(&rt.restarts).round_due.unwrap();
+        assert!(due >= t0 + ENDPOINT_RETRY_WAIT * 2);
+        // Another kind of failure, or a pass, goes back to the hourly round.
+        rt.broker_test_failed(failure(false));
+        assert!(lock(&rt.restarts).round_due.is_none());
+        assert_eq!(lock(&rt.restarts).unanswered, 0);
     }
 
     /// The look between rounds starts the broker that is owed once its wait is over, and not

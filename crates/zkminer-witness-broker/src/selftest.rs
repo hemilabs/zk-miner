@@ -4,6 +4,16 @@
 //! explicit `cidrs` host route or the URL's IP literal; never a DNS answer) — and the artifact and
 //! `evm-rpc` endpoints answer with their configured chain ids.
 //!
+//! **Endpoints that do not answer.** An endpoint is asked for its chain id up to three times
+//! ([`probe_chain_id`]), all endpoints at once and within [`PROBE_BUDGET`]: one 429, one timeout
+//! or one dropped connection at the moment of the test is not an endpoint that is down. What it
+//! answered is reported apart from whether it answered: a **wrong** chain id fails
+//! [`SelfTestCheck::EndpointsChainId`] or [`SelfTestCheck::ArtifactEndpointChainId`] at once (never
+//! asked again: the endpoint serves another chain), no answer after three tries fails
+//! [`SelfTestCheck::EndpointsReachable`] or [`SelfTestCheck::ArtifactEndpointReachable`]. The
+//! miner switches serving off on either, and runs the self-test again within minutes, not an
+//! hour, when the reachability checks were the only ones that failed.
+//!
 //! A role prefix that is not a host route and covers a probe address fails the check whoever
 //! configured it (`0.0.0.0/0`, `10.0.0.0/8`, `::ffff:127.0.0.0/104`, which is `127.0.0.0/8`): local
 //! nodes are configured as host routes. Only in developer mode can an operator have configured a
@@ -49,6 +59,67 @@ use crate::config::mask;
 use crate::egress::{Admit, EgressPolicy, NetMode, Prefix};
 use crate::jsonrpc::RpcClient;
 use crate::lanes::WaitFlag;
+
+/// How long the self-test asks the endpoints for their chain ids, every try and pause included:
+/// well inside the miner's bound on the whole self-test (120 s).
+pub(crate) const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+/// The pauses before an endpoint that did not answer is asked a second and a third time.
+pub(crate) const PROBE_PAUSES: [std::time::Duration; 2] = [
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(5),
+];
+
+/// What asking an endpoint for its chain id found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// Its configured chain id.
+    Right,
+    /// Another chain's id.
+    Wrong,
+    /// No chain id: a transport error, a timeout, a non-2xx status, a JSON-RPC error or a body
+    /// that is no answer, each time it was asked.
+    Unanswered,
+}
+
+/// Asks `ep` for its chain id until it gives one, up to three times ([`PROBE_PAUSES`]) and never
+/// past `deadline`. A chain id other than `want` is final at once.
+async fn probe_chain_id(
+    ep: &crate::net::Endpoint,
+    want: u64,
+    ids: &AtomicU64,
+    wait: &WaitFlag,
+    deadline: tokio::time::Instant,
+) -> Probe {
+    let mut pauses = PROBE_PAUSES.iter();
+    loop {
+        let rpc = RpcClient {
+            ep,
+            held: true,
+            ids,
+            wait,
+        };
+        match tokio::time::timeout_at(deadline, rpc.chain_id()).await {
+            Ok(Ok(got)) if got == want => return Probe::Right,
+            Ok(Ok(got)) => {
+                tracing::error!(endpoint = %ep.alias(), got, want, "self-test: the endpoint serves another chain");
+                return Probe::Wrong;
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(endpoint = %ep.alias(), error = %ep.redact(&e.to_string()), "self-test: no chain id from the endpoint")
+            }
+            Err(_) => {
+                tracing::warn!(endpoint = %ep.alias(), "self-test: no chain id from the endpoint in the time the self-test has");
+                return Probe::Unanswered;
+            }
+        }
+        match pauses.next() {
+            Some(pause) if tokio::time::Instant::now() + *pause < deadline => {
+                tokio::time::sleep(*pause).await
+            }
+            _ => return Probe::Unanswered,
+        }
+    }
+}
 
 const LOOPBACK: [&str; 2] = ["127.0.0.1", "::1"];
 const METADATA: [&str; 2] = ["169.254.169.254", "fd00:ec2::254"];
@@ -128,41 +199,43 @@ pub(crate) async fn run(b: &Broker) -> ControlResponse {
         }
         checks.push((SelfTestCheck::RoleEntriesPublic, bad.is_none()));
     }
+    // Every endpoint at once, each asked up to three times: what it answered and whether it
+    // answered are separate checks (see the module doc).
     let ids = AtomicU64::new(1);
     let wait = WaitFlag::default();
-    if let Some(ep) = b.artifacts.endpoint() {
-        let got = RpcClient {
-            ep,
-            held: true,
-            ids: &ids,
-            wait: &wait,
+    let deadline = tokio::time::Instant::now() + PROBE_BUDGET;
+    let artifact = async {
+        match b.artifacts.endpoint() {
+            Some(ep) => {
+                Some(probe_chain_id(ep, b.artifacts.chain_id(), &ids, &wait, deadline).await)
+            }
+            None => None,
         }
-        .chain_id()
-        .await;
+    };
+    let evm = futures::future::join_all(
+        b.evm
+            .iter()
+            .map(|e| probe_chain_id(&e.ep, e.info.chain_id, &ids, &wait, deadline)),
+    );
+    let (artifact, evm) = tokio::join!(artifact, evm);
+    if let Some(probe) = artifact {
         checks.push((
             SelfTestCheck::ArtifactEndpointChainId,
-            got == Ok(b.artifacts.chain_id()),
+            probe != Probe::Wrong,
+        ));
+        checks.push((
+            SelfTestCheck::ArtifactEndpointReachable,
+            probe != Probe::Unanswered,
         ));
     }
-    if !b.evm.is_empty() {
-        let answers = futures::future::join_all(b.evm.iter().map(|e| {
-            let (ids, wait) = (&ids, &wait);
-            async move {
-                RpcClient {
-                    ep: &e.ep,
-                    held: true,
-                    ids,
-                    wait,
-                }
-                .chain_id()
-                .await
-                    == Ok(e.info.chain_id)
-            }
-        }))
-        .await;
+    if !evm.is_empty() {
         checks.push((
             SelfTestCheck::EndpointsReachable,
-            answers.into_iter().all(|ok| ok),
+            evm.iter().all(|p| *p != Probe::Unanswered),
+        ));
+        checks.push((
+            SelfTestCheck::EndpointsChainId,
+            evm.iter().all(|p| *p != Probe::Wrong),
         ));
     }
     // The sandbox as this process sees it. Unreadable secrets are proven by the sandbox crate's

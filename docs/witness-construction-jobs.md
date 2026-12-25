@@ -1116,6 +1116,10 @@ Each property has a mechanism; none is assumed.
   address (public mode) and a malformed request; `/proc/self/status` shows `Seccomp: 2` and `NoNewPrivs: 1`; the cgroup limits
   apply. Each run is bounded (120 s; one that does not finish fails) and serving starts in the
   background. Any failure disables witness serving (`PAGE: WITNESS-DISABLED`); inline jobs are unaffected.
+  The broker also asks each endpoint for its chain id, up to three times within 60 s: a wrong
+  chain id fails like any other check; when the only failure is an endpoint that did not answer,
+  serving is off too, but the self-tests run again after 5 minutes (doubling up to the hourly
+  round) instead of an hour later.
   Never run with a weaker sandbox.
 - **`[witness] enabled` defaults to false.** Enabling it requires a passing self-test, a persistent
   quota'd retention store (§15.1), at least one provisioned capability, and an unexpired

@@ -472,8 +472,18 @@ pub enum SelfTestCheck {
     Rfc1918Denied,
     OwnAddressDenied,
     ConnectedPrefixDenied,
+    /// Every `evm-rpc` endpoint answered `eth_chainId` (asked up to three times): `false` says an
+    /// endpoint did not answer, nothing about what the floor or the sandbox let through. A wrong
+    /// answer is [`SelfTestCheck::EndpointsChainId`]'s.
     EndpointsReachable,
+    /// The artifact endpoint did not answer `eth_chainId` with another chain's id (`true` too
+    /// when it did not answer at all: that is [`SelfTestCheck::ArtifactEndpointReachable`]'s).
     ArtifactEndpointChainId,
+    /// No `evm-rpc` endpoint answered `eth_chainId` with another chain's id than its configured
+    /// one.
+    EndpointsChainId,
+    /// The artifact endpoint answered `eth_chainId` (asked up to three times).
+    ArtifactEndpointReachable,
     /// Public mode only: every prefix of every role entry the floor admits (configured or from a
     /// DNS answer) is entirely global and reaches none of the host's addresses, its connected
     /// prefixes, the deny CIDRs or a DNS server.

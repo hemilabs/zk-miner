@@ -922,6 +922,13 @@ no second one):
   cannot (its sandbox denies netlink), so its second-layer check judges by those prefixes alone,
   which refuse every route off the default path, every destination rule's prefix and every local
   route whole — at least what the miner's prefix model refuses.
+- **Endpoints that do not answer the self-test.** The broker asks every endpoint for its chain id
+  up to three times. An endpoint that gives another chain's id fails the self-test at once and
+  serving stays off until the next hourly round. One that gives no answer (a 429, a timeout, a
+  provider outage) also switches serving off (`PAGE: WITNESS-DISABLED`), but when that is the
+  only failed check the self-tests run again after 5 minutes (then 10, 20, 40, and hourly), so a
+  throttled provider does not cost an hour of witness serving. Every sandbox and network-floor
+  check is as before: any failure keeps serving off until a round passes.
 - **The self-test** (at startup and hourly) also checks, from inside the sandboxed broker, that
   `socket(AF_INET/AF_INET6)` fails and `connect`, `bind`, `listen` and `accept4` fail with the
   filter's `EPERM`, that every re-routing socket option fails with `EPERM` on fd -1 and on a
