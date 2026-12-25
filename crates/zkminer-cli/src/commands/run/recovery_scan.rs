@@ -114,11 +114,13 @@ impl RecoveryScan {
         [before, after]
     }
 
-    /// Note the jobs a part of the window held (`ids`), and that the part is read.
+    /// Note the jobs a part of the window held (`ids`, in the order of their claims), and that the
+    /// part is read. Newest first within the part too, as the parts are read: a lock still held is
+    /// among the recent claims, and a pass takes only the first [`BACKLOG_IDS_PER_PASS`].
     pub(super) fn note_slice(&mut self, ids: Vec<B256>) {
         let known = &self.known;
         self.unread
-            .extend(ids.into_iter().filter(|id| !known.contains(id)));
+            .extend(ids.into_iter().rev().filter(|id| !known.contains(id)));
         self.backlog = self.backlog.and_then(ScanBacklog::after_slice);
     }
 
@@ -176,6 +178,18 @@ pub(super) fn forget(journal: &super::SharedJournal, ids: &[B256]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Within a part of the window the newest claims are handed to a pass first.
+    #[test]
+    fn within_a_part_the_newest_claims_go_first() {
+        let mut scan = RecoveryScan::at_start(1_000, 5_000);
+        let ids: Vec<B256> = (1..=3u8).map(B256::repeat_byte).collect();
+        scan.note_slice(ids.clone());
+        assert_eq!(
+            scan.unread.iter().copied().collect::<Vec<_>>(),
+            ids.into_iter().rev().collect::<Vec<_>>()
+        );
+    }
 
     /// The incremental scan is read in two parts around the start head, so that a claim made while
     /// this run ran is told from an earlier one.
