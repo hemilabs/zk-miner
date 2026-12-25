@@ -979,11 +979,16 @@ escape its executor:
   one Low worker from another (they are all the user at Low), so a directory per job cannot be
   kept from the others. A link planted there is removed as itself when the directory is emptied. Reach the GPU driver's kernel
   interface. End and wait for any process of the user's that carries no label of its own: the user's
-  other programs, and the terminal program around the miner's console host when there is one
-  (Windows Terminal; a classic console window is the host itself, which is labelled). With that
-  terminal ended, the miner either gets the close event of a closed window, and stops as then
-  (keep-locks: start it again soon), or gets none and carries on without its dashboard, as above.
-  Read those processes' command lines: nothing the miner starts (workers, the SP1 install step, the
+  other programs. The program that started the miner's console host (the terminal program: Windows
+  Terminal, an editor's terminal, an SSH session's host; for a classic console window, the program
+  that opened it) and, under a service, the service host that started the miner (NSSM) get the
+  console host's label at start too, where this account may (a warning, for a service a page,
+  `SERVICE-HOST-UNPROTECTED`, where it may not, as for an SSH server's host of another account): no
+  Low process can open them then, for as long as they run, the miner's run or not; nothing else
+  about them changes. A terminal ended anyway closes the console: the miner then gets the close
+  event of a closed window and stops as then (keep-locks, releasing first the locks too close to
+  keep: start it again soon), or gets none and carries on without its dashboard, as above. Read
+  those processes' command lines: nothing the miner starts (workers, the SP1 install step, the
   broker) is given a secret on its command line, only through its environment or a file, and no
   option may ever pass one that way; give none to another program so either. It shares the
   operator's desktop: its job keeps it from switching desktops, the clipboard and other processes'

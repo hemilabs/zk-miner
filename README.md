@@ -1313,22 +1313,23 @@ Worth knowing:
   that can no longer draw (its console's host process was ended, which sends no event, or it
   failed) does not stop the miner on Windows: it carries on without it as a headless miner would,
   mining and driving its locks, and pages `DASHBOARD-GONE`; stop it with `zkminer stop`. With
-  Low-integrity workers the miner labels its console's host as it labels itself, so that no worker
-  can end it. A classic console window (Console Host) holds a program's output while a selection
-  is open, and one click in the window opens one: the miner turns QuickEdit off while it runs and
-  puts it back as it exits. On any OS a console that takes no output (the Pause key, Ctrl+S, a
-  pipe nobody reads) costs only console lines: the miner writes them from a thread of its own,
-  drops what does not fit in its queue, says how many once output flows again, and its log files
-  keep everything. Signing out, restarting or shutting Windows down ends the miner without warning
-  (Windows does not tell a program that loads its graphics libraries, as the miner does, that it
-  is shutting down): it releases nothing, its locks stay in the journal, and a proof it was in the
-  middle of counts as an interrupted one. Windows Update restarts a PC by itself. Nothing starts
-  the miner again unless you set that up: run it as the service below (it starts at boot, before
-  anyone signs in), or start it again yourself by the time `zkminer status` prints. A restart of
-  Windows does not wait for a service's drain either: the service is ended seconds after it is
-  asked to stop, with its locks kept. Before a restart you choose, `zkminer stop --keep-locks
-  --wait`. To be told when no miner is running with locks held, schedule `zkminer status` (exit
-  status 2) every few minutes; the event-log alert cannot say it.
+  Low-integrity workers the miner labels its console's host, and the terminal program that started
+  it (as a service, the service host that started the miner), as it labels itself, so that no
+  worker can end them. A classic console window (Console Host) holds a program's output while a
+  selection is open, and one click in the window opens one: the miner turns QuickEdit off while it
+  runs and puts it back as it exits. On any OS a console that takes no output (the Pause key,
+  Ctrl+S, a pipe nobody reads) costs only console lines: the miner writes them from a thread of
+  its own, drops what does not fit in its queue, says how many once output flows again, and its
+  log files keep everything. Signing out, restarting or shutting Windows down ends the miner
+  without warning (Windows does not tell a program that loads its graphics libraries, as the miner
+  does, that it is shutting down): it releases nothing, its locks stay in the journal, and a proof
+  it was in the middle of counts as an interrupted one. Windows Update restarts a PC by itself.
+  Nothing starts the miner again unless you set that up: run it as the service below (it starts at
+  boot, before anyone signs in), or start it again yourself by the time `zkminer status` prints. A
+  restart of Windows does not wait for a service's drain either: the service is ended seconds
+  after it is asked to stop, with its locks kept. Before a restart you choose, `zkminer stop
+  --keep-locks --wait`. To be told when no miner is running with locks held, schedule `zkminer
+  status` (exit status 2) every few minutes; the event-log alert cannot say it.
 
   Exit status 75 means it stopped with locks still held (or by keep-locks): start it again
   well before their deadlines. A miner killed outright (SIGKILL) picks its locks up the same way.
@@ -1506,12 +1507,12 @@ Worth knowing:
   is found when a program below it is to be started, which is then refused with the `icacls ...
   /setintegritylevel (OI)(CI)M` command that resets it. Either way replace the programs in it from
   the release. Low workers can also end your other programs and read their command lines (pass no
-  secret to a program on its command line), Windows Terminal around the miner's console included
-  (the miner then stops as when its window is closed, or carries on without its dashboard), and
-  they share your desktop: they can open windows that look like any other and, per Windows'
-  documentation, read the keyboard's state. Never type a key or a password into a window that
-  appears while the miner mines; a miner run as a service is not on your desktop. It fails closed:
-  a worker that cannot
+  secret to a program on its command line); the miner labels the terminal program around its
+  console (and, as a service, the service host) as it labels itself where it may, and one ended
+  anyway stops the miner as a closed window does. And they share your desktop: they can open
+  windows that look like any other and, per Windows' documentation, read the keyboard's state.
+  Never type a key or a password into a window that appears while the miner mines; a miner run as
+  a service is not on your desktop. It fails closed: a worker that cannot
   start at Low is never started at Medium instead; its slot proves nothing, with `PAGE:
   LOW-IL-WORKER-FAILED` naming the worker binary and its last words (`PAGE: LOW-IL-WARMUP-FAILED`
   for one whose warm-up fails), and the miner tries it again at Low with back-off. A job whose

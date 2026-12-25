@@ -516,16 +516,6 @@ pub enum ConsoleHost {
 /// started for it. `None` for a process with no console.
 fn console_host_pid(process: Handle) -> io::Result<Option<u32>> {
     const PROCESS_CONSOLE_HOST_PROCESS: u32 = 49;
-    #[link(name = "ntdll")]
-    extern "system" {
-        fn NtQueryInformationProcess(
-            process: Handle,
-            class: u32,
-            info: *mut c_void,
-            length: u32,
-            returned: *mut u32,
-        ) -> i32;
-    }
     let mut host = 0usize;
     // SAFETY: a process handle and a pointer-sized out value, which is what this class answers.
     let status = unsafe {
@@ -542,6 +532,51 @@ fn console_host_pid(process: Handle) -> io::Result<Option<u32>> {
     }
     // The low two bits are flags, not part of the pid (a pid is a multiple of four).
     Ok(u32::try_from(host & !3).ok().filter(|pid| *pid != 0))
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationProcess(
+        process: Handle,
+        class: u32,
+        info: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+/// `PROCESS_BASIC_INFORMATION` (winternl.h).
+#[repr(C)]
+struct ProcessBasicInformation {
+    exit_status: i32,
+    peb: *mut c_void,
+    affinity: usize,
+    base_priority: i32,
+    pid: usize,
+    parent_pid: usize,
+}
+
+/// The pid Windows recorded as the parent of `process` (a handle with
+/// `PROCESS_QUERY_LIMITED_INFORMATION`, or the pseudo-handle): the process that started it, which
+/// may have ended since, its pid gone to another (see [`label_owner`]).
+fn parent_pid(process: Handle) -> io::Result<u32> {
+    const PROCESS_BASIC_INFORMATION: u32 = 0;
+    // SAFETY: all-zero is a valid value of this plain structure.
+    let mut info: ProcessBasicInformation = unsafe { std::mem::zeroed() };
+    // SAFETY: a process handle and the structure this class answers, of its own size.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process,
+            PROCESS_BASIC_INFORMATION,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!("status {:#010x}", status as u32)));
+    }
+    u32::try_from(info.parent_pid).map_err(|_| io::Error::other("a parent pid out of range"))
 }
 
 /// The process `pid`, opened for `access`.
@@ -619,12 +654,18 @@ fn label_console_host(process: Handle, pid: u32) -> Result<(), String> {
     if console_host_pid(process).ok().flatten() != Some(pid) {
         return Err("the console moved to another host while this one was being labelled".into());
     }
+    label_open_process(host.as_raw_handle())
+}
+
+/// Give the process `process` is open on (with `READ_CONTROL` and `WRITE_OWNER`) the console host's
+/// label ([`console_host_label`]) and read it back; why it does not carry it, otherwise.
+fn label_open_process(process: Handle) -> Result<(), String> {
     let read = || {
-        process_security(host.as_raw_handle(), LABEL_SECURITY_INFORMATION)
+        process_security(process, LABEL_SECURITY_INFORMATION)
             .map_err(|e| format!("its label could not be read ({e})"))
     };
     let label = Descriptor::from_sddl(&console_host_label(&read()?)).map_err(|e| e.to_string())?;
-    set_security(host.as_raw_handle(), LABEL_SECURITY_INFORMATION, label.0)
+    set_security(process, LABEL_SECURITY_INFORMATION, label.0)
         .map_err(|e| format!("its label could not be set ({e})"))?;
     let now = read()?;
     // As for a file: no-write-up, no-read-up and no-execute-up, at Medium or above.
@@ -632,6 +673,38 @@ fn label_console_host(process: Handle, pid: u32) -> Result<(), String> {
         return Err(format!("the label did not take (it reads {now})"));
     }
     Ok(())
+}
+
+/// Label the process `pid` that started the process `child` is open on (its recorded parent, with
+/// `PROCESS_QUERY_LIMITED_INFORMATION`) as the console host is: `Ok(true)` once it carries the label,
+/// `Ok(false)` with nothing to label (no parent, this process, one that has ended, or a pid
+/// another process took since: one created after `child`), why not otherwise (another account's,
+/// an elevated one). The label only: its DACL and owner are left as they are.
+fn label_owner(child: Handle, pid: u32) -> Result<bool, String> {
+    // SAFETY: a plain kernel32 call.
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return Ok(false);
+    }
+    let owner = match open_pid(
+        pid,
+        READ_CONTROL_RIGHT | WRITE_OWNER | PROCESS_QUERY_LIMITED_INFORMATION,
+    ) {
+        Ok(owner) => owner,
+        // Gone: nothing to label.
+        Err(e) if e.raw_os_error() == Some(87) => return Ok(false),
+        Err(e) => return Err(format!("this account may not change its label ({e})")),
+    };
+    // The handle keeps the pid from going to another process from here on; one already taken by a
+    // later process is told by its start.
+    match (
+        crate::memory::handle_starttime(owner.as_raw_handle()),
+        crate::memory::handle_starttime(child),
+    ) {
+        (Some(owner_start), Some(child_start)) if owner_start <= child_start => {}
+        (Some(_), Some(_)) => return Ok(false),
+        _ => return Err("its start time could not be read".into()),
+    }
+    label_open_process(owner.as_raw_handle()).map(|()| true)
 }
 
 /// [`protect_console_host`] for the console host of `process` (a handle with
@@ -661,9 +734,11 @@ pub fn protect_console_host() {
         return;
     }
     // SAFETY: the pseudo-handle of this process.
-    if let ConsoleHost::Unprotected(pid, why) =
-        protect_console_host_of(unsafe { GetCurrentProcess() })
-    {
+    let host = protect_console_host_of(unsafe { GetCurrentProcess() });
+    if let ConsoleHost::Labelled(pid) | ConsoleHost::Unprotected(Some(pid), _) = host {
+        protect_terminal(pid);
+    }
+    if let ConsoleHost::Unprotected(pid, why) = host {
         let pid = pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default();
         // A service's console is nobody's to look at, and doctor checks only its own terminal:
         // there it is a page.
@@ -685,6 +760,66 @@ pub fn protect_console_host() {
                  it is run in)"
             );
         }
+    }
+}
+
+/// The terminal around the console whose host is `host`: the process that started the host. For
+/// a terminal program's console (Windows Terminal, an editor's terminal, an SSH session's) that is
+/// the terminal program, and ending it closes the console, which stops the miner as a closed
+/// window does (a keep-locks stop, ended by Windows seconds later); for a classic console window,
+/// the program that opened it (the shell, or the miner itself). Labelled as the host is, where
+/// this account may: Low-integrity processes then can no longer open it at all (to end it, wait
+/// for it or query it) for as long as it runs, the miner's run or not; nothing else about it, nor
+/// its other tabs, changes. One it may not label is warned of.
+fn protect_terminal(host: u32) {
+    let Ok(host) = open_pid(host, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        return;
+    };
+    let Ok(owner) = parent_pid(host.as_raw_handle()) else {
+        return;
+    };
+    match label_owner(host.as_raw_handle(), owner) {
+        Ok(true) => tracing::info!(
+            "the terminal program around the miner's console (pid {owner}) is closed to \
+             Low-integrity workers"
+        ),
+        Ok(false) => {}
+        Err(why) => tracing::warn!(
+            "the terminal program around the miner's console (pid {owner}) is not closed to \
+             Low-integrity workers: {why}. A requester's guest that broke out of a worker could \
+             end it, which closes the console: the miner then stops as when its window is closed, \
+             and nothing starts it again. Run an unattended miner as a service (README: Windows \
+             service)"
+        ),
+    }
+}
+
+/// For `zkminer run` under a service logon, with Low workers: the process that started the miner
+/// (the service wrapper, NSSM) gets the console host's label, where this account may. A Low worker
+/// could otherwise end it, and with it the service: nothing then stops or restarts the miner as
+/// the service. Low-integrity processes can no longer open it at all for as long as it runs; nothing
+/// else about it changes. One that cannot be labelled is paged.
+pub fn protect_service_host() {
+    if !low_il_workers() || !crate::windows_account::is_service_logon().unwrap_or(false) {
+        return;
+    }
+    // SAFETY: the pseudo-handle of this process.
+    let me = unsafe { GetCurrentProcess() };
+    let Ok(host) = parent_pid(me) else {
+        return;
+    };
+    match label_owner(me, host) {
+        Ok(true) => tracing::info!(
+            "the service host that started the miner (pid {host}) is closed to Low-integrity \
+             workers"
+        ),
+        Ok(false) => {}
+        Err(why) => tracing::error!(
+            "PAGE: SERVICE-HOST-UNPROTECTED — the service host that started the miner (pid {host}) \
+             is not closed to Low-integrity workers: {why}. A requester's guest that broke out of a \
+             worker could end it, and the service with it. Run the service wrapper as the miner's \
+             own dedicated account (README: Windows service)"
+        ),
     }
 }
 
@@ -4130,6 +4265,49 @@ mod tests {
         assert_eq!(owner_and_dacl(), as_it_was);
         assert!(running(&by_medium), "the console host ended");
         assert!(running(&child.0), "the console host's client ended");
+    }
+
+    /// The process that started another (the terminal around the miner's console, a service's
+    /// wrapper) is labelled as the console host is: a Low process (a worker) can end it before,
+    /// and not after. Only one started before the process it started (a pid a later process took
+    /// since is that one's), never this process, and one that has ended is nothing to label.
+    #[test]
+    fn the_process_that_started_the_console_is_labelled_too() {
+        let spawn = || {
+            std::process::Command::new("cmd")
+                .args(["/c", "set /p X="])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut older = spawn();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut younger = spawn();
+        assert_eq!(
+            parent_pid(younger.as_raw_handle()).unwrap(),
+            std::process::id()
+        );
+        assert_eq!(label_owner(older.as_raw_handle(), younger.id()), Ok(false));
+        assert_eq!(
+            label_owner(younger.as_raw_handle(), std::process::id()),
+            Ok(false)
+        );
+        let before = low_probe(older.id());
+        assert!(before.contains("OPEN TERMINATE Ok(())"), "{before}");
+        assert_eq!(label_owner(younger.as_raw_handle(), older.id()), Ok(true));
+        let after = low_probe(older.id());
+        assert!(
+            after.contains(&format!("OPEN TERMINATE Err({ERROR_ACCESS_DENIED})")),
+            "{after}"
+        );
+        let older_pid = older.id();
+        let _ = older.kill();
+        let _ = older.wait();
+        drop(older);
+        assert_eq!(label_owner(younger.as_raw_handle(), older_pid), Ok(false));
+        let _ = younger.kill();
+        let _ = younger.wait();
     }
 
     /// A process without a console has no console host, and nothing is labelled for it; the label

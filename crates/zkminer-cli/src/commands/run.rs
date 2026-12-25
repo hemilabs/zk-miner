@@ -5720,6 +5720,9 @@ pub async fn run(
     // miner is, so that no worker can end it and the terminal with it (a warning if it cannot be).
     #[cfg(windows)]
     zkminer_prover::windows_sandbox::protect_console_host();
+    // And under a service, the service host that started it (NSSM), which a worker could end.
+    #[cfg(windows)]
+    zkminer_prover::windows_sandbox::protect_service_host();
     // Windows, as a service: a password that can expire fails a later start's logon (OJ-1).
     #[cfg(windows)]
     if zkminer_prover::windows_account::is_service_logon().unwrap_or(false) {
