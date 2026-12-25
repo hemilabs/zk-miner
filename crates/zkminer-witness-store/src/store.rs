@@ -43,11 +43,21 @@ pub(crate) const BUNDLE_MAX_INODES: u64 = 6;
 /// walks and listings share ([`Walk`]): [`MAX_WALK_DEPTH`] levels, and about three readings of a
 /// store at its inode quota (a scan reads every entry for the usage, then the pins and the bundle
 /// tree again), with room for what admission never refuses (pins, post-lock verdicts, a held
-/// lock's re-versions). Sized from the store's own quota alone, so a small store has a small bound;
-/// with the name bound of each listing ([`crate::fsutil::MAX_NAME_LEN`]) another writer cannot
-/// make a scan, which holds the store's lock, read or hold more than a full store would.
-pub(crate) fn walk_of(opts: &StoreOptions) -> Walk {
-    let entries = opts.quota_inodes.saturating_mul(3).saturating_add(1 << 16);
+/// lock's re-versions). Sized from the store's own quota, or from `held` (the inodes the store held
+/// when its caller last had it open, [`Store::open_holding`]) where that is more, so a store whose
+/// quota was lowered below what it holds still opens and is evicted down; never from what is on
+/// disk, which another writer could inflate. With the name bound of each listing
+/// ([`crate::fsutil::MAX_NAME_LEN`]) another writer cannot make a scan, which holds the store's
+/// lock, read or hold more than a store at that size would.
+pub(crate) fn walk_of(opts: &StoreOptions, held: u64) -> Walk {
+    let slack: u64 = 1 << 16;
+    #[cfg(test)]
+    let slack = SCAN_SLACK.with(|c| c.get()).unwrap_or(slack);
+    let entries = opts
+        .quota_inodes
+        .max(held)
+        .saturating_mul(3)
+        .saturating_add(slack);
     #[cfg(test)]
     let entries = SCAN_ENTRIES.with(|c| c.get()).unwrap_or(entries);
     Walk {
@@ -61,6 +71,9 @@ thread_local! {
     /// Tests: the entries one open or scan may read, in place of [`walk_of`]'s (which no test
     /// could reach without millions of entries). Set per test thread, as the fault seam is.
     pub(crate) static SCAN_ENTRIES: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+    /// Tests: the room [`walk_of`] adds for what admission never refuses, in place of 64 Ki.
+    pub(crate) static SCAN_SLACK: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -559,6 +572,8 @@ pub(crate) struct Inner {
     /// Holds the exclusive `flock` on `<root>/.lock` until the last reference is dropped.
     _lock: File,
     pub opts: StoreOptions,
+    /// What the caller said the store held when it opened it ([`Store::open_holding`]).
+    held_at_open: u64,
     pub identity: StoreIdentity,
     pub open_report: OpenReport,
     poisoned: AtomicBool,
@@ -613,7 +628,13 @@ impl Inner {
 
     /// [`walk_of`] this store's options: a fresh budget.
     pub(crate) fn walk_bounds(&self) -> Walk {
-        walk_of(&self.opts)
+        walk_of(&self.opts, self.held_at_open)
+    }
+
+    /// The inode quota is passed, or has no room left for one more bundle's entries: eviction makes
+    /// room in inodes too, so a store over a lowered quota comes back under it.
+    pub(crate) fn short_of_inodes(&self, st: &State) -> bool {
+        st.total().inodes.saturating_add(BUNDLE_MAX_INODES) > self.opts.quota_inodes
     }
 
     /// The store can be used: not poisoned, and the root path still names the directory that was
@@ -1545,14 +1566,33 @@ impl Store {
         identity: &ExpectedIdentity,
         opts: StoreOptions,
     ) -> Result<Store, StoreError> {
+        Store::open_holding(root, identity, opts, 0)
+    }
+
+    /// [`Store::open`] of a store that held `held_inodes` inodes when the caller last had it open
+    /// ([`Store::usage`]`.inodes`, kept by the caller where the store's other writers cannot reach,
+    /// never in the store): every walk of this open and of the store it returns may read about three
+    /// times that many entries, where that is more than three times `quota_inodes` allows. So a
+    /// store whose `quota_inodes` was lowered below what it holds still opens, and eviction (once
+    /// the recovery scan enables it) brings it back under the quota. With 0, as [`Store::open`]
+    /// passes, the quota alone bounds the walks, and a store holding much more than its quota
+    /// (about half of what three times the quota allows, as `load` reads the bundle tree twice) is
+    /// [`UnavailableKind::BadLayout`].
+    pub fn open_holding(
+        root: impl AsRef<Path>,
+        identity: &ExpectedIdentity,
+        opts: StoreOptions,
+        held_inodes: u64,
+    ) -> Result<Store, StoreError> {
         let root = root.as_ref();
-        Store::open_inner(root, identity, opts).map_err(|e| e.only_unavailable(root))
+        Store::open_inner(root, identity, opts, held_inodes).map_err(|e| e.only_unavailable(root))
     }
 
     fn open_inner(
         root: &Path,
         want: &ExpectedIdentity,
         opts: StoreOptions,
+        held_at_open: u64,
     ) -> Result<Store, StoreError> {
         let (root_dir, root_id) = open_root(
             root,
@@ -1577,7 +1617,7 @@ impl Store {
             .sub(TMP)
             .map_err(|e| dir_error(e, &root.join(TMP)))?;
         let mut tmp_entries_removed = 0;
-        let mut walk = walk_of(&opts);
+        let mut walk = walk_of(&opts, held_at_open);
         for e in tmp
             .listed(&mut walk)
             .map_err(|e| StoreError::io(e, tmp.path()))?
@@ -1593,6 +1633,7 @@ impl Store {
             root_dir,
             _lock: lock,
             opts,
+            held_at_open,
             identity: ident,
             open_report: OpenReport::default(),
             poisoned: AtomicBool::new(false),

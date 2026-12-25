@@ -26,7 +26,7 @@ pub struct EvictReport {
     pub freed: Usage,
     /// [`Store::headroom`] afterwards.
     pub headroom: u64,
-    /// `headroom >= target_free_bytes`.
+    /// `headroom >= target_free_bytes`, and the inode quota has room for one more bundle.
     pub reached: bool,
 }
 
@@ -120,7 +120,8 @@ impl Pass {
             self.before.inodes.saturating_sub(after.inodes),
         );
         self.report.headroom = inner.headroom(st)?;
-        self.report.reached = self.report.headroom >= target_free_bytes;
+        self.report.reached =
+            self.report.headroom >= target_free_bytes && !inner.short_of_inodes(st);
         st.forget_busy();
         match self.first_busy {
             Some(e)
@@ -346,7 +347,9 @@ impl Store {
         self.inner.state().spared = jobs.into_iter().collect();
     }
 
-    /// Frees space until [`Store::headroom`] reaches `target_free_bytes`: first ELFs nothing
+    /// Frees space until [`Store::headroom`] reaches `target_free_bytes` and the inode quota has room
+    /// for one more bundle's entries (a store over a lowered `quota_inodes` is evicted back under
+    /// it, whatever its bytes): first ELFs nothing
     /// references or holds, then unprotected versions in ascending `value_fn` order (ties: older
     /// block, then lower version). Never a pinned version, never the latest version of a pinned
     /// key, never any version of a key whose pin is unreadable or unknown, never a version of a
@@ -380,7 +383,7 @@ impl Store {
                 return Err(StoreError::EvictionDisabled);
             }
             let headroom = inner.headroom(&st)?;
-            if headroom >= target_free_bytes {
+            if headroom >= target_free_bytes && !inner.short_of_inodes(&st) {
                 return Ok(EvictReport {
                     headroom,
                     reached: true,
@@ -394,7 +397,11 @@ impl Store {
         let mut st = inner.state();
         inner.check_usable()?;
         let mut pass = Pass::new(&st);
-        let short = |st: &State| inner.headroom(st).map(|h| h < target_free_bytes);
+        let short = |st: &State| {
+            inner
+                .headroom(st)
+                .map(|h| h < target_free_bytes || inner.short_of_inodes(st))
+        };
         let (held_before, ids): (Vec<B256>, Vec<B256>) = inner
             .elf_ids()?
             .into_iter()

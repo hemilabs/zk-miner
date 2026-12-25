@@ -44,10 +44,11 @@
 //! Nor is a tree walked beyond what the store makes: a walk that meets a directory nested more than
 //! eight deep (the store's own tree is five), an entry name longer than any the store makes (192),
 //! or an open, scan or removal that would read more entries than about three times the inode
-//! quota, stops with [`UnavailableKind::BadLayout`] before reading it. The walks keep a list of
-//! the directories they are in, never recursion. Only another writer makes such a tree (a store
-//! whose root other accounts can write); walked whole, it could take the stack, the memory, or the
-//! store's lock for as long as it liked.
+//! quota (or than what the store held when its caller last had it open, [`Store::open_holding`],
+//! where that is more), stops with [`UnavailableKind::BadLayout`] before reading it. The walks keep
+//! a list of the directories they are in, never recursion. Only another writer makes such a tree
+//! (a store whose root other accounts can write); walked whole, it could take the stack, the
+//! memory, or the store's lock for as long as it liked.
 //!
 //! On Windows the same layout and guarantees hold on NTFS or ReFS (local volumes only): every
 //! component is opened with `NtCreateFile` relative to its parent's handle and never through a
@@ -102,9 +103,10 @@
 //! counts bytes admitted to concurrent writers but not yet written. What protects a held lock's
 //! stake (a pin, a post-lock failure's verdicts, a held lock's re-version by
 //! [`Store::begin_version_from`]) is never refused for the quota or the floor: only a full
-//! filesystem refuses it. Each caller's cached versions also stay within its share
-//! ([`Store::set_per_caller_bytes`]): a version that would pass it evicts that caller's own first
-//! ([`Store::begin_caller_bundle`], [`BundleWriter::finish`]).
+//! filesystem refuses it. Eviction frees inodes as well as bytes, so a store over a lowered
+//! `quota_inodes` (opened with [`Store::open_holding`]) comes back under it. Each caller's cached
+//! versions also stay within its share ([`Store::set_per_caller_bytes`]): a version that would pass
+//! it evicts that caller's own first ([`Store::begin_caller_bundle`], [`BundleWriter::finish`]).
 //!
 //! # Concurrency
 //!

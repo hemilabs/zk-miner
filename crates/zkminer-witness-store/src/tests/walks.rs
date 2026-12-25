@@ -316,16 +316,23 @@ fn walks_keep_to_their_bounds() {
     assert!(!base.join("wide").exists());
 }
 
-/// A store's open or scan may read about three times its inode quota of entries, with room for
-/// what no quota refuses: no more, however small the quota.
+/// A store's open or scan may read about three times its inode quota of entries (or of what it
+/// held, where that is more), with room for what no quota refuses: no more, however small.
 #[test]
 fn a_stores_walk_bounds_follow_its_quota() {
-    let with = |quota_inodes| {
-        crate::store::walk_of(&StoreOptions {
-            quota_inodes,
-            ..opts()
-        })
+    let held = |quota_inodes, held| {
+        crate::store::walk_of(
+            &StoreOptions {
+                quota_inodes,
+                ..opts()
+            },
+            held,
+        )
     };
+    let with = |quota_inodes| held(quota_inodes, 0);
+    // What the store held when its caller last had it open counts where it is more.
+    assert_eq!(held(1_000, 50_000).entries, 150_000 + (1 << 16));
+    assert_eq!(held(1_000, 10).entries, 3_000 + (1 << 16));
     assert_eq!(
         with(1_000).entries,
         3_000 + (1 << 16),
@@ -335,4 +342,54 @@ fn a_stores_walk_bounds_follow_its_quota() {
     assert_eq!(with(10_000_000).entries, 30_000_000 + (1 << 16));
     assert_eq!(with(u64::MAX).entries, u64::MAX);
     assert_eq!(with(1).depth, MAX_WALK_DEPTH);
+}
+
+/// The review's F2: an operator lowers `quota_inodes` below what the store holds. With the quota
+/// alone bounding the walks the store no longer opens (a bad layout, at every start), so it is never
+/// evicted back down and the witness locks it holds are never proven. Opened with what it held when
+/// its caller last had it open ([`Store::open_holding`]) it opens, scans, and once the recovery scan
+/// enables eviction a new bundle evicts the cache until the inode quota has room for it (eviction
+/// that looked at bytes alone never freed an inode), the pinned version kept.
+#[test]
+fn a_store_over_a_lowered_inode_quota_opens_and_is_evicted_down() {
+    let d = tmpdir();
+    let root = d.path();
+    let s = open(root);
+    let w = witness(2, 2000);
+    let spec = |i: u8| Spec {
+        block: u64::from(i),
+        ..Spec::new(job(0x70 + i))
+    };
+    let pinned = put_and_publish(&s, &spec(0), &w);
+    s.pin(&pin_rec(&s, &pinned)).unwrap();
+    let one = s.usage().inodes;
+    for i in 1..=10 {
+        put_and_publish(&s, &spec(i), &w);
+    }
+    let held = s.usage().inodes;
+    drop(s);
+    crate::store::SCAN_SLACK.with(|c| c.set(Some(0)));
+    // Room for the pinned bundle and one more.
+    let lowered = StoreOptions {
+        quota_inodes: one + crate::store::BUNDLE_MAX_INODES,
+        ..opts()
+    };
+    let e = Store::open(root, &expected(root), lowered).unwrap_err();
+    assert_eq!(unavailable(e), UnavailableKind::BadLayout);
+    let s = Store::open_holding(root, &expected(root), lowered, held).unwrap();
+    s.scan().unwrap();
+    s.mark_recovery_scan_complete();
+    let by_block = |m: &BundleMeta| m.record.as_ref().map_or(0, |r| r.created_at_block);
+    let b = spec(99).bundle(&w);
+    let mut wr = s
+        .begin_bundle_evicting(b.job_id, b.descriptor_hash, b.prover, 2000, &by_block)
+        .unwrap();
+    wr.write_w(&w).unwrap();
+    let v = wr.version();
+    let new = wr.finish(&at(&b, v), &desc_hash).unwrap();
+    let left: Vec<BundleRef> = s.scan().unwrap().bundles.iter().map(|m| m.bundle).collect();
+    assert_eq!(left, vec![pinned, new]);
+    assert!(s.usage().inodes <= lowered.quota_inodes);
+    crate::store::SCAN_SLACK.with(|c| c.set(None));
+    assert_accounting(&s);
 }
