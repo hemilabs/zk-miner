@@ -2062,18 +2062,19 @@ fn sp1_circuit_installed() -> bool {
 /// soon.
 ///
 /// It may also carry a job's deadline, and the mark from which a sleep of the machine counts
-/// against it ([`crate::slept`]): the timeout runs on `Instant` (a proof paused by a closed lid is
-/// not wedged), the deadline does not.
+/// against it ([`crate::slept`]): the timeout runs on awake time ([`crate::slept::AwakeMark`]: a
+/// proof paused by a closed lid or a sleep is not wedged, on Windows too, where `Instant` counts
+/// the sleep and a healthy proof was killed at the wake), the deadline does not.
 #[derive(Clone)]
 struct WatchdogClock {
-    last: Arc<Mutex<Instant>>,
+    last: Arc<Mutex<crate::slept::AwakeMark>>,
     deadline: Option<(Instant, crate::slept::SleepMark)>,
 }
 
 impl WatchdogClock {
     fn new() -> Self {
         Self {
-            last: Arc::new(Mutex::new(Instant::now())),
+            last: Arc::new(Mutex::new(crate::slept::AwakeMark::now())),
             deadline: None,
         }
     }
@@ -2085,16 +2086,17 @@ impl WatchdogClock {
     }
 
     fn touch(&self) {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = crate::slept::AwakeMark::now();
     }
 
-    fn last(&self) -> Instant {
+    fn last(&self) -> crate::slept::AwakeMark {
         *self.last.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether `timeout` has passed since the last touch, or the deadline (sleep counted) is here.
+    /// Whether `timeout` of awake time has passed since the last touch, or the deadline (sleep
+    /// counted) is here.
     fn ran_out(&self, timeout: Duration) -> bool {
-        Instant::now() >= self.last() + timeout
+        self.last().elapsed() >= timeout
             || self
                 .deadline
                 .is_some_and(|(at, mark)| mark.now_counting_sleep() >= at)
