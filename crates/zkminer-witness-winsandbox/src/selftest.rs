@@ -100,6 +100,20 @@ impl Secrets {
     }
 }
 
+/// The command that gives `file` an access list of this process's account, SYSTEM and
+/// Administrators alone, nothing inherited: what makes a secret the self-test found readable
+/// unreadable to every sandbox (and to the PC's other accounts). Its entries are named by SID, so it
+/// holds whatever the account is called; one whose SID cannot be read is named `%USERNAME%`.
+pub fn private_acl_command(file: &Path) -> String {
+    let user = zkminer_prover_protocol::logon::own_user_sid()
+        .map(|sid| format!("*{sid}"))
+        .unwrap_or_else(|_| "%USERNAME%".into());
+    format!(
+        "icacls \"{}\" /inheritance:r /grant:r {user}:F *S-1-5-18:F *S-1-5-32-544:F",
+        file.display()
+    )
+}
+
 /// A directory of the self-test's own, removed with what it holds when dropped (also when the test
 /// stops early).
 struct TestDir(PathBuf);
@@ -272,8 +286,9 @@ pub fn self_test_role(role: Role, probe: &Path, secrets: &Secrets) -> Result<Rep
             format!(
                 "{want}: a sandboxed process can read it (its access list grants it to every \
                  AppContainer, as one under C:\\Program Files inherits): keep it in the account's \
-                 .zkminer directory, or remove that entry (icacls \"{want}\" /inheritance:d, then \
-                 icacls \"{want}\" /remove:g *S-1-15-2-1)"
+                 .zkminer directory, or give it an access list of this account, SYSTEM and \
+                 Administrators alone ({})",
+                private_acl_command(secret)
             )
         } else {
             format!("{want}: {observed}")

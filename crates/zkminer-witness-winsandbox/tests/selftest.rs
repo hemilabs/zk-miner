@@ -87,10 +87,16 @@ fn every_role_passes_the_self_test() {
 fn a_secret_every_appcontainer_may_read_fails_the_self_test() {
     let probe = Path::new(env!("CARGO_BIN_EXE_zkminer-witness-winsandbox-probe"));
     let dir = TempDir::new("readable-secret");
-    // ALL APPLICATION PACKAGES (S-1-15-2-1), read, inherited by what the directory holds.
+    // What `C:\\Program Files` hands down: read for ALL APPLICATION PACKAGES (S-1-15-2-1), ALL
+    // RESTRICTED APPLICATION PACKAGES (S-1-15-2-2) and Users, inherited by what the directory holds.
     let granted = std::process::Command::new("icacls")
         .arg(dir.path())
-        .args(["/grant", "*S-1-15-2-1:(OI)(CI)(R)"])
+        .args([
+            "/grant",
+            "*S-1-15-2-1:(OI)(CI)(R)",
+            "*S-1-15-2-2:(OI)(CI)(R)",
+            "*S-1-5-32-545:(OI)(CI)(R)",
+        ])
         .output()
         .unwrap();
     assert!(granted.status.success(), "{granted:?}");
@@ -115,6 +121,41 @@ fn a_secret_every_appcontainer_may_read_fails_the_self_test() {
         read[0].observed
     );
     assert!(!report.passed());
+    // The command the failure prints, run as it is printed: the self-test then passes, and the
+    // file no longer grants anyone but this account, SYSTEM and Administrators.
+    for file in secrets.miner.iter().chain(&secrets.broker) {
+        let command = zkminer_witness_winsandbox::private_acl_command(file);
+        assert!(
+            read.iter().any(|c| c.observed.contains(&command)),
+            "{command}"
+        );
+        let ran = {
+            // As an operator pastes it: cmd reads the line itself, quotes and all.
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .raw_arg(&command)
+                .output()
+                .unwrap()
+        };
+        assert!(ran.status.success(), "{command}: {ran:?}");
+        let acl = {
+            use std::os::windows::io::AsRawHandle;
+            let f = std::fs::File::open(file).unwrap();
+            zkminer_witness_winsandbox::security_sddl(f.as_raw_handle()).unwrap()
+        };
+        assert!(acl.starts_with("D:P"), "nothing inherited: {acl}");
+        for other in [";;;AC)", "S-1-15-2-2", ";;;BU)", ";;;AU)", ";;;WD)"] {
+            assert!(!acl.contains(other), "{other} in {acl}");
+        }
+    }
+    let report = self_test_role(Role::BuilderRunner, probe, &secrets).expect("the self-test ran");
+    let still: Vec<_> = report
+        .failures()
+        .into_iter()
+        .filter(|c| c.name == "secret_unreadable")
+        .collect();
+    assert!(still.is_empty(), "{still:#?}");
 }
 
 /// A sandboxed process and its thread are created with a descriptor no Low-integrity process can

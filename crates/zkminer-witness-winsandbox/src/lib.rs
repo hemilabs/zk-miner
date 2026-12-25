@@ -119,8 +119,8 @@ use windows_sys::Win32::System::IO::{
 pub mod pipe;
 mod selftest;
 pub use selftest::{
-    integrity_rid, self_test, self_test_role, Check, Report, Secrets, PROBE_ALLOC,
-    PROBE_MEMORY_CAP, PROBE_SECTIONS, PROBE_SECTIONS_CAP, PROBE_THREADS_PAST_BOUND,
+    integrity_rid, private_acl_command, self_test, self_test_role, Check, Report, Secrets,
+    PROBE_ALLOC, PROBE_MEMORY_CAP, PROBE_SECTIONS, PROBE_SECTIONS_CAP, PROBE_THREADS_PAST_BOUND,
 };
 
 /// Why the sandbox could not be set up. A sandboxed process is never started without it.
