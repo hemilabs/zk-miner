@@ -2886,7 +2886,8 @@ fn sp1_claim_gate(
 
 /// Derive an SP1 ELF's verifying key in the background, for a measured job that reached its claim
 /// without one (the key was dropped from the bounded set since). Under the same budget as the
-/// measure path's derivation (`sp1_bind::bind`); a key that is not the program's marks it.
+/// measure path's derivation (`sp1_bind::bind`), and only while no job waits in the brain's line
+/// of set-ups; a key that is not the program's marks it.
 fn schedule_sp1_setup(
     program_id: alloy::primitives::B256,
     submitter: alloy::primitives::Address,
@@ -2894,8 +2895,9 @@ fn schedule_sp1_setup(
     elf: Vec<u8>,
 ) {
     tokio::spawn(async move {
+        let aside = sp1_bind::Asker::Aside;
         if let sp1_bind::Binding::Mismatch(vkey) =
-            sp1_bind::bind(program_id, submitter, elf_keccak, Arc::new(elf)).await
+            sp1_bind::bind(program_id, submitter, elf_keccak, Arc::new(elf), aside).await
         {
             tracing::warn!(
                 "SP1 program {}: the ELF its registry entry names has verifying key {vkey}, not \
@@ -11787,6 +11789,11 @@ async fn miner_brain(
         // The jobs this pass finds unmeasured and worth measuring. Their measurements start after the
         // loop, the free measure workers shared out between their submitters (`measure_share`).
         let mut measure_asks: Vec<MeasureAsk> = Vec::new();
+        // The SP1 jobs among them whose program this host has not set up, in the loop's order (the
+        // order they would be claimed in), each with its ask unless it is being measured. They ask
+        // for nothing: after the loop the one whose turn it is does (`sp1_bind::line_pass`).
+        sp1_bind::ready().await;
+        let mut sp1_line: Vec<(sp1_bind::Waiting, Option<MeasureAsk>)> = Vec::new();
         for job in &candidates {
             let jid = job.info.job_id;
             // Guard against a double-claim: open_jobs is pushed without dedup, and a job
@@ -13495,16 +13502,29 @@ async fn miner_brain(
                     job.info.caller,
                     std::time::Instant::now(),
                 );
+                // An SP1 job is measured once its program is set up here (its ELF's verifying key
+                // derived, `sp1_bind`). One whose program is not waits in line and asks for
+                // nothing; one whose ELF or submitter is under a verdict is set aside.
+                let standing =
+                    if measure_held.is_none() && backend == zkminer_prover_protocol::BACKEND_SP1 {
+                        sp1_bind::standing(pid, job.info.caller)
+                    } else {
+                        sp1_bind::Standing::Runs
+                    };
+                if let sp1_bind::Standing::Refused { wait, why } = standing {
+                    set_job_aside(jid, wait, why);
+                    measure_held = Some(why);
+                }
                 // Asked for here, started after the loop: the pass's asks are shared out between
                 // their submitters (`measure_share::admit`), per backend (one backend's long
                 // measurement must not take the worker another backend's job needs), instead of
                 // going to whichever jobs the price order reaches first. One ask per descriptor
                 // (`open_jobs` can hold a job twice), and none for one being measured.
-                if measure_held.is_none()
-                    && !measure_asks.iter().any(|a| a.dh == dh)
-                    && measuring.lock().is_ok_and(|m| !m.contains_key(&dh))
-                {
-                    measure_asks.push(MeasureAsk {
+                if measure_held.is_none() {
+                    let waits = matches!(standing, sp1_bind::Standing::Waits(_));
+                    let ask = (!measure_asks.iter().any(|a| a.dh == dh)
+                        && measuring.lock().is_ok_and(|m| !m.contains_key(&dh)))
+                    .then(|| MeasureAsk {
                         jid,
                         dh,
                         pid,
@@ -13515,8 +13535,28 @@ async fn miner_brain(
                             backend: backend_tag(backend),
                             wants: to_measure,
                             budget: measure_budget,
+                            reach: if waits {
+                                measure_share::Reach::SetsUp
+                            } else {
+                                measure_share::Reach::Measures
+                            },
                         },
                     });
+                    if let sp1_bind::Standing::Waits(why) = standing {
+                        // In line, whether or not a measurement of it is running (the one started
+                        // for its turn): the turn stays its own while it is the first listed.
+                        measure_held = Some(why);
+                        if !sp1_line.iter().any(|(w, _)| w.job == jid) {
+                            let waiting = sp1_bind::Waiting {
+                                job: jid,
+                                program: pid,
+                                submitter: job.info.caller,
+                            };
+                            sp1_line.push((waiting, ask));
+                        }
+                    } else if let Some(ask) = ask {
+                        measure_asks.push(ask);
+                    }
                 }
             }
             // A bypassed claim occupies a GPU without being committed to the model, so the
@@ -13879,6 +13919,20 @@ async fn miner_brain(
             }
         }
 
+        // The SP1 jobs waiting for their program's set-up: the one whose turn it is asks for its
+        // measurement, which sets the program up first. One set-up at a time, and only on a
+        // worker no measurement asked for (`measure_share::Reach::SetsUp`).
+        {
+            let line: Vec<sp1_bind::Waiting> = sp1_line.iter().map(|(w, _)| *w).collect();
+            if let Some(turn) = sp1_bind::line_pass(&line) {
+                let ask = sp1_line
+                    .into_iter()
+                    .find(|(w, _)| w.job == turn)
+                    .and_then(|(_, ask)| ask);
+                measure_asks.extend(ask);
+            }
+        }
+
         // Start this pass's measurements: each backend's free measure workers, shared out between
         // the submitters whose jobs asked.
         if !measure_asks.is_empty() {
@@ -13911,6 +13965,8 @@ async fn miner_brain(
                     ask,
                 } = measure_asks[i];
                 let (sizes2, submitter) = (sizes.clone(), ask.submitter);
+                // Started for its turn in the line of SP1 program set-ups.
+                let sets_up = ask.reach == measure_share::Reach::SetsUp;
                 let (
                     c2,
                     st2,
@@ -13961,8 +14017,12 @@ async fn miner_brain(
                         &pcache2,
                         &acache,
                         true,
+                        sets_up,
                     )
                     .await;
+                    if sets_up {
+                        sp1_bind::turn_over(jid);
+                    }
                     // What it took, for its submitter's place in line for the next free worker.
                     measure_share::holds().note_use(
                         submitter,
@@ -14959,6 +15019,7 @@ async fn watch_inspect(
             &c.desc_payload,
             &c.assigned_elsewhere,
             false,
+            true,
         )
         .await;
         if let Ok(mut m) = c.measuring.lock() {
@@ -18887,6 +18948,10 @@ async fn measure_cycles(
     // every job and retries on its own schedule, so its measurements must not (a real miner would
     // not have been held back by them).
     paces_claims: bool,
+    // Whether this measurement may set its SP1 program up first: the brain started it for the job's
+    // turn in the line of set-ups (`sp1_bind::line_pass`). One started as a plain measurement
+    // starts none: if its program turns out not to be set up, the job joins the line.
+    sets_up: bool,
 ) {
     // Cheap availability probe FIRST, for THIS backend. The fetches below can hit the chain, and
     // under load most measurement attempts are skipped for a busy worker — doing the RPC work only to
@@ -19518,7 +19583,16 @@ async fn measure_cycles(
         let Some(elf_keccak) = registry_elf_hash else {
             return;
         };
-        match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone()).await {
+        // The watch-only inspector's measurements are not the brain's: outside its line.
+        let asker = if paces_claims {
+            sp1_bind::Asker::Job {
+                id: job_id,
+                turn: sets_up,
+            }
+        } else {
+            sp1_bind::Asker::Aside
+        };
+        match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone(), asker).await {
             sp1_bind::Binding::Bound => {}
             sp1_bind::Binding::Mismatch(vkey) => {
                 // The ELF's verdict, for every job of the program under this backend: none is
@@ -19532,20 +19606,28 @@ async fn measure_cycles(
                 return;
             }
             sp1_bind::Binding::Deferred(refusal) => {
-                let (wait, why) = match refusal {
-                    sp1_bind::Refusal::Later { wait, why }
-                    | sp1_bind::Refusal::Verdict { wait, why } => (wait, why),
+                let why = match refusal {
+                    sp1_bind::Refusal::Later { why, .. }
+                    | sp1_bind::Refusal::Verdict { why, .. }
+                    | sp1_bind::Refusal::InLine { why } => why,
                 };
                 tracing::debug!(
-                    "measure {} (sp1): not measured yet: {why} (asked again in {}s)",
-                    short_id(program_id),
-                    wait.as_secs()
+                    "measure {} (sp1): not measured yet: {why}",
+                    short_id(program_id)
                 );
                 if paces_claims {
                     match refusal {
-                        sp1_bind::Refusal::Later { .. } => note_job_retry_after(job_id, wait, why),
+                        sp1_bind::Refusal::Later { wait, why } => {
+                            note_job_retry_after(job_id, wait, why)
+                        }
                         // A verdict that lasts: it also leaves the per-tick candidate cut.
-                        sp1_bind::Refusal::Verdict { .. } => set_job_aside(job_id, wait, why),
+                        sp1_bind::Refusal::Verdict { wait, why } => {
+                            set_job_aside(job_id, wait, why)
+                        }
+                        // In line for its program's set-up. It is not backed off and does not ask
+                        // again: the brain lists it each pass (`sp1_bind::standing`) and asks for
+                        // its measurement when its turn comes, or once its program is set up.
+                        sp1_bind::Refusal::InLine { .. } => {}
                     }
                 }
                 return;
@@ -24017,7 +24099,7 @@ mod tests {
 
         let measure = body(src, "\nasync fn measure_cycles(");
         let bind = measure
-            .find("match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone()).await {")
+            .find("match sp1_bind::bind(program_id, submitter, elf_keccak, elf.clone(), asker).await {")
             .expect("the measure path asks for the key");
         let execute = measure.find("pool.execute_cycles(").expect("the execute");
         assert!(
@@ -24165,14 +24247,31 @@ mod tests {
             .find("measure_held = measure_share::holds().held(")
             .expect("the holds are read");
         let ask = brain
-            .find("measure_asks.push(MeasureAsk {")
+            .find("measure_asks.push(ask);")
             .expect("asks are collected");
         assert!(held < ask);
-        assert!(brain[held..ask].contains("if measure_held.is_none()"));
+        assert!(brain[held..ask].contains("if measure_held.is_none() {"));
+        // An SP1 job whose program is not set up is listed, and asks for nothing in the loop:
+        // after it, the one whose turn it is does, and that is the only ask of a waiting job.
+        let standing = brain
+            .find("sp1_bind::standing(pid, job.info.caller)")
+            .expect("an SP1 job's standing is read");
+        assert!(held < standing && standing < ask);
+        let listed = brain
+            .find("sp1_line.push((waiting, ask));")
+            .expect("a waiting job is listed");
+        assert!(standing < listed && listed < ask);
+        assert!(brain[listed..ask].contains("} else if let Some(ask) = ask {"));
+        let turn = brain
+            .find("if let Some(turn) = sp1_bind::line_pass(&line) {")
+            .expect("the turn is given after the loop");
+        assert!(ask < turn);
+        assert_eq!(brain.matches("measure_asks.push(").count(), 1);
+        assert_eq!(brain.matches("measure_asks.extend(").count(), 1);
         let share = brain
             .find("measure_share::admit(&asks, &in_flight_now, &|s| holds.used_secs(s, now))")
             .expect("the asks are shared out");
-        assert!(ask < share);
+        assert!(turn < share);
         let start = brain
             .find("measure_cycles(\n")
             .expect("a measurement is started");

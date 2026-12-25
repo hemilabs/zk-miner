@@ -14,14 +14,23 @@
 //!
 //! - the keys are kept by the ELF's keccak ([`Vkeys`]), and on disk across restarts
 //!   ([`FILE_NAME`]), so a program is set up once per host and worker build;
-//! - one derivation runs at a time, so the other measure worker keeps measuring; a submitter gets
-//!   [`DERIVATIONS_PER_SUBMITTER`] of them per [`WINDOW`], and the submitters turned away while
-//!   the slot was held are served in the order they first asked ([`Budget`]);
+//! - one set-up runs at a time, so the other measure worker keeps measuring. A job whose program
+//!   is not set up asks for no measurement ([`standing`]): it waits in line, and the brain gives
+//!   the turn, each pass, to the waiting job it would claim first ([`line_pass`]). Only that
+//!   job's measurement is started, after every measurement of a program already set up
+//!   (`measure_share::Reach`), so a set-up never takes the worker one of those is waiting for;
+//! - a submitter gets [`DERIVATIONS_PER_SUBMITTER`] set-ups per [`WINDOW`];
 //! - an ELF whose derivation ran out of time or killed its worker [`FAILURES_BEFORE_VERDICT`]
 //!   times, or that SP1 refuses, is not derived again for [`FAILURE_TTL`], and a submitter whose
 //!   ELFs did that [`SUBMITTER_FAILURES`] times in the window gets no more derivations there;
-//! - a derivation that cannot run now (the slot or every worker busy, no memory, preempted, the
-//!   miner stopping) leaves the job waiting. Nothing is claimed without the answer.
+//! - a derivation that cannot run now (every worker busy, no memory, preempted, the miner
+//!   stopping) leaves the job in line, and is said at WARN once it has lasted
+//!   ([`STALL_WARN_AFTER`]). Nothing is claimed without the answer.
+//!
+//! What this leaves: the turn goes by price, and addresses and programs cost a registration, so
+//! a requester that keeps posting higher-priced jobs of new programs has them set up first, one
+//! at a time, each for a registration and a job with its reward in escrow. Programs already set
+//! up are measured ahead of every set-up.
 //!
 //! The witness path keeps the same rule for its own jobs (`witness::runtime`, `derive_sp1_vkey`).
 
@@ -51,15 +60,25 @@ pub(crate) const FAILURE_TTL: Duration = Duration::from_secs(24 * 3600);
 /// are not derived: one that posts a fresh slow ELF each time would otherwise hold the one slot
 /// for two full bounds per ELF.
 pub(crate) const SUBMITTER_FAILURES: usize = 2;
-/// How long a submitter turned away because the slot was held keeps its place in line without
-/// asking again. Its job asks again every [`RETRY`] or so; one that stopped asking has gone.
-const WAITER_STALE: Duration = Duration::from_secs(120);
-/// How long a job whose derivation could not start now waits before it asks again.
+/// How long the brain's last list of waiting jobs stands ([`Budget::pass`]). It passes every few
+/// seconds; a list older than this is of a brain that has stopped measuring.
+const LINE_FRESH: Duration = Duration::from_secs(60);
+/// How long no set-up is started after one could not run for a reason of this host's (no worker
+/// free, no memory, a claimed proof took its memory), and how long a caller outside the brain's
+/// line waits before it asks again.
 const RETRY: Duration = Duration::from_secs(20);
+/// How long a job that was given the turn and did not come for it (its descriptor or its ELF
+/// could not be fetched) is passed over, so that the next in line is not kept waiting for it.
+const MISSED_TURN_REST: Duration = Duration::from_secs(60);
+/// How long jobs may wait for a set-up with none running to an answer before it is said at WARN,
+/// once per such spell.
+pub(crate) const STALL_WARN_AFTER: Duration = Duration::from_secs(5 * 60);
 /// The longest a job is set aside on an ELF's verdict before the verdict is read again.
 const VERDICT_RECHECK: Duration = Duration::from_secs(3600);
-/// Bound on the submitters and failed ELFs remembered.
+/// Bound on the submitters, programs and failed ELFs remembered.
 const MAX_ENTRIES: usize = 4096;
+/// Bound on the waiting jobs listed: more than the brain looks at in one pass.
+const MAX_LINE: usize = 1024;
 /// The keys kept, in memory and in the file.
 const VKEY_ENTRIES: usize = 4096;
 
@@ -69,6 +88,18 @@ const FILE_VERSION: u32 = 1;
 /// More than a full file holds (about 150 bytes an entry).
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
+/// What is said of a job that waits for its program's set-up.
+pub(crate) const WAITS_ITS_TURN: &str = "waiting its turn for an SP1 program set-up";
+/// What is said of one whose submitter has used its set-ups for now.
+const SUBMITTER_BUSY: &str = "its submitter had several new SP1 programs set up in the last hour";
+/// What is said of one whose set-up was started and could not run.
+const COULD_NOT_RUN: &str =
+    "its SP1 program's set-up could not run now (workers busy, or no memory)";
+const ELF_VERDICT: &str =
+    "its SP1 program's ELF could not be set up (refused, out of time, or its worker died)";
+const SUBMITTER_VERDICT: &str =
+    "its submitter's SP1 programs failed their set-up: no more of them are set up for now";
+
 /// Why an ELF's key is not derived now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -77,6 +108,22 @@ pub(crate) enum Refusal {
     /// The ELF's own verdict, or its submitter's, without (another) derivation: the job is set
     /// aside for `wait`.
     Verdict { wait: Duration, why: &'static str },
+    /// It waits in line for the one set-up at a time. Nothing asks again for it: the brain gives
+    /// it the turn ([`line_pass`]), or finds its program set up ([`standing`]).
+    InLine { why: &'static str },
+}
+
+/// Why a derivation that was started did not run to an answer, when the reason is not the ELF's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotRun {
+    /// The host-memory ledger had no room for its charge, even with idle provers recycled.
+    Memory,
+    /// No measure worker was free, or the one it got could not be set up.
+    Busy,
+    /// A claimed proof that needed its memory ended it.
+    Preempted,
+    /// The miner is stopping.
+    Stopping,
 }
 
 /// How a derivation the budget admitted ended.
@@ -89,98 +136,278 @@ pub(crate) enum Derived {
     /// The wall clock ran out, or the worker died while deriving: counted against the ELF and its
     /// submitter.
     Failed,
-    /// It never ran to an answer for a reason that is not the ELF's (preempted by a claimed proof,
-    /// no worker free, no memory, the miner stopping): the submitter's budget gets it back.
-    NotRun,
+    /// It never ran to an answer for a reason that is not the ELF's: the submitter's budget gets
+    /// it back.
+    NotRun(NotRun),
 }
 
-/// The pre-claim derivations of new SP1 ELFs' keys: who may start one, and what is remembered of
-/// those that failed (see the module docs).
+/// Who asks for an ELF's key to be derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asker {
+    /// A job the brain measures. `turn`: its measurement was started because the brain gave it
+    /// the turn ([`line_pass`]), after every measurement of a program already set up. A job whose
+    /// measurement was started as one of those (its program was set up, and its registry entry
+    /// has since named another ELF) starts no set-up: it joins the line.
+    Job { id: B256, turn: bool },
+    /// Not a job in the brain's line (the watch-only inspector; a claim whose key was dropped
+    /// from the set): set up only while no job waits in line, and told to ask again otherwise.
+    Aside,
+}
+
+/// A job that waits for its SP1 program's set-up, as the brain lists it each pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Waiting {
+    pub(crate) job: B256,
+    pub(crate) program: B256,
+    pub(crate) submitter: Address,
+}
+
+/// Jobs wait for a set-up and none has run to an answer for `waited`: what [`Budget::pass`]
+/// returns once per such spell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stalled {
+    pub(crate) waited: Duration,
+    /// The jobs waiting now.
+    pub(crate) jobs: usize,
+    /// Why the last set-up that was started did not run, if one was started.
+    pub(crate) why: Option<NotRun>,
+}
+
+/// A spell in which jobs wait and no set-up runs to an answer.
+#[derive(Debug, Clone, Copy)]
+struct Stall {
+    since: Instant,
+    warned: bool,
+    why: Option<NotRun>,
+}
+
+/// The pre-claim derivations of new SP1 ELFs' keys: which one starts next, and what is remembered
+/// of those that failed (see the module docs).
 #[derive(Debug, Default)]
 pub(crate) struct Budget {
     in_flight: Option<B256>,
     starts: HashMap<Address, Vec<Instant>>,
     failures: HashMap<B256, (u8, Instant)>,
     submitter_failures: HashMap<Address, Vec<Instant>>,
-    /// Submitters turned away while the slot was held: when first, and when they last asked.
-    waiting: HashMap<Address, (Instant, Instant)>,
+    /// The ELF each program's registry entry named when a job of it was last measured, and when:
+    /// what [`Binder::standing`] tells a program that is set up from one that waits by.
+    elfs: HashMap<B256, (B256, Instant)>,
+    /// The jobs waiting for a set-up, in the order the brain would claim them, as it last listed
+    /// them ([`Self::pass`]), and when.
+    line: Vec<Waiting>,
+    line_at: Option<Instant>,
+    /// The waiting job whose turn it is: the only one a set-up is started for.
+    turn: Option<B256>,
+    /// Jobs passed over until then: given the turn, they did not come for it.
+    resting: HashMap<B256, Instant>,
+    /// No set-up is started before this: the last one could not run for a reason of this host's.
+    pause_until: Option<Instant>,
+    stall: Option<Stall>,
 }
 
 impl Budget {
-    /// Whether `submitter`'s ELF `elf` may be derived now. If so it is counted and in flight until
-    /// [`Self::finish`].
+    /// The verdict on the ELF `elf`, while it lasts: how long a job of it is set aside, and why.
+    fn elf_verdict(&self, elf: &B256, now: Instant) -> Option<(Duration, &'static str)> {
+        let (n, at) = self.failures.get(elf)?;
+        let age = now.saturating_duration_since(*at);
+        (age < FAILURE_TTL && *n >= FAILURES_BEFORE_VERDICT)
+            .then(|| ((FAILURE_TTL - age).min(VERDICT_RECHECK), ELF_VERDICT))
+    }
+
+    /// The hold on `submitter`, while its ELFs' failed derivations in the window are too many.
+    fn submitter_held(&self, submitter: Address, now: Instant) -> Option<(Duration, &'static str)> {
+        let mut recent = self
+            .submitter_failures
+            .get(&submitter)?
+            .iter()
+            .filter(|t| now.saturating_duration_since(**t) < WINDOW);
+        let oldest = *recent.next()?;
+        (recent.count() + 1 >= SUBMITTER_FAILURES).then(|| {
+            (
+                WINDOW.saturating_sub(now.saturating_duration_since(oldest)),
+                SUBMITTER_VERDICT,
+            )
+        })
+    }
+
+    /// How long until `submitter` may have another ELF derived, when it has had its
+    /// [`DERIVATIONS_PER_SUBMITTER`] in the window.
+    fn out_of_starts(&self, submitter: Address, now: Instant) -> Option<Duration> {
+        let mut recent = self
+            .starts
+            .get(&submitter)?
+            .iter()
+            .filter(|t| now.saturating_duration_since(**t) < WINDOW);
+        let oldest = *recent.next()?;
+        (recent.count() + 1 >= DERIVATIONS_PER_SUBMITTER)
+            .then(|| WINDOW.saturating_sub(now.saturating_duration_since(oldest)))
+    }
+
+    fn paused(&self, now: Instant) -> bool {
+        self.pause_until.is_some_and(|until| now < until)
+    }
+
+    /// Whether jobs wait in line, by a list the brain made lately.
+    fn line_waits(&self, now: Instant) -> bool {
+        !self.line.is_empty()
+            && self
+                .line_at
+                .is_some_and(|at| now.saturating_duration_since(at) < LINE_FRESH)
+    }
+
+    /// The waiting job a set-up may be started for now: the first the brain listed (the one it
+    /// would claim first) whose submitter and ELF nothing holds back. None while a set-up runs
+    /// or is paused.
+    fn next_in_line(&self, now: Instant) -> Option<B256> {
+        if self.in_flight.is_some() || self.paused(now) || !self.line_waits(now) {
+            return None;
+        }
+        self.line
+            .iter()
+            .find(|w| {
+                !self.resting.get(&w.job).is_some_and(|until| now < *until)
+                    && self.out_of_starts(w.submitter, now).is_none()
+                    && self.submitter_held(w.submitter, now).is_none()
+                    && !self
+                        .elfs
+                        .get(&w.program)
+                        .is_some_and(|(elf, _)| self.elf_verdict(elf, now).is_some())
+            })
+            .map(|w| w.job)
+    }
+
+    /// The brain's pass: `waiting` are the jobs it found waiting for a set-up, in the order it
+    /// would claim them, and `worker_free` whether an SP1 measure worker could take a set-up now.
+    /// Returns the job whose turn it is, if a set-up may start (the brain then asks for that
+    /// job's measurement, and no other waiting job's), and the spell to report, once, when jobs
+    /// have waited [`STALL_WARN_AFTER`] with no set-up running to an answer.
+    pub(crate) fn pass(
+        &mut self,
+        waiting: &[Waiting],
+        worker_free: bool,
+        now: Instant,
+    ) -> (Option<B256>, Option<Stalled>) {
+        self.line.clear();
+        self.line.extend(waiting.iter().take(MAX_LINE).copied());
+        self.line_at = Some(now);
+        self.resting.retain(|_, until| now < *until);
+        if !worker_free {
+            // Nobody is given the turn now, and whoever has it keeps it: the measurement started
+            // for it may be on its way to its set-up.
+            return (None, self.note_stall(now));
+        }
+        self.turn = self.next_in_line(now);
+        (self.turn, self.note_stall(now))
+    }
+
+    /// The spell in which jobs wait and no set-up runs to an answer, counted on each pass;
+    /// `Some` once when it has lasted [`STALL_WARN_AFTER`]. It ends when nobody waits, or when a
+    /// set-up answers ([`Self::finish`]); one that is running is not a stall.
+    fn note_stall(&mut self, now: Instant) -> Option<Stalled> {
+        if self.line.is_empty() {
+            self.stall = None;
+            return None;
+        }
+        if self.in_flight.is_some() {
+            return None;
+        }
+        let stall = self.stall.get_or_insert(Stall {
+            since: now,
+            warned: false,
+            why: None,
+        });
+        let waited = now.saturating_duration_since(stall.since);
+        if stall.warned || waited < STALL_WARN_AFTER {
+            return None;
+        }
+        stall.warned = true;
+        Some(Stalled {
+            waited,
+            jobs: self.line.len(),
+            why: stall.why,
+        })
+    }
+
+    /// The measurement started for `job`'s turn has ended. A job that still holds the turn never
+    /// came for it (its fetches failed before the set-up was asked for): it is passed over for
+    /// [`MISSED_TURN_REST`], so that one such job does not keep the line.
+    pub(crate) fn turn_over(&mut self, job: B256, now: Instant) {
+        if self.turn != Some(job) {
+            return;
+        }
+        self.turn = None;
+        if self.resting.len() >= MAX_ENTRIES {
+            self.resting.retain(|_, until| now < *until);
+        }
+        if self.resting.len() < MAX_ENTRIES {
+            self.resting.insert(job, now + MISSED_TURN_REST);
+        }
+    }
+
+    /// `program`'s registry entry names the ELF `elf` (a measurement of one of its jobs fetched
+    /// it).
+    fn note_elf(&mut self, program: B256, elf: B256, now: Instant) {
+        if self.elfs.len() >= MAX_ENTRIES && !self.elfs.contains_key(&program) {
+            // The one asked about longest ago goes: its next job's measurement names it again.
+            if let Some(oldest) = self
+                .elfs
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| *k)
+            {
+                self.elfs.remove(&oldest);
+            }
+        }
+        self.elfs.insert(program, (elf, now));
+    }
+
+    /// Whether `asker` may start the derivation of `submitter`'s ELF `elf` now. If so it is
+    /// counted and in flight until [`Self::finish`].
     pub(crate) fn admit(
         &mut self,
+        asker: Asker,
         submitter: Address,
         elf: B256,
         now: Instant,
     ) -> Result<(), Refusal> {
-        if let Some((n, at)) = self.failures.get(&elf) {
-            let age = now.saturating_duration_since(*at);
-            if age < FAILURE_TTL && *n >= FAILURES_BEFORE_VERDICT {
-                return Err(Refusal::Verdict {
-                    wait: (FAILURE_TTL - age).min(VERDICT_RECHECK),
-                    why: "its SP1 program's ELF could not be set up (refused, out of time, or its \
-                          worker died)",
-                });
-            }
+        // A job that comes for its turn has used it, however this ends: the next pass gives the
+        // turn again, to it or to another.
+        let held_turn = matches!(asker, Asker::Job { id, .. } if self.turn == Some(id));
+        if held_turn {
+            self.turn = None;
         }
-        let mut healed = false;
-        if let Some(failed) = self.submitter_failures.get_mut(&submitter) {
-            failed.retain(|t| now.saturating_duration_since(*t) < WINDOW);
-            if let (true, Some(oldest)) = (failed.len() >= SUBMITTER_FAILURES, failed.first()) {
-                return Err(Refusal::Verdict {
-                    wait: WINDOW.saturating_sub(now.saturating_duration_since(*oldest)),
-                    why: "its submitter's SP1 programs failed their set-up: no more of them are \
-                          set up for now",
-                });
-            }
-            healed = failed.is_empty();
+        if let Some((wait, why)) = self
+            .elf_verdict(&elf, now)
+            .or_else(|| self.submitter_held(submitter, now))
+        {
+            return Err(Refusal::Verdict { wait, why });
         }
-        if healed {
-            self.submitter_failures.remove(&submitter);
+        let wait_for = |why| match asker {
+            Asker::Job { .. } => Refusal::InLine { why },
+            Asker::Aside => Refusal::Later { wait: RETRY, why },
+        };
+        let its_turn = match asker {
+            Asker::Job { turn, .. } => held_turn && turn,
+            Asker::Aside => !self.line_waits(now),
+        };
+        if self.in_flight.is_some() || self.paused(now) || !its_turn {
+            return Err(wait_for(WAITS_ITS_TURN));
         }
-        self.waiting
-            .retain(|_, (_, last)| now.saturating_duration_since(*last) < WAITER_STALE);
-        let mine = self.waiting.get(&submitter).map(|(first, _)| *first);
-        let ahead = self
-            .waiting
-            .iter()
-            .any(|(s, (first, _))| *s != submitter && mine.is_none_or(|mine| *first < mine));
-        if self.in_flight.is_some() || ahead {
-            let e = self.waiting.entry(submitter).or_insert((now, now));
-            e.1 = now;
-            if self.waiting.len() > MAX_ENTRIES {
-                let oldest = self
-                    .waiting
-                    .iter()
-                    .filter(|(s, _)| **s != submitter)
-                    .min_by_key(|(_, (_, last))| *last)
-                    .map(|(s, _)| *s);
-                if let Some(s) = oldest {
-                    self.waiting.remove(&s);
-                }
-            }
-            return Err(Refusal::Later {
-                wait: RETRY,
-                why: "waiting its turn for an SP1 program set-up",
+        if let Some(wait) = self.out_of_starts(submitter, now) {
+            return Err(match asker {
+                Asker::Job { .. } => Refusal::InLine {
+                    why: SUBMITTER_BUSY,
+                },
+                Asker::Aside => Refusal::Later {
+                    wait: wait.max(RETRY),
+                    why: SUBMITTER_BUSY,
+                },
             });
         }
         let starts = self.starts.entry(submitter).or_default();
         starts.retain(|t| now.saturating_duration_since(*t) < WINDOW);
-        if let (true, Some(oldest)) = (starts.len() >= DERIVATIONS_PER_SUBMITTER, starts.first()) {
-            // Out of its own budget: it gives up its place in line, which would hold the others
-            // back for as long as it keeps asking.
-            let wait = WINDOW.saturating_sub(now.saturating_duration_since(*oldest));
-            self.waiting.remove(&submitter);
-            return Err(Refusal::Later {
-                wait: wait.max(RETRY),
-                why: "its submitter had several new SP1 programs set up in the last hour",
-            });
-        }
         starts.push(now);
         self.in_flight = Some(elf);
-        self.waiting.remove(&submitter);
         if self.starts.len() > MAX_ENTRIES {
             self.starts.retain(|s, at| {
                 *s == submitter
@@ -192,7 +419,8 @@ impl Budget {
         Ok(())
     }
 
-    /// The derivation [`Self::admit`] let `submitter` start for `elf` ended as `end`.
+    /// The derivation [`Self::admit`] let `submitter` start for `elf` ended as `end`. The next in
+    /// line is given the turn here; the brain's next pass asks for its measurement.
     pub(crate) fn finish(&mut self, submitter: Address, elf: B256, end: Derived, now: Instant) {
         if self.in_flight == Some(elf) {
             self.in_flight = None;
@@ -220,23 +448,26 @@ impl Budget {
                             || f.iter().any(|t| now.saturating_duration_since(*t) < WINDOW)
                     });
                 }
-                self.submitter_failures
-                    .entry(submitter)
-                    .or_default()
-                    .push(now);
+                let failed = self.submitter_failures.entry(submitter).or_default();
+                failed.retain(|t| now.saturating_duration_since(*t) < WINDOW);
+                failed.push(now);
             }
-            Derived::NotRun => {
+            Derived::NotRun(why) => {
                 if let Some(starts) = self.starts.get_mut(&submitter) {
                     starts.pop();
                 }
+                // The reason is this host's, and the next in line would meet it too.
+                self.pause_until = Some(now + RETRY);
+                if let Some(stall) = self.stall.as_mut() {
+                    stall.why = Some(why);
+                }
             }
         }
-    }
-
-    /// `submitter`'s ELF needs no derivation after all (another's derivation answered it): it
-    /// leaves the line.
-    fn settled(&mut self, submitter: Address) {
-        self.waiting.remove(&submitter);
+        if !matches!(end, Derived::NotRun(_)) {
+            // A set-up ran to an answer: whatever spell there was is over.
+            self.stall = None;
+        }
+        self.turn = self.next_in_line(now);
     }
 
     fn make_room_for_failure(&mut self, now: Instant) {
@@ -265,6 +496,8 @@ pub(crate) struct Vkeys {
     capacity: usize,
     tick: u64,
     map: HashMap<B256, (B256, u64)>,
+    /// How many ELFs of `map` have each key: the program ids this host has an ELF set up for.
+    ids: HashMap<B256, usize>,
 }
 
 impl Vkeys {
@@ -273,6 +506,7 @@ impl Vkeys {
             capacity: capacity.max(1),
             tick: 0,
             map: HashMap::new(),
+            ids: HashMap::new(),
         }
     }
 
@@ -285,6 +519,28 @@ impl Vkeys {
         Some(e.0)
     }
 
+    /// The key of the ELF `elf`, if derived, without marking it used.
+    fn peek(&self, elf: &B256) -> Option<B256> {
+        self.map.get(elf).map(|e| e.0)
+    }
+
+    /// Whether an ELF kept here has `id` as its key: `id` is then a program this host has set up
+    /// (while its registry entry names that ELF).
+    fn derives(&self, id: &B256) -> bool {
+        self.ids.contains_key(id)
+    }
+
+    fn forget(&mut self, elf: &B256) {
+        if let Some((vkey, _)) = self.map.remove(elf) {
+            if let Some(n) = self.ids.get_mut(&vkey) {
+                *n -= 1;
+                if *n == 0 {
+                    self.ids.remove(&vkey);
+                }
+            }
+        }
+    }
+
     pub(crate) fn insert(&mut self, elf: B256, vkey: B256) {
         self.tick += 1;
         let tick = self.tick;
@@ -295,10 +551,12 @@ impl Vkeys {
                 .min_by_key(|(_, (_, t))| *t)
                 .map(|(k, _)| *k)
             {
-                self.map.remove(&oldest);
+                self.forget(&oldest);
             }
         }
+        self.forget(&elf);
         self.map.insert(elf, (vkey, tick));
+        *self.ids.entry(vkey).or_default() += 1;
     }
 
     /// Every (ELF keccak, key), least recently used first.
@@ -489,14 +747,51 @@ impl Binder {
         self.vkeys.get(elf)
     }
 
-    /// Whether a derivation of `submitter`'s ELF `elf` may start now ([`Budget::admit`]).
+    /// The key of the ELF `elf` that `program`'s registry entry names, if derived; the ELF is
+    /// remembered as the program's ([`Self::standing`]).
+    pub(crate) fn vkey_of(&mut self, program: B256, elf: &B256, now: Instant) -> Option<B256> {
+        self.budget.note_elf(program, *elf, now);
+        self.vkeys.get(elf)
+    }
+
+    /// What the brain does with an unmeasured job of the SP1 program `program`, submitted by
+    /// `submitter`, without asking a worker or the chain: from the keys kept and what the last
+    /// measurement of a job of the program found its ELF to be.
+    pub(crate) fn standing(&self, program: B256, submitter: Address, now: Instant) -> Standing {
+        let elf = self.budget.elfs.get(&program).map(|(elf, _)| *elf);
+        let set_up = match elf {
+            // Its key is known: the measurement runs, and finds whether the key is the program's.
+            Some(elf) => self.vkeys.peek(&elf).is_some(),
+            // No job of it was measured in this run: set up if an ELF derived here (in an earlier
+            // run) has this id as its key. Its measurement then finds whether the registry still
+            // names that ELF.
+            None => self.vkeys.derives(&program),
+        };
+        if set_up {
+            return Standing::Runs;
+        }
+        if let Some((wait, why)) = elf
+            .and_then(|elf| self.budget.elf_verdict(&elf, now))
+            .or_else(|| self.budget.submitter_held(submitter, now))
+        {
+            return Standing::Refused { wait, why };
+        }
+        Standing::Waits(if self.budget.out_of_starts(submitter, now).is_some() {
+            SUBMITTER_BUSY
+        } else {
+            WAITS_ITS_TURN
+        })
+    }
+
+    /// Whether `asker` may start a derivation of `submitter`'s ELF `elf` now ([`Budget::admit`]).
     pub(crate) fn begin(
         &mut self,
+        asker: Asker,
         submitter: Address,
         elf: B256,
         now: Instant,
     ) -> Result<(), Refusal> {
-        self.budget.admit(submitter, elf, now)
+        self.budget.admit(asker, submitter, elf, now)
     }
 
     /// The derivation [`Self::begin`] admitted ended as `end`: a key is kept. Returns what to
@@ -564,11 +859,91 @@ async fn attach_store() {
     .await;
 }
 
+/// Reads the keys' file, if the SP1 workers' build is known and it has not been read: before the
+/// brain's first [`standing`], which answers from the keys in memory.
+pub(crate) async fn ready() {
+    attach_store().await;
+}
+
 /// The verifying-key hash of the SP1 ELF whose keccak is `elf`, if this host derived it: from
 /// memory or the file, never by a derivation.
 pub(crate) async fn known(elf: B256) -> Option<B256> {
     attach_store().await;
     binder().vkey(&elf)
+}
+
+/// What the brain does, this pass, with an unmeasured SP1 job it would claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// Its program is set up here, as far as is known: its measurement is asked for like any
+    /// other job's, and runs.
+    Runs,
+    /// Its program is not set up: it waits in line, for the reason given, and no measurement is
+    /// asked for unless it is given the turn ([`line_pass`]).
+    Waits(&'static str),
+    /// Its program's ELF, or its submitter, is under a verdict: set aside for `wait`.
+    Refused { wait: Duration, why: &'static str },
+}
+
+/// [`Binder::standing`] of the miner's own keys and line. Asks no worker and nothing of the
+/// chain: the candidate loop calls it for every unmeasured SP1 job.
+pub(crate) fn standing(program: B256, submitter: Address) -> Standing {
+    binder().standing(program, submitter, Instant::now())
+}
+
+/// The brain's pass over the jobs it found waiting for a set-up ([`Standing::Waits`]), in the
+/// order it would claim them: the job whose turn it is, if a set-up may start now
+/// ([`Budget::pass`]). The brain asks for that job's measurement and for no other waiting job's.
+/// Says at WARN, once per spell, when jobs have waited [`STALL_WARN_AFTER`] with no set-up
+/// running to an answer.
+pub(crate) fn line_pass(waiting: &[Waiting]) -> Option<B256> {
+    // Not while every SP1 measure worker is busy or being set up: a turn given then is one its
+    // job cannot take.
+    let worker_free = waiting.is_empty()
+        || zkminer_prover::engine::worker_pool()
+            .is_some_and(|p| p.has_idle_or_revivable_worker(BACKEND_SP1));
+    let (turn, stalled) = binder().budget.pass(waiting, worker_free, Instant::now());
+    if let Some(stalled) = stalled {
+        tracing::warn!("{}", stall_warning(&stalled));
+    }
+    turn
+}
+
+/// What is said of jobs that wait for a set-up none of which runs: how long, why, and what to do.
+fn stall_warning(stalled: &Stalled) -> String {
+    let (why, remedy) = match stalled.why {
+        Some(NotRun::Memory) => (
+            "the last one started was refused host memory (a set-up is charged what an SP1 \
+             measurement may use, and that was not free even with idle provers recycled)",
+            "Free memory or stop other programs; ZKMINER_SP1_MEASURE_PEAK_BYTES lowers the \
+             charge, and with it the largest SP1 guest this miner measures",
+        ),
+        Some(NotRun::Preempted) => (
+            "the last one started gave way to a claimed proof that needed its memory",
+            "It runs once a proof leaves it the room; more host memory, or a lower \
+             ZKMINER_SP1_MEASURE_PEAK_BYTES (which also lowers the largest SP1 guest this miner \
+             measures), lets both run",
+        ),
+        Some(NotRun::Stopping) => ("the miner is stopping", "Nothing to do"),
+        Some(NotRun::Busy) | None => (
+            "every SP1 measure worker was busy or being set up (jobs of programs already set up \
+             are measured first)",
+            "ZKMINER_SP1_MEASURE_WORKERS (default 2, 1 on macOS) adds workers on a host with \
+             cores and memory to spare",
+        ),
+    };
+    format!(
+        "{} SP1 job(s) wait for their program to be set up (its ELF's verifying key derived, \
+         once per program), and no set-up has run for {} min: {why}. Until a program is set up \
+         none of its jobs is measured or claimed. {remedy}.",
+        stalled.jobs,
+        stalled.waited.as_secs() / 60
+    )
+}
+
+/// The measurement the brain started for `job`'s turn has ended ([`Budget::turn_over`]).
+pub(crate) fn turn_over(job: B256) {
+    binder().budget.turn_over(job, Instant::now());
 }
 
 /// What is known of whether an SP1 ELF is a job's program.
@@ -593,13 +968,14 @@ impl Binding {
 }
 
 /// One derivation on an SP1 measure worker. Nothing here waits for a worker: one that is busy,
-/// has no memory or is preempted by a claimed proof is [`Derived::NotRun`], and the job asks again.
+/// has no memory or is preempted by a claimed proof is [`Derived::NotRun`], and the job stays in
+/// line.
 fn derive(pool: &WorkerPool, elf: &[u8]) -> Derived {
     use zkminer_prover_protocol::types as t;
     let stopping =
         || pool.is_closing() || super::SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst);
     if stopping() {
-        return Derived::NotRun;
+        return Derived::NotRun(NotRun::Stopping);
     }
     match pool.derive_program_id(BACKEND_SP1, elf, Some(DERIVE_TIMEOUT)) {
         Ok(d) => {
@@ -615,18 +991,33 @@ fn derive(pool: &WorkerPool, elf: &[u8]) -> Derived {
                 tracing::warn!("SP1 program set-up: SP1 refused the ELF: {why}");
                 return Derived::Refused;
             }
+            if stopping() {
+                return Derived::NotRun(NotRun::Stopping);
+            }
             // The derivation is a function of the bytes alone: the wall clock (over the whole
-            // bound) or a death while deriving counts against the ELF. Not while the workers are
-            // being stopped, which ends it the same way.
-            let failed = e.downcast_ref::<t::MeasureWallClockTimeout>().is_some()
-                || e.downcast_ref::<t::MeasureWorkerDied>().is_some();
-            if failed && !stopping() {
+            // bound) or a death while deriving counts against the ELF.
+            if e.downcast_ref::<t::MeasureWallClockTimeout>().is_some()
+                || e.downcast_ref::<t::MeasureWorkerDied>().is_some()
+            {
                 tracing::warn!("SP1 program set-up failed: {why}");
                 return Derived::Failed;
             }
             tracing::debug!("SP1 program set-up did not run now: {why}");
-            Derived::NotRun
+            Derived::NotRun(not_run_reason(&e))
         }
+    }
+}
+
+/// Why a derivation that ended in the error `e`, which is not the ELF's, did not run.
+fn not_run_reason(e: &anyhow::Error) -> NotRun {
+    use zkminer_prover_protocol::types as t;
+    if e.downcast_ref::<t::HostMemoryShortage>().is_some() {
+        NotRun::Memory
+    } else if e.downcast_ref::<t::MeasurePreempted>().is_some() {
+        NotRun::Preempted
+    } else {
+        // No worker free, or its worker could not be started or set up.
+        NotRun::Busy
     }
 }
 
@@ -654,22 +1045,16 @@ impl Drop for Admitted {
 }
 
 /// Whether the SP1 ELF `elf` (keccak `elf_keccak`) is the program `program_id`, deriving its key
-/// on a measure worker if this host has not yet and the budget admits `submitter`'s ELF now.
+/// on a measure worker if this host has not yet and it is `asker`'s turn ([`Budget::admit`]).
 pub(crate) async fn bind(
     program_id: B256,
     submitter: Address,
     elf_keccak: B256,
     elf: Arc<Vec<u8>>,
+    asker: Asker,
 ) -> Binding {
     attach_store().await;
-    if let Some(vkey) = {
-        let mut b = binder();
-        let vkey = b.vkey(&elf_keccak);
-        if vkey.is_some() {
-            b.budget.settled(submitter);
-        }
-        vkey
-    } {
+    if let Some(vkey) = binder().vkey_of(program_id, &elf_keccak, Instant::now()) {
         return Binding::of(vkey, program_id);
     }
     // Only on a dedicated measure worker: derived on a prove worker, a timeout would kill that
@@ -682,7 +1067,7 @@ pub(crate) async fn bind(
             why: "no SP1 measure worker to set its program up on",
         });
     };
-    if let Err(refusal) = binder().begin(submitter, elf_keccak, Instant::now()) {
+    if let Err(refusal) = binder().begin(asker, submitter, elf_keccak, Instant::now()) {
         return Binding::Deferred(refusal);
     }
     tracing::info!(
@@ -696,27 +1081,31 @@ pub(crate) async fn bind(
         let mut admitted = Admitted {
             submitter,
             elf: elf_keccak,
-            end: Derived::NotRun,
+            end: Derived::NotRun(NotRun::Busy),
         };
         admitted.end = derive(pool, &elf);
         admitted.end
     })
     .await
-    .unwrap_or(Derived::NotRun);
+    .unwrap_or(Derived::NotRun(NotRun::Busy));
     match derived {
         Derived::Vkey(vkey) => Binding::of(vkey, program_id),
         Derived::Refused => Binding::Deferred(Refusal::Verdict {
             wait: VERDICT_RECHECK,
-            why: "its SP1 program's ELF could not be set up (refused, out of time, or its worker \
-                  died)",
+            why: ELF_VERDICT,
         }),
+        // Its job is passed over for a minute, so that others in line go first; a second failure
+        // is the ELF's verdict.
         Derived::Failed => Binding::Deferred(Refusal::Later {
             wait: Duration::from_secs(60),
             why: "its SP1 program's set-up ran out of time or lost its worker",
         }),
-        Derived::NotRun => Binding::Deferred(Refusal::Later {
-            wait: RETRY,
-            why: "its SP1 program's set-up could not run now (workers busy, or no memory)",
+        Derived::NotRun(_) => Binding::Deferred(match asker {
+            Asker::Job { .. } => Refusal::InLine { why: COULD_NOT_RUN },
+            Asker::Aside => Refusal::Later {
+                wait: RETRY,
+                why: COULD_NOT_RUN,
+            },
         }),
     }
 }
@@ -729,6 +1118,10 @@ mod tests {
         B256::repeat_byte(n)
     }
 
+    fn who(n: u8) -> Address {
+        Address::repeat_byte(n)
+    }
+
     fn attach(b: &mut Binder, path: &Path, build: &str, writable: bool) {
         b.attach(
             path.to_path_buf(),
@@ -736,6 +1129,28 @@ mod tests {
             writable,
             read_file(path, build),
         );
+    }
+
+    /// The job `n` of submitter `n`, waiting for the set-up of program `n` (whose ELF is
+    /// `elf(n)`).
+    fn waiting(n: u8) -> Waiting {
+        Waiting {
+            job: B256::repeat_byte(n),
+            program: B256::repeat_byte(n),
+            submitter: who(n),
+        }
+    }
+
+    /// The job `n`, coming for its turn.
+    fn turn(n: u8) -> Asker {
+        Asker::Job {
+            id: B256::repeat_byte(n),
+            turn: true,
+        }
+    }
+
+    fn in_line(r: Result<(), Refusal>) -> bool {
+        matches!(r, Err(Refusal::InLine { .. }))
     }
 
     fn later(r: Result<(), Refusal>) -> bool {
@@ -746,64 +1161,150 @@ mod tests {
         matches!(r, Err(Refusal::Verdict { .. }))
     }
 
+    /// One pass of the brain over `line` with a measure worker free: the job given the turn.
+    fn pass(g: &mut Budget, line: &[Waiting], now: Instant) -> Option<B256> {
+        g.pass(line, true, now).0
+    }
+
     /// A key that is not the job's program id is a mismatch, whoever asks and however often, and
     /// is derived once: the second job of the ELF needs no derivation.
     #[test]
     fn a_derived_key_decides_every_job_of_its_elf_without_another_derivation() {
         let now = Instant::now();
-        let (a, b) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let (a, b) = (who(1), who(2));
         let (program, other) = (B256::repeat_byte(0xAA), B256::repeat_byte(0xBB));
         let mut binder = Binder::new(8);
         assert_eq!(binder.vkey(&elf(1)), None, "nothing is known before");
-        binder.begin(a, elf(1), now).unwrap();
+        binder.begin(Asker::Aside, a, elf(1), now).unwrap();
         assert!(binder.end(a, elf(1), Derived::Vkey(other), now).is_none());
         let vkey = binder.vkey(&elf(1)).expect("kept");
         assert_eq!(Binding::of(vkey, program), Binding::Mismatch(other));
         assert_eq!(Binding::of(vkey, other), Binding::Bound);
         // The slot is free again, and the answer did not cost the submitter a failure.
-        binder.begin(b, elf(2), now).unwrap();
+        binder.begin(Asker::Aside, b, elf(2), now).unwrap();
     }
 
-    /// One derivation at a time, a few per submitter per window (a start that never ran is given
-    /// back), and an ELF that failed twice is the ELF's verdict without a third try.
+    /// Thirty jobs of thirty addresses wait for a set-up, and a job the brain would claim before
+    /// any of them comes last. The next set-up is its program's: the turn goes by the brain's
+    /// order, each pass, not by who asked first, and nobody keeps a place by asking.
+    #[test]
+    fn the_turn_goes_to_the_job_the_brain_would_claim_first_not_to_the_first_to_ask() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut g = Budget::default();
+        let crowd: Vec<Waiting> = (1..=30).map(waiting).collect();
+        // The brain lists the thirty by price; the first is given the turn and comes for it.
+        assert_eq!(pass(&mut g, &crowd, at(0)), Some(crowd[0].job));
+        g.admit(turn(1), who(1), elf(1), at(1)).unwrap();
+        // While its set-up runs nobody is given the turn, whoever is listed and however often.
+        let honest = waiting(99);
+        let mut line = vec![honest];
+        line.extend_from_slice(&crowd[1..]);
+        for pass_no in 0..120 {
+            assert_eq!(pass(&mut g, &line, at(2 + 5 * pass_no)), None);
+        }
+        // It ends: the turn is the late job's, which the brain lists first.
+        g.finish(who(1), elf(1), Derived::Vkey(B256::ZERO), at(600));
+        assert_eq!(g.turn, Some(honest.job), "woken as the set-up ends");
+        assert_eq!(pass(&mut g, &line, at(601)), Some(honest.job));
+        // One of the thirty that asks all the same waits, and takes nobody's turn.
+        assert!(in_line(g.admit(turn(2), who(2), elf(2), at(602))));
+        assert_eq!(g.turn, Some(honest.job));
+        g.admit(turn(99), who(99), elf(99), at(603)).unwrap();
+        g.finish(who(99), elf(99), Derived::Vkey(B256::ZERO), at(700));
+        // Then the thirty, in the brain's order.
+        assert_eq!(pass(&mut g, &crowd[1..], at(701)), Some(crowd[1].job));
+    }
+
+    /// Only the job whose turn it is starts a set-up, and only by a measurement the brain started
+    /// for the turn: one started as an ordinary measurement (its program's registry entry named
+    /// another ELF since) joins the line, and a caller outside the line never goes ahead of it.
+    #[test]
+    fn only_the_turn_starts_a_set_up() {
+        let now = Instant::now();
+        let mut g = Budget::default();
+        let line = [waiting(1), waiting(2)];
+        // Nobody has the turn before the brain's pass.
+        assert!(in_line(g.admit(turn(1), who(1), elf(1), now)));
+        assert_eq!(pass(&mut g, &line, now), Some(line[0].job));
+        // Not the turn's job, and not a measurement started for the turn.
+        assert!(in_line(g.admit(turn(2), who(2), elf(2), now)));
+        let ordinary = Asker::Job {
+            id: line[0].job,
+            turn: false,
+        };
+        assert!(in_line(g.admit(ordinary, who(1), elf(1), now)));
+        // That one came with the turn and did not use it: the next pass gives it again.
+        assert_eq!(g.turn, None);
+        assert!(in_line(g.admit(turn(1), who(1), elf(1), now)));
+        assert_eq!(pass(&mut g, &line, now), Some(line[0].job));
+        // A caller outside the line waits while jobs are in it, and is told when to ask again.
+        assert!(later(g.admit(Asker::Aside, who(7), elf(7), now)));
+        g.admit(turn(1), who(1), elf(1), now).unwrap();
+        assert!(later(g.admit(Asker::Aside, who(7), elf(7), now)));
+        g.finish(who(1), elf(1), Derived::Vkey(B256::ZERO), now);
+        assert!(later(g.admit(Asker::Aside, who(7), elf(7), now)));
+        // With nobody in line (the brain's list is empty, or it stopped listing) it goes.
+        assert_eq!(pass(&mut g, &[], now), None);
+        g.admit(Asker::Aside, who(7), elf(7), now).unwrap();
+        g.finish(who(7), elf(7), Derived::Vkey(B256::ZERO), now);
+        assert_eq!(pass(&mut g, &line[1..], now), Some(line[1].job));
+        g.admit(
+            Asker::Aside,
+            who(8),
+            elf(8),
+            now + LINE_FRESH + Duration::from_secs(1),
+        )
+        .unwrap();
+    }
+
+    /// A few set-ups per submitter per window (a start that never ran is given back), and an ELF
+    /// that failed twice is the ELF's verdict without a third try.
     #[test]
     fn derivations_are_bounded_per_submitter_and_failures_are_remembered() {
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);
-        let (a, b) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let (a, b) = (who(1), who(2));
+        let job = |n: u8, submitter: Address| Waiting {
+            job: B256::repeat_byte(n),
+            program: B256::repeat_byte(n),
+            submitter,
+        };
         let mut g = Budget::default();
-        g.admit(a, elf(1), at(0)).unwrap();
-        // One at a time, whoever asks.
-        assert!(later(g.admit(b, elf(2), at(0))));
-        g.finish(a, elf(1), Derived::Vkey(B256::ZERO), at(1));
-        // B was turned away first, so A's next ELF waits behind it.
-        assert!(later(g.admit(a, elf(3), at(1))));
-        g.admit(b, elf(2), at(2)).unwrap();
-        // Never ran (preempted, no worker): the budget gets it back, and A, in line since, is next.
-        g.finish(b, elf(2), Derived::NotRun, at(3));
-        assert!(later(g.admit(b, elf(2), at(3))));
-        g.admit(a, elf(3), at(4)).unwrap();
-        g.finish(a, elf(3), Derived::Vkey(B256::ZERO), at(5));
-        for n in 0..DERIVATIONS_PER_SUBMITTER as u8 {
-            g.admit(b, elf(10 + n), at(6)).unwrap();
-            g.finish(b, elf(10 + n), Derived::Vkey(B256::ZERO), at(6));
+        // A's jobs are priced above B's.
+        let mut line: Vec<Waiting> = (10..14).map(|n| job(n, a)).collect();
+        line.push(job(20, b));
+        for n in 0..DERIVATIONS_PER_SUBMITTER {
+            // A job whose program is set up is no longer listed as waiting.
+            assert_eq!(pass(&mut g, &line[n..], at(0)), Some(line[n].job));
+            g.admit(turn(10 + n as u8), a, elf(10 + n as u8), at(0))
+                .unwrap();
+            g.finish(a, elf(10 + n as u8), Derived::Vkey(B256::ZERO), at(0));
         }
-        // B's budget for the window is spent, and it does not hold the line meanwhile.
-        assert!(later(g.admit(b, elf(20), at(7))));
-        g.admit(a, elf(4), at(8)).unwrap();
-        g.finish(a, elf(4), Derived::Vkey(B256::ZERO), at(8));
-        // The window passes.
+        // A's budget for the window is spent: its fourth job waits, and B's is next.
+        assert_eq!(pass(&mut g, &line[3..], at(1)), Some(line[4].job));
+        g.admit(turn(20), b, elf(20), at(1)).unwrap();
+        // Never ran (preempted, no worker): the budget gets it back, and nothing starts for a
+        // moment, for B or anyone.
+        g.finish(b, elf(20), Derived::NotRun(NotRun::Preempted), at(2));
+        assert!(g.starts[&b].is_empty());
+        assert_eq!(pass(&mut g, &line[3..], at(3)), None);
+        let resumed = at(3) + RETRY;
+        assert_eq!(pass(&mut g, &line[3..], resumed), Some(line[4].job));
+        g.admit(turn(20), b, elf(20), resumed).unwrap();
+        g.finish(b, elf(20), Derived::Failed, resumed);
+        // The window passes: A's fourth job has its turn.
         let later_on = at(10) + WINDOW;
-        g.admit(b, elf(20), later_on).unwrap();
-        g.finish(b, elf(20), Derived::Failed, later_on);
+        assert_eq!(pass(&mut g, &line[3..4], later_on), Some(line[3].job));
+        g.admit(turn(13), a, elf(20), later_on).unwrap();
         // One failure is tried again (by another submitter here); the second is the verdict.
-        g.admit(a, elf(20), later_on).unwrap();
         g.finish(a, elf(20), Derived::Failed, later_on);
-        assert!(verdict(g.admit(a, elf(20), later_on)));
-        assert!(verdict(g.admit(Address::repeat_byte(9), elf(20), later_on)));
+        assert!(verdict(g.admit(turn(13), a, elf(20), later_on)));
+        assert!(verdict(g.admit(Asker::Aside, who(9), elf(20), later_on)));
         // The verdict lapses.
         let healed = later_on + FAILURE_TTL + Duration::from_secs(1);
-        g.admit(Address::repeat_byte(9), elf(20), healed).unwrap();
+        g.pass(&[], true, healed);
+        g.admit(Asker::Aside, who(9), elf(20), healed).unwrap();
     }
 
     /// A submitter whose ELFs keep failing gets no more derivations in the window, and an ELF SP1
@@ -811,54 +1312,215 @@ mod tests {
     #[test]
     fn a_failing_submitter_and_a_refused_elf_are_not_derived_again() {
         let now = Instant::now();
-        let (a, b) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let (a, b) = (who(1), who(2));
         let mut g = Budget::default();
         for n in 0..SUBMITTER_FAILURES as u8 {
-            g.admit(a, elf(n), now).unwrap();
+            g.admit(Asker::Aside, a, elf(n), now).unwrap();
             g.finish(a, elf(n), Derived::Failed, now);
         }
-        assert!(verdict(g.admit(a, elf(50), now)), "a fresh ELF of A's");
+        assert!(
+            verdict(g.admit(Asker::Aside, a, elf(50), now)),
+            "a fresh ELF of A's"
+        );
         // Another submitter is not held to A's failures.
-        g.admit(b, elf(50), now).unwrap();
+        g.admit(Asker::Aside, b, elf(50), now).unwrap();
         g.finish(b, elf(50), Derived::Refused, now);
-        assert!(verdict(g.admit(b, elf(50), now)));
+        assert!(verdict(g.admit(Asker::Aside, b, elf(50), now)));
         assert!(
             g.submitter_failures.get(&b).is_none_or(|f| f.is_empty()),
             "a refusal is the ELF's, not held against its submitter's other ELFs"
         );
+        // A held submitter's job is not given the turn.
+        let held = Waiting {
+            job: B256::repeat_byte(60),
+            program: B256::repeat_byte(60),
+            submitter: a,
+        };
+        assert_eq!(pass(&mut g, &[held, waiting(3)], now), Some(waiting(3).job));
         // A's hold lapses with the window.
-        g.admit(a, elf(51), now + WINDOW + Duration::from_secs(1))
-            .unwrap();
+        g.pass(&[], true, now);
+        g.admit(
+            Asker::Aside,
+            a,
+            elf(51),
+            now + WINDOW + Duration::from_secs(1),
+        )
+        .unwrap();
     }
 
-    /// A submitter that stopped asking loses its place, so it cannot hold the slot for good, and
-    /// one whose ELF another derivation answered leaves the line at once.
+    /// A job that is given the turn and does not come for it (its ELF could not be fetched) is
+    /// passed over for a while, so the next in line is set up; one whose measurement was never
+    /// started keeps the turn.
     #[test]
-    fn the_line_does_not_wait_for_a_submitter_that_left() {
-        let now = Instant::now();
-        let (a, b, c) = (
-            Address::repeat_byte(1),
-            Address::repeat_byte(2),
-            Address::repeat_byte(3),
-        );
+    fn a_job_that_does_not_come_for_its_turn_is_passed_over() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
         let mut g = Budget::default();
-        g.admit(a, elf(1), now).unwrap();
-        assert!(later(g.admit(b, elf(2), now)));
-        assert!(later(g.admit(c, elf(3), now + Duration::from_secs(1))));
-        g.finish(a, elf(1), Derived::Vkey(B256::ZERO), now);
-        // B was turned away first: C waits for it while B may still ask.
-        assert!(later(g.admit(c, elf(3), now + Duration::from_secs(2))));
-        // B never asks again: once that makes it stale, C (which kept asking) is served.
-        let stale = now + WAITER_STALE + Duration::from_secs(1);
-        g.admit(c, elf(3), stale).unwrap();
-        g.finish(c, elf(3), Derived::Vkey(B256::ZERO), stale);
+        let line = [waiting(1), waiting(2)];
+        // Not started (no measure worker was left for it): the turn is given again.
+        assert_eq!(pass(&mut g, &line, at(0)), Some(line[0].job));
+        assert_eq!(pass(&mut g, &line, at(5)), Some(line[0].job));
+        // Started, and ended before it asked for the set-up.
+        g.turn_over(line[0].job, at(6));
+        assert_eq!(pass(&mut g, &line, at(10)), Some(line[1].job));
+        // The other job's ending does not take this one's turn away.
+        g.turn_over(line[0].job, at(11));
+        assert_eq!(g.turn, Some(line[1].job));
+        g.admit(turn(2), who(2), elf(2), at(12)).unwrap();
+        // A job that came for its turn is not passed over afterwards.
+        g.turn_over(line[1].job, at(13));
+        g.finish(who(2), elf(2), Derived::NotRun(NotRun::Busy), at(13));
+        let rested = at(6) + MISSED_TURN_REST;
+        assert_eq!(pass(&mut g, &line, rested), Some(line[0].job));
+        // No worker free: no turn is given, to anyone, and the job that has it keeps it: the
+        // measurement started for it still sets its program up.
+        assert_eq!(g.pass(&line, false, rested).0, None);
+        g.admit(turn(1), who(1), elf(1), rested).unwrap();
+    }
 
+    /// Jobs that wait for a set-up while none runs to an answer are reported once per spell,
+    /// after five minutes, with why the last one started did not run. A set-up that is running
+    /// is not such a spell, and one that answers ends it.
+    #[test]
+    fn a_line_that_does_not_move_is_reported_once_per_spell() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
         let mut g = Budget::default();
-        g.admit(a, elf(1), now).unwrap();
-        assert!(later(g.admit(b, elf(1), now)));
-        g.finish(a, elf(1), Derived::Vkey(B256::ZERO), now);
-        g.settled(b);
-        g.admit(c, elf(3), now).unwrap();
+        let line = [waiting(1), waiting(2)];
+        let mut said = Vec::new();
+        // Every 20 s the job with the turn asks, and host memory refuses its set-up.
+        for n in 0..40u64 {
+            let now = at(n * 20);
+            let (turn_job, stalled) = g.pass(&line, true, now);
+            said.extend(stalled.map(|s| (n * 20, s)));
+            if turn_job.is_some() {
+                g.admit(turn(1), who(1), elf(1), now).unwrap();
+                g.finish(who(1), elf(1), Derived::NotRun(NotRun::Memory), now);
+            }
+        }
+        assert_eq!(said.len(), 1, "once per spell: {said:?}");
+        let (when, stalled) = said[0];
+        assert_eq!(when, STALL_WARN_AFTER.as_secs());
+        assert_eq!(
+            stalled,
+            Stalled {
+                waited: STALL_WARN_AFTER,
+                jobs: 2,
+                why: Some(NotRun::Memory),
+            }
+        );
+        let text = stall_warning(&stalled);
+        assert!(
+            text.contains("2 SP1 job(s)")
+                && text.contains("5 min")
+                && text.contains("host memory")
+                && text.contains("ZKMINER_SP1_MEASURE_PEAK_BYTES"),
+            "{text}"
+        );
+        // A set-up that runs for ten minutes is no spell, whoever waits behind it; its answer
+        // ends the one before.
+        let now = at(1000);
+        assert_eq!(g.pass(&line, true, now).0, Some(line[0].job));
+        g.admit(turn(1), who(1), elf(1), now).unwrap();
+        for n in 0..120u64 {
+            assert_eq!(g.pass(&line[1..], true, at(1000 + n * 5)).1, None);
+        }
+        g.finish(who(1), elf(1), Derived::Vkey(B256::ZERO), at(1600));
+        assert_eq!(g.pass(&line[1..], true, at(1601)).1, None);
+        // Workers never free (jobs of programs already set up take them): said again, after
+        // another five minutes, with that reason.
+        let mut said = Vec::new();
+        for n in 0..100u64 {
+            said.extend(g.pass(&line[1..], false, at(1601 + n * 5)).1);
+        }
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].why, None);
+        assert!(stall_warning(&said[0]).contains("ZKMINER_SP1_MEASURE_WORKERS"));
+        // Nobody waits any more: the spell is over, and a new one starts from nothing.
+        assert_eq!(g.pass(&[], false, at(3000)).1, None);
+        assert_eq!(g.pass(&line[1..], false, at(3001)).1, None);
+    }
+
+    /// What the brain is told of an unmeasured SP1 job without a worker or the chain: its program
+    /// is set up (an ELF kept here has its id as key, or the ELF its last measurement fetched has
+    /// a key), it waits, or it is refused.
+    #[test]
+    fn a_jobs_standing_is_read_from_the_keys_and_its_programs_last_elf() {
+        let now = Instant::now();
+        let (a, program) = (who(1), B256::repeat_byte(0xA1));
+        let mut b = Binder::new(8);
+        // Nothing known: it waits.
+        assert_eq!(b.standing(program, a, now), Standing::Waits(WAITS_ITS_TURN));
+        // Its turn: the measurement fetches the ELF, and derives its key.
+        assert_eq!(b.vkey_of(program, &elf(1), now), None);
+        assert_eq!(b.standing(program, a, now), Standing::Waits(WAITS_ITS_TURN));
+        b.budget.pass(
+            &[Waiting {
+                job: elf(0x10),
+                program,
+                submitter: a,
+            }],
+            true,
+            now,
+        );
+        let asker = Asker::Job {
+            id: elf(0x10),
+            turn: true,
+        };
+        b.begin(asker, a, elf(1), now).unwrap();
+        b.end(a, elf(1), Derived::Vkey(program), now);
+        // Every other job of the program now runs, with no turn of its own.
+        assert_eq!(b.standing(program, a, now), Standing::Runs);
+        assert_eq!(b.standing(program, who(2), now), Standing::Runs);
+        // Its registry entry names another ELF: the measurement that finds out starts no set-up
+        // (it was started as one that runs), and the program's jobs wait from then on.
+        assert_eq!(b.vkey_of(program, &elf(2), now), None);
+        let ordinary = Asker::Job {
+            id: elf(0x11),
+            turn: false,
+        };
+        assert!(in_line(b.begin(ordinary, a, elf(2), now)));
+        assert_eq!(b.standing(program, a, now), Standing::Waits(WAITS_ITS_TURN));
+        // That ELF is refused by SP1: its jobs are set aside, whoever submits them.
+        b.budget.pass(&[], true, now);
+        b.begin(Asker::Aside, a, elf(2), now).unwrap();
+        b.end(a, elf(2), Derived::Refused, now);
+        assert!(matches!(
+            b.standing(program, who(2), now),
+            Standing::Refused { why, .. } if why == ELF_VERDICT
+        ));
+        // A key whose value is another id says nothing of that id's own program, but it is a
+        // key: the job's measurement runs and finds the mismatch.
+        let decoy = B256::repeat_byte(0xD0);
+        assert_eq!(b.vkey_of(decoy, &elf(1), now), Some(program));
+        assert_eq!(b.standing(decoy, a, now), Standing::Runs);
+
+        // After a restart only the keys are known: a program whose id is a key kept here runs
+        // at once, and a decoy that names that program's ELF waits its turn like any other.
+        let mut again = Binder::new(8);
+        again.vkeys.insert(elf(1), program);
+        assert_eq!(again.standing(program, a, now), Standing::Runs);
+        assert_eq!(
+            again.standing(decoy, a, now),
+            Standing::Waits(WAITS_ITS_TURN)
+        );
+        // A submitter out of set-ups for the hour, or held for its failures, is told so.
+        for n in 0..DERIVATIONS_PER_SUBMITTER as u8 {
+            again.begin(Asker::Aside, a, elf(20 + n), now).unwrap();
+            again.end(a, elf(20 + n), Derived::Vkey(B256::ZERO), now);
+        }
+        assert_eq!(
+            again.standing(B256::repeat_byte(0xE0), a, now),
+            Standing::Waits(SUBMITTER_BUSY)
+        );
+        for n in 0..SUBMITTER_FAILURES as u8 {
+            again.begin(Asker::Aside, who(3), elf(30 + n), now).unwrap();
+            again.end(who(3), elf(30 + n), Derived::Failed, now);
+        }
+        assert!(matches!(
+            again.standing(B256::repeat_byte(0xE0), who(3), now),
+            Standing::Refused { why, .. } if why == SUBMITTER_VERDICT
+        ));
     }
 
     /// The least recently used key goes first, and a key in use stays.
@@ -872,6 +1534,15 @@ mod tests {
         assert_eq!(v.get(&elf(2)), None);
         assert_eq!(v.get(&elf(1)), Some(elf(0xA1)));
         assert_eq!(v.get(&elf(3)), Some(elf(0xA3)));
+        // The ids it has an ELF for go with the keys: dropped with the last ELF that has them,
+        // and replaced when an ELF is derived again.
+        assert!(v.derives(&elf(0xA1)) && v.derives(&elf(0xA3)) && !v.derives(&elf(0xA2)));
+        v.insert(elf(1), elf(0xA3));
+        assert!(!v.derives(&elf(0xA1)));
+        v.insert(elf(4), elf(0xA4));
+        assert!(v.derives(&elf(0xA3)), "one of its two ELFs is still kept");
+        v.insert(elf(5), elf(0xA5));
+        assert!(!v.derives(&elf(0xA3)) && v.derives(&elf(0xA4)) && v.derives(&elf(0xA5)));
     }
 
     /// The keys survive a restart under the same worker build, and only then; a file that is not
@@ -886,14 +1557,14 @@ mod tests {
 
         let mut first = Binder::new(8);
         attach(&mut first, &path, build, true);
-        first.begin(a, elf(1), now).unwrap();
+        first.begin(Asker::Aside, a, elf(1), now).unwrap();
         first
             .end(a, elf(1), Derived::Vkey(elf(0xA1)), now)
             .expect("a key is written")
             .write()
             .unwrap();
         // A failure writes nothing.
-        first.begin(a, elf(2), now).unwrap();
+        first.begin(Asker::Aside, a, elf(2), now).unwrap();
         assert!(first.end(a, elf(2), Derived::Failed, now).is_none());
 
         let mut second = Binder::new(8);
@@ -910,7 +1581,7 @@ mod tests {
         let mut watch = Binder::new(8);
         attach(&mut watch, &path, build, false);
         assert_eq!(watch.vkey(&elf(1)), Some(elf(0xA1)));
-        watch.begin(a, elf(3), now).unwrap();
+        watch.begin(Asker::Aside, a, elf(3), now).unwrap();
         assert!(watch
             .end(a, elf(3), Derived::Vkey(elf(0xA3)), now)
             .is_none());

@@ -392,9 +392,16 @@ publishes (`.github/workflows/release.yml`).
 
 The first job of an SP1 program this miner has not seen waits for one CPU set-up before it can be
 claimed: the miner derives the verifying key of the program's ELF on a measure worker (SP1's
-`setup`, minutes for a large guest; one program at a time, a few new programs per submitter per
-hour) and measures and claims its jobs only when that key is the job's `programId`. The keys are
-kept in `~/.zkminer/sp1_vkeys.json`, so a restart does not repeat it; a new SP1 worker build does.
+`setup`, minutes for a large guest) and measures and claims its jobs only when that key is the
+job's `programId`. One program is set up at a time, on a measure worker that no job of a program
+already set up is waiting for; the waiting job the miner would claim first goes next, and a
+submitter gets a few new programs set up an hour. Meanwhile the job's row says "waiting its turn
+for an SP1 program set-up", and when jobs have waited five minutes with no set-up able to run the
+log says why (no host memory, every measure worker busy) and what to do. The keys are kept in
+`~/.zkminer/sp1_vkeys.json`, so a restart does not repeat it; a new SP1 worker build does. So on a
+first start, and after an upgrade that brings a new SP1 worker, the SP1 programs in use are set up
+one after another before their jobs are claimed (a few minutes each), while RISC Zero jobs and
+SP1 jobs of programs already set up are measured and claimed as usual.
 
 **Intel**: copy `zkminer-intel/` together with `zkminer-prove-risc0-intel`. A release built on a large
 CI runner has the kernels compiled in advance for the Arc B580/B570, the B-series Pro cards and the

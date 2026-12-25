@@ -11,6 +11,11 @@
 //!   measurement, one submitter's jobs hold at most half of a backend's executes, and the next
 //!   free worker goes to the submitter that holds the fewest, then to the one whose measurements
 //!   took the least time in the last hour. A submitter alone may use every worker.
+//! - **Measurements before set-ups** ([`Reach`]): a job whose SP1 program must first be set up
+//!   (minutes of a measure worker) is started only on a worker that no measurement of a program
+//!   already set up asked for in the pass. Asks that came to nothing in a fraction of a second
+//!   count as no time used, and went ahead of every submitter whose measurements had run: a
+//!   handful of jobs waiting for a set-up, asking every few seconds, took every free worker.
 //! - **A hold after measurements that ran out of time** ([`Holds`]): each one costs a worker its
 //!   whole time limit and its process. A submitter whose jobs did that [`TIMEOUTS_BEFORE_HOLD`]
 //!   times in an hour gets no new measurement for 30 minutes, doubling with each hold up to a
@@ -55,6 +60,17 @@ pub(crate) const SUBMITTER_HELD: &str =
 pub(crate) const PROGRAM_HELD: &str =
     "not measured for now: its program's jobs kept running out of measuring time";
 
+/// What a measurement that is asked for does with the worker it gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// It executes its guest: every job but an SP1 one whose program this host has not set up.
+    Measures,
+    /// It first sets its SP1 program up (`sp1_bind`: minutes of the worker): the one waiting job
+    /// whose turn it is. Admitted after every [`Reach::Measures`] of its backend, so it never
+    /// takes the last free worker while one of those waits.
+    SetsUp,
+}
+
 /// A job that wants a measurement this pass.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Ask {
@@ -65,6 +81,7 @@ pub(crate) struct Ask {
     pub(crate) wants: usize,
     /// The executes its backend runs at once (its measure workers).
     pub(crate) budget: usize,
+    pub(crate) reach: Reach,
 }
 
 /// Which of `asks` start measuring now, and with how many executes each, given the measurements
@@ -75,7 +92,8 @@ pub(crate) struct Ask {
 /// For each backend, while a worker is free: the submitter holding the fewest executes goes next
 /// (then the one that used the least time, then the first to ask), with its first job in order.
 /// While another submitter is asking too, it gets no more executes than bring it to half the
-/// backend's workers, and none once it holds half.
+/// backend's workers, and none once it holds half. The asks that measure are shared out first,
+/// and one that sets a program up only on a worker they left ([`Reach`]).
 pub(crate) fn admit(
     asks: &[Ask],
     in_flight: &[(u8, Address, usize)],
@@ -86,17 +104,35 @@ pub(crate) fn admit(
     backends.sort_unstable();
     backends.dedup();
     for backend in backends {
-        let mut pending: Vec<usize> = (0..asks.len())
-            .filter(|i| asks[*i].backend == backend)
-            .collect();
-        let budget = pending.first().map_or(0, |i| asks[*i].budget);
+        let of_backend = |reach: Reach| -> Vec<usize> {
+            (0..asks.len())
+                .filter(|i| asks[*i].backend == backend && asks[*i].reach == reach)
+                .collect()
+        };
+        let budget = asks
+            .iter()
+            .find(|a| a.backend == backend)
+            .map_or(0, |a| a.budget);
         let mut held: HashMap<Address, usize> = HashMap::new();
         let mut executing = 0usize;
         for (_, submitter, executes) in in_flight.iter().filter(|f| f.0 == backend) {
             *held.entry(*submitter).or_default() += executes;
             executing += executes;
         }
-        while executing < budget && !pending.is_empty() {
+        let mut pending = of_backend(Reach::Measures);
+        // Once nothing that measures is left to start, what sets a program up.
+        let mut set_ups = Some(of_backend(Reach::SetsUp));
+        loop {
+            if pending.is_empty() {
+                match set_ups.take() {
+                    Some(next) => pending = next,
+                    None => break,
+                }
+                continue;
+            }
+            if executing >= budget {
+                break;
+            }
             // The submitters still asking, in the order of their first ask.
             let mut asking: Vec<Address> = Vec::new();
             for i in &pending {
@@ -327,6 +363,15 @@ mod tests {
             backend,
             wants,
             budget,
+            reach: Reach::Measures,
+        }
+    }
+
+    /// An SP1 job whose program must first be set up.
+    fn set_up(submitter: u8, budget: usize) -> Ask {
+        Ask {
+            reach: Reach::SetsUp,
+            ..ask(submitter, SP1, 1, budget)
         }
     }
 
@@ -402,6 +447,65 @@ mod tests {
         // No ask, nothing admitted; a backend with no worker admits nothing.
         assert_eq!(admit(&[], &[], &none_used), vec![]);
         assert_eq!(admit(&[ask(1, SP1, 1, 0)], &[], &none_used), vec![]);
+    }
+
+    /// A set-up takes minutes of a measure worker. It is started only on a worker that no
+    /// measurement asked for: never the last free one while a job of a program already set up
+    /// waits, whoever asked first, at whatever price, and however little time its submitter's
+    /// jobs have used.
+    #[test]
+    fn a_set_up_never_takes_the_worker_a_measurement_is_waiting_for() {
+        let (new, bound) = (1, 2);
+        let used = |s: Address| if s == who(bound) { 600 } else { 0 };
+        // Listed first (the higher price) and with no time used: still after the measurement.
+        let asks = [set_up(new, 2), ask(bound, SP1, 1, 2)];
+        // Two workers free: the measurement, and the set-up on the one left.
+        assert_eq!(admit(&asks, &[], &used), vec![(1, 1), (0, 1)]);
+        // One free: the measurement.
+        assert_eq!(admit(&asks, &[(SP1, who(9), 1)], &used), vec![(1, 1)]);
+        // Two measurements asked for, two workers: no set-up this pass.
+        let asks = [set_up(new, 2), ask(bound, SP1, 1, 2), ask(bound, SP1, 1, 2)];
+        assert_eq!(admit(&asks, &[], &used), vec![(1, 1), (2, 1)]);
+        // Nothing to measure: the set-up takes a worker, the last one included.
+        assert_eq!(admit(&asks[..1], &[], &used), vec![(0, 1)]);
+        assert_eq!(admit(&asks[..1], &[(SP1, who(9), 1)], &used), vec![(0, 1)]);
+        assert_eq!(admit(&asks[..1], &[(SP1, who(9), 2)], &used), vec![]);
+        // One worker (SP1 on a Mac): the same.
+        let asks = [set_up(new, 1), ask(bound, SP1, 1, 1)];
+        assert_eq!(admit(&asks, &[], &used), vec![(1, 1)]);
+        assert_eq!(admit(&asks[..1], &[], &used), vec![(0, 1)]);
+        // Another backend's measurements do not hold an SP1 set-up back.
+        let asks = [set_up(new, 2), ask(bound, RISC0, 1, 2)];
+        let mut got = admit(&asks, &[(SP1, who(9), 1)], &used);
+        got.sort_unstable();
+        assert_eq!(got, vec![(0, 1), (1, 1)]);
+    }
+
+    /// Five submitters whose jobs wait for a set-up, each with no measure time used (an ask that
+    /// came to nothing counted none), and one whose measurements took a minute, with one worker
+    /// free in each pass. The measurement is started in the first pass, and in every pass: asks
+    /// that reach no worker went first for as long as they came, and it was never started.
+    #[test]
+    fn asks_that_set_up_never_go_ahead_of_one_that_measures() {
+        let measured = 6;
+        let mut asks: Vec<Ask> = (1..=5).map(|s| set_up(s, 2)).collect();
+        asks.push(ask(measured, SP1, 1, 2));
+        let used = |s: Address| if s == who(measured) { 60 } else { 0 };
+        // One of the two workers is held all along (a set-up that runs for minutes).
+        let in_flight = [(SP1, who(7), 1)];
+        for pass in 0..10 {
+            assert_eq!(admit(&asks, &in_flight, &used), vec![(5, 1)], "pass {pass}");
+        }
+        // The same asks as measurements, as they were all taken to be: the five go first, in
+        // every pass, while they keep asking.
+        let all_measure: Vec<Ask> = asks
+            .iter()
+            .map(|a| Ask {
+                reach: Reach::Measures,
+                ..*a
+            })
+            .collect();
+        assert_eq!(admit(&all_measure, &in_flight, &used), vec![(0, 1)]);
     }
 
     /// Three timeouts of a submitter's jobs in an hour hold its new measurements for 30 minutes,
