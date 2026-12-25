@@ -1470,11 +1470,11 @@ Worth knowing:
   the ordinary size (about 600 estimated DA bytes) is sent as before; a larger one (a long
   journal, long callback or verifier data) goes out only as the key's highest pending nonce, is
   held while the throttle would leave it out, and is replaced at its nonce if it stays unmined
-  (docs/witness-construction-jobs.md §5.5). A job whose fulfil could be above `[witness]
-  fulfil_da_cap_bytes` (2,048 estimated DA bytes unless set, at most 8,500) is not claimed: its
-  measured journal, `callbackExtraData`, `extraVerifierData` and seal are counted, each byte as
-  incompressible, which leaves about 1.4 KB for the journal and the extra data together at the
-  default and about 8.9 KB at the highest setting. `inputData` does not count. With
+  (docs/witness-construction-jobs.md §5.5). The size of an ordinary job's fulfil does not keep it
+  from being claimed (the router's own limits apply: a journal of at most 32,768 bytes): if the
+  batcher stays throttled for the whole of such a job's window, its large fulfil is not mined
+  and the lock is released at the penalty, without holding up the key's other transactions.
+  Witness jobs are held to `[witness] fulfil_da_cap_bytes` when they are claimed. With
   `ZKMINER_SKIP_CODE_PINS=1`, or for a lock driven before the deployment has passed its check,
   the full `fulfillJob` is sent, as it was.
 - **SP1 jobs are sized by gas** (protocol 15): SP1's measured cost weights precompiles (keccak,

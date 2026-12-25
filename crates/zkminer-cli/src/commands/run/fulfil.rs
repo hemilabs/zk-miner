@@ -266,7 +266,11 @@ pub(super) fn fulfil_seal_len(backend: &str, proof_system_id: B256) -> usize {
 /// an RPC, with every byte taken as incompressible
 /// (`zkminer_chain::da::hashed_fulfil_fits_da_cap`), so it refuses a little before the oracle's
 /// estimate of the real fulfil would.
-// Called from the claim gate (`process_job_lifecycle`, step 0), with `inline_fulfil_da_cap()`.
+// Not called yet. Wiring it into the claim gate (`process_job_lifecycle`, step 0, with
+// `inline_fulfil_da_cap()`) would refuse every ordinary job whose journal and extra data come to
+// more than about 1.4 KB at the default cap: a choice for the operator, not made here. Until then
+// a large fulfil is sent under the DA nonce rule and, if the batcher stays throttled for the whole
+// window, its lock is released.
 #[allow(dead_code)]
 pub(super) fn fulfil_da_too_large(
     backend: &str,

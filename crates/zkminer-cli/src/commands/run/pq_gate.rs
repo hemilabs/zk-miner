@@ -400,8 +400,8 @@ pub(super) struct GateConfig {
     pub l1_headroom: f64,
     pub claim_hold_bytes: u64,
     pub fulfil_da_cap_bytes: u64,
-    /// `[witness] fulfil_da_cap_bytes`: the cap an ordinary (inline) job's fulfil is held to as
-    /// well (`fulfil::inline_fulfil_da_cap`).
+    /// `[witness] fulfil_da_cap_bytes`, for `fulfil::inline_fulfil_da_cap`: the cap an ordinary
+    /// (inline) job's fulfil would be held to at the claim. The claim gate does not apply it yet.
     pub inline_fulfil_da_cap_bytes: u64,
     /// `[dev] da_backlog_bytes`: a fixed reading for a node that cannot serve one.
     pub dev_backlog: Option<u64>,
