@@ -2176,8 +2176,9 @@ pub async fn run(config_path: Option<&Path>) -> Result<()> {
             Some(c)
         }
         Err(e) => {
-            // A file that does not parse: the parser's excerpt (the line and a caret under the
-            // column) keeps its lines, cleaned and with any URL cut to its host as the rest.
+            // A file that does not parse: where (line, column, table, key), never the line's text,
+            // which may hold a pasted key (`zkminer_config::config` says so), cleaned and with any
+            // URL cut to its host as the rest.
             report.say_lines(
                 Level::Fail,
                 "config",

@@ -1150,6 +1150,117 @@ impl std::fmt::Display for KeyIssue {
     }
 }
 
+/// A TOML parser's message (`toml::de::Error::message`) with what it quotes of the file left out
+/// where that could be a secret: a quoted run (`"…"`, `` `…` ``) longer than 16 characters
+/// or with a blank in it, any run of 32 or more hex digits, and everything past 300 characters. The
+/// parser quotes values (`invalid type: string "…", expected …`), and a value may be a pasted key
+/// or a mnemonic; what it quotes of its grammar (`` `=` ``) and short names stays.
+pub fn redacted_parse_message(message: &str) -> String {
+    let mut out = String::new();
+    let mut rest = message;
+    while let Some(at) = rest.find(['"', '`']) {
+        out.push_str(&rest[..at]);
+        let quote = rest[at..].chars().next().unwrap_or('"');
+        let inner_start = at + quote.len_utf8();
+        let Some(len) = rest[inner_start..].find(quote) else {
+            // An unclosed quote: nothing after it is kept.
+            out.push(quote);
+            out.push_str("(not shown)");
+            rest = "";
+            break;
+        };
+        let inner = &rest[inner_start..inner_start + len];
+        out.push(quote);
+        if inner.chars().count() > 16 || inner.chars().any(char::is_whitespace) {
+            out.push_str("(not shown)");
+        } else {
+            out.push_str(inner);
+        }
+        out.push(quote);
+        rest = &rest[inner_start + len + quote.len_utf8()..];
+    }
+    out.push_str(rest);
+    let mut redacted = String::new();
+    let mut hex = String::new();
+    for c in out.chars().chain(['\0']) {
+        if c.is_ascii_hexdigit() {
+            hex.push(c);
+            continue;
+        }
+        if hex.len() >= 32 {
+            redacted.push_str("(hex not shown)");
+        } else {
+            redacted.push_str(&hex);
+        }
+        hex.clear();
+        if c != '\0' {
+            redacted.push(c);
+        }
+    }
+    if redacted.chars().count() > 300 {
+        redacted = redacted.chars().take(300).collect::<String>() + "…";
+    }
+    redacted
+}
+
+/// Whether `text` reads as a TOML table or key name (what [`parse_error`] may name of a line):
+/// short, of the characters names are written with, and no run of hex digits a key would be.
+fn reads_as_name(text: &str) -> bool {
+    (1..=64).contains(&text.len())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '"' | ' '))
+        && redacted_parse_message(text) == text
+}
+
+/// The error of the config file `path` (its text `content`) that does not parse (`error`), without
+/// any of its text: the file, the line and column, the table and the key the line sets when those
+/// read as names, and the parser's message with what it quotes left out
+/// ([`redacted_parse_message`]). The parser's own report quotes the line under a caret, and a
+/// private key pasted into the config (unquoted, or on a line of its own) was printed by every
+/// command that loads it and kept in a service's log.
+fn parse_error(path: &Path, content: &str, error: &toml::de::Error) -> anyhow::Error {
+    let at = error.span().map_or(0, |s| s.start).min(content.len());
+    let at = (0..=at)
+        .rev()
+        .find(|&i| content.is_char_boundary(i))
+        .unwrap_or(0);
+    let before = &content[..at];
+    let line_no = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(1, |l| l.chars().count() + 1);
+    let line = content.lines().nth(line_no - 1).unwrap_or("");
+    let table = content
+        .lines()
+        .take(line_no)
+        .filter_map(|l| {
+            let l = l.trim();
+            l.strip_prefix('[')
+                .and_then(|l| l.strip_suffix(']'))
+                .map(|t| t.trim_matches(['[', ']']).trim())
+        })
+        .last()
+        .filter(|t| reads_as_name(t));
+    let key = line
+        .split_once('=')
+        .map(|(k, _)| k.trim())
+        .filter(|k| !k.starts_with('[') && reads_as_name(k));
+    let place = match (table, key) {
+        (Some(t), Some(k)) => format!(" (in [{t}], the value of {k})"),
+        (Some(t), None) => format!(" (in [{t}])"),
+        (None, Some(k)) => format!(" (the value of {k})"),
+        (None, None) => String::new(),
+    };
+    anyhow::anyhow!(
+        "Failed to parse config from {}: line {line_no}, column {column}{place}: {}. The line is \
+         not shown, as it may hold a secret: open the file to see it",
+        path.display(),
+        redacted_parse_message(error.message()).trim_end_matches('\n')
+    )
+}
+
 impl ZkMinerConfig {
     /// Returns the default config directory: `~/.zkminer/`
     pub fn default_dir() -> PathBuf {
@@ -1205,8 +1316,8 @@ impl ZkMinerConfig {
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read config from {}", path.display()))?;
 
-        let mut config: Self = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse config from {}", path.display()))?;
+        let mut config: Self =
+            toml::from_str(&content).map_err(|e| parse_error(&path, &content, &e))?;
         config.source = Some(path);
         config.fill_builtin_contracts();
         if usage != ConfigUse::Quiet {
@@ -2022,6 +2133,73 @@ mod validation_tests {
 
     fn parse(toml_text: &str) -> Result<ZkMinerConfig> {
         Ok(toml::from_str(toml_text)?)
+    }
+
+    /// A config that does not parse is reported by file, line, column, table and key, never by
+    /// its text: a private key pasted into it (unquoted, quoted where a number goes, on a line of
+    /// its own, after a valid key) or a mnemonic is in no error, whatever the parser quotes.
+    #[test]
+    fn a_config_that_does_not_parse_is_reported_without_its_text() {
+        const KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let mnemonic = "test test test test test test test test test test test junk";
+        let dir = std::env::temp_dir().join(format!("zkminer-parse-error-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases = [
+            (format!("[chain]\nrpc_url = 0x{KEY}\n"), 2, Some("rpc_url")),
+            (format!("[wallet]\n0x{KEY}\n"), 2, None),
+            (
+                format!("[prover]\nmax_concurrent_proofs = \"0x{KEY}\"\n"),
+                2,
+                Some("max_concurrent_proofs"),
+            ),
+            (
+                format!("[chain]\nchain_id = 743111\nrpc_url = \"x\" 0x{KEY}\n"),
+                3,
+                Some("rpc_url"),
+            ),
+            (
+                format!("[wallet]\nkey_source = \"file\"\nkey_file_path = {mnemonic}\n"),
+                3,
+                Some("key_file_path"),
+            ),
+            (
+                format!("[prover]\nmax_concurrent_proofs = \"{mnemonic}\"\n"),
+                2,
+                Some("max_concurrent_proofs"),
+            ),
+        ];
+        for (n, (text, line, key)) in cases.iter().enumerate() {
+            let path = dir.join(format!("c{n}.toml"));
+            std::fs::write(&path, text).unwrap();
+            let err = format!("{:#}", ZkMinerConfig::load(Some(&path)).unwrap_err());
+            assert!(!err.contains(&KEY[..32]), "{err}");
+            assert!(!err.contains("test test"), "{err}");
+            assert!(err.contains(&format!("line {line}")), "{err}");
+            assert!(err.contains("not shown"), "{err}");
+            if let Some(key) = key {
+                assert!(err.contains(&format!("the value of {key}")), "{err}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // What the parser quotes of its grammar or a short name stays; a long or spaced quote,
+        // a run of hex digits and a long message do not.
+        assert_eq!(
+            redacted_parse_message("expected `=`, found `x`"),
+            "expected `=`, found `x`"
+        );
+        assert_eq!(
+            redacted_parse_message("invalid type: string \"a b\", expected u64"),
+            "invalid type: string \"(not shown)\", expected u64"
+        );
+        assert_eq!(
+            redacted_parse_message(&format!("invalid number 0x{KEY}")),
+            "invalid number 0x(hex not shown)"
+        );
+        assert!(redacted_parse_message(&"x".repeat(400)).chars().count() <= 301);
+        assert_eq!(
+            redacted_parse_message("unclosed `abc"),
+            "unclosed `(not shown)"
+        );
     }
 
     /// SP1 on Metal's kill switch (SP1 Metal port KS1): unset by default and not written, so the

@@ -641,8 +641,7 @@ impl BrokerConfig {
 
     /// Parses and validates a config in `net_mode`, reading key files relative to `base_dir`.
     pub fn from_toml(text: &str, base_dir: &Path, net_mode: NetMode) -> Result<Self, ConfigError> {
-        let file: FileConfig =
-            toml::from_str(text).map_err(|e| ConfigError::Parse(e.message().to_string()))?;
+        let file: FileConfig = toml::from_str(text).map_err(|e| parse_error(text, &e))?;
         validate(file, base_dir, net_mode, Keys::Read)
     }
 
@@ -663,8 +662,7 @@ impl BrokerConfig {
         base_dir: &Path,
         net_mode: NetMode,
     ) -> Result<Self, ConfigError> {
-        let file: FileConfig =
-            toml::from_str(text).map_err(|e| ConfigError::Parse(e.message().to_string()))?;
+        let file: FileConfig = toml::from_str(text).map_err(|e| parse_error(text, &e))?;
         validate(file, base_dir, net_mode, Keys::Skip)
     }
 
@@ -792,14 +790,81 @@ enum Keys {
     Skip,
 }
 
+/// The error of a config `text` that does not parse (`error`), without its text: the line and
+/// column, and the parser's message with what it quotes left out where that could be a secret (a
+/// quoted run longer than 16 characters or with a blank in it, a run of 32 or more hex digits,
+/// everything past 300 characters): the parser quotes values, and a value may be a pasted key. As
+/// `zkminer_config::config::redacted_parse_message` does for the miner's config (this crate does not
+/// depend on that one).
+fn parse_error(text: &str, error: &toml::de::Error) -> ConfigError {
+    let at = error.span().map_or(0, |s| s.start).min(text.len());
+    let at = (0..=at)
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    let before = &text[..at];
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(1, |l| l.chars().count() + 1);
+    let mut kept = String::new();
+    let mut rest = error.message();
+    while let Some(at) = rest.find(['"', '`']) {
+        kept.push_str(&rest[..at]);
+        let quote = if rest[at..].starts_with('"') {
+            '"'
+        } else {
+            '`'
+        };
+        let inner = &rest[at + 1..];
+        let Some(len) = inner.find(quote) else {
+            kept.push(quote);
+            kept.push_str("(not shown)");
+            rest = "";
+            break;
+        };
+        let quoted = &inner[..len];
+        kept.push(quote);
+        if quoted.chars().count() > 16 || quoted.chars().any(char::is_whitespace) {
+            kept.push_str("(not shown)");
+        } else {
+            kept.push_str(quoted);
+        }
+        kept.push(quote);
+        rest = &inner[len + 1..];
+    }
+    kept.push_str(rest);
+    let mut message = String::new();
+    let mut hex = String::new();
+    for c in kept.chars().chain(['\0']) {
+        if c.is_ascii_hexdigit() {
+            hex.push(c);
+            continue;
+        }
+        message.push_str(if hex.len() >= 32 {
+            "(hex not shown)"
+        } else {
+            &hex
+        });
+        hex.clear();
+        if c != '\0' {
+            message.push(c);
+        }
+    }
+    let message: String = message.trim_end().chars().take(300).collect();
+    ConfigError::Parse(format!(
+        "line {line}, column {column}: {message} (the line is not shown, as it may hold a secret)"
+    ))
+}
+
 /// The key files the config file at `path` names (`key_file` of `[[evm_rpc]]` and `[artifacts]`; a
 /// relative one from the file's directory, as [`BrokerConfig::load`] takes it), without reading any
 /// of them or validating the rest: for the miner, which keeps them apart from its own secrets and,
 /// on Windows, grants them to the broker.
 pub fn key_file_paths(path: &Path) -> Result<Vec<PathBuf>, ConfigError> {
     let (text, base) = read_file(path)?;
-    let file: FileConfig =
-        toml::from_str(&text).map_err(|e| ConfigError::Parse(e.message().to_string()))?;
+    let file: FileConfig = toml::from_str(&text).map_err(|e| parse_error(&text, &e))?;
     Ok(file
         .evm_rpc
         .iter()
@@ -1530,6 +1595,38 @@ pub(crate) mod tests {
     /// Most tests parse configs with private test addresses: developer mode.
     fn dev_toml(text: &str, dir: &Path) -> Result<BrokerConfig, ConfigError> {
         BrokerConfig::from_toml(text, dir, NetMode::DevPrivate)
+    }
+
+    /// A config that does not parse is reported by line and column, never by its text: a key
+    /// pasted where a number or a string goes is in no error, whatever the parser quotes.
+    #[test]
+    fn a_config_that_does_not_parse_is_reported_without_its_text() {
+        const KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let dir = std::env::temp_dir();
+        for (text, line) in [
+            (
+                format!("chain_rpc_host = \"x\"\nspool_quota_bytes = 0x{KEY}\n"),
+                2,
+            ),
+            (
+                format!("chain_rpc_host = \"x\"\nspool_quota_bytes = \"{KEY}\"\n"),
+                2,
+            ),
+            (format!("chain_rpc_host = \"x\"\n{KEY}\n"), 2),
+            (
+                format!("chain_rpc_host = \"x\"\nspool_dir = \"https://h/{KEY} x\" 1\n"),
+                2,
+            ),
+        ] {
+            for parsed in [
+                dev_toml(&text, &dir),
+                BrokerConfig::from_toml_for_connector(&text, &dir, NetMode::DevPrivate),
+            ] {
+                let err = parsed.unwrap_err().to_string();
+                assert!(!err.contains(&KEY[..32]), "{err}");
+                assert!(err.contains(&format!("line {line}")), "{err}");
+            }
+        }
     }
 
     pub(crate) fn write_key(dir: &Path, name: &str, key: &str, mode: u32) -> PathBuf {
