@@ -1398,7 +1398,20 @@ fn spawn_stop_watcher(
     sig_tx: tokio::sync::watch::Sender<u8>,
     state: zkminer_tui::state::SharedState,
 ) {
-    tokio::spawn(async move {
+    // Started again if it panics: nothing else notices its death, and `zkminer stop` then did
+    // nothing at all (its request file was never read; the instance lock still said a miner runs).
+    let sig_tx = Arc::new(sig_tx);
+    spawn_restarting("stop watcher", move || {
+        stop_watcher(sig_tx.clone(), state.clone())
+    });
+}
+
+/// The stop watcher's loop ([`spawn_stop_watcher`]).
+async fn stop_watcher(
+    sig_tx: Arc<tokio::sync::watch::Sender<u8>>,
+    state: zkminer_tui::state::SharedState,
+) {
+    {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         // After a stall (a sleep of the PC) the next look, not every missed one.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1430,7 +1443,43 @@ fn spawn_stop_watcher(
                     tokio::task::spawn_blocking(move || write_stop_response(word, &answer)).await;
             }
         }
-    });
+    }
+}
+
+/// How long a task [`spawn_restarting`] runs waits after a panic before it is started again.
+const RESTART_AFTER_PANIC: Duration = Duration::from_secs(5);
+
+/// Run the task `make` builds, and start it again whenever it panics (after
+/// [`RESTART_AFTER_PANIC`]), until it returns. For a task whose death nothing else would notice.
+/// The panic itself is paged by the hook (`PAGE: MINER-PANIC`); here it is said that the task was
+/// started again.
+fn spawn_restarting<F, Fut>(name: &'static str, make: F)
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(restarting(name, make, RESTART_AFTER_PANIC));
+}
+
+/// [`spawn_restarting`]'s loop, with its wait; the number of times the task was started.
+async fn restarting<F, Fut>(name: &'static str, make: F, wait: Duration) -> u32
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut starts = 0u32;
+    loop {
+        starts = starts.saturating_add(1);
+        match tokio::spawn(make()).await {
+            Err(e) if e.is_panic() => {
+                tracing::warn!(
+                    "the miner's {name} task panicked (see PAGE: MINER-PANIC): starting it again"
+                );
+                tokio::time::sleep(wait).await;
+            }
+            _ => return starts,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -12608,24 +12657,28 @@ async fn miner_brain(
     let assigned_elsewhere: AssignedElsewhere =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     if watch_only() {
-        tokio::spawn(watch_inspector(
-            client.clone(),
-            state.clone(),
-            // Caches of its own, the in-flight sets included: the brain measures only what it would
-            // claim, on its own budget and schedule, and decides on its own measurements; sharing
-            // any of them would make watch-only report claims, or delays, a miner would not have.
-            // A guest the two both want runs twice.
-            WatchCaches {
-                measured: Default::default(),
-                desc_input: Default::default(),
-                measuring: Default::default(),
-                measuring_inputs: Default::default(),
-                measure_strikes: Default::default(),
-                measured_journal: Default::default(),
-                desc_payload: Default::default(),
-                assigned_elsewhere: Default::default(),
-            },
-        ));
+        // Started again (with fresh caches) if it panics: a watch-only run reports nothing else.
+        let (c, st) = (client.clone(), state.clone());
+        spawn_restarting("watch-only inspector", move || {
+            watch_inspector(
+                c.clone(),
+                st.clone(),
+                // Caches of its own, the in-flight sets included: the brain measures only what it
+                // would claim, on its own budget and schedule, and decides on its own
+                // measurements; sharing any of them would make watch-only report claims, or
+                // delays, a miner would not have. A guest the two both want runs twice.
+                WatchCaches {
+                    measured: Default::default(),
+                    desc_input: Default::default(),
+                    measuring: Default::default(),
+                    measuring_inputs: Default::default(),
+                    measure_strikes: Default::default(),
+                    measured_journal: Default::default(),
+                    desc_payload: Default::default(),
+                    assigned_elsewhere: Default::default(),
+                },
+            )
+        });
     }
     let mut queue_model = zkminer_strategy::queue::QueueModel::new();
     let mut queue_last_tick = std::time::Instant::now();
@@ -29659,6 +29712,33 @@ async fn release_and_clean_with_nonce(",
         assert!(arm.contains("HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);"));
         assert!(arm.contains("note_page(page);"));
         assert!(!run.contains("is not a 4-byte hex selector\")\n        })?,"));
+    }
+
+    /// A task run by `spawn_restarting` that panics is started again; one that returns is not.
+    /// The stop watcher and the watch-only inspector run that way.
+    #[tokio::test]
+    async fn a_task_nothing_watches_is_started_again_after_a_panic() {
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let r = runs.clone();
+        let starts = restarting(
+            "test",
+            move || {
+                let r = r.clone();
+                async move {
+                    if r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                        panic!("a defect in a task nothing watches");
+                    }
+                }
+            },
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(starts, 3);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let src = include_str!("run.rs");
+        assert!(body(src, "\nfn spawn_stop_watcher(").contains("spawn_restarting(\"stop watcher\""));
+        assert!(src.contains("spawn_restarting(\"watch-only inspector\""));
+        assert!(!src.contains(&["tokio::spawn(", "watch_inspector("].concat()));
     }
 
     /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
