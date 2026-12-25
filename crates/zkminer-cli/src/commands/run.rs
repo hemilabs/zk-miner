@@ -1966,6 +1966,19 @@ impl std::fmt::Display for HandBack {
 }
 impl std::error::Error for HandBack {}
 
+/// What an attempt that failed while the workers are being shut down (the miner is stopping)
+/// ends as: stopped, not failed, so its lock is handed back. The stop decides what becomes of it,
+/// as each stop's text says: a keep-locks stop keeps it, an abandon releases it itself, a force
+/// exit leaves it for the next start. A plain error here released it from the dying lifecycle
+/// during a force exit, in the seconds the workers took to end.
+fn stopped_by_closing(job_id: B256, what: &str) -> anyhow::Error {
+    HandBack(format!(
+        "{what} stopped for {}: the miner is shutting its workers down",
+        short_id(job_id)
+    ))
+    .into()
+}
+
 /// Set when a lock was handed back to recovery (a pause KEEP, an unreadable post-claim state). The
 /// brain then runs a recovery pass within `RECOVERY_REQUEST_FLOOR_TICKS` instead of waiting for the
 /// periodic cadence.
@@ -19971,7 +19984,12 @@ async fn process_job_lifecycle(
                     let _ = tokio::time::timeout(Duration::from_secs(2), events_task).await;
                     (r, used)
                 }
-                Err(e) => return Err(anyhow::anyhow!("prove task panicked: {e}")),
+                // A panic on the proving thread is the lifecycle's panic: raised again here, the
+                // task's catch applies the panic rule (handed back, released and marked a crash
+                // loop only at the limit), which a plain error here skipped: it was released at
+                // once, unmarked, while MINER-PANIC said the lock was handed back.
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(e) => return Err(anyhow::anyhow!("prove task ended: {e}")),
             };
 
             // The miner's own check of what the worker returned, before anything is built on it
@@ -20529,10 +20547,7 @@ async fn process_job_lifecycle(
                     // stopped, not failed. No retry, no card excluded, nothing counted against the
                     // card or the job; a kept lock is proved again by the next start.
                     if pool.is_closing() {
-                        return Err(anyhow::anyhow!(
-                            "proving stopped for {}: the miner is shutting its workers down",
-                            short_id(job_id)
-                        ));
+                        return Err(stopped_by_closing(job_id, "proving"));
                     }
                     // The outage recycle stopped the worker for holding network sockets: like the
                     // shutdown above, not the job's failure or the card's. Retried (the slot's worker
@@ -21119,6 +21134,13 @@ async fn process_job_lifecycle(
             stage_deadline,
         )
         .await
+        .map_err(|e| {
+            if pool.is_closing() && e.downcast_ref::<HandBack>().is_none() {
+                stopped_by_closing(job_id, "the Keccak STARK stage")
+            } else {
+                e
+            }
+        })
         .with_context(|| format!("the Keccak STARK stage of {}", short_id(job_id)))?;
         pq_share::note_stage_done(
             job_id,
@@ -29415,6 +29437,44 @@ async fn release_and_clean_with_nonce(",
             1,
             "only a journal entry gone"
         );
+    }
+
+    /// A panic on the proving thread is raised again in the lifecycle (whose catch applies the
+    /// panic rule), and an attempt or a Keccak stage ended by the workers' shutdown hands its lock
+    /// back: the stop decides what becomes of it.
+    #[test]
+    fn a_prove_panic_and_a_closing_pool_hand_the_lock_back() {
+        let job = body(include_str!("run.rs"), "\nasync fn process_job_lifecycle(");
+        assert!(
+            job.contains("Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),")
+        );
+        assert!(!job.contains("prove task panicked"));
+        assert!(job.contains("return Err(stopped_by_closing(job_id, \"proving\"));"));
+        assert!(job.contains("stopped_by_closing(job_id, \"the Keccak STARK stage\")"));
+        let e = stopped_by_closing(B256::repeat_byte(1), "proving")
+            .context("the Keccak STARK stage of 0101");
+        assert!(e.downcast_ref::<HandBack>().is_some());
+    }
+
+    /// A panic on a blocking thread, raised again as the prove call now does, reaches the
+    /// lifecycle's panic rule: handed back the first time, not released.
+    #[tokio::test]
+    async fn a_panic_on_the_proving_thread_is_handed_back_by_the_panic_rule() {
+        let job = B256::repeat_byte(0x5a);
+        let caught = supervise::catch_panic(async {
+            match tokio::task::spawn_blocking(|| -> u8 { panic!("a defect on the proving thread") })
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(e) => Err(anyhow::anyhow!("{e}")),
+            }
+        })
+        .await;
+        let (out, crash_loop) = supervise::lifecycle_outcome(job, caught, || true);
+        assert!(out.unwrap_err().downcast_ref::<HandBack>().is_some());
+        assert!(!crash_loop);
+        supervise::lifecycle_ended_well(job);
     }
 
     /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
