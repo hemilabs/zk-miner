@@ -1892,8 +1892,14 @@ Worth knowing:
   machine restored keeps it, a clone does not; macOS has no stamp). Such a lock is neither proven
   nor released here, and `PAGE: SECOND-SENDER` stops new claims until `zkminer resume-claims`;
   locks the journal records are still driven. Stop the other miner. If none runs (the home was
-  moved, or restored from a copy), start once with `zkminer run --adopt`: every lock of the key
-  is then taken up, and the journal becomes this machine's.
+  moved, or restored from a copy), start once with `zkminer run --adopt` before the cutoff the page
+  names: the locks of the key claimed before that start are then taken up, and the journal becomes
+  this machine's (locks claimed while it runs are still judged: `--adopt` acts once). A journal
+  stamped by another machine is a copy of the home: its locks are neither proven nor released
+  (a `zkminer stop` releases none of them) and nothing is claimed, `PAGE: SECOND-SENDER` with
+  their cutoffs, until recovery has read the chain's history and found no lock of the key the
+  journal does not record; then it is taken as this machine's (a moved home) and its locks are
+  driven. A copy of a miner that is still running stays idle: stop it.
 - **`PAGE:` lines need a human.** They say claiming has stopped (the deployment or proof
   system failed its check, the protocol is paused, the clock is off, funds are short) or a
   lock is at risk. The dashboard shows them; headless, they go to stderr. Either way `zkminer

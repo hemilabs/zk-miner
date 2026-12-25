@@ -1655,6 +1655,23 @@ pub(crate) fn take_breaker_cleared() -> bool {
     BREAKER_CLEARED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
+/// This run holds a copy of the home (a job journal written on another machine): no new claims
+/// until it is taken as this machine's (`run.rs`, `after_recovery_pass`) or a start with `--adopt`.
+static COPY_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set or lift [`COPY_HOLD`].
+pub(crate) fn set_copy_hold(on: bool) {
+    COPY_HOLD.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn copy_hold() -> bool {
+    COPY_HOLD.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The copy hold's reason ([`COPY_HOLD`]).
+pub(crate) const COPY_SHORT: &str = "this home's job journal was written on another machine: no \
+     claims until recovery finds it records every lock of the key, or a start with `--adopt`";
+
 /// Whether the latch holds a trip for another miner on this key (the first trip or a later one).
 pub(crate) fn second_sender_seen() -> bool {
     tripped().is_some_and(|t| {
@@ -1999,6 +2016,16 @@ pub(crate) fn fall_pending() -> bool {
 
 /// The claim hold's reason while tripped, or while a stake fall is being checked.
 pub(crate) fn hold_reason() -> Option<String> {
+    if copy_hold() {
+        return Some(COPY_SHORT.to_string());
+    }
+    if let Some(t) = tripped().filter(|t| t.kind == BUDGET_STOP) {
+        return Some(format!(
+            "the daily penalty budget was reached too many days in a row ({}): claims stop until \
+             `{RESUME_COMMAND}`; held locks continue",
+            t.summary()
+        ));
+    }
     if let Some(t) = tripped().filter(|t| t.kind == SECOND_SENDER) {
         return Some(format!(
             "another miner was seen using this key ({}): claims stop until `{RESUME_COMMAND}`; \
@@ -2056,6 +2083,8 @@ pub(crate) fn hold_short() -> Option<&'static str> {
         } else {
             HOLD_SHORT
         })
+    } else if copy_hold() {
+        Some(COPY_SHORT)
     } else if budget_holds().is_some() {
         Some(BUDGET_SHORT)
     } else if fall_pending() {

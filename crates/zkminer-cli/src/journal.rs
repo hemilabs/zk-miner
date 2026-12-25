@@ -408,6 +408,12 @@ pub struct JobJournal {
     /// the machine cannot be told. An older build ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// The entries of a journal written on another machine, taken out of `entries` at the start
+    /// ([`Self::set_aside_for_copy`]): this copy of the home neither drives nor releases them (the
+    /// miner they came from may be proving them), and every save writes them back as they were,
+    /// until they are taken back ([`Self::take_back_copy`]).
+    #[serde(skip)]
+    pub held_for_copy: HashMap<B256, JournalEntry>,
 }
 
 /// This machine, stamped into a journal that has no stamp yet ([`JobJournal::machine`]), and over
@@ -433,6 +439,12 @@ pub fn set_machine(machine: Option<String>, adopting: bool) {
         let _ = MACHINE.set(m);
     }
     ADOPTING.store(adopting, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `--adopt` has done its part: the lookback window has been read once and what it held taken
+/// up. From now on a lock this run did not record is judged as on any run.
+pub fn adopt_done() {
+    ADOPTING.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Whether this run was started with `--adopt`.
@@ -561,6 +573,7 @@ impl Default for JobJournal {
             other_deployment: HashMap::new(),
             extra: Unknown::new(),
             machine: None,
+            held_for_copy: HashMap::new(),
         }
     }
 }
@@ -785,6 +798,7 @@ fn parse_journal(content: &str) -> std::result::Result<(JobJournal, Vec<String>)
             "unparsed",
             "crash_looped",
             "prover",
+            "machine",
         ]
         .contains(&k.as_str())
         {
@@ -1038,7 +1052,34 @@ impl JobJournal {
         for (id, e) in &self.other_deployment {
             out.entries.entry(*id).or_insert_with(|| e.clone());
         }
+        // So do the entries of a copy of the home, kept for the miner they came from.
+        for (id, e) in &self.held_for_copy {
+            out.entries.entry(*id).or_insert_with(|| e.clone());
+        }
         out
+    }
+
+    /// Take every entry out of `entries` into [`Self::held_for_copy`] (a journal written on another
+    /// machine). Returns each one's job and recorded cutoff.
+    pub fn set_aside_for_copy(&mut self) -> Vec<(B256, u64)> {
+        let mut out: Vec<(B256, u64)> = self
+            .entries
+            .values()
+            .map(|e| (e.job_id, e.lock_deadline))
+            .collect();
+        out.sort_by_key(|(_, d)| *d);
+        self.held_for_copy.extend(self.entries.drain());
+        out
+    }
+
+    /// Put the entries [`Self::set_aside_for_copy`] took out back into `entries` (one already there
+    /// is kept). Returns how many.
+    pub fn take_back_copy(&mut self) -> usize {
+        let n = self.held_for_copy.len();
+        for (id, e) in self.held_for_copy.drain() {
+            self.entries.entry(id).or_insert(e);
+        }
+        n
     }
 
     /// When the live entries at `now` were claimed through more than one deployment (a home pointed
@@ -1488,6 +1529,52 @@ impl JobJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy's entries are set aside (none left to drive or release), written back at every save,
+    /// and taken back whole.
+    #[test]
+    fn a_copys_entries_are_set_aside_written_back_and_taken_back() {
+        let mut j = JobJournal::default();
+        for (n, d) in [(1u8, 900u64), (2, 300)] {
+            j.entries.insert(
+                B256::repeat_byte(n),
+                JournalEntry {
+                    job_id: B256::repeat_byte(n),
+                    lock_deadline: d,
+                    ..JournalEntry::default()
+                },
+            );
+        }
+        let aside = j.set_aside_for_copy();
+        assert_eq!(
+            aside,
+            vec![(B256::repeat_byte(2), 300), (B256::repeat_byte(1), 900)]
+        );
+        assert!(j.entries.is_empty());
+        assert_eq!(
+            j.stamped(None).entries.len(),
+            2,
+            "written back as they were"
+        );
+        assert_eq!(j.take_back_copy(), 2);
+        assert_eq!(j.entries.len(), 2);
+        assert!(j.held_for_copy.is_empty());
+    }
+
+    /// The machine stamp is one key of its own: read once, written once, never also kept among the
+    /// keys this build does not know (a stale copy there won on the next load, so `--adopt` never
+    /// stuck).
+    #[test]
+    fn an_adopted_machine_stamp_persists() {
+        let (mut j, _) = parse_journal(r#"{"entries":{},"machine":"smbios:b"}"#).unwrap();
+        assert!(!j.extra.contains_key("machine"));
+        j.machine = stamp_machine(j.machine.take(), Some("smbios:a"), true);
+        let text = serde_json::to_string(&j).unwrap();
+        assert_eq!(text.matches("\"machine\"").count(), 1, "{text}");
+        let (again, _) = parse_journal(&text).unwrap();
+        assert_eq!(again.machine.as_deref(), Some("smbios:a"));
+        assert_eq!(again.written_elsewhere(Some("smbios:a")), None);
+    }
 
     /// A journal keeps the stamp of the machine that first wrote it: a copy on another machine is
     /// told by it, until a start with `--adopt` makes it this machine's; an unreadable stamp is

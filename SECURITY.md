@@ -1637,9 +1637,13 @@ no second one):
   only. One elsewhere (another PC, a cloned VM) is seen when this miner's recovery finds a lock of
   the key that it did not claim (within one recovery pass, about 5 minutes): `PAGE: SECOND-SENDER`,
   new claims stop, and such locks are left alone; until then both miners drive the locks each
-  journal records, and a clone's copy of the journal names the original's locks, which the clone
-  drives too. Transactions sent from elsewhere that claim nothing (a wallet using the key) are not
-  noticed this way.
+  journal records. A journal stamped by another machine (a cloned VM or disk on Windows, whose
+  firmware UUID differs; a Linux clone often keeps `/etc/machine-id`, and macOS has no stamp) holds
+  its locks aside: neither proven nor released, nothing claimed, until recovery finds the journal
+  records every lock of the key (a moved home) or the operator starts with `--adopt`. A home
+  restored from an older backup onto new hardware has its locks claimed after the backup refused
+  until `--adopt` (the page names their cutoffs): missed, they are slashed. Transactions sent from
+  elsewhere that claim nothing (a wallet using the key) are not noticed this way.
 - **The chain endpoint is trusted for everything it says.** The miner reads each job's terms (its
   price, collateral rate, deadline and program), its own stake and locks, every receipt, and what
   the slash latch watches (`jobsSlashed`, the stake, the staking contract's events) from the one
