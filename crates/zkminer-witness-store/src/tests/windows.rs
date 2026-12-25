@@ -58,7 +58,8 @@ fn a_junction_component_is_never_followed() {
     // rmdir refuses a link (as Linux rmdir(symlink) does); unlink and remove_tree delete it as
     // itself.
     assert_eq!(errno(&d.rmdir("j").unwrap_err()), Some(errc::ENOTDIR));
-    d.remove_tree("j").unwrap();
+    let mut walk = crate::fsutil::Walk::DEFAULT;
+    d.remove_tree_in("j", &mut walk).unwrap();
     assert!(fs::symlink_metadata(root.join("j")).is_err());
     assert_eq!(
         fs::read(outside.join("secret")).unwrap(),

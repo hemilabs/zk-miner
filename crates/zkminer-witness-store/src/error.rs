@@ -51,13 +51,16 @@ pub enum StoreError {
 
 impl StoreError {
     /// Maps an I/O error on `path` to a store state. ENOSPC and EDQUOT are a full filesystem; the
-    /// rest make the store unavailable. (A symlink met by an `O_NOFOLLOW` open is classified by the
-    /// caller, which knows whether a directory or a file of an entry was expected.)
+    /// rest make the store unavailable; ELOOP (a tree deeper or wider than any the store makes,
+    /// refused by a walk, or a link where none belongs) is a bad layout. (A symlink met by an
+    /// `O_NOFOLLOW` open is classified by the caller, which knows whether a directory or a file of an
+    /// entry was expected.)
     pub(crate) fn io(e: io::Error, path: &Path) -> StoreError {
         let kind = match errno(&e) {
             Some(errc::ENOSPC) | Some(errc::EDQUOT) => {
                 return StoreError::RetentionFull(FullReason::Filesystem)
             }
+            Some(errc::ELOOP) => UnavailableKind::BadLayout,
             Some(errc::EIO) => UnavailableKind::Eio,
             Some(errc::EROFS) => UnavailableKind::ReadOnly,
             Some(errc::ENOENT) => UnavailableKind::NotFound,
@@ -146,7 +149,8 @@ pub enum UnavailableKind {
     NotMounted,
     /// An entry the layout requires is missing or is not what the store creates there: an area
     /// (`bundles/`, `pins/`, …) absent, a symlink or a file where a directory belongs at any level,
-    /// `.lock` or `next_version` of the wrong type.
+    /// `.lock` or `next_version` of the wrong type, a tree deeper or wider than any the store makes
+    /// (never walked whole).
     #[error("the store layout is damaged")]
     BadLayout,
     /// The root path no longer names the directory that was opened (unmounted or replaced).

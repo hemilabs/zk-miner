@@ -1938,8 +1938,10 @@ Witness serving stays disabled in code until the steps of its phase are in place
 ### 15.2 Availability, pins, revalidation, deletion
 
 - **Store states.** *Unavailable* (root absent, wrong mount or identity, any read error such as EIO,
-  EROFS or ENOENT): keep every lock, `PAGE: RETENTION-UNAVAILABLE`; the recovery room rule releases a
-  lock only as its window closes. *Missing* (an available store with no complete entry) or *corrupt*
+  EROFS or ENOENT, a tree the store did not make: deeper than its own or with more entries than its
+  quota allows, refused before it is walked): keep every lock, `PAGE: RETENTION-UNAVAILABLE`; the
+  recovery room rule releases a lock only as its window closes. *Missing* (an available store with
+  no complete entry) or *corrupt*
   (a re-read still fails verification): `PAGE: BUNDLE-MISSING` naming the lock, `D + G` and the path;
   wait until `D + G` minus the release margin; then, if every declared capability is Tier 1 and the
   builder is cached or mirrored, optionally **salvage** (rebuild `W`, execute, check the binding, and

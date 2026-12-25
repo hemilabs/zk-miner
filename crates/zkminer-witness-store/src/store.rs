@@ -20,7 +20,7 @@ use crate::error::{Defect, FullReason, Reject, StoreError, UnavailableKind};
 use crate::fsutil::{
     clear_nonblock, decode_hex, errc, errno, fstat_file, is_enoent, is_not_a_real_dir, is_uuid,
     read_capped, supported_fs_type, uuid_v4, write_file_atomic, Dir, Entry, Ino, Kind, ReadError,
-    Staged,
+    Staged, Walk, DEFAULT_MAX_ENTRIES, MAX_WALK_DEPTH,
 };
 use crate::layout::{
     addr_name, b256_name, parse_addr_name, parse_b256_name, parse_pin_name, parse_version_name,
@@ -38,6 +38,36 @@ pub const MAX_ELF_BYTES: u64 = 512 << 20;
 pub const STORE_FORMAT_VERSION: u32 = 1;
 /// Entries a bundle can add: its directory, `w.bin`, `bundle.json` and three parent directories.
 pub(crate) const BUNDLE_MAX_INODES: u64 = 6;
+
+/// The bounds of one open, scan or usage recount of a store with these options, which all its
+/// walks and listings share ([`Walk`]): [`MAX_WALK_DEPTH`] levels, and about three readings of a
+/// store at its inode quota (a scan reads every entry for the usage, then the pins and the bundle
+/// tree again), with room for what admission never refuses (pins, post-lock verdicts, a held
+/// lock's re-versions); never fewer than [`DEFAULT_MAX_ENTRIES`], what a store at the default quota
+/// needs, so that a quota lowered after the store filled up still leaves it readable. However its
+/// entries are spread, another writer cannot make a scan, which holds the store's lock, read more
+/// than a full store would.
+pub(crate) fn walk_of(opts: &StoreOptions) -> Walk {
+    let entries = opts
+        .quota_inodes
+        .saturating_mul(3)
+        .saturating_add(1 << 16)
+        .max(DEFAULT_MAX_ENTRIES);
+    #[cfg(test)]
+    let entries = SCAN_ENTRIES.with(|c| c.get()).unwrap_or(entries);
+    Walk {
+        depth: MAX_WALK_DEPTH,
+        entries,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the entries one open or scan may read, in place of [`walk_of`]'s (which no test
+    /// could reach without millions of entries). Set per test thread, as the fault seam is.
+    pub(crate) static SCAN_ENTRIES: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// Limits and root checks (plan §19 `[retention] quota`, `free_floor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,6 +616,11 @@ impl Inner {
         self.poisoned.load(Ordering::Acquire)
     }
 
+    /// [`walk_of`] this store's options: a fresh budget.
+    pub(crate) fn walk_bounds(&self) -> Walk {
+        walk_of(&self.opts)
+    }
+
     /// The store can be used: not poisoned, and the root path still names the directory that was
     /// opened (not unmounted, not replaced).
     pub(crate) fn check_usable(&self) -> Result<(), StoreError> {
@@ -957,7 +992,7 @@ impl Inner {
         if (s.kind == Kind::Dir) != dir {
             return Err(StoreError::layout(&path));
         }
-        let u = match parent.tree_usage(name) {
+        let u = match parent.tree_usage_in(name, &mut self.walk_bounds()) {
             Ok(u) => u,
             Err(e) if is_enoent(&e) => return Ok(None),
             Err(e) => return Err(StoreError::io(e, &path)),
@@ -978,10 +1013,10 @@ impl Inner {
         parent
             .fsync()
             .map_err(|e| self.failed(e, parent.path(), true))?;
-        let res = tmp.remove_tree(&grave);
+        let res = tmp.remove_tree_in(&grave, &mut self.walk_bounds());
         st.transient.sub(u);
         // What a failed removal left is real usage until the next open empties `tmp/`.
-        if let Ok(left) = tmp.tree_usage_opt(&grave) {
+        if let Ok(left) = tmp.tree_usage_opt_in(&grave, &mut self.walk_bounds()) {
             st.transient.add(left);
         }
         res.map_err(|e| self.failed(e, &tmp.child(&grave), false))?;
@@ -1064,9 +1099,10 @@ impl Inner {
         }
     }
 
-    /// Walks the store: usage, every pin, every version.
+    /// Walks the store: usage, every pin, every version, all within one budget ([`walk_of`]).
     fn load(&self) -> Result<Loaded, StoreError> {
         let mut l = Loaded::default();
+        let mut walk = self.walk_bounds();
         for name in OWNED {
             let io = |e| StoreError::io(e, &self.root.join(name));
             if name == TMP {
@@ -1076,15 +1112,18 @@ impl Inner {
                 }
                 continue;
             }
-            l.durable
-                .add(self.root_dir.tree_usage_opt(name).map_err(io)?);
+            l.durable.add(
+                self.root_dir
+                    .tree_usage_opt_in(name, &mut walk)
+                    .map_err(io)?,
+            );
         }
-        self.load_pins(&mut l)?;
-        self.load_bundles(&mut l)?;
+        self.load_pins(&mut l, &mut walk)?;
+        self.load_bundles(&mut l, &mut walk)?;
         Ok(l)
     }
 
-    fn load_bundles(&self, l: &mut Loaded) -> Result<(), StoreError> {
+    fn load_bundles(&self, l: &mut Loaded, walk: &mut Walk) -> Result<(), StoreError> {
         fn unexpected(l: &mut Loaded, path: PathBuf) {
             l.anomalies.push(Anomaly {
                 path,
@@ -1113,21 +1152,23 @@ impl Inner {
                 Err(err) => Err(StoreError::io(err, &p)),
             }
         }
-        let list = |d: &Dir| d.entries().map_err(|e| StoreError::io(e, d.path()));
+        fn list(d: &Dir, walk: &mut Walk) -> Result<Vec<Entry>, StoreError> {
+            d.listed(walk).map_err(|e| StoreError::io(e, d.path()))
+        }
         let bundles = self.bundles()?;
-        for je in list(&bundles)? {
+        for je in list(&bundles, walk)? {
             let Some((job_id, job)) = descend(l, &bundles, &je, parse_b256_name)? else {
                 continue;
             };
-            for de in list(&job)? {
+            for de in list(&job, walk)? {
                 let Some((descriptor_hash, desc)) = descend(l, &job, &de, parse_b256_name)? else {
                     continue;
                 };
-                for pe in list(&desc)? {
+                for pe in list(&desc, walk)? {
                     let Some((prover, key_dir)) = descend(l, &desc, &pe, parse_addr_name)? else {
                         continue;
                     };
-                    for ve in list(&key_dir)? {
+                    for ve in list(&key_dir, walk)? {
                         let Some((version, vdir)) = descend(l, &key_dir, &ve, parse_version_name)?
                         else {
                             continue;
@@ -1139,7 +1180,7 @@ impl Inner {
                             version,
                         };
                         let usage = key_dir
-                            .tree_usage(&ve.name)
+                            .tree_usage_in(&ve.name, walk)
                             .map_err(|e| StoreError::io(e, vdir.path()))?;
                         let record = self.summarize(&vdir, &r, &l.pins)?;
                         l.max_version = l.max_version.max(version);
@@ -1151,9 +1192,12 @@ impl Inner {
         Ok(())
     }
 
-    fn load_pins(&self, l: &mut Loaded) -> Result<(), StoreError> {
+    fn load_pins(&self, l: &mut Loaded, walk: &mut Walk) -> Result<(), StoreError> {
         let pins = self.pins_area()?;
-        for e in pins.entries().map_err(|e| StoreError::io(e, pins.path()))? {
+        for e in pins
+            .listed(walk)
+            .map_err(|e| StoreError::io(e, pins.path()))?
+        {
             let p = pins.child(&e.name);
             let Some(key) = e.utf8().and_then(parse_pin_name) else {
                 l.anomalies.push(Anomaly {
@@ -1466,8 +1510,9 @@ impl Store {
             dir.fsync().map_err(|e| io(e, root))?;
         }
         let tmp = dir.sub(TMP).map_err(|e| dir_error(e, &root.join(TMP)))?;
-        for e in tmp.entries().map_err(|e| io(e, tmp.path()))? {
-            tmp.remove_tree(&e.name)
+        let mut walk = Walk::DEFAULT;
+        for e in tmp.listed(&mut walk).map_err(|e| io(e, tmp.path()))? {
+            tmp.remove_tree_in(&e.name, &mut walk)
                 .map_err(|err| io(err, &tmp.child(&e.name)))?;
         }
         let staged = |s: Staged| io(s.err, &s.path);
@@ -1537,8 +1582,12 @@ impl Store {
             .sub(TMP)
             .map_err(|e| dir_error(e, &root.join(TMP)))?;
         let mut tmp_entries_removed = 0;
-        for e in tmp.entries().map_err(|e| StoreError::io(e, tmp.path()))? {
-            tmp.remove_tree(&e.name)
+        let mut walk = walk_of(&opts);
+        for e in tmp
+            .listed(&mut walk)
+            .map_err(|e| StoreError::io(e, tmp.path()))?
+        {
+            tmp.remove_tree_in(&e.name, &mut walk)
                 .map_err(|err| StoreError::io(err, &tmp.child(&e.name)))?;
             tmp_entries_removed += 1;
         }
@@ -1631,11 +1680,12 @@ impl Store {
         self.inner.check_usable()?;
         let _st = self.inner.state();
         let mut u = Usage::default();
+        let mut walk = self.inner.walk_bounds();
         for name in OWNED {
             u.add(
                 self.inner
                     .root_dir
-                    .tree_usage_opt(name)
+                    .tree_usage_opt_in(name, &mut walk)
                     .map_err(|e| StoreError::io(e, &self.inner.root.join(name)))?,
             );
         }

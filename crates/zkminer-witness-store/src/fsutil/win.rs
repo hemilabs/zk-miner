@@ -577,6 +577,12 @@ fn loop_error() -> io::Error {
     sys_error(errc::ELOOP, Some(ERROR_STOPPED_ON_SYMLINK as i32))
 }
 
+/// What a walk or a listing returns for a tree beyond its bounds (`super::Walk`): `ELOOP` (too
+/// many levels), which the store reads as a bad layout.
+pub(crate) fn refused_tree() -> io::Error {
+    sys_error(errc::ELOOP, None)
+}
+
 /// Fails with `ELOOP` when the opened object is a reparse point; returns its attributes.
 fn refuse_reparse(h: RawHandle) -> io::Result<u32> {
     let (attrs, _) = attr_tag(h)?;
@@ -1041,8 +1047,9 @@ impl Dir {
 
     /// Every entry except `.` and `..`, with its type from the listing (a reparse point is a
     /// `Symlink` when it is a name surrogate, `Other` otherwise), through a fresh handle so this
-    /// listing has its own position.
-    pub(crate) fn entries(&self) -> io::Result<Vec<Entry>> {
+    /// listing has its own position. A directory of more than `max` entries is refused
+    /// ([`refused_tree`]) once the listing passes `max`, so a huge one is never read whole.
+    pub(crate) fn entries_max(&self, max: u64) -> io::Result<Vec<Entry>> {
         faults::hit(Op::Open, || self.path.clone())?;
         let h = nt_open(
             self.raw(),
@@ -1099,6 +1106,9 @@ impl Dir {
                 };
                 let dot = u16::from(b'.');
                 if name != [dot] && name != [dot, dot] {
+                    if out.len() as u64 >= max {
+                        return Err(refused_tree());
+                    }
                     // With FILE_ATTRIBUTE_REPARSE_POINT set, EaSize holds the reparse tag.
                     out.push(Entry {
                         name: OsString::from_wide(&name),

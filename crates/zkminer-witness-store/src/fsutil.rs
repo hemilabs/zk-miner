@@ -31,7 +31,7 @@ pub(crate) use win::errno_error;
 #[cfg(windows)]
 pub(crate) use win::{
     clear_nonblock, errc, errno, fchmod, fstat_file, fsync_file, is_enoent, is_not_a_real_dir,
-    label_no_read_up, path_stat, random_bytes, supported_fs_type,
+    label_no_read_up, path_stat, random_bytes, refused_tree, supported_fs_type,
 };
 
 /// The errno values the store classifies errors by. On Unix they are the platform's own; on
@@ -206,51 +206,174 @@ impl Dir {
         }
     }
 
+    /// Every entry except `.` and `..` ([`Dir::entries_max`] within [`DEFAULT_MAX_ENTRIES`]).
+    pub(crate) fn entries(&self) -> io::Result<Vec<Entry>> {
+        self.entries_max(DEFAULT_MAX_ENTRIES)
+    }
+
+    /// [`Dir::entries_max`] within what `walk` has left, which the listing then uses up: several
+    /// listings and walks that share one [`Walk`] read no more entries in all than it allows.
+    pub(crate) fn listed(&self, walk: &mut Walk) -> io::Result<Vec<Entry>> {
+        let list = self.entries_max(walk.entries)?;
+        walk.entries -= list.len() as u64;
+        Ok(list)
+    }
+
     /// The usage of `name` and everything under it: one inode per entry, the bytes of regular
     /// files. Symlinks are counted, never followed; entries that vanish during the walk are skipped.
-    pub(crate) fn tree_usage(&self, name: impl AsRef<OsStr>) -> io::Result<Usage> {
+    /// Within `walk`'s bounds, whose entries it uses up: a directory more than `walk.depth` levels
+    /// deep (counting `name`), or more entries than `walk` has left, is refused ([`refused_tree`])
+    /// before it is read. The walk keeps a list of the directories it is in, never recursion, so no
+    /// tree decides how much stack it takes, and it holds one open directory per level.
+    pub(crate) fn tree_usage_in(
+        &self,
+        name: impl AsRef<OsStr>,
+        walk: &mut Walk,
+    ) -> io::Result<Usage> {
         let name = name.as_ref();
         let st = self.stat(name)?;
         let mut u = st.usage();
-        if st.kind == Kind::Dir {
-            let d = self.sub(name)?;
-            for e in d.entries()? {
-                match d.tree_usage(&e.name) {
-                    Ok(x) => u.add(x),
-                    Err(err) if is_enoent(&err) => {}
-                    Err(err) => return Err(err),
-                }
-            }
+        if st.kind != Kind::Dir {
+            return Ok(u);
         }
-        Ok(u)
+        let top = self.sub(name)?;
+        let list = top.listed(walk)?;
+        // The directories the walk is in, each with the entries of it still to visit.
+        let mut path = vec![(top, list.into_iter())];
+        loop {
+            let depth = path.len();
+            let Some((dir, rest)) = path.last_mut() else {
+                return Ok(u);
+            };
+            let Some(e) = rest.next() else {
+                path.pop();
+                continue;
+            };
+            let s = match dir.stat(&e.name) {
+                Ok(s) => s,
+                Err(err) if is_enoent(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            if s.kind != Kind::Dir {
+                u.add(s.usage());
+                continue;
+            }
+            if depth >= walk.depth {
+                return Err(refused_tree());
+            }
+            let sub = match dir.sub(&e.name) {
+                Ok(d) => d,
+                Err(err) if is_enoent(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            let list = sub.listed(walk)?;
+            u.add(s.usage());
+            path.push((sub, list.into_iter()));
+        }
     }
 
-    /// [`Dir::tree_usage`], or zero when `name` does not exist.
-    pub(crate) fn tree_usage_opt(&self, name: impl AsRef<OsStr>) -> io::Result<Usage> {
-        match self.tree_usage(name) {
+    /// [`Dir::tree_usage_in`], or zero when `name` does not exist.
+    pub(crate) fn tree_usage_opt_in(
+        &self,
+        name: impl AsRef<OsStr>,
+        walk: &mut Walk,
+    ) -> io::Result<Usage> {
+        match self.tree_usage_in(name, walk) {
             Err(e) if is_enoent(&e) => Ok(Usage::default()),
             r => r,
         }
     }
 
     /// Removes `name` and everything under it, never following a symlink (a symlink is unlinked as
-    /// itself).
-    pub(crate) fn remove_tree(&self, name: impl AsRef<OsStr>) -> io::Result<()> {
+    /// itself), within `walk`'s bounds as [`Dir::tree_usage_in`] walks: a tree deeper or wider than
+    /// they allow is refused ([`refused_tree`]), and what was removed before that stays removed.
+    /// Each directory is removed once everything in it is.
+    pub(crate) fn remove_tree_in(
+        &self,
+        name: impl AsRef<OsStr>,
+        walk: &mut Walk,
+    ) -> io::Result<()> {
         let name = name.as_ref();
-        if self.stat(name)?.kind == Kind::Dir {
-            let d = self.sub(name)?;
-            for e in d.entries()? {
-                match d.remove_tree(&e.name) {
+        if self.stat(name)?.kind != Kind::Dir {
+            return self.unlink(name);
+        }
+        let top = self.sub(name)?;
+        let list = top.listed(walk)?;
+        // The directories the walk is in: each, the entries of it still to remove, and its name in
+        // the directory above it.
+        let mut path = vec![(top, list.into_iter(), name.to_os_string())];
+        loop {
+            let depth = path.len();
+            let Some((dir, rest, _)) = path.last_mut() else {
+                unreachable!("the walk returns when it leaves the directory it started in")
+            };
+            let Some(e) = rest.next() else {
+                let (dir, _, own) = path.pop().expect("the walk is in a directory");
+                drop(dir);
+                match path.last() {
+                    Some((parent, _, _)) => match parent.rmdir(&own) {
+                        Err(err) if is_enoent(&err) => {}
+                        r => r?,
+                    },
+                    None => return self.rmdir(&own),
+                }
+                continue;
+            };
+            let s = match dir.stat(&e.name) {
+                Ok(s) => s,
+                Err(err) if is_enoent(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            if s.kind != Kind::Dir {
+                match dir.unlink(&e.name) {
                     Err(err) if is_enoent(&err) => {}
                     r => r?,
                 }
+                continue;
             }
-            self.rmdir(name)
-        } else {
-            self.unlink(name)
+            if depth >= walk.depth {
+                return Err(refused_tree());
+            }
+            let sub = match dir.sub(&e.name) {
+                Ok(d) => d,
+                Err(err) if is_enoent(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            let list = sub.listed(walk)?;
+            path.push((sub, list.into_iter(), e.name));
         }
     }
 }
+
+/// The bounds of a walk of the store's tree, or of several walks and listings that share them (as
+/// one open or scan does): how many directory levels deep it goes (counting the entry it starts
+/// at), and how many entries it may still read in all. The store's own tree is at most five
+/// directory levels deep below the root (`bundles/<job>/<descriptor>/<prover>/v<n>/`), its `tmp/`
+/// debris less, and it holds about as many entries as its inode quota allows; a tree beyond either
+/// bound is one another writer made (a store whose root other accounts can write) and is refused
+/// as a bad layout rather than read: walked whole, it could take the stack (a walk that recursed
+/// once per level), the memory, or the store's lock for as long as it liked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Walk {
+    pub depth: usize,
+    pub entries: u64,
+}
+
+impl Walk {
+    /// The bounds where no store's options apply yet (`init`): [`MAX_WALK_DEPTH`] levels and
+    /// [`DEFAULT_MAX_ENTRIES`] entries.
+    pub(crate) const DEFAULT: Walk = Walk {
+        depth: MAX_WALK_DEPTH,
+        entries: DEFAULT_MAX_ENTRIES,
+    };
+}
+
+/// [`Walk::depth`]: three levels more than the store's own layout needs.
+pub(crate) const MAX_WALK_DEPTH: usize = 8;
+/// The most entries one listing reads where no store's bounds apply (`Dir::entries`), and the
+/// fewest a store's walks may read (`store::walk_of`): about three readings of a store at the
+/// default inode quota (1,000,000).
+pub(crate) const DEFAULT_MAX_ENTRIES: u64 = 1 << 22;
 
 #[cfg(unix)]
 impl Dir {
@@ -450,8 +573,9 @@ impl Dir {
     }
 
     /// Every entry except `.` and `..`, with its type as `readdir` reports it (`fstatat` when the
-    /// filesystem does not say).
-    pub(crate) fn entries(&self) -> io::Result<Vec<Entry>> {
+    /// filesystem does not say); a directory of more than `max` entries is refused
+    /// ([`refused_tree`]) once the listing passes `max`, so a huge one is never read whole.
+    pub(crate) fn entries_max(&self, max: u64) -> io::Result<Vec<Entry>> {
         faults::hit(Op::Open, || self.path.clone())?;
         // A fresh open file description, so this listing has its own offset.
         // SAFETY: a valid dirfd; `.` is a valid path.
@@ -497,6 +621,9 @@ impl Dir {
             let raw = unsafe { CStr::from_ptr(ent.d_name.as_ptr()) }.to_bytes();
             if raw == b"." || raw == b".." {
                 continue;
+            }
+            if out.len() as u64 >= max {
+                return Err(refused_tree());
             }
             let name = OsStr::from_bytes(raw).to_os_string();
             let kind = match ent.d_type {
@@ -544,6 +671,13 @@ pub(crate) fn fstat(fd: RawFd) -> io::Result<Stat> {
 #[cfg(unix)]
 pub(crate) fn fstat_file(f: &File) -> io::Result<Stat> {
     fstat(f.as_raw_fd())
+}
+
+/// What a walk or a listing returns for a tree beyond its [`Walk`] bounds: `ELOOP` (too many
+/// levels), which the store reads as a bad layout ([`crate::UnavailableKind::BadLayout`]).
+#[cfg(unix)]
+pub(crate) fn refused_tree() -> io::Error {
+    io::Error::from_raw_os_error(libc::ELOOP)
 }
 
 /// `write_all` through the fault seam.

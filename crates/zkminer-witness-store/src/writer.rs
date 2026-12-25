@@ -503,8 +503,12 @@ impl Drop for BundleWriter {
             return;
         }
         drop(self.file.take());
-        let _ = self.tmp.remove_tree(&self.name);
-        let left = self.tmp.tree_usage_opt(&self.name);
+        let _ = self
+            .tmp
+            .remove_tree_in(&self.name, &mut self.inner.walk_bounds());
+        let left = self
+            .tmp
+            .tree_usage_opt_in(&self.name, &mut self.inner.walk_bounds());
         let mut st = self.inner.state();
         st.transient.sub(self.reserved);
         // Anything a failed removal left is still on disk until the next open cleans `tmp/`.
