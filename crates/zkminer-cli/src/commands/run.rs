@@ -24821,6 +24821,17 @@ impl zkminer_chain::client::SignedTxJournal for SendRecorder {
             );
         }
     }
+
+    fn withdrawn(&self, job: B256, kind: zkminer_chain::client::SignedKind, nonce: u64) {
+        crate::journal::withdraw_send(&self.0, job, recorded_kind(kind), nonce);
+    }
+}
+
+fn signed_kind(kind: crate::journal::RecordedKind) -> zkminer_chain::client::SignedKind {
+    match kind {
+        crate::journal::RecordedKind::Fulfil => zkminer_chain::client::SignedKind::Fulfil,
+        crate::journal::RecordedKind::Release => zkminer_chain::client::SignedKind::Release,
+    }
 }
 
 fn recorded_kind(kind: zkminer_chain::client::SignedKind) -> crate::journal::RecordedKind {
@@ -24830,30 +24841,101 @@ fn recorded_kind(kind: zkminer_chain::client::SignedKind) -> crate::journal::Rec
     }
 }
 
-/// The fulfils and releases the journal recorded for the last run's locks, taken back before this
-/// run sends anything (`ChainClient::adopt_recorded_send`): sent again, never replaced by the nonce
-/// watchdog, and resumed by the lock's next fulfil or release at their nonce (for a lock with both,
-/// its release's: the release displaces the fulfil).
-async fn adopt_recorded_sends(client: &ChainClient, journal: &JobJournal) {
+/// A recorded send of a lock: `(job, kind, nonce, signed bytes)`.
+type RecordedSend = (B256, crate::journal::RecordedKind, u64, Vec<u8>);
+
+/// Which recorded sends a start takes back, each with whether its lock goes on at its nonce. Each
+/// nonce carries one transaction: where records of two locks still name one nonce (written before
+/// a later record cleared the other), only a release is taken back, and none when releases of two
+/// locks name it (which of them the node holds is not known). A lock with both a fulfil and a
+/// release taken back goes on at its release's nonce: the release displaces the fulfil.
+fn takeback_plan(txs: Vec<RecordedSend>) -> Vec<(RecordedSend, bool)> {
     use crate::journal::RecordedKind;
+    let mut by_nonce: std::collections::BTreeMap<u64, Vec<RecordedSend>> = Default::default();
+    for t in txs {
+        by_nonce.entry(t.2).or_default().push(t);
+    }
+    let mut kept = Vec::new();
+    for (nonce, mut at) in by_nonce {
+        let locks: std::collections::HashSet<B256> = at.iter().map(|t| t.0).collect();
+        if locks.len() > 1 {
+            at.retain(|t| t.1 == RecordedKind::Release);
+            let releasing: std::collections::HashSet<B256> = at.iter().map(|t| t.0).collect();
+            if releasing.len() != 1 {
+                tracing::warn!(
+                    "{} locks have a transaction recorded at nonce {nonce}: none is sent again",
+                    locks.len()
+                );
+                continue;
+            }
+        }
+        kept.extend(at);
+    }
+    let released: std::collections::HashSet<B256> = kept
+        .iter()
+        .filter(|t| t.1 == RecordedKind::Release)
+        .map(|t| t.0)
+        .collect();
+    kept.into_iter()
+        .map(|t| {
+            let resume = t.1 == RecordedKind::Release || !released.contains(&t.0);
+            (t, resume)
+        })
+        .collect()
+}
+
+/// The fulfils and releases recorded for the last run's locks, taken back before this run sends
+/// anything (`ChainClient::adopt_recorded_send`, as [`takeback_plan`] decides): sent again unless
+/// the lock is no longer ours, never replaced by the nonce watchdog, and resumed by the lock's next
+/// fulfil or release at their nonce.
+async fn adopt_recorded_sends(client: &ChainClient, journal: &JobJournal) {
     let txs = crate::journal::recorded_sends(
         &crate::journal::sends_dir(),
         |job| journal.entries.contains_key(&job),
         |job| journal.other_deployment.contains_key(&job),
     );
-    let released: std::collections::HashSet<B256> = txs
-        .iter()
-        .filter(|(_, kind, ..)| *kind == RecordedKind::Release)
-        .map(|(job, ..)| *job)
-        .collect();
-    for (job, kind, nonce, raw) in txs {
-        let resume = kind == RecordedKind::Release || !released.contains(&job);
-        if let Err(e) = client.adopt_recorded_send(job, nonce, &raw, resume).await {
+    for ((job, kind, nonce, raw), resume) in takeback_plan(txs) {
+        if let Err(e) = client
+            .adopt_recorded_send(job, signed_kind(kind), nonce, &raw, resume)
+            .await
+        {
             tracing::warn!(
                 "the transaction recorded for {} at nonce {nonce} is not taken back: {e:#}",
                 short_id(job)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod takeback_tests {
+    use super::takeback_plan;
+    use crate::journal::RecordedKind::{Fulfil, Release};
+    use alloy::primitives::B256;
+
+    /// One transaction per nonce is taken back: of two locks at one nonce only the release, of
+    /// two releases there none; a lock with a fulfil and a release goes on at the release's.
+    #[test]
+    fn a_start_takes_back_one_transaction_per_nonce() {
+        let (a, b, c) = (
+            B256::repeat_byte(1),
+            B256::repeat_byte(2),
+            B256::repeat_byte(3),
+        );
+        let plan = takeback_plan(vec![
+            // A's refused fulfil and B's release, both at 100.
+            (a, Fulfil, 100, vec![1]),
+            (b, Release, 100, vec![2]),
+            // C's fulfil at 101 and its release at 102.
+            (c, Fulfil, 101, vec![3]),
+            (c, Release, 102, vec![4]),
+            // Two releases at 103.
+            (a, Release, 103, vec![5]),
+            (b, Release, 103, vec![6]),
+        ]);
+        let got: Vec<(B256, u64, bool)> =
+            plan.iter().map(|((j, _, n, _), r)| (*j, *n, *r)).collect();
+        assert_eq!(got, vec![(b, 100, true), (c, 101, false), (c, 102, true)]);
     }
 }
 

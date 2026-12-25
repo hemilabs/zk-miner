@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use zkminer_chain::client::ChainClient;
+use zkminer_chain::client::{ChainClient, SignedKind};
 
 const CHAIN_ID: u64 = 743111;
 const KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
@@ -37,6 +37,8 @@ struct Counts {
     send_error: Option<&'static str>,
     /// How many `latest` transaction counts fail before one is answered.
     fail_latest: u32,
+    /// What `jobs()` answers: `(status, prover)`; `None` answers an error (an unreadable record).
+    job: Option<(u8, alloy::primitives::Address)>,
 }
 
 fn rpc_error(id: &Value, message: &str) -> Value {
@@ -121,6 +123,16 @@ fn handle(req: &Value, c: &Arc<Mutex<Counts>>) -> Value {
             }
             json!(hash)
         }
+        // The router's `jobs()` record: 27 words, the status at 1 and the prover at 8.
+        "eth_call" => match c.lock().unwrap().job {
+            Some((status, prover)) => {
+                let mut words = vec![0u8; 27 * 32];
+                words[63] = status;
+                words[8 * 32 + 12..9 * 32].copy_from_slice(prover.as_slice());
+                json!(format!("0x{}", alloy::hex::encode(words)))
+            }
+            None => return rpc_error(&req["id"], "execution reverted"),
+        },
         // Accepted, but never mined: the state the receipt budget exists to bound.
         "eth_getTransactionReceipt" => Value::Null,
         other => panic!("stub RPC got an unexpected method: {other}"),
@@ -954,7 +966,10 @@ async fn a_restart_takes_back_the_fulfil_its_journal_recorded() {
     let job = alloy::primitives::B256::repeat_byte(0x0d);
     let (c, stub) = client_and_stub(100, 100, 101, 100).await;
     let raw = signed_fulfil(&c, 100).await;
-    assert!(c.adopt_recorded_send(job, 100, &raw, true).await.unwrap());
+    assert!(c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
     assert_eq!(
         stub.lock().unwrap().sent,
         vec![raw.clone()],
@@ -978,18 +993,24 @@ async fn a_restart_takes_back_the_fulfil_its_journal_recorded() {
 
     // What is not this key's transaction to the router at that nonce is not taken back.
     let (c2, _stub2) = client_and_stub(100, 100, 101, 100).await;
-    assert!(c2.adopt_recorded_send(job, 101, &raw, true).await.is_err());
+    assert!(c2
+        .adopt_recorded_send(job, SignedKind::Fulfil, 101, &raw, true)
+        .await
+        .is_err());
     let mut tampered = raw.clone();
     let last = tampered.len() - 1;
     tampered[last] ^= 1;
     assert!(c2
-        .adopt_recorded_send(job, 100, &tampered, true)
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &tampered, true)
         .await
         .is_err());
     // One that mined meanwhile: nothing to take back.
     let (c3, stub3) = client_and_stub(100, 101, 101, 100).await;
     stub3.lock().unwrap().send_error = Some("nonce too low");
-    assert!(!c3.adopt_recorded_send(job, 100, &raw, true).await.unwrap());
+    assert!(!c3
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
     assert!(!c3.has_abandoned_nonce(job));
 }
 
@@ -1002,7 +1023,10 @@ async fn the_hole_below_a_taken_back_transaction_is_handed_out_first() {
     // Mined 100, and the node counts 100 pending: its transaction at 101 is queued behind 100.
     let (c, stub) = client_and_stub(100, 100, 100, 100).await;
     let raw = signed_fulfil(&c, 101).await;
-    assert!(c.adopt_recorded_send(job, 101, &raw, true).await.unwrap());
+    assert!(c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 101, &raw, true)
+        .await
+        .unwrap());
     assert_eq!(stub.lock().unwrap().sent, vec![raw]);
     assert_eq!(c.reserve_nonce().await.unwrap(), 100, "the hole first");
     assert_eq!(
@@ -1010,4 +1034,49 @@ async fn the_hole_below_a_taken_back_transaction_is_handed_out_first() {
         102,
         "never the taken-back nonce"
     );
+}
+
+/// A recorded fulfil is not sent again for a lock that is no longer ours (it ended while the miner
+/// was down: fulfilled, released, slashed or reopened), nor where the node answers that a different
+/// transaction holds the nonce ("replacement transaction underpriced"); neither lock goes on at it.
+/// One that is still ours, or whose record cannot be read, is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_send_is_not_taken_back_for_an_ended_lock_or_an_occupied_nonce() {
+    let job = alloy::primitives::B256::repeat_byte(0x0f);
+    // Fulfilled (status 2) while the miner was down.
+    let (c, stub) = client_and_stub(100, 100, 101, 100).await;
+    let raw = signed_fulfil(&c, 100).await;
+    stub.lock().unwrap().job = Some((2, c.address));
+    assert!(!c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
+    assert!(
+        stub.lock().unwrap().sent.is_empty(),
+        "sent for an ended lock"
+    );
+    assert!(!c.has_abandoned_nonce(job));
+    // Locked, but by someone else (reopened and claimed again).
+    let stranger = alloy::primitives::Address::repeat_byte(0x77);
+    stub.lock().unwrap().job = Some((1, stranger));
+    assert!(!c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
+    // Ours, but another transaction holds the nonce at a higher bid.
+    stub.lock().unwrap().job = Some((1, c.address));
+    stub.lock().unwrap().send_error = Some("replacement transaction underpriced");
+    assert!(!c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
+    assert!(!c.has_abandoned_nonce(job));
+    assert!(c.live_send(100).is_none());
+    // Ours and held: taken back.
+    stub.lock().unwrap().send_error = None;
+    assert!(c
+        .adopt_recorded_send(job, SignedKind::Fulfil, 100, &raw, true)
+        .await
+        .unwrap());
+    assert!(c.has_abandoned_nonce(job));
 }

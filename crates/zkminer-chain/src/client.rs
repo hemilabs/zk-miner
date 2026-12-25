@@ -138,10 +138,31 @@ pub struct ChainClient {
     /// Where each fulfil and release this key signs is recorded before it is broadcast
     /// ([`SignedTxJournal`]); unset, nothing is. Shared across clones.
     signed_journal: Arc<std::sync::OnceLock<Arc<dyn SignedTxJournal>>>,
+    /// The last fulfil and release of each lock the node took (or a previous run recorded and this
+    /// one took back): `(job, kind) -> (nonce, signed bytes)`. What the journal is set back to when
+    /// a later bid of the same kind is refused. Shared across clones.
+    accepted_sends: Arc<std::sync::Mutex<AcceptedSends>>,
+}
+
+/// The last send of each kind the node took for each lock: `(job, kind) -> (nonce, signed bytes)`.
+type AcceptedSends = std::collections::HashMap<
+    (alloy::primitives::B256, SignedKind),
+    (u64, alloy::primitives::Bytes),
+>;
+
+/// What the record of a lock's send at `nonce` becomes when the node refuses it outright: the
+/// bytes of the same kind it last took at that nonce, which are still what it holds there, or
+/// nothing (`None`: the record is withdrawn). A record left naming refused bytes would be sent
+/// again at the next start, maybe over another lock's send that has the nonce by then.
+pub(crate) fn record_after_refusal(
+    before: Option<&(u64, alloy::primitives::Bytes)>,
+    nonce: u64,
+) -> Option<&alloy::primitives::Bytes> {
+    before.filter(|(n, _)| *n == nonce).map(|(_, raw)| raw)
 }
 
 /// Which transaction of a lock this key signed (see [`SignedTxJournal`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignedKind {
     Fulfil,
     Release,
@@ -153,6 +174,9 @@ pub enum SignedKind {
 /// the nonce watchdog replace them as strangers. `raw` is the signed transaction (EIP-2718).
 pub trait SignedTxJournal: Send + Sync {
     fn signed(&self, job: alloy::primitives::B256, kind: SignedKind, nonce: u64, raw: &[u8]);
+    /// The send of `kind` recorded for `job` at `nonce` was refused and nothing of it is held:
+    /// drop that record (one at another nonce stays).
+    fn withdrawn(&self, job: alloy::primitives::B256, kind: SignedKind, nonce: u64);
 }
 
 /// FIFO-bounded programId → ProgramInfo cache (see `ChainClient::program_info_cache`) with a TTL:
@@ -950,6 +974,7 @@ impl ChainClient {
             throttle,
             spend: Arc::new(std::sync::Mutex::new(Default::default())),
             signed_journal: Arc::new(std::sync::OnceLock::new()),
+            accepted_sends: Arc::new(std::sync::Mutex::new(AcceptedSends::new())),
         })
     }
 
@@ -2262,10 +2287,34 @@ impl ChainClient {
         kind: SignedKind,
     ) -> std::result::Result<alloy::primitives::B256, alloy::contract::Error> {
         let (hash, raw) = self.sign(request).await?;
-        if let Some(journal) = self.signed_journal.get() {
-            journal.signed(job, kind, nonce, &raw);
+        let journal = self.signed_journal.get();
+        if let Some(j) = journal {
+            j.signed(job, kind, nonce, &raw);
         }
-        self.provider.send_raw_transaction(&raw).await.map(|_| ())?;
+        if let Err(e) = self.provider.send_raw_transaction(&raw).await {
+            // Refused outright: the record goes back to what the node took before at this nonce
+            // for the lock, or goes. An ambiguous answer (a timeout) keeps it: the send may have
+            // landed.
+            if crate::staking::send_error_is_refusal(&e) {
+                if let Some(j) = journal {
+                    let before = self
+                        .accepted_sends
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&(job, kind))
+                        .cloned();
+                    match record_after_refusal(before.as_ref(), nonce) {
+                        Some(prev) => j.signed(job, kind, nonce, prev),
+                        None => j.withdrawn(job, kind, nonce),
+                    }
+                }
+            }
+            return Err(e.into());
+        }
+        self.accepted_sends
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((job, kind), (nonce, raw.clone()));
         self.nonce_mgr.note_signed(nonce, hash, Some(raw));
         Ok(hash)
     }
@@ -2281,6 +2330,7 @@ impl ChainClient {
     pub async fn adopt_recorded_send(
         &self,
         job: alloy::primitives::B256,
+        kind: SignedKind,
         nonce: u64,
         raw: &[u8],
         resume: bool,
@@ -2300,6 +2350,19 @@ impl ChainClient {
                 && envelope.chain_id() == Some(self.chain_id),
             "the recorded transaction is not this key's to the router at nonce {nonce}"
         );
+        // A lock that ended while the miner was down (fulfilled, released, slashed, reopened) needs
+        // nothing more: sent again, its fulfil or release would only mine as a revert. An
+        // unreadable record says nothing, and the bytes go again.
+        if let Ok((rec, at)) = self.read_job_record(job, None).await {
+            if rec.prover != self.address || rec.status != crate::jobs::JOB_STATUS_LOCKED {
+                tracing::info!(
+                    "the transaction recorded for {job} at nonce {nonce} is not sent again: the \
+                     lock is no longer ours (status {} at block {at})",
+                    rec.status
+                );
+                return Ok(false);
+            }
+        }
         let raw = alloy::primitives::Bytes::copy_from_slice(raw);
         if let Err(e) = self.provider.send_raw_transaction(&raw).await {
             let msg = format!("{e:#}").to_ascii_lowercase();
@@ -2317,9 +2380,13 @@ impl ChainClient {
         let max_fee = envelope.max_fee_per_gas();
         self.nonce_mgr.note_broadcast(nonce, tip, max_fee, max_fee);
         self.nonce_mgr
-            .note_signed(nonce, *envelope.tx_hash(), Some(raw));
+            .note_signed(nonce, *envelope.tx_hash(), Some(raw.clone()));
         self.nonce_mgr.raise_next(nonce.saturating_add(1));
         self.nonce_mgr.note_adopted(nonce);
+        self.accepted_sends
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((job, kind), (nonce, raw.clone()));
         if resume {
             self.stash_abandoned_nonce(job, nonce);
         }
@@ -3103,6 +3170,25 @@ mod rpc_exposure_tests {
             proxy_variable_for("ws://node:8546", with(&["ALL_PROXY"])),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod refused_record_tests {
+    use super::record_after_refusal;
+    use alloy::primitives::Bytes;
+
+    /// A refused re-bid leaves the record at the bid the node took before at that nonce; a refused
+    /// first send at a nonce (nothing taken there, or only at another nonce) withdraws it.
+    #[test]
+    fn a_refused_send_leaves_the_record_at_what_the_node_holds() {
+        let taken = (100, Bytes::from_static(&[1, 2]));
+        assert_eq!(
+            record_after_refusal(Some(&taken), 100),
+            Some(&Bytes::from_static(&[1, 2]))
+        );
+        assert_eq!(record_after_refusal(Some(&taken), 101), None);
+        assert_eq!(record_after_refusal(None, 100), None);
     }
 }
 

@@ -181,6 +181,15 @@ fn send_path(dir: &Path, job: B256, kind: RecordedKind) -> PathBuf {
     dir.join(format!("{job:x}.{kind}.tx"))
 }
 
+/// The chain id a signed transaction is for, if it decodes and names one.
+fn chain_of(raw: &[u8]) -> Option<u64> {
+    use alloy::consensus::Transaction as _;
+    use alloy::eips::eip2718::Decodable2718 as _;
+    alloy::consensus::TxEnvelope::decode_2718(&mut &raw[..])
+        .ok()?
+        .chain_id()
+}
+
 /// A record's body: the nonce (8 bytes, little-endian), then the signed transaction (EIP-2718).
 fn read_send(path: &Path) -> Option<(u64, Vec<u8>)> {
     let b = std::fs::read(path).ok()?;
@@ -190,7 +199,9 @@ fn read_send(path: &Path) -> Option<(u64, Vec<u8>)> {
 
 /// Record (fsynced) the send of `kind` signed for `job` at `nonce`: the last of its kind replaces
 /// the one before (a re-bid supersedes the bid it replaced). The same bytes again (a transaction
-/// re-published as it is) write nothing: `Ok(false)`.
+/// re-published as it is) write nothing: `Ok(false)`. Another lock's record at the same nonce is
+/// removed: the nonce is this send's now (that lock's send was refused or given up, and the nonce
+/// handed out again), and a restart must not send the old bytes over this one.
 pub fn record_send(
     dir: &Path,
     job: B256,
@@ -206,7 +217,34 @@ pub fn record_send(
     }
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     zkminer_chain::pq_session::write_synced(&path, &body)?;
+    // Only on the same chain: a lock set aside for a miner of another deployment counts its nonces
+    // on its own chain.
+    let own = format!("{job:x}.");
+    let chain = chain_of(raw);
+    if let Ok(list) = std::fs::read_dir(dir) {
+        for f in list.flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".tx")
+                && !name.starts_with(&own)
+                && read_send(&f.path()).is_some_and(|(n, other)| {
+                    n == nonce
+                        && (chain.is_none() || chain_of(&other).is_none_or(|c| Some(c) == chain))
+                })
+            {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
     Ok(true)
+}
+
+/// The send of `kind` recorded for `job` at `nonce` was refused outright and the node holds
+/// nothing of it: its record goes (a record of the lock at another nonce stays).
+pub fn withdraw_send(dir: &Path, job: B256, kind: RecordedKind, nonce: u64) {
+    let path = send_path(dir, job, kind);
+    if read_send(&path).is_some_and(|(n, _)| n == nonce) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Every recorded send of a lock `held` names that reads, `(job, kind, nonce, raw)`. Those of a lock
@@ -1410,6 +1448,63 @@ mod tests {
         );
         assert!(!send_path(&dir, ended, RecordedKind::Release).exists());
         assert!(send_path(&dir, aside, RecordedKind::Fulfil).exists());
+        // A refused send withdraws its record only at its own nonce.
+        withdraw_send(&dir, job, RecordedKind::Release, 999);
+        assert!(send_path(&dir, job, RecordedKind::Release).exists());
+        withdraw_send(&dir, job, RecordedKind::Release, 101);
+        assert!(!send_path(&dir, job, RecordedKind::Release).exists());
+        // Another lock's send at a recorded nonce takes the nonce: the old record goes.
+        let other = B256::repeat_byte(3);
+        assert!(record_send(&dir, other, RecordedKind::Release, 100, &[7]).unwrap());
+        assert_eq!(
+            recorded_sends(&dir, |j| j == job || j == other, |_| false),
+            vec![(other, RecordedKind::Release, 100, vec![7])]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A send recorded at a nonce clears another lock's record at that nonce on its own chain only:
+    /// a lock set aside for a miner of another deployment counts its nonces on its own chain.
+    #[test]
+    fn a_record_clears_another_locks_record_at_its_nonce_on_its_own_chain_only() {
+        use alloy::consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+        use alloy::eips::eip2718::Encodable2718;
+        use alloy::network::TxSignerSync;
+        let signer =
+            alloy::signers::local::PrivateKeySigner::from_bytes(&B256::repeat_byte(0x22)).unwrap();
+        let signed = |chain_id: u64| -> Vec<u8> {
+            let mut tx = TxEip1559 {
+                chain_id,
+                nonce: 100,
+                gas_limit: 21_000,
+                max_fee_per_gas: 2,
+                max_priority_fee_per_gas: 1,
+                to: alloy::primitives::TxKind::Call(Address::repeat_byte(0xCC)),
+                value: alloy::primitives::U256::ZERO,
+                access_list: Default::default(),
+                input: Default::default(),
+            };
+            let sig = signer.sign_transaction_sync(&mut tx).unwrap();
+            TxEnvelope::from(tx.into_signed(sig)).encoded_2718()
+        };
+        let dir = std::env::temp_dir().join(format!("zkminer_lock_chains_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (aside, same, ours) = (
+            B256::repeat_byte(1),
+            B256::repeat_byte(2),
+            B256::repeat_byte(3),
+        );
+        record_send(&dir, aside, RecordedKind::Fulfil, 100, &signed(2)).unwrap();
+        record_send(&dir, same, RecordedKind::Fulfil, 100, &signed(1)).unwrap();
+        record_send(&dir, ours, RecordedKind::Release, 100, &signed(1)).unwrap();
+        assert!(
+            send_path(&dir, aside, RecordedKind::Fulfil).exists(),
+            "another chain's"
+        );
+        assert!(
+            !send_path(&dir, same, RecordedKind::Fulfil).exists(),
+            "this chain's"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
