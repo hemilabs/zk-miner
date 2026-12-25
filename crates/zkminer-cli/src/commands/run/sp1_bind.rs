@@ -64,11 +64,13 @@ pub(crate) const FIRST_FAILURE_VERDICT: Duration = Duration::from_secs(3600);
 /// How long an ELF that SP1 refused, or whose derivations failed again after its first verdict, is
 /// not derived again; and how long failures are remembered (a day without one, and they start over).
 pub(crate) const FAILURE_TTL: Duration = Duration::from_secs(24 * 3600);
-/// A set-up that ran this long counts as a failure against its submitter, whatever it answered, and
+/// A set-up whose SP1 `setup` of the ELF ran this long (its measure worker's own preparation, a CPU
+/// prover built inside it, not counted) counts as a failure against its submitter, whatever it
+/// answered, and
 /// two such of one program hold the program for [`FIRST_FAILURE_VERDICT`]: an ELF can be made to set
 /// up just inside [`DERIVE_TIMEOUT`] (a padded one keeps its key), and the one set-up slot was then
 /// held for a quarter of an hour by every fresh address that asked, at no cost to it.
-const SLOW_SET_UP: Duration = Duration::from_secs(600);
+const SLOW_SET_UP: Duration = Duration::from_secs(450);
 /// Slow set-ups ([`SLOW_SET_UP`]) of one program within [`FAILURE_TTL`] that hold it.
 const SLOW_SET_UPS_BEFORE_HOLD: u8 = 2;
 /// What is said of a job whose program's set-ups were slow.
@@ -244,6 +246,9 @@ pub(crate) struct Budget {
     in_flight: Option<B256>,
     /// When the set-up in flight started.
     in_flight_since: Option<Instant>,
+    /// How much of it went to starting and setting up the measure worker it ran on (its CPU
+    /// prover), not to SP1's `setup` of the ELF ([`Self::note_prep`]).
+    in_flight_prep: Duration,
     /// Programs whose set-ups ran [`SLOW_SET_UP`] or longer: how many, the last when, and until
     /// when the program is held.
     slow: HashMap<B256, (u8, Instant, Option<Instant>)>,
@@ -432,6 +437,14 @@ impl Budget {
         }
     }
 
+    /// The set-up of `elf` in flight spent `prep` starting and setting up its measure worker
+    /// (`MeasureCost::set_up_inside`): not counted as the ELF's time ([`SLOW_SET_UP`]).
+    fn note_prep(&mut self, elf: B256, prep: Duration) {
+        if self.in_flight == Some(elf) {
+            self.in_flight_prep = prep;
+        }
+    }
+
     /// The witness path's set-up of `elf` takes the one set-up slot ([`take_set_up_slot`]): false
     /// while a set-up of either path runs.
     fn take_external(&mut self, elf: B256) -> bool {
@@ -534,10 +547,12 @@ impl Budget {
         let mut ran = Duration::ZERO;
         if self.in_flight == Some(elf) {
             self.in_flight = None;
+            // SP1's `setup` of the ELF: the worker's own preparation is not the ELF's.
             ran = self
                 .in_flight_since
                 .take()
-                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at))
+                .saturating_sub(std::mem::take(&mut self.in_flight_prep));
         }
         // Most of the time limit, whatever it came to: the set-up slot was held that long.
         if ran >= SLOW_SET_UP && !matches!(end, Derived::Failed | Derived::NotRun(_)) {
@@ -1544,6 +1559,8 @@ pub(crate) async fn bind(
             end: Derived::NotRun(NotRun::Busy),
         };
         let (end, cost) = derive(pool, &elf);
+        // Before `admitted` ends it: the worker's preparation is not the ELF's set-up time.
+        binder().budget.note_prep(elf_keccak, cost.set_up_inside);
         admitted.end = end;
         (end, cost)
     })
@@ -2070,9 +2087,14 @@ mod tests {
         g.admit(Asker::Aside, who(1), elf(1), at(0)).unwrap();
         g.finish(who(1), elf(1), Derived::Vkey(program), at(60));
         assert!(!g.submitter_failures.contains_key(&who(1)));
+        // Long only for its worker's own preparation (a CPU prover built inside it): not slow.
+        g.admit(Asker::Aside, who(8), elf(8), at(0)).unwrap();
+        g.note_prep(elf(8), Duration::from_secs(180));
+        g.finish(who(8), elf(8), Derived::Vkey(program), at(600));
+        assert!(!g.submitter_failures.contains_key(&who(8)));
         // A slow one: against its submitter, and once against the program.
         g.admit(Asker::Aside, who(2), elf(2), at(100)).unwrap();
-        g.finish(who(2), elf(2), Derived::Vkey(program), at(990));
+        g.finish(who(2), elf(2), Derived::Vkey(program), at(570));
         assert_eq!(g.submitter_failures[&who(2)].len(), 1);
         assert!(
             g.program_held(&program, at(1000)).is_none(),
