@@ -16,7 +16,9 @@
 //!
 //! A miner that holds no lock loses nothing to an outage but its income: it cannot claim while it
 //! cannot read the chain, and nothing would ever say so. It pages `CHAIN-UNREACHABLE` too, later
-//! ([`IDLE_UNREACHABLE_AFTER`]) and less often ([`IDLE_UNREACHABLE_REPEAT`]).
+//! ([`IDLE_UNREACHABLE_AFTER`]) and less often ([`IDLE_UNREACHABLE_REPEAT`]), and both that page
+//! and its worker look judge the outage on awake time ([`RefreshAge`]): an idle miner lets the PC
+//! sleep, and a night's sleep is no outage.
 //!
 //! On Windows the watch also recycles workers (review r6 G-1). A Low-integrity worker keeps the
 //! network, so one whose guest broke out of its executor can cut the miner off its RPC without
@@ -426,6 +428,48 @@ fn recycle(now: Instant, watch: &std::sync::Mutex<Watch>) -> Option<Stopped> {
     }
 }
 
+/// The age of the last successful refresh in awake time, as an idle miner's outage is judged. With
+/// no claim or lock on record the miner does not keep the PC awake, so it sleeps every night, and
+/// the wall clock the refresh is stamped on counts the sleep (as Windows' `Instant` does): at the
+/// first tick after a wake, before the refresh's round trip could land, the last refresh looked as
+/// old as the sleep, and a sleep of 10 minutes paged CHAIN-UNREACHABLE and stopped every idle
+/// worker. So a refresh is aged from when the watch first saw it, on awake time
+/// (`zkminer_prover::slept::AwakeMark`), and the age it had then is at most the awake time since
+/// the tick before (it landed after that one: the PC may have slept before this tick saw it).
+/// Never more than its wall age. With a lock held the wall age is judged, as before.
+#[derive(Debug, Default)]
+struct RefreshAge {
+    /// The refresh last seen, its age when first seen, and the awake time then.
+    seen: Option<(chrono::DateTime<chrono::Utc>, Duration, Duration)>,
+    /// The awake time at the tick before.
+    previous: Option<Duration>,
+}
+
+impl RefreshAge {
+    /// The awake age of the refresh stamped `last`, `wall` old on the wall clock now; `awake` is the
+    /// awake time since the watch started, now. Never refreshed: `awake`, the time since then.
+    fn idle_age(
+        &mut self,
+        last: Option<chrono::DateTime<chrono::Utc>>,
+        wall: Option<Duration>,
+        awake: Duration,
+    ) -> Duration {
+        let previous = self.previous.replace(awake);
+        let (Some(last), Some(wall)) = (last, wall) else {
+            return awake;
+        };
+        let (when_seen, awake_then) = match self.seen {
+            Some((seen, age, then)) if seen == last => (age, then),
+            _ => {
+                let age = previous.map_or(wall, |p| wall.min(awake.saturating_sub(p)));
+                self.seen = Some((last, age, awake));
+                (age, awake)
+            }
+        };
+        (when_seen + awake.saturating_sub(awake_then)).min(wall)
+    }
+}
+
 /// Run the watch until aborted: every few seconds, the age of the last refresh and the journal's
 /// locks, and the pages (and, on Windows, the worker recycle) they call for.
 pub(crate) fn spawn(
@@ -439,16 +483,17 @@ pub(crate) fn spawn(
         let mut held_back_noted: Option<Instant> = None;
         // When a look that could not read the workers' sockets was last paged.
         let mut unread_noted: Option<Instant> = None;
+        let awake = zkminer_prover::slept::AwakeMark::now();
+        let mut refresh_age = RefreshAge::default();
         let mut tick = tokio::time::interval(TICK);
         // One look after a stall (a sleep of the PC), then every TICK from it.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let age = state
-                .read()
-                .await
-                .last_refresh
-                .map(|t| (chrono::Utc::now() - t).to_std().unwrap_or(Duration::ZERO));
+            let last = state.read().await.last_refresh;
+            let wall_age =
+                last.map(|t| (chrono::Utc::now() - t).to_std().unwrap_or(Duration::ZERO));
+            let idle_age = refresh_age.idle_age(last, wall_age, awake.elapsed());
             let held: Vec<HeldLock> = {
                 let j = journal.lock().unwrap_or_else(|p| p.into_inner());
                 j.entries
@@ -458,6 +503,12 @@ pub(crate) fn spawn(
                         cutoff: e.lock_deadline,
                     })
                     .collect()
+            };
+            // An idle miner's outage on awake time ([`RefreshAge`]).
+            let age = if held.is_empty() {
+                Some(idle_age)
+            } else {
+                wall_age
             };
             let chain_now = zkminer_chain::client::chain_now();
             let now = Instant::now();
@@ -745,6 +796,91 @@ mod tests {
         let later = t + RECYCLE_GAP_FIRST + RECYCLE_WINDOW;
         assert_eq!(w.recycle_gap(later, false), RECYCLE_GAP_FIRST);
         assert!(w.recycle_now(later, false));
+    }
+
+    /// An idle miner lets the PC sleep, and the wall clock the refresh is stamped on (as Windows'
+    /// `Instant`) counts the sleep. A 15-minute sleep with no lock held raises no page and stops no
+    /// worker: judged on awake time, the last refresh is seconds old at the wake, also when the PC
+    /// slept between a refresh landing and the tick that would have seen it, or before any
+    /// refresh. Judged on its wall age, as before, the same wake paged and looked; an outage as
+    /// long, awake, still does both.
+    #[test]
+    fn a_sleep_of_an_idle_miner_raises_no_page_and_stops_no_worker() {
+        let stamp = |s: i64| chrono::DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap();
+        let sleep = secs(15 * 60);
+        let t0 = Instant::now();
+        let quiet = |age: Duration, wake: Instant| {
+            let mut w = Watch::new(t0);
+            assert!(
+                w.step(wake, Some(age), &[], 0, MARGIN).is_empty(),
+                "{age:?}"
+            );
+            assert!(!w.recycle_look_due(wake, Some(age), true), "{age:?}");
+        };
+
+        // Slept after the watch saw the refresh (stamped at -2, seen at awake 0 and 5).
+        let mut ages = RefreshAge::default();
+        assert_eq!(
+            ages.idle_age(Some(stamp(-2)), Some(secs(2)), secs(0)),
+            secs(2)
+        );
+        assert_eq!(
+            ages.idle_age(Some(stamp(-2)), Some(secs(7)), secs(5)),
+            secs(7)
+        );
+        // Asleep at wall 6 for 15 min; the awake clock moved 1 s more before the sleep.
+        let wall = secs(6) + sleep + secs(2);
+        let age = ages.idle_age(Some(stamp(-2)), Some(wall), secs(6));
+        assert_eq!(age, secs(8));
+        quiet(age, t0 + sleep + secs(6));
+        // On the wall age: the page and the look.
+        let mut w = Watch::new(t0);
+        let wake = t0 + sleep + secs(6);
+        assert_eq!(
+            unreachable_pages(&w.step(wake, Some(wall), &[], 0, MARGIN)),
+            1
+        );
+        assert!(w.recycle_look_due(wake, Some(wall), true));
+
+        // A refresh landed at wall 3, and the PC slept at 4, before the tick at 5 saw it.
+        let mut ages = RefreshAge::default();
+        assert_eq!(
+            ages.idle_age(Some(stamp(-2)), Some(secs(2)), secs(0)),
+            secs(2)
+        );
+        let wall = sleep + secs(4) - secs(3);
+        let age = ages.idle_age(Some(stamp(3)), Some(wall), secs(4));
+        assert_eq!(
+            age,
+            secs(4),
+            "aged from the tick before, not from its stamp"
+        );
+        quiet(age, t0 + sleep + secs(4));
+
+        // No refresh yet, then the sleep.
+        let mut ages = RefreshAge::default();
+        let age = ages.idle_age(None, None, secs(3));
+        assert_eq!(age, secs(3));
+        quiet(age, t0 + sleep + secs(3));
+
+        // An outage of 15 min awake: the page and the look.
+        let mut ages = RefreshAge::default();
+        ages.idle_age(Some(stamp(-2)), Some(secs(2)), secs(0));
+        let age = ages.idle_age(Some(stamp(-2)), Some(sleep + secs(2)), sleep);
+        assert_eq!(age, sleep + secs(2));
+        let mut w = Watch::new(t0);
+        assert_eq!(
+            unreachable_pages(&w.step(t0 + sleep, Some(age), &[], 0, MARGIN)),
+            1
+        );
+        assert!(w.recycle_look_due(t0 + sleep, Some(age), true));
+        // Never more than its wall age (a wall clock stepped back reads it younger).
+        let mut ages = RefreshAge::default();
+        ages.idle_age(Some(stamp(-2)), Some(secs(2)), secs(0));
+        assert_eq!(
+            ages.idle_age(Some(stamp(-2)), Some(secs(1)), secs(60)),
+            secs(1)
+        );
     }
 
     /// A recycle that found nobody (a link that was down) does not hold back the stop of a worker
