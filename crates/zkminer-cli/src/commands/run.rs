@@ -636,25 +636,6 @@ fn nonce_jam_page(nonce: Option<u64>, held: usize, ceiling: u128, by: Option<Str
     )
 }
 
-#[cfg(test)]
-mod nonce_jam_page_tests {
-    /// The jam page names the cause, the remedy and the time to act by.
-    #[test]
-    fn a_jam_with_locks_held_says_what_to_do() {
-        let page = super::nonce_jam_page(Some(42), 2, 4_000_000_000, Some("10:00 UTC".into()));
-        assert_eq!(crate::logging::page_code(&page), "NONCE-JAMMED");
-        assert!(
-            page.contains("nonce 42") && page.contains("4.00 gwei"),
-            "{page}"
-        );
-        assert!(page.contains("raise fee_ceiling_gwei") && page.contains("before 10:00 UTC"));
-        assert!(
-            page.contains("2 lock(s)") && page.contains("slashed"),
-            "{page}"
-        );
-    }
-}
-
 /// "start it by HH:MM UTC" for the earliest of `cutoffs` (unix seconds, 0 = unknown), or `None`.
 pub(crate) fn start_by(cutoffs: impl IntoIterator<Item = u64>) -> Option<String> {
     cutoffs
@@ -35840,5 +35821,24 @@ mod sp1_metal_pause_note_tests {
             .unwrap()
             .contains("no longer paused"));
         assert_eq!(sp1_metal_pause_note("sp1", None), None);
+    }
+}
+
+#[cfg(test)]
+mod nonce_jam_page_tests {
+    /// The jam page (`nonce_jam_page`) names the cause, the remedy and the time to act by.
+    #[test]
+    fn a_jam_with_locks_held_says_what_to_do() {
+        let page = super::nonce_jam_page(Some(42), 2, 4_000_000_000, Some("10:00 UTC".into()));
+        assert_eq!(crate::logging::page_code(&page), "NONCE-JAMMED");
+        assert!(
+            page.contains("nonce 42") && page.contains("4.00 gwei"),
+            "{page}"
+        );
+        assert!(page.contains("raise fee_ceiling_gwei") && page.contains("before 10:00 UTC"));
+        assert!(
+            page.contains("2 lock(s)") && page.contains("slashed"),
+            "{page}"
+        );
     }
 }
