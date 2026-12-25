@@ -1381,8 +1381,12 @@ impl WitnessRuntime {
                 }
             }
         }
-        match blocking(move || open_store(&r, chain, router, prover)).await {
+        let held_path = store_held_path();
+        let uuid = r.store_uuid.clone();
+        let held = load_store_held(&held_path, &uuid);
+        match blocking(move || open_store(&r, chain, router, prover, held)).await {
             Ok(Ok(s)) => {
+                save_store_held(&held_path, &uuid, s.usage().inodes);
                 let report = s.open_report();
                 tracing::info!(
                     "witness: retention store at {} open (uuid {}, {} leftover writes removed)",
@@ -7757,6 +7761,12 @@ impl WitnessRuntime {
             }
             if !self.store_pass_running.swap(true, Ordering::SeqCst) {
                 self.store_pass().await;
+                // What the store holds now, for the next open ([`load_store_held`]).
+                if let (Some(s), Some(r)) = (self.store(), self.retention.as_ref()) {
+                    if !s.is_poisoned() {
+                        save_store_held(&store_held_path(), &r.store_uuid, s.usage().inodes);
+                    }
+                }
                 self.store_pass_running.store(false, Ordering::SeqCst);
             }
             tokio::time::sleep(STORE_PASS_EVERY).await;
@@ -8273,6 +8283,56 @@ fn held_sp1_limit_lowered(
 /// prove workers' limit `now`: only at least as large (a record without one is simulated again).
 fn sp1_memory_limit_holds(recorded: Option<u64>, now: u64) -> bool {
     recorded.is_some_and(|r| r <= now)
+}
+
+/// The miner's own record of what its retention store held when last open (inodes), beside its
+/// other private state (`~/.zkminer`), never in the store: the store's other writers could inflate
+/// a count kept there, and with it every walk's bound.
+const STORE_HELD_FILE: &str = "witness_store_held.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct StoreHeld {
+    store_uuid: String,
+    inodes: u64,
+}
+
+fn store_held_path() -> PathBuf {
+    run::zkminer_home().join(STORE_HELD_FILE)
+}
+
+/// The inodes the store `store_uuid` held when last open, 0 when not known (no record, another
+/// store's, unreadable): `Store::open` then bounds its walks by the quota alone, as before.
+fn load_store_held(path: &Path, store_uuid: &str) -> u64 {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<StoreHeld>(&b).ok())
+        .filter(|h| h.store_uuid == store_uuid)
+        .map_or(0, |h| h.inodes)
+}
+
+/// Records what the store holds now (best effort: a failure only leaves the last count).
+fn save_store_held(path: &Path, store_uuid: &str, inodes: u64) {
+    let held = StoreHeld {
+        store_uuid: store_uuid.to_string(),
+        inodes,
+    };
+    let Ok(content) = serde_json::to_vec(&held) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    let written = zkminer_config::replace::replace_file(path, &tmp, |tmp| {
+        #[cfg(windows)]
+        {
+            zkminer_prover::windows_sandbox::write_secret_file(tmp, &content)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::write(tmp, &content)
+        }
+    });
+    if written.is_err() {
+        tracing::debug!("witness: recording what the retention store holds failed");
+    }
 }
 
 /// The `n`-th SP1 simulation of a job that ran its builder and could not run its execute.
@@ -10426,6 +10486,20 @@ mod tests {
             .await;
         rt.note_cards(0, 2, Vec::new(), Vec::new());
         assert!(rt.verdict_holds(&store, jid).await);
+    }
+
+    /// What the store held is kept for its next open, per store: another store's record, none, or
+    /// an unreadable one reads as 0 (the quota alone bounds the open, as before).
+    #[test]
+    fn the_stores_held_count_is_kept_for_its_own_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STORE_HELD_FILE);
+        assert_eq!(load_store_held(&path, "a"), 0);
+        save_store_held(&path, "a", 70_000);
+        assert_eq!(load_store_held(&path, "a"), 70_000);
+        assert_eq!(load_store_held(&path, "b"), 0);
+        std::fs::write(&path, b"not json").unwrap();
+        assert_eq!(load_store_held(&path, "a"), 0);
     }
 
     /// The job's post-lock verdict lasted 8 days, and an Open job can be locked long after: it now

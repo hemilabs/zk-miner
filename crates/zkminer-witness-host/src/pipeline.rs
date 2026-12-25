@@ -19,7 +19,7 @@
 //!    verifies `sha256 == builderId`; the cost is admitted through
 //!    [`PipelineHooks::admit_artifact_charge`] before any chunk is read; the bytes are re-hashed here.
 //! 3. **The builder** (§9, §10): the sandboxed runner, `W` streamed into a new bundle version of the
-//!    retention store ([`Store::begin_bundle_evicting`]). Any failure drops the writer, which
+//!    retention store ([`Store::begin_caller_bundle`]). Any failure drops the writer, which
 //!    discards the version.
 //! 4. **Execute** (§5.4, §10.1): `W` sealed (read-only, fsynced), `sha256(prefix ‖ W)` streamed from
 //!    the sealed file, the `sys_rand` seed derived by the public rule (`sys_rand::risc0_seed`), and
@@ -2063,14 +2063,16 @@ pub async fn simulate_witness_job(
     ));
     let writer = {
         let (store, value) = (ctx.store.clone(), ctx.eviction_value.clone());
-        let (job_id, descriptor_hash, prover, max) = (
+        let (caller, job_id, descriptor_hash, prover, max) = (
+            job.caller,
             job.job_id,
             job.descriptor_hash,
             job.prover,
             limits.maxWitnessBytes,
         );
+        // Within the caller's share: its own cached versions make room first, never another's.
         blocking(B, move || {
-            store.begin_bundle_evicting(job_id, descriptor_hash, prover, max, &*value)
+            store.begin_caller_bundle(caller, job_id, descriptor_hash, prover, max, &*value)
         })
         .await?
         .map_err(|e| store_skip(&e, B))?
