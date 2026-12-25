@@ -1470,9 +1470,9 @@ no second one):
   the service manager starts that service as (which only an administrator can change): a node run
   as a LocalSystem, LocalService or NetworkService service needs no entry. For any other listener
   the miner cannot read, naming any account there trusts it, and while the node is down it may be
-  any account's. A look is made a moment before the
-  connection, so a process that ended the node and took its port in that moment would get the one
-  connection. On Linux and macOS nothing checks who listens (Linux workers have no sockets): there
+  any account's. A look is made a moment before the connection, so a process that ended the node
+  and took its port in that moment would get that one request: every request is made on a
+  connection of its own, after a look of its own, so none is kept for it. On Linux and macOS nothing checks who listens (Linux workers have no sockets): there
   another account of the host can take the port while the node is not on it. The safest set-up is
   a node run as the miner's own account, started before the miner, on a PC no other account logs
   on to.

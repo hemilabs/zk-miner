@@ -38,7 +38,8 @@
 //! same way (so a process that binds the port just after a look cannot get it either), unpaged.
 //!
 //! What is left: a look is a moment before the connection is made, and a process that took the port
-//! in between would get that connection. It cannot take a port a running node holds alone (Windows
+//! in between would get that connection (one request's: no connection is kept for the next, which
+//! gets a look and a connection of its own, `super::client_builder`). It cannot take a port a running node holds alone (Windows
 //! refuses a second bind of a held address whatever the second binder sets, unless the holder
 //! itself set `SO_REUSEADDR`, as WSL2's localhost relay does: then both are seen and refused), so
 //! it would have to end the node in that moment. Linux and macOS are not checked: Linux workers have no sockets,

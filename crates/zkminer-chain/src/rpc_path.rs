@@ -11,7 +11,8 @@
 //! on `::1` alone is written `http://[::1]:<port>`.
 //!
 //! **Who listens there** ([`listener`], Windows): before each request to an endpoint on this
-//! machine, the process listening at its address must be one the miner trusts.
+//! machine, the process listening at its address must be one the miner trusts, and the request is
+//! then made on a connection of its own, never on one kept from an earlier request.
 //!
 //! **Proxies** ([`proxy`]): an endpoint on this machine is never sent through one.
 
@@ -39,6 +40,13 @@ pub(crate) fn client_builder(url: &str) -> reqwest::ClientBuilder {
     // (`proxy`).
     if zkminer_config::rpc_on_loopback(url) {
         builder = builder.no_proxy();
+        // On Windows each request to it is checked for who listens there (`listener`) and then
+        // made on a connection of its own (about 0.1 ms on loopback): a kept connection would go
+        // to whoever got it, perhaps a process that won the moment between an earlier look and
+        // its connect, however the listeners look now.
+        if cfg!(windows) {
+            builder = builder.pool_max_idle_per_host(0);
+        }
     }
     builder
 }
@@ -188,6 +196,63 @@ mod tests {
         if let Err(e) = connected {
             panic!("{e:#}");
         }
+    }
+
+    /// Windows: every request to an endpoint on this machine is made on a connection of its own,
+    /// opened after the listener check that came before it, never on one kept from an earlier
+    /// request (which a process that won an earlier look-to-connect moment could still hold).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn each_request_to_a_checked_endpoint_opens_its_own_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        // Keeps every connection open and answers each request on it.
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                        while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                            let len: usize = head
+                                .split("content-length:")
+                                .nth(1)
+                                .and_then(|s| s.split("\r\n").next())
+                                .and_then(|s| s.trim().parse().ok())
+                                .unwrap_or(0);
+                            if buf.len() < end + 4 + len {
+                                break;
+                            }
+                            buf.drain(..end + 4 + len);
+                            let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                            if sock.write_all(reply.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let client = client_builder(&url).build().unwrap();
+        for _ in 0..3 {
+            let answer = client.post(&url).body("{}").send().await.unwrap();
+            assert!(answer.status().is_success());
+            answer.bytes().await.unwrap();
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
     }
 
     /// Set in the environment of [`proxied_environment_child`]'s process.
