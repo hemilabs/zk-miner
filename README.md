@@ -1405,9 +1405,12 @@ Worth knowing:
   it was in the middle of counts as an interrupted one. Windows Update restarts a PC by itself.
   Nothing starts the miner again unless you set that up: run it as the service below (it starts at
   boot, before anyone signs in), or start it again yourself by the time `zkminer status` prints. A
-  restart of Windows does not wait for a service's drain either: the service is ended seconds
-  after it is asked to stop, with its locks kept. Before a restart you choose, `zkminer stop
-  --keep-locks --wait`. To be told when no miner is running with locks held, schedule `zkminer
+  restart of Windows does not wait for a service's drain either: Windows gives a service about
+  20 seconds (NSSM takes no longer preshutdown notice, whose default would be 10 s), so while
+  Windows is shutting down the service's stop is a keep-locks stop, which first releases each lock
+  too close to its deadline to outlast the restart and keeps the rest for the next start. Before a
+  restart you choose, `zkminer stop --keep-locks --wait`; keep automatic restarts out of the hours
+  the miner holds locks. To be told when no miner is running with locks held, schedule `zkminer
   status` (exit status 2) every few minutes; the event-log alert cannot say it.
 
   Exit status 75 means it stopped with locks still held (or by keep-locks): start it again

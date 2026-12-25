@@ -31,7 +31,8 @@
 //!   before the action it describes, and a proof in flight counts as an interrupted one. The
 //!   shutdown listener below stays for a build that would not load them. Under a service manager
 //!   the stop it sends at a shutdown (NSSM's Ctrl+C) still arrives, and Windows ends the service
-//!   seconds later.
+//!   seconds later: while Windows is shutting down (`SM_SHUTTINGDOWN`) that interrupt is taken as a
+//!   close ([`service_event`]), a keep-locks stop that releases the too-close locks first.
 //!
 //! Logoff is NOT listened for: Windows sends it to every console process when ANY user logs off,
 //! including a miner running as a service, which must not stop because an administrator signed out.
@@ -261,6 +262,32 @@ fn interrupt_is_drain_request(service: bool, event: Event) -> bool {
     service && event == Event::Interrupt
 }
 
+/// The event a service manager's interrupt stands for: while Windows is shutting down or restarting
+/// (`shutting_down`, read only for a service's interrupt) it is the end of the process within
+/// seconds, as a closing window is, so it takes the close's keep-locks stop (releasing first each
+/// lock too close to its deadline to outlast the restart) instead of a drain, which would release
+/// nothing before the end and leave those locks to a slash. Windows gives a service about 20 s at
+/// a restart (`WaitToKillServiceTimeout`), and NSSM takes no preshutdown notice (whose default
+/// time-out would be 10 s anyway).
+fn service_event(service: bool, event: Event, shutting_down: impl FnOnce() -> bool) -> Event {
+    if service && event == Event::Interrupt && shutting_down() {
+        Event::Close
+    } else {
+        event
+    }
+}
+
+/// Whether Windows is shutting down or restarting (`GetSystemMetrics(SM_SHUTTINGDOWN)`).
+fn system_shutting_down() -> bool {
+    const SM_SHUTTINGDOWN: i32 = 0x2000;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    // SAFETY: takes an index, returns a value; no pointers.
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
 /// Install the console handlers now and drive the shutdown ladder on `sig_tx`: at a console a
 /// person is at (stdin a console, and not a service logon: a check that fails counts as a service,
 /// whose wrapper's one Ctrl+C must stay a drain), interrupts only as the operator deliberately
@@ -322,6 +349,13 @@ fn spawn_ladder(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState, at_c
                 _ = recv_opt!(close) => Event::Close,
                 _ = recv_opt!(shutdown) => Event::Close,
             };
+            let event = service_event(service, event, system_shutting_down);
+            if service && event == Event::Close {
+                tracing::warn!(
+                    "Windows is shutting down or restarting: keeping the locks for the next start, \
+                     releasing first each one too close to its deadline to outlast the restart"
+                );
+            }
             // A service manager's stop: a drain if the miner is mining, "already stopping" otherwise,
             // never more (see `interrupt_is_drain_request`).
             if interrupt_is_drain_request(service, event) {
@@ -478,6 +512,36 @@ mod tests {
         assert!(console.contains(".unwrap_or_else(|e| {"));
         let ask = ["crate::console::", "service_logon()"].concat();
         assert_eq!(here.matches(&ask).count(), 2);
+    }
+
+    /// A service manager's interrupt while Windows shuts down is the close's keep-locks stop, not a
+    /// drain; at any other time, and for an interactive miner, it is what it was.
+    #[test]
+    fn a_service_interrupt_at_a_shutdown_keeps_the_locks() {
+        use super::service_event;
+        assert_eq!(service_event(true, Event::Interrupt, || true), Event::Close);
+        assert_eq!(
+            service_event(true, Event::Interrupt, || false),
+            Event::Interrupt
+        );
+        assert_eq!(
+            service_event(false, Event::Interrupt, || panic!("not asked")),
+            Event::Interrupt
+        );
+        assert_eq!(service_event(true, Event::Close, || true), Event::Close);
+        // Before the drain request is looked at.
+        let src = include_str!("signals_windows.rs");
+        let mapped = src
+            .find("let event = service_event(service, event, system_shutting_down);")
+            .unwrap();
+        assert!(
+            mapped
+                < src
+                    .find("if interrupt_is_drain_request(service, event) {")
+                    .unwrap()
+        );
+        // The reading itself answers (not shutting down while tests run).
+        assert!(!super::system_shutting_down());
     }
 
     /// Under a service logon an interrupt is a drain request and never escalates; a close, and
