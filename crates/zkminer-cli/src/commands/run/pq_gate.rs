@@ -431,6 +431,8 @@ pub(super) struct GateConfig {
     pub inline_fulfil_da_cap_bytes: u64,
     /// `[dev] da_backlog_bytes`: a fixed reading for a node that cannot serve one.
     pub dev_backlog: Option<u64>,
+    /// `[prover] pq_final_chunk_margin_secs` (0: the default margin).
+    pub final_chunk_margin_secs: u64,
 }
 
 impl GateConfig {
@@ -465,6 +467,7 @@ impl GateConfig {
             fulfil_da_cap_bytes: c.prover.pq.fulfil_da_cap_bytes(),
             inline_fulfil_da_cap_bytes: c.witness.fulfil_da_cap_bytes,
             dev_backlog: c.dev_da_backlog_bytes(),
+            final_chunk_margin_secs: pq.final_chunk_margin_secs(),
         }
     }
 }
@@ -1076,9 +1079,14 @@ pub(super) fn claim_terms(
     let sessions = job.ahead + usize::from(!job.own_claim_in_flight);
     let capacity_secs = (sessions.div_ceil(keys.max(1)) as u64)
         .saturating_mul(key_time_secs(uploader_txs, seen.p95_tx));
+    // A margin set above the default holds the final chunk back from that much more of the
+    // window: the spare upload budget covers the default's only.
+    let margin =
+        |configured| zkminer_chain::pq_session::rules::final_chunk_margin(configured, seen.p95_tx);
+    let extra_margin = margin(cfg.final_chunk_margin_secs).saturating_sub(margin(0));
     Ok(ClaimTerms {
         cost,
-        window_secs: reserve.saturating_add(budget),
+        window_secs: reserve.saturating_add(budget).saturating_add(extra_margin),
         capacity_secs,
         band,
     })
@@ -1427,6 +1435,7 @@ mod tests {
             fulfil_da_cap_bytes: 7_113,
             inline_fulfil_da_cap_bytes: 2_048,
             dev_backlog: None,
+            final_chunk_margin_secs: 0,
         }
     }
 
@@ -1657,6 +1666,34 @@ mod tests {
         let g = GateConfig::from_config_at(&c, 1_900_000_000);
         assert!(g.hemi_per_eth.is_none());
         assert!(g.rate_error.unwrap().contains("thousands separator"));
+    }
+
+    /// A final-chunk margin set above the default lengthens the window a claim needs by as much:
+    /// the gate used to budget the default's 240 s only, and a job claimed on that paid its session
+    /// and then reached its deadline exit with the final chunk held back.
+    #[test]
+    fn a_raised_final_chunk_margin_is_in_the_window() {
+        let now = 1_900_000_000;
+        let window = |margin: u64| {
+            claim_terms(
+                job(),
+                &readings(Backlog::Known(0)),
+                &GateConfig {
+                    final_chunk_margin_secs: margin,
+                    ..cfg()
+                },
+                &Seen::default(),
+                now,
+                16,
+                1,
+            )
+            .unwrap()
+            .window_secs
+        };
+        let default = window(0);
+        assert_eq!(window(900), default + 900 - 240);
+        // At or below the default's own margin it adds nothing (the default is 240 s).
+        assert_eq!(window(200), default);
     }
 
     /// The callback gas the requester set is priced on the fulfil: a larger limit costs more.
