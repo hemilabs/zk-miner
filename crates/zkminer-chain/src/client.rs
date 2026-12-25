@@ -399,40 +399,64 @@ pub fn fee_ceiling_wei(fee_ceiling_gwei: Option<f64>, gas_price: Option<u128>) -
         .max(MIN_FEE_CEILING_WEI)
 }
 
-/// What a fixed `[chain] gas_price_gwei` at or above the fee ceiling does, if one is set: the
-/// ceiling is raised to that price ([`fee_ceiling_wei`]), so every transaction's first bid is
-/// already the ceiling and no unmined one can be re-sent at a higher fee. Said once at start and
+/// What a fixed `[chain] gas_price_gwei` does to a fulfil's fee ladder, if it leaves it no step.
+/// A fixed price is every send's first tip, and a fulfil bids at most 64/81 of the ceiling (two
+/// 12.5% rungs under it, so its release can always out-bid it; [`crate::jobs::tip_limit`]), so
+/// from about 0.70 x the ceiling a fulfil can never be re-sent higher: from 0.79 x it is first
+/// sent at that top, and a price at or above the ceiling also raises the ceiling to itself
+/// ([`fee_ceiling_wei`]), which leaves claims and releases no step either. Said once at start and
 /// by `zkminer doctor`. Not refused: a miner that will not start leaves the locks it holds
 /// undriven, which costs more than a fee ladder with no steps.
-pub fn fixed_price_at_ceiling(
+pub fn fixed_price_flat_ladder(
     gas_price_gwei: Option<f64>,
     fee_ceiling_gwei: Option<f64>,
 ) -> Option<String> {
     let price = gas_price_gwei?;
     // As the client converts it.
     let price_wei = (price * 1e9).round().max(0.0) as u128;
-    if price_wei < fee_ceiling_wei(fee_ceiling_gwei, None) {
+    let configured = fee_ceiling_wei(fee_ceiling_gwei, None);
+    let ceiling = fee_ceiling_wei(fee_ceiling_gwei, Some(price_wei));
+    let top = crate::jobs::tip_limit(ceiling, crate::jobs::RELEASE_DISPLACE_RUNGS);
+    // A fulfil's first tip (the price, never under the tip floor), and whether the 12.5% more a
+    // re-send needs still fits under its top.
+    let first = price_wei.max(MIN_PRIORITY_FEE_WEI).min(top);
+    if first.saturating_add((first / 8).max(1)) <= top {
         return None;
     }
-    let ceiling = match fee_ceiling_gwei {
+    let gwei = |wei: u128| {
+        let text = format!("{:.3}", wei as f64 / 1e9);
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    let set = match fee_ceiling_gwei {
         Some(c) => format!("{c}"),
         None => format!("unset: the default, {DEFAULT_FEE_CEILING_GWEI}"),
     };
+    let raised = price_wei >= configured;
     Some(format!(
-        "[chain] gas_price_gwei ({price}) is at or above [chain] fee_ceiling_gwei ({ceiling}): the \
-         ceiling is raised to that price, so every transaction is first sent at the ceiling and \
-         none can be re-sent at a higher fee. A claim not mined at its first rung (about 48 s) is \
-         given up, and a fulfil or release that higher tips keep out of blocks is never out-bid, \
-         which can cost a lock. Remove gas_price_gwei (fees then follow the chain's base fee) or \
-         set fee_ceiling_gwei above it"
+        "[chain] gas_price_gwei ({price}) leaves a fulfil's fee ladder no step under [chain] \
+         fee_ceiling_gwei ({set}{}): a fulfil bids at most {} gwei, 64/81 of the ceiling (so that \
+         its release can always out-bid it), and is first sent at {} gwei, so it is never re-sent \
+         higher, and one that higher tips keep out of blocks is never out-bid by its own ladder, \
+         which can cost a lock.{} Remove gas_price_gwei (fees then follow the chain's base fee), or \
+         set fee_ceiling_gwei to at least twice the price ({} gwei)",
+        if raised { ", raised to the price" } else { "" },
+        gwei(top),
+        gwei(first),
+        if raised {
+            " Claims and releases are first sent at the ceiling itself: an unmined claim is given \
+             up after its first rung (about 48 s)."
+        } else {
+            ""
+        },
+        gwei(price_wei.saturating_mul(2))
     ))
 }
 
-/// Say, once per process, what a fixed price at or above the fee ceiling does
-/// ([`fixed_price_at_ceiling`]).
-fn warn_of_fixed_price_at_ceiling(gas_price_gwei: Option<f64>, fee_ceiling_gwei: Option<f64>) {
+/// Say, once per process, what a fixed price that leaves a fulfil no fee step does
+/// ([`fixed_price_flat_ladder`]).
+fn warn_of_fixed_price_flat_ladder(gas_price_gwei: Option<f64>, fee_ceiling_gwei: Option<f64>) {
     static SAID: std::sync::Once = std::sync::Once::new();
-    if let Some(warning) = fixed_price_at_ceiling(gas_price_gwei, fee_ceiling_gwei) {
+    if let Some(warning) = fixed_price_flat_ladder(gas_price_gwei, fee_ceiling_gwei) {
         SAID.call_once(|| tracing::warn!("{warning}"));
     }
 }
@@ -787,7 +811,7 @@ impl ChainClient {
         });
         // Never below a fixed gas price the operator configured.
         let fee_ceiling = fee_ceiling_wei(config.chain.fee_ceiling_gwei, gas_price);
-        warn_of_fixed_price_at_ceiling(config.chain.gas_price_gwei, config.chain.fee_ceiling_gwei);
+        warn_of_fixed_price_flat_ladder(config.chain.gas_price_gwei, config.chain.fee_ceiling_gwei);
 
         Ok(Self {
             provider: Arc::new(provider),
@@ -2209,26 +2233,64 @@ mod fee_ceiling_tests {
         assert_eq!(fee_ceiling_wei(Some(1.0), Some(5 * GWEI)), 5 * GWEI);
         assert_eq!(fee_ceiling_wei(Some(6.0), Some(GWEI)), 6 * GWEI);
         assert_eq!(fee_ceiling_wei(Some(0.001), None), MIN_FEE_CEILING_WEI);
-        // A fixed price at or above the ceiling it would raise is said, naming both settings.
-        assert_eq!(fixed_price_at_ceiling(None, None), None);
-        assert_eq!(fixed_price_at_ceiling(None, Some(1.0)), None);
-        assert_eq!(fixed_price_at_ceiling(Some(1.0), None), None);
-        assert_eq!(fixed_price_at_ceiling(Some(3.999_999_999), None), None);
-        assert_eq!(fixed_price_at_ceiling(Some(5.0), Some(6.0)), None);
-        for (price, ceiling) in [(Some(4.0), None), (Some(5.0), None), (Some(2.0), Some(2.0))] {
-            let said = fixed_price_at_ceiling(price, ceiling).expect("said");
+        // A fixed price that leaves a fulfil no fee step is said, naming both settings. Under the
+        // default 4-gwei ceiling a fulfil bids at most 64/81 of it (3.16 gwei), so from a price
+        // 12.5% under that (about 2.81) a re-send would pass it.
+        let top = crate::jobs::tip_limit(4 * GWEI, crate::jobs::RELEASE_DISPLACE_RUNGS);
+        assert_eq!(top, 3_160_493_824);
+        assert_eq!(fixed_price_flat_ladder(None, None), None);
+        assert_eq!(fixed_price_flat_ladder(None, Some(1.0)), None);
+        assert_eq!(fixed_price_flat_ladder(Some(1.0), None), None);
+        assert_eq!(
+            fixed_price_flat_ladder(Some(2.8), None),
+            None,
+            "a step left"
+        );
+        assert_eq!(fixed_price_flat_ladder(Some(5.0), Some(10.0)), None);
+        for (price, ceiling) in [
+            (Some(2.82), None),
+            (Some(3.5), None),
+            (Some(4.0), None),
+            (Some(5.0), None),
+            (Some(2.0), Some(2.0)),
+            (Some(7.0), Some(8.0)),
+        ] {
+            let said = fixed_price_flat_ladder(price, ceiling).expect("said");
             assert!(
                 said.contains("gas_price_gwei") && said.contains("fee_ceiling_gwei"),
                 "{said}"
             );
         }
-        let said = fixed_price_at_ceiling(Some(5.0), None).unwrap();
+        // Under the ceiling: the fulfil is first sent at its top, 0.79 x the ceiling, not raised.
+        let said = fixed_price_flat_ladder(Some(3.5), None).unwrap();
         assert!(
-            said.contains("(5)") && said.contains("the default, 4"),
+            said.contains("(3.5)") && said.contains("the default, 4"),
             "{said}"
         );
-        let said = fixed_price_at_ceiling(Some(2.5), Some(1.0)).unwrap();
-        assert!(said.contains("(2.5)") && said.contains("(1)"), "{said}");
+        assert!(said.contains("first sent at 3.16 gwei"), "{said}");
+        assert!(
+            !said.contains("raised") && !said.contains("Claims"),
+            "{said}"
+        );
+        // Just under its top: first sent at the price itself, with no room for 12.5% more.
+        let said = fixed_price_flat_ladder(Some(2.82), None).unwrap();
+        assert!(said.contains("first sent at 2.82 gwei"), "{said}");
+        // At or above the ceiling: it is raised, a fulfil goes at 0.79 x the price, a claim at the
+        // ceiling.
+        let said = fixed_price_flat_ladder(Some(5.0), None).unwrap();
+        assert!(
+            said.contains("raised to the price") && said.contains("first sent at 3.951 gwei"),
+            "{said}"
+        );
+        assert!(
+            said.contains("Claims and releases") && said.contains("(10 gwei)"),
+            "{said}"
+        );
+        let said = fixed_price_flat_ladder(Some(2.5), Some(1.0)).unwrap();
+        assert!(
+            said.contains("(2.5)") && said.contains("(1, raised"),
+            "{said}"
+        );
         for ceiling in [MIN_FEE_CEILING_WEI, 4 * GWEI] {
             for suggested in [0, 1, ceiling / 2, ceiling, u128::MAX] {
                 // `base_fees`' clamp of the endpoint's suggestion.

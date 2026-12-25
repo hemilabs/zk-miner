@@ -336,8 +336,10 @@ pub struct ChainConfig {
     /// Legacy gas price in gwei applied to all miner txs. Some chains have a tiny
     /// base fee where the default EIP-1559 filler under-prices txs and they stall;
     /// set e.g. 1.0 to force 1 gwei. None = use the provider's automatic pricing.
-    /// At or above `fee_ceiling_gwei` it raises the ceiling to itself, so every transaction is
-    /// first sent at the ceiling and none can be re-sent higher (said at start and by `doctor`).
+    /// It is every transaction's first tip; from about 0.7 x `fee_ceiling_gwei` up it leaves a
+    /// fulfil (which bids at most 0.79 x the ceiling) no step, and at or above the ceiling it
+    /// raises the ceiling to itself, so a fulfil goes at 0.79 x the price and a claim at the
+    /// price, neither re-sent higher (said at start and by `doctor`).
     #[serde(default)]
     pub gas_price_gwei: Option<f64>,
     /// How many blocks back to scan on startup for jobs this miner locked but

@@ -1067,11 +1067,14 @@ release replacing a stuck fulfil can still out-bid it); the max fee follows the 
 to what the node admits for the balance. While the going tip is above the ceiling (a fee spike) the
 miner's transactions wait, and a lock whose fulfil and release both wait past its deadline is
 slashed: raise `fee_ceiling_gwei` if you want the miner to bid higher in a spike, and fund the key
-for it (`fulfill_gas_limit` x the ceiling per lock held). A fixed `[chain] gas_price_gwei` at or
-above the ceiling raises the ceiling to that price, so every transaction is first sent at the
-ceiling and none can be re-sent higher: an unmined claim is given up after its first rung, and a
-fulfil or release held out by higher tips is never out-bid. The miner says so at start and
-`zkminer doctor` warns of it; leave `gas_price_gwei` unset, or set `fee_ceiling_gwei` above it.
+for it (`fulfill_gas_limit` x the ceiling per lock held). A fixed `[chain] gas_price_gwei` is
+every transaction's first tip, and a fulfil bids at most about 0.79 x the ceiling (3.16 gwei at
+the default), so a fixed price from about 0.7 x the ceiling up leaves a fulfil no step: it is
+never re-sent higher, and one held out by higher tips is never out-bid by its own ladder. A price
+at or above the ceiling also raises the ceiling to itself: a fulfil is then sent at 0.79 x the
+price, and an unmined claim is given up after its first rung. The miner says so at start and
+`zkminer doctor` warns of it; leave `gas_price_gwei` unset, or set `fee_ceiling_gwei` to at least
+twice it.
 
 The Keccak STARK ids send their sessions from uploader keys the miner derives from the prover key
 (one per GPU, plus one; their addresses are logged at start), and the prover key keeps them funded:

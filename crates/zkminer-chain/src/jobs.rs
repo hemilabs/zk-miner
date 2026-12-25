@@ -179,7 +179,17 @@ pub(crate) fn affordable_max_fee(balance: Option<u128>, gas_limit: u64) -> u128 
 /// How many 12.5% replacement rungs the fulfil ladder leaves free below the per-nonce cap, so a
 /// same-nonce `releaseJob` can ALWAYS displace our own pooled fulfil (a release needs a strictly
 /// higher bid, and is the only thing that frees the collateral once the fulfil window closes).
-const RELEASE_DISPLACE_RUNGS: u32 = 2;
+pub(crate) const RELEASE_DISPLACE_RUNGS: u32 = 2;
+
+/// The most tip a send that leaves `reserve_rungs` rungs free bids under `ceiling` (see
+/// [`job_path_bid`]): a fulfil's is `ceiling x (8/9)^2`, about 79% of it.
+pub(crate) fn tip_limit(ceiling: u128, reserve_rungs: u32) -> u128 {
+    let mut limit = ceiling;
+    for _ in 0..reserve_rungs {
+        limit = limit / 9 * 8;
+    }
+    limit
+}
 
 /// A fee decision for one send of the staked key (see [`job_path_bid`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,10 +231,7 @@ pub(crate) fn job_path_bid(
     // only a cap on what we pay, ~2 x baseFee + tip — is bounded by what the node will admit
     // (`affordable`). Bounding maxFee by the ceiling instead would freeze the tip far below it whenever
     // one quote came in with a high maxFee (e.g. a fallback after a failed header read).
-    let mut tip_limit = ceiling;
-    for _ in 0..reserve_rungs {
-        tip_limit = tip_limit / 9 * 8;
-    }
+    let tip_limit = tip_limit(ceiling, reserve_rungs);
     let max_limit = affordable.max(1);
     // The fresh seed comes from `eth_maxPriorityFeePerGas`, which a block-filler can inflate: it is
     // clamped into the limits on EVERY send (a first send included), never allowed to refuse a send or
