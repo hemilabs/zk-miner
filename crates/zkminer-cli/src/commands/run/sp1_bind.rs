@@ -1683,7 +1683,7 @@ mod tests {
         let short = later + 60 + FIRST_FAILURE_VERDICT.as_secs();
         g.admit(Asker::Aside, who(8), elf(1), at(short)).unwrap();
         g.finish(who(8), elf(1), Derived::Vkey(B256::ZERO), at(short));
-        assert!(g.failures.get(&elf(1)).is_none(), "an answer clears it");
+        assert!(!g.failures.contains_key(&elf(1)), "an answer clears it");
         // SP1 refused the bytes: a day at once.
         g.admit(Asker::Aside, who(9), elf(2), at(0)).unwrap();
         g.finish(who(9), elf(2), Derived::Refused, at(0));
