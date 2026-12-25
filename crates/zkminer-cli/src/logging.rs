@@ -133,6 +133,7 @@ pub fn event_id(code: &str) -> u32 {
         "KEY-FILE-READABLE" => 160,
         "SECRETS-IN-SNAPSHOT" => 161,
         "SNAPSHOT-UNCHECKED" => 162,
+        "SECRET-WAS-OPEN" => 163,
         _ => 199,
     }
 }
@@ -659,6 +660,7 @@ mod tests {
             "SETUP-FAILING"
         );
         assert_eq!(event_id("SECRETS-IN-SNAPSHOT"), 161);
+        assert_eq!(event_id("SECRET-WAS-OPEN"), 163);
         assert_eq!(event_id("PAGE"), 199);
         assert_eq!(event_id("SOMETHING-NEW"), 199);
     }
