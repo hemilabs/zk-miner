@@ -899,8 +899,10 @@ fn parse_ze_device_list(output: &str) -> Vec<ZeListedDevice> {
 /// counts every device of the card's driver, an integrated GPU included, and the integrated GPU
 /// comes first in PCI order: a worker pinned by discovery's numbering drove it, not its card.
 ///
-/// * A card the listing does not show, or shows at an index another card has too (cards on two
-///   drivers, which `ZE_AFFINITY_MASK` cannot tell apart), has no index to pin it by.
+/// * A card the listing does not show, or shows at an index a device of another driver has too,
+///   has no index to pin it by: `ZE_AFFINITY_MASK` selects that index on every driver, so the
+///   worker would have both, whether the other is a card or an integrated GPU on a driver of its
+///   own (a legacy one, say).
 /// * Without a listing, the cards keep discovery's numbering only where it is Level Zero's: on a
 ///   host with no Intel GPU discovery leaves out (`others`: an integrated one, or a card whose
 ///   address could not be read), Level Zero lists the same cards in the same PCI order. Beside
@@ -943,15 +945,15 @@ fn number_by_level_zero(
                 "{} at {}: Level Zero does not list it",
                 gpu.name, gpu.pci_bus_id
             )),
+            // Every listed device, not only the cards: an integrated GPU is selected as well.
             Some(dev)
-                if found
+                if listing
                     .iter()
-                    .flatten()
                     .any(|o| o.index == dev.index && o.driver != dev.driver) =>
             {
                 left_out.push(format!(
                     "{} at {}: another Intel GPU has its Level Zero index {} on another driver, \
-                     which ZE_AFFINITY_MASK cannot tell apart",
+                     and ZE_AFFINITY_MASK would give the worker both",
                     gpu.name, gpu.pci_bus_id, dev.index
                 ))
             }
@@ -4014,6 +4016,22 @@ mod tests {
             2
         );
         assert!(gpus.is_empty());
+        // An integrated GPU on a driver of its own, at the first card's index: the mask would give
+        // that card's worker both. The card at an index no other driver has keeps it.
+        let listing = parse_ze_device_list(concat!(
+            "ze|0|0|0000:00:02.0|1|0x46a6|iGPU\n",
+            "ze|1|0|0000:03:00.0|0|0xe20b|B580\n",
+            "ze|1|1|0000:0a:00.0|0|0x56a0|A770\n",
+        ));
+        let mut gpus = vec![intel_card(0, "0000:03:00.0"), intel_card(1, "0000:0a:00.0")];
+        let left_out = number_by_level_zero(&mut gpus, Ok(listing.as_slice()), 1);
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        assert!(left_out[0].contains("0000:03:00.0"), "{left_out:?}");
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(
+            (gpus[0].pci_bus_id.as_str(), gpus[0].device_index),
+            ("0000:0a:00.0", 1)
+        );
         // A worker that predates the flag prints no `ze|` lines.
         assert!(parse_ze_device_list("0|0000:03:00.0|0|1|x\n").is_empty());
     }
