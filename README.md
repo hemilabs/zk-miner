@@ -248,6 +248,13 @@ Windows, administrators) and the miner's user can write, or name them in `worker
 `zkminer doctor` reports the same for everything the miner runs, under "who can replace the
 miner".
 
+The tools the miner and its workers start on Windows are found the same way, never by name
+alone: `nvidia-smi` is run from the Windows system directory, where NVIDIA's driver installs it
+(a copy elsewhere on `PATH` is used only where the system directory has none and only if it
+passes the check above; one that does not is named in a warning, and the NVIDIA cards are then
+not seen), Windows PowerShell from its own place in the system directory, and `docker` (the CPU
+build's Groth16 wrap) from `PATH` under the same check.
+
 ```
 ~/.zkminer/provers/
 ├── zkminer-prove-risc0-cuda

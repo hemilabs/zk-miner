@@ -4705,7 +4705,7 @@ fn detect_gpu() -> (bool, Option<String>) {
     // ECC remap. Bounding the `sp1-gpu-server` probe while leaving this unbounded would have
     // left the handshake — and with it the process-wide spawner thread — wedgeable anyway.
     let (outcome, stdout) = proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new("nvidia-smi")
+        zkminer_prover_protocol::trust::nvidia_smi()
             .args(["--query-gpu=name", "--format=csv,noheader,nounits"]),
         NVIDIA_SMI_TIMEOUT,
         16 * 1024,

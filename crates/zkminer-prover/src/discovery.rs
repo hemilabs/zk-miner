@@ -622,7 +622,7 @@ pub(crate) fn detect_nvidia_via_smi_for_test() -> Option<Vec<DetectedGpu>> {
 /// Parse nvidia-smi CSV output.
 fn detect_nvidia_via_smi() -> Option<Vec<DetectedGpu>> {
     let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new("nvidia-smi").args([
+        zkminer_prover_protocol::trust::nvidia_smi().args([
             "--query-gpu=index,name,pci.bus_id,compute_cap",
             "--format=csv,noheader,nounits",
         ]),
@@ -636,6 +636,7 @@ fn detect_nvidia_via_smi() -> Option<Vec<DetectedGpu>> {
         // The caller falls back to /proc, which is the whole reason that fallback exists: a
         // missing answer is not evidence that there is no GPU.
         tracing::warn!("nvidia-smi did not answer ({})", outcome.describe());
+        warn_of_refused_nvidia_smi();
         return None;
     }
     let mut gpus = Vec::new();
@@ -698,6 +699,29 @@ fn detect_nvidia_via_smi() -> Option<Vec<DetectedGpu>> {
     }
 
     Some(gpus)
+}
+
+/// Windows: says, once per file, which `nvidia-smi` on `PATH` was not run because someone else
+/// could replace it (`zkminer_prover_protocol::trust::nvidia_smi`), so a host whose only copy is
+/// such a one is told why its NVIDIA cards are not seen. Nothing elsewhere.
+fn warn_of_refused_nvidia_smi() {
+    #[cfg(windows)]
+    for (path, why) in zkminer_prover_protocol::trust::nvidia_smi_refused() {
+        static WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        if WARNED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path.clone())
+        {
+            tracing::warn!(
+                "not running {} from PATH: {why}. The NVIDIA driver installs nvidia-smi in the \
+                 Windows system directory, where the miner looks first; one from PATH is run only \
+                 from a directory only administrators can write",
+                path.display()
+            );
+        }
+    }
 }
 
 /// `ZKMINER_GPU_NAME_FILTER` (a case-insensitive substring of the GPU name; unset or empty keeps every
@@ -1031,7 +1055,7 @@ fn query_windows_intel_gpus() -> Vec<(DetectedGpu, Option<u64>)> {
 fn run_windows_display_devices_ps(what: &str) -> Option<String> {
     // PowerShell's own start-up takes a second or so: allow it more than a GPU tool.
     let (outcome, stdout) = zkminer_prover_protocol::proc::output_with_timeout_capturing_stdout(
-        std::process::Command::new("powershell").args([
+        zkminer_prover_protocol::trust::powershell().args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",

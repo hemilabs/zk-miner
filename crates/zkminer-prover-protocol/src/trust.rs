@@ -8,10 +8,16 @@
 //! - `PATH`'s empty and relative entries are never searched ([`path_dirs`]);
 //! - a program found on `PATH` is run only when no one but this account and the system's own
 //!   principals (root; on Windows SYSTEM, Administrators and TrustedInstaller) owns it, can write
-//!   it, or can swap it or a directory on the way to it ([`replace_refusal`]).
+//!   it, or can swap it or a directory on the way to it ([`replace_refusal`]);
+//! - on Windows the tools the system or a driver installs are started from the system directory
+//!   by their full path, never by name ([`nvidia_smi`], `powershell`), and a tool that has to come
+//!   from `PATH` is held to the rule above ([`path_tool`]). A name alone is looked for beside the
+//!   program, in the system directories and then in every `PATH` directory, the relative ones
+//!   included, and the first file of that name is run.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// The directories of `PATH` (`path_var`) that are searched for a program: the absolute ones. An
 /// empty or relative entry names a directory below the current one, wherever this process was
@@ -20,6 +26,41 @@ pub fn path_dirs(path_var: &OsStr) -> Vec<PathBuf> {
     std::env::split_paths(path_var)
         .filter(|dir| dir.is_absolute())
         .collect()
+}
+
+/// A `Command` for `nvidia-smi`. On Windows the one in the system directory, where NVIDIA's
+/// driver installs it; where an older driver package left it elsewhere, the first on `PATH` that
+/// no one else could replace (`on_path`); if there is neither, a command that fails to start as
+/// one for a missing program does. Elsewhere `nvidia-smi` by name.
+pub fn nvidia_smi() -> Command {
+    #[cfg(windows)]
+    {
+        let in_system = system_directory()
+            .map(|dir| dir.join(NVIDIA_SMI_EXE))
+            .unwrap_or_default();
+        if in_system.is_file() {
+            return Command::new(in_system);
+        }
+        Command::new(on_path(NVIDIA_SMI_EXE).unwrap_or(in_system))
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("nvidia-smi")
+    }
+}
+
+/// A `Command` for a tool with no place of its own in the system, which its installer puts on
+/// `PATH` (`docker`). On Windows the first `<name>.exe` on `PATH` that no one else could replace
+/// (`on_path`), or a command that fails to start; elsewhere `name` as it is.
+pub fn path_tool(name: &str) -> Command {
+    #[cfg(windows)]
+    {
+        Command::new(on_path(&format!("{name}.exe")).unwrap_or_default())
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(name)
+    }
 }
 
 /// Why another user could replace the file or directory of mode `mode` owned by `uid`, if one
@@ -124,8 +165,9 @@ pub use windows::*;
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::ffi::c_void;
+    use std::ffi::{c_void, OsString};
     use std::io;
+    use std::os::windows::ffi::OsStringExt;
 
     /// SYSTEM, Administrators and TrustedInstaller: the principals that may own and write what
     /// the miner runs, with the miner's own account.
@@ -500,6 +542,92 @@ mod windows {
             })
             .collect()
     }
+
+    /// `nvidia-smi`'s file name.
+    pub const NVIDIA_SMI_EXE: &str = "nvidia-smi.exe";
+
+    /// The system directory (`C:\Windows\System32`), asked of the system: not read from
+    /// `%SystemRoot%` or `PATH`, which whoever started this process chose.
+    pub fn system_directory() -> io::Result<PathBuf> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        }
+        let mut buffer = [0u16; 1024];
+        // SAFETY: a buffer of the length given.
+        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        match length as usize {
+            0 => Err(io::Error::last_os_error()),
+            n if n >= buffer.len() => {
+                Err(io::Error::other("the system directory's path is too long"))
+            }
+            n => Ok(PathBuf::from(OsString::from_wide(&buffer[..n]))),
+        }
+    }
+
+    /// A `Command` for Windows PowerShell, by its full path in the system directory
+    /// ([`system_directory`]); a command that fails to start if that cannot be read.
+    pub fn powershell() -> Command {
+        Command::new(
+            system_directory()
+                .map(|dir| {
+                    dir.join("WindowsPowerShell")
+                        .join("v1.0")
+                        .join("powershell.exe")
+                })
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The files named `file_name` in the directories of `path_var` that are searched
+    /// ([`path_dirs`]), in order, each with why it is not to be run ([`replace_refusal`]; `None`:
+    /// it may be).
+    fn candidates<'a>(
+        path_var: &OsStr,
+        file_name: &'a str,
+    ) -> impl Iterator<Item = (PathBuf, Option<String>)> + 'a {
+        path_dirs(path_var)
+            .into_iter()
+            .map(move |dir| dir.join(file_name))
+            .filter(|candidate| candidate.is_file())
+            .map(|candidate| {
+                let why = replace_refusal(&candidate);
+                (candidate, why)
+            })
+    }
+
+    /// The first file named `file_name` in a directory of `path_var` that no one else could
+    /// replace. One that someone could is passed over.
+    pub fn on_path_in(path_var: &OsStr, file_name: &str) -> Option<PathBuf> {
+        candidates(path_var, file_name)
+            .find(|(_, why)| why.is_none())
+            .map(|(candidate, _)| candidate)
+    }
+
+    /// The files [`on_path_in`] passes over before the one it takes (or all of them, when it
+    /// takes none), each with why: for a warning that says what was not run.
+    pub fn refused_on_path_in(path_var: &OsStr, file_name: &str) -> Vec<(PathBuf, String)> {
+        candidates(path_var, file_name)
+            .map_while(|(candidate, why)| Some((candidate, why?)))
+            .collect()
+    }
+
+    /// [`on_path_in`] this process's `PATH`.
+    pub fn on_path(file_name: &str) -> Option<PathBuf> {
+        on_path_in(&std::env::var_os("PATH")?, file_name)
+    }
+
+    /// The copies of `nvidia-smi` on `PATH` that [`nvidia_smi`] does not run because someone
+    /// else could replace them, each with why; none where the system directory has one (which is
+    /// then the one run, and `PATH` is not looked at).
+    pub fn nvidia_smi_refused() -> Vec<(PathBuf, String)> {
+        if system_directory().is_ok_and(|dir| dir.join(NVIDIA_SMI_EXE).is_file()) {
+            return Vec::new();
+        }
+        std::env::var_os("PATH")
+            .map(|path| refused_on_path_in(&path, NVIDIA_SMI_EXE))
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -552,10 +680,9 @@ mod tests {
     #[cfg(windows)]
     mod windows {
         use super::super::*;
-        use std::ffi::{c_void, OsStr};
+        use std::ffi::c_void;
         use std::io;
         use std::os::windows::ffi::OsStrExt;
-        use std::process::Command;
 
         const OWN: &str = "S-1-5-21-1-2-3-1001";
         const OTHER: &str = "S-1-5-21-1-2-3-1002";
@@ -854,6 +981,61 @@ mod tests {
             // Run through the link, the program is still what `real` holds.
             let why = replace_refusal(&link.join("tool.exe")).unwrap();
             assert!(why.contains("Authenticated Users (S-1-5-11)"), "{why}");
+        }
+
+        /// The system's tools are named by their full path in the system directory, which is read
+        /// from the system; a tool that is nowhere is a command that cannot start, not a name.
+        #[test]
+        fn system_tools_are_started_by_full_path() {
+            let system = system_directory().unwrap();
+            assert!(system.is_absolute() && system.join("kernel32.dll").is_file());
+            let powershell = powershell();
+            let program = Path::new(powershell.get_program());
+            assert!(
+                program.starts_with(&system) && program.is_file(),
+                "{program:?}"
+            );
+            let smi = nvidia_smi();
+            let program = Path::new(smi.get_program());
+            assert!(program.is_absolute(), "{program:?}");
+            assert_eq!(program.file_name(), Some(OsStr::new(NVIDIA_SMI_EXE)));
+            if system.join(NVIDIA_SMI_EXE).is_file() {
+                assert!(program.starts_with(&system), "{program:?}");
+                assert!(nvidia_smi_refused().is_empty());
+            }
+            assert_eq!(on_path("zkminer-no-such-tool.exe"), None);
+            assert!(path_tool("zkminer-no-such-tool").spawn().is_err());
+        }
+
+        /// A tool taken from `PATH` is the first one no one else could replace: one in a
+        /// directory others may write is passed over (and named, with why), and so is a relative
+        /// entry, whatever comes first.
+        #[test]
+        fn a_path_tool_others_can_replace_is_passed_over() {
+            let base = Scratch::new("tool");
+            let (open, kept) = (base.path().join("open"), base.path().join("kept"));
+            for dir in [&open, &kept] {
+                std::fs::create_dir(dir).unwrap();
+                std::fs::write(dir.join("zk-tool.exe"), b"").unwrap();
+            }
+            icacls(&open, &["/grant", "*S-1-5-11:(OI)(CI)M"]);
+            let path = std::env::join_paths([Path::new("relative"), &open, &kept]).unwrap();
+            let refused = refused_on_path_in(&path, "zk-tool.exe");
+            assert_eq!(refused[0].0, open.join("zk-tool.exe"), "{refused:?}");
+            assert!(refused[0].1.contains("Authenticated Users (S-1-5-11)"));
+            // Whatever stands above the temporary directory on this host is not this test's.
+            if replace_refusal(&kept.join("zk-tool.exe")).is_none() {
+                assert_eq!(
+                    on_path_in(&path, "zk-tool.exe"),
+                    Some(kept.join("zk-tool.exe"))
+                );
+                assert_eq!(refused.len(), 1, "{refused:?}");
+            } else {
+                assert_eq!(on_path_in(&path, "zk-tool.exe"), None);
+                assert_eq!(refused.len(), 2, "{refused:?}");
+            }
+            assert_eq!(on_path_in(&path, "zk-absent.exe"), None);
+            assert!(refused_on_path_in(&path, "zk-absent.exe").is_empty());
         }
     }
 }

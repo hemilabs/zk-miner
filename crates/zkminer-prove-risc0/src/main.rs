@@ -1240,7 +1240,7 @@ fn prove_error_response(request_id: u64, e: anyhow::Error) -> WorkerResponse {
 fn detect_gpu() -> (bool, Option<String>) {
     #[cfg(feature = "cuda")]
     {
-        if let Ok(output) = std::process::Command::new("nvidia-smi")
+        if let Ok(output) = zkminer_prover_protocol::trust::nvidia_smi()
             .args(["--query-gpu=name", "--format=csv,noheader,nounits"])
             .output()
         {
