@@ -116,6 +116,8 @@ pub struct ChainClient {
     pub(crate) program_info_cache: Arc<std::sync::Mutex<ProgramInfoCache>>,
     /// Counts every JSON-RPC request sent to the endpoint (total + rolling minute).
     rpc_meter: Arc<crate::rpc_meter::RpcMeter>,
+    /// The pacer every request of this client (and its clones) goes through.
+    throttle: crate::rpc_meter::ThrottleLayer,
     /// jobId → submitting tx hash, written by the monitor as it parses
     /// JobSubmitted logs (the log already carries `transaction_hash`, so populating
     /// this costs ZERO extra requests). Read by the descriptor fast path
@@ -614,21 +616,22 @@ impl ChainClient {
         //    caller (e.g. the sp1_demo command). Do NOT reintroduce get_receipt() in the
         //    miner paths believing this interval makes it cheap — use await_receipt.
         // The send guard goes OUTERMOST, so a refused send is neither paced nor counted.
+        let throttle = crate::rpc_meter::ThrottleLayer::with_lanes(
+            config
+                .chain
+                .max_requests_per_sec
+                .unwrap_or(if watch_only { 1 } else { 4 }),
+            // `with_lanes` holds the share to (0, 1] and ignores a non-finite one.
+            crate::rpc_meter::LaneConfig {
+                pre_claim_share: config
+                    .chain
+                    .preclaim_read_share
+                    .unwrap_or(crate::rpc_meter::LaneConfig::default().pre_claim_share),
+            },
+        );
         let rpc_client = alloy::rpc::client::ClientBuilder::default()
             .layer(crate::send_guard::SendGuardLayer::new(watch_only))
-            .layer(crate::rpc_meter::ThrottleLayer::with_lanes(
-                config
-                    .chain
-                    .max_requests_per_sec
-                    .unwrap_or(if watch_only { 1 } else { 4 }),
-                // `with_lanes` holds the share to (0, 1] and ignores a non-finite one.
-                crate::rpc_meter::LaneConfig {
-                    pre_claim_share: config
-                        .chain
-                        .preclaim_read_share
-                        .unwrap_or(crate::rpc_meter::LaneConfig::default().pre_claim_share),
-                },
-            ))
+            .layer(throttle.clone())
             .layer(crate::rpc_meter::MeterLayer::new(rpc_meter.clone()))
             .transport(http, false)
             .with_poll_interval(std::time::Duration::from_secs(12));
@@ -747,6 +750,7 @@ impl ChainClient {
             da_book: Arc::new(std::sync::Mutex::new(Default::default())),
             fulfil_reverts: Arc::new(std::sync::Mutex::new(Default::default())),
             rpc_meter,
+            throttle,
             spend: Arc::new(std::sync::Mutex::new(Default::default())),
         })
     }
@@ -1706,6 +1710,12 @@ impl ChainClient {
     /// `.await`.
     pub fn da_book(&self) -> std::sync::MutexGuard<'_, crate::da::DaSendBook> {
         self.da_book.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Requests dispatched and waiting in each lane of this client's pacer
+    /// ([`crate::rpc_meter::Lane`]).
+    pub fn rpc_lane_stats(&self) -> crate::rpc_meter::LaneStats {
+        self.throttle.lane_stats()
     }
 
     /// This key's mined fulfil reverts by job (see [`crate::jobs::FulfilReverts`]). Never hold

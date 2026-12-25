@@ -118,6 +118,8 @@ fn handle(req: &Value, stub: &Stub) -> Value {
         "eth_blockNumber" => reply(id, hex_u64(HEAD)),
         "eth_gasPrice" | "eth_maxPriorityFeePerGas" => reply(id, json!("0x3b9aca00")),
         "eth_getBalance" => reply(id, json!("0xde0b6b3a7640000")),
+        // A release is sent with no explicit gas limit (a fulfil always carries its own).
+        "eth_estimateGas" => reply(id, json!("0x186a0")),
         // Every accepted transaction is mined at once.
         "eth_getTransactionCount" => reply(id, hex_u64(N + stub.sends() as u64)),
         "eth_sendRawTransaction" => {
@@ -466,4 +468,33 @@ async fn a_hashed_fulfil_is_bounded_the_same_way() {
         assert_ne!(f.error_name, "InvalidDescriptorHash", "{f}");
     }
     assert_eq!(stub.sends(), MOST_SENDS);
+}
+
+/// Every request of a fulfil and of a release goes out in the pacer's held-lock lane, whoever
+/// calls it (an inline lifecycle, recovery, the shutdown's release): ahead of the brain's reads,
+/// the monitor and the candidates' reads of a busy miner, none of it in the default lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fulfil_and_a_release_are_paced_in_the_held_lock_lane() {
+    use zkminer_chain::rpc_meter::Lane;
+    let (client, stub) = client_with(Replay::NoData).await;
+    let before = client.rpc_lane_stats();
+    let _ = failure(fulfil(&client).await);
+    let after = client.rpc_lane_stats();
+    assert_eq!(stub.sends(), 1);
+    assert!(after.dispatched(Lane::HeldLock) > before.dispatched(Lane::HeldLock));
+    assert_eq!(
+        after.dispatched(Lane::Default),
+        before.dispatched(Lane::Default),
+        "a request of the fulfil went out in the default lane"
+    );
+    // The release (the stub mines it as reverted too: what matters is where its requests went).
+    let _ = client.release_job(JOB).await;
+    let released = client.rpc_lane_stats();
+    assert_eq!(stub.sends(), 2, "the release was sent");
+    assert!(released.dispatched(Lane::HeldLock) > after.dispatched(Lane::HeldLock));
+    assert_eq!(
+        released.dispatched(Lane::Default),
+        before.dispatched(Lane::Default),
+        "a request of the release went out in the default lane"
+    );
 }

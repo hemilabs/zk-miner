@@ -2424,8 +2424,11 @@ impl ChainClient {
         lock_block: Option<u64>,
         da: Option<&FulfilDa>,
     ) -> Result<()> {
-        let out = self
-            .fulfill_send(
+        // A fulfil is a held lock's work whoever calls it: its reads and sends go out in the
+        // pacer's held-lock lane, ahead of the brain's reads, the monitor and the candidates'.
+        let out = crate::rpc_meter::with_lane(
+            crate::rpc_meter::Lane::HeldLock,
+            self.fulfill_send(
                 job_id,
                 call,
                 public_values,
@@ -2433,8 +2436,9 @@ impl ChainClient {
                 budget,
                 lock_block,
                 da,
-            )
-            .await;
+            ),
+        )
+        .await;
         // A settled job, or a lock that is gone, has no further fulfil to bound.
         let ended = match &out {
             Ok(()) => true,
@@ -3612,7 +3616,12 @@ impl ChainClient {
         preassigned: Option<u64>,
         seen: LockSeen,
     ) -> Result<()> {
-        let out = self.release_job_send(job_id, preassigned, seen).await;
+        // In the pacer's held-lock lane, like the fulfil: the release has only its margin.
+        let out = crate::rpc_meter::with_lane(
+            crate::rpc_meter::Lane::HeldLock,
+            self.release_job_send(job_id, preassigned, seen),
+        )
+        .await;
         if out.is_ok() {
             // Our lock is gone, and with it whatever fulfil of this job was still out (the
             // release displaced it at its nonce): nothing of the job is left for the DA rules to

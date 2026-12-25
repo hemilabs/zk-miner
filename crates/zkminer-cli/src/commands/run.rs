@@ -14675,7 +14675,14 @@ fn spawn_lifecycle_task(
     let state = state.clone();
     let journal = journal.clone();
     let done_tx = done_tx.clone();
-    tokio::spawn(async move {
+    // A lock already held is driven in the chain client's held-lock lane from the start; a fresh
+    // job's lifecycle moves there once its claim has landed (`process_job_lifecycle`, after step 2).
+    let lane = if already_locked {
+        zkminer_chain::rpc_meter::Lane::HeldLock
+    } else {
+        zkminer_chain::rpc_meter::Lane::Default
+    };
+    tokio::spawn(zkminer_chain::rpc_meter::with_lane(lane, async move {
         // Frees the concurrency slot on return OR panic.
         let _slot = SlotGuard(jid, done_tx);
         // A job reserved for a claim is one of the jobs the claim limit counts from now on, while its
@@ -14750,7 +14757,7 @@ fn spawn_lifecycle_task(
                 s.active_jobs.retain(|j| j.info.job_id != jid);
             }
         }
-    });
+    }));
 }
 
 /// Full lifecycle: claim → fetch descriptor → fetch ELF → prove → fulfill.
@@ -15588,6 +15595,10 @@ async fn process_job_lifecycle(
         }
     };
     note_lock_block(job_id, lock_block);
+    // The lock is held from here on: every chain request of this task is a held lock's (its
+    // deadline reads, its fulfil, its release) and is served ahead of the brain's reads, the
+    // monitor and the candidates'.
+    zkminer_chain::rpc_meter::switch_lane(zkminer_chain::rpc_meter::Lane::HeldLock);
 
     // 3. Read the view post-claim, PINNED at or after `lock_block` (a lagging replica would show the
     //    pre-claim state: lockDeadline 0, prover 0), to learn the authoritative effective deadline.
@@ -20434,7 +20445,13 @@ async fn release_and_clean(
     journal: &SharedJournal,
     job_id: alloy::primitives::B256,
 ) {
-    release_and_clean_with_nonce(client, state, journal, job_id, None).await
+    // Whoever calls (a lifecycle that failed, recovery, the shutdown): the reads before a release
+    // are a held lock's, like the release itself, and go out in the held-lock lane.
+    zkminer_chain::rpc_meter::with_lane(
+        zkminer_chain::rpc_meter::Lane::HeldLock,
+        release_and_clean_with_nonce(client, state, journal, job_id, None),
+    )
+    .await
 }
 
 /// As [`release_and_clean`], but with a nonce the caller already reserved (see

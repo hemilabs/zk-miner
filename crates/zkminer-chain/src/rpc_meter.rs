@@ -360,7 +360,8 @@ impl Lane {
 }
 
 tokio::task_local! {
-    static CURRENT_LANE: Lane;
+    // A cell, so that a task can move the scope it runs in to another lane ([`switch_lane`]).
+    static CURRENT_LANE: std::cell::Cell<Lane>;
 }
 
 /// Run `fut` with every RPC request it issues (through any [`ChainClient`](crate::client::ChainClient)
@@ -369,18 +370,26 @@ tokio::task_local! {
 pub fn with_lane<F: std::future::Future>(
     lane: Lane,
     fut: F,
-) -> tokio::task::futures::TaskLocalFuture<Lane, F> {
-    CURRENT_LANE.scope(lane, fut)
+) -> tokio::task::futures::TaskLocalFuture<std::cell::Cell<Lane>, F> {
+    CURRENT_LANE.scope(std::cell::Cell::new(lane), fut)
 }
 
 /// [`with_lane`] for synchronous code: requests created (not only awaited) inside `f` take `lane`.
 pub fn with_lane_sync<R>(lane: Lane, f: impl FnOnce() -> R) -> R {
-    CURRENT_LANE.sync_scope(lane, f)
+    CURRENT_LANE.sync_scope(std::cell::Cell::new(lane), f)
 }
 
 /// The lane a request issued here would take.
 pub fn current_lane() -> Lane {
-    CURRENT_LANE.try_with(|l| *l).unwrap_or(Lane::Default)
+    CURRENT_LANE.try_with(|l| l.get()).unwrap_or(Lane::Default)
+}
+
+/// Charge every request issued from here on in the innermost [`with_lane`] scope this runs in to
+/// `lane`, for the rest of that scope. For a task whose work changes kind part-way: a job's
+/// lifecycle issues a candidate's requests until its claim lands, and a held lock's from then on.
+/// `false`, and nothing changes, outside any scope.
+pub fn switch_lane(lane: Lane) -> bool {
+    CURRENT_LANE.try_with(|l| l.set(lane)).is_ok()
 }
 
 /// Lane policy for [`ThrottleLayer::with_lanes`].
@@ -816,6 +825,48 @@ mod lane_tests {
             assert_eq!(current_lane(), Lane::PreClaim);
         });
         assert_eq!(current_lane(), Lane::Default);
+    }
+
+    /// A task can move the scope it runs in to another lane part-way: a job's lifecycle issues a
+    /// candidate's requests until its claim lands and a held lock's from then on. The innermost
+    /// scope is the one switched, for the rest of it; outside any scope nothing changes.
+    #[tokio::test(start_paused = true)]
+    async fn a_scope_can_be_switched_to_another_lane() {
+        assert!(!switch_lane(Lane::HeldLock), "no scope to switch");
+        assert_eq!(current_lane(), Lane::Default);
+        with_lane(Lane::Default, async {
+            with_lane(Lane::PreClaim, async {
+                assert!(switch_lane(Lane::Lock));
+                assert_eq!(current_lane(), Lane::Lock);
+            })
+            .await;
+            assert_eq!(current_lane(), Lane::Default, "the inner switch ended");
+            assert!(switch_lane(Lane::HeldLock));
+            // It holds across the task's suspensions.
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert_eq!(current_lane(), Lane::HeldLock);
+        })
+        .await;
+        assert_eq!(current_lane(), Lane::Default);
+
+        // In the pacer: a request issued after the switch is served ahead of the default lane's
+        // queue, though it was issued last.
+        let (layer, mut svc, log) = setup(4);
+        let mut hs: Vec<_> = (0..6).map(|i| issue(&mut svc, Lane::Default, i)).collect();
+        let fut = with_lane_sync(Lane::Default, || {
+            assert!(switch_lane(Lane::HeldLock));
+            svc.call(req(100))
+        });
+        hs.push(tokio::spawn(async move {
+            fut.await.unwrap();
+        }));
+        join(hs).await;
+        let d = snapshot(&log);
+        assert_eq!(d.len(), 7);
+        assert_eq!(d[0].1, 100, "{d:?}");
+        assert_eq!(layer.lane_stats().dispatched(Lane::HeldLock), 1);
+        assert_eq!(layer.lane_stats().dispatched(Lane::Default), 6);
     }
 
     /// No lane named anywhere: exactly the single FIFO limiter (call order, one slot per interval,
