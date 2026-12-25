@@ -70,6 +70,10 @@ use recovery_scan::RecoveryScan;
 /// A start that cannot reach the chain waits for it while the journal holds locks (review r7 D4).
 mod start_reach;
 
+/// The longest the start waits for the GPU hardware probe (driver queries for the dashboard) before
+/// it goes on without it: the brain, which drives the journal's locks, starts only after it.
+const HARDWARE_PROBE_DEADLINE: Duration = Duration::from_secs(60);
+
 /// A miner run as root: a `PAGE:` on a bare host (review r4 LD2).
 #[cfg(target_os = "linux")]
 pub(crate) mod privilege;
@@ -5875,8 +5879,10 @@ pub async fn run(
     }
     splash.status(format!("Reading GPU details (found {found})"));
     // Hardware probe — runs on a blocking thread to avoid freezing the system.
-    // NVML init + device queries + sysfs reads can take seconds on idle GPUs.
-    let (hw, tuning) = tokio::task::spawn_blocking(|| {
+    // NVML init + device queries + sysfs reads can take seconds on idle GPUs. Bounded: a driver
+    // call that never returns (a wedged card) must not keep the journal's locks from the brain,
+    // which this start reaches only after it; the dashboard then shows no hardware details.
+    let probe = tokio::task::spawn_blocking(|| {
         let hw = zkminer_tui::hardware::probe_static();
         let tuning: Vec<zkminer_tui::gpu_tuning::GpuTuningState> =
             zkminer_tui::gpu_tuning::probe_tuning_caps(&hw)
@@ -5884,9 +5890,18 @@ pub async fn run(
                 .map(zkminer_tui::gpu_tuning::GpuTuningState::new)
                 .collect();
         (hw, tuning)
-    })
-    .await
-    .expect("hardware probe panicked");
+    });
+    let (hw, tuning) = match tokio::time::timeout(HARDWARE_PROBE_DEADLINE, probe).await {
+        Ok(probed) => probed.expect("hardware probe panicked"),
+        Err(_) => {
+            tracing::warn!(
+                "the GPU hardware probe (driver queries) did not finish within {}s: starting \
+                 without the dashboard's hardware details",
+                HARDWARE_PROBE_DEADLINE.as_secs()
+            );
+            Default::default()
+        }
+    };
 
     // Initialize state — brief write lock, no I/O.
     {
@@ -17213,6 +17228,12 @@ async fn process_job_lifecycle(
                                 "proving budget ran out",
                             );
                         }
+                        // Released for this host's state, not the job's: said where it is seen.
+                        if waiting_for_card {
+                            page_host_release(HostCause::NoCard, job_id);
+                        } else if waited_for_gpu_memory {
+                            page_host_release(HostCause::GpuMemory, job_id);
+                        }
                         return Err(anyhow::anyhow!(
                             "abandoning {} before deadline to recover collateral: only {}s of \
                              proving budget left (keeping {}s release margin)",
@@ -17770,6 +17791,7 @@ async fn process_job_lifecycle(
                         if next == GpuMemoryWait::ReleaseForTime {
                             // The window no longer covers its proof: released now, as the host's (no
                             // attempt, no mark: the lock waited for GPU memory).
+                            page_host_release(HostCause::GpuMemory, job_id);
                             return Err(anyhow::anyhow!(
                                 "releasing {}: another program held the GPU memory its proof needs \
                                  for as long as its window allowed ({shortage})",
@@ -17949,6 +17971,7 @@ async fn process_job_lifecycle(
                                 short_id(job_id),
                                 shortage.kind.name(),
                             );
+                            page_host_release(HostCause::HostMemory, job_id);
                             return Err(anyhow::anyhow!(
                                 "proving given up after waiting {}s for {} this host does not have \
                                  free: {msg}",
@@ -18307,6 +18330,12 @@ async fn process_job_lifecycle(
                             submitter,
                             "all prove attempts failed",
                         );
+                    }
+                    // What the mark above leaves out is this host's: paged.
+                    if disk_short {
+                        page_host_release(HostCause::SegmentDisk, job_id);
+                    } else if env_declined {
+                        page_host_release(HostCause::Declined, job_id);
                     }
                     return Err(anyhow::anyhow!(
                         "proving failed after {attempt} attempt(s): {msg}"
@@ -22405,6 +22434,101 @@ fn page_storage(code: &str, why: &str) {
              proof whose start cannot be recorded could crash the miner over and over without the \
              crash-loop limit ever seeing it). Free disk space on that volume"
         );
+    }
+}
+
+/// What on this host, not in the job, made a held lock be released ([`page_host_release`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HostCause {
+    /// Another program held the card's memory for as long as the lock's window allowed.
+    GpuMemory,
+    /// Host memory (RAM or commit) held by something else on the host.
+    HostMemory,
+    /// No enabled risc0 card here had a job size.
+    NoCard,
+    /// Every card's worker declined the backend before it ran the guest.
+    Declined,
+    /// The segment disk had too little room for the job's segments.
+    SegmentDisk,
+}
+
+impl HostCause {
+    /// What happened, and what the operator can do about it.
+    fn what(self) -> (&'static str, &'static str) {
+        match self {
+            Self::GpuMemory => (
+                "another program held the GPU memory its proof needs",
+                "close what holds the card's memory (a game, a browser with hardware acceleration, \
+                 another GPU program), or keep it off the cards the miner uses",
+            ),
+            Self::HostMemory => (
+                "memory it needs was held by something else on this host",
+                "free memory on this host, or (Windows) enlarge the page file",
+            ),
+            Self::NoCard => (
+                "no enabled risc0 card here had a job size",
+                "switch a card back on, or give one a po2 under Settings, Advanced",
+            ),
+            Self::Declined => (
+                "this host's cards could not run its backend (each worker declined before it ran \
+                 the guest)",
+                "see `zkminer doctor` for what each card can prove",
+            ),
+            Self::SegmentDisk => (
+                "the segment disk had too little room for its segments",
+                "free space on the segment disk (README, risc0 segments)",
+            ),
+        }
+    }
+}
+
+/// How long a host-caused release is not paged again for the same cause (it is still logged).
+const HOST_RELEASE_PAGE_EVERY: Duration = Duration::from_secs(3600);
+
+/// Whether a host-caused release for `cause` is paged at `now`: not when one for the same cause was
+/// within [`HOST_RELEASE_PAGE_EVERY`] (`paged`: when each was last).
+fn host_release_paged(
+    paged: &mut HashMap<HostCause, std::time::Instant>,
+    cause: HostCause,
+    now: std::time::Instant,
+) -> bool {
+    if paged
+        .get(&cause)
+        .is_some_and(|at| now.saturating_duration_since(*at) < HOST_RELEASE_PAGE_EVERY)
+    {
+        return false;
+    }
+    paged.insert(cause, now);
+    true
+}
+
+/// The `PAGE: HOST-RELEASE` line for `job_id`, released for `cause`.
+fn host_release_page(cause: HostCause, job_id: B256) -> String {
+    let (what, remedy) = cause.what();
+    format!(
+        "PAGE: HOST-RELEASE — job {} is released at the release penalty because of this host, not \
+         the job: {what}. Neither its program nor its submitter is held against it. {remedy}. \
+         (Paged once an hour for the same cause; the log has every release.)",
+        short_id(job_id)
+    )
+}
+
+/// A held lock is given up for this host's state (`cause`), not its job's: paged, at most once an
+/// hour per cause. The lifecycle's own error line still says it for each lock.
+fn page_host_release(cause: HostCause, job_id: B256) {
+    static PAGED: Mutex<Option<HashMap<HostCause, std::time::Instant>>> = Mutex::new(None);
+    let paged = {
+        let mut g = PAGED.lock().unwrap_or_else(|p| p.into_inner());
+        host_release_paged(
+            g.get_or_insert_with(Default::default),
+            cause,
+            std::time::Instant::now(),
+        )
+    };
+    if paged {
+        let page = host_release_page(cause, job_id);
+        tracing::error!("{page}");
+        note_page(page);
     }
 }
 

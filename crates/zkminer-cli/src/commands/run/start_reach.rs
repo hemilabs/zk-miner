@@ -17,6 +17,12 @@
 //! does not answer when nothing on record is at stake, with a message that says so (status 1, as
 //! before).
 //!
+//! Each try runs as a task of its own and counts as failed if it has not ended within
+//! [`ATTEMPT_DEADLINE`]: the client's set-up reads this host's network facts (the network guard)
+//! with no time-out of its own, and a read held up for good (a file another account holds open)
+//! must not keep the journal's locks from being driven once the endpoint answers. A try that hangs
+//! is waited on, never started twice.
+//!
 //! The single-instance lock is held throughout: a second start is refused, and `zkminer stop`
 //! reaches this one. Ctrl+C, SIGTERM and a closed console window end the process by their default
 //! action, as before: no handler is installed yet, and there is nothing to release.
@@ -233,66 +239,73 @@ fn stopped_report(record: &OnRecord) -> String {
     )
 }
 
-/// `ChainClient::new` for `run` and the refused-account hold, waiting for an endpoint that does not
-/// answer while the journal holds locks (see the module docs). `journal`: as loaded; `unusable`: it
-/// could not be loaded. `splash`: where a dashboard start shows what it is doing.
-pub(super) async fn connect(
-    config: &ZkMinerConfig,
-    signer: alloy::signers::local::PrivateKeySigner,
-    journal: &JobJournal,
+/// How long one try at the chain client may take before it counts as failed: above the RPC
+/// client's own 45 s request time-out, which bounds the chain-id read, with room for the network
+/// guard's read of this host's network facts before it, which has no time-out of its own. A try that
+/// hangs past it does not hold the journal's locks back: it counts as a failed read, and it is waited
+/// on (never started twice) while the start goes on as for an endpoint that does not answer.
+pub(super) const ATTEMPT_DEADLINE: Duration = Duration::from_secs(60);
+
+/// A try at the chain client that did not end within [`ATTEMPT_DEADLINE`]: waited out like an
+/// endpoint that does not answer.
+#[derive(Debug)]
+pub(super) struct AttemptHung(pub Duration);
+
+impl std::fmt::Display for AttemptHung {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the chain client was not ready within {}s (the read of this host's network facts, or \
+             the endpoint's connection, did not end)",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for AttemptHung {}
+
+/// Whether a failed try is one the start waits out (while a lock is at stake): the endpoint did not
+/// answer, or the try did not end in time. Anything else is the configuration's.
+pub(super) fn waited_out(e: &anyhow::Error) -> bool {
+    zkminer_chain::client::unreachable_at_start(e) || e.is::<AttemptHung>()
+}
+
+/// What `connect` keeps between its tries.
+struct Waiting<'a> {
+    journal: &'a JobJournal,
     unusable: bool,
-    splash: Option<&zkminer_tui::splash::Splash>,
-) -> Result<ChainClient> {
-    let margin = DEADLINE_RELEASE_MARGIN_SECS;
-    let mut failures = 0u32;
-    let mut since: Option<Instant> = None;
-    let mut paged = false;
-    let mut watch: Option<chain_watch::Watch> = None;
-    loop {
-        let err = match ChainClient::new(config, signer.clone()).await {
-            Ok(client) => {
-                if let Some(since) = since {
-                    tracing::warn!(
-                        "the chain answered after {}s of failed reads: starting",
-                        since.elapsed().as_secs()
-                    );
-                }
-                return Ok(client);
-            }
-            Err(e) if !zkminer_chain::client::unreachable_at_start(&e) => return Err(e),
-            Err(e) => e,
-        };
-        failures = failures.saturating_add(1);
-        let first = *since.get_or_insert_with(Instant::now);
-        let record = on_record(journal, unusable, zkminer_chain::client::chain_now_floor());
-        let wait = match after_failure(&record, failures) {
-            Step::Exit => return Err(err.context(exit_reason(&record))),
-            Step::Retry(wait) => wait,
-        };
-        if failures == 1 {
-            // Asleep it would try nothing, and its locks would run to their cutoffs meanwhile.
-            keep_awake(true);
-        }
-        // The error can quote the endpoint's URL, whose key it must not carry into a log.
-        let why = zkminer_chain::programs::clean_error_text(&format!("{err:#}"));
-        tracing::warn!("{}", retry_line(&record, &why, wait));
-        if let Some(splash) = splash {
-            splash.status(format!(
-                "Cannot reach the chain, with {}: trying again in {}s (Ctrl+C or `zkminer stop \
-                 --keep-locks` exits keeping them)",
-                what(&record),
-                wait.as_secs()
-            ));
-        }
-        let until = Instant::now() + wait;
-        loop {
-            if page_due(first.elapsed(), paged) {
-                paged = true;
-                let page = unreachable_page(&record, first.elapsed().as_secs(), &why);
+    failures: u32,
+    /// When the first try failed.
+    since: Option<Instant>,
+    paged: bool,
+    watch: Option<chain_watch::Watch>,
+    /// The last failure, cleaned for the log.
+    why: String,
+}
+
+impl Waiting<'_> {
+    fn record(&self) -> OnRecord {
+        on_record(
+            self.journal,
+            self.unusable,
+            zkminer_chain::client::chain_now_floor(),
+        )
+    }
+
+    /// Once a second while the start waits (for a try, or before the next): the pages due, and a
+    /// `zkminer stop` request, which may end the start (an error `run` exits on).
+    fn tend(&mut self) -> Result<()> {
+        let margin = DEADLINE_RELEASE_MARGIN_SECS;
+        if let Some(first) = self.since {
+            let record = self.record();
+            if page_due(first.elapsed(), self.paged) {
+                self.paged = true;
+                let page = unreachable_page(&record, first.elapsed().as_secs(), &self.why);
                 tracing::error!("{page}");
                 note_page(page);
             }
-            let actions = watch
+            let actions = self
+                .watch
                 .get_or_insert_with(|| chain_watch::Watch::new(first))
                 .step(
                     Instant::now(),
@@ -309,29 +322,117 @@ pub(super) async fn connect(
                     note_page(page);
                 }
             }
-            if let Some(request) = take_stop_request_file() {
-                match request {
-                    Err(why) => write_stop_response("unknown", &Err(why)),
-                    Ok(mode) => {
-                        let word = stop_mode_word(mode);
-                        let (action, answer) = on_stop(mode);
-                        tracing::warn!("`zkminer stop` asked for {word}: {answer}");
-                        match action {
-                            OnStop::Refuse => write_stop_response(word, &Err(answer.to_string())),
-                            OnStop::Force => {
-                                write_stop_response(word, &Ok(answer.to_string()));
-                                force_exit();
-                            }
-                            OnStop::Keep(code) => {
-                                write_stop_response(word, &Ok(answer.to_string()));
-                                let report = stopped_report(&record);
-                                tracing::warn!("{report}");
-                                return Err(anyhow::Error::new(StoppedWaiting { code, report }));
-                            }
-                        }
-                    }
-                }
+        }
+        let Some(request) = take_stop_request_file() else {
+            return Ok(());
+        };
+        let mode = match request {
+            Ok(mode) => mode,
+            Err(why) => {
+                write_stop_response("unknown", &Err(why));
+                return Ok(());
             }
+        };
+        let word = stop_mode_word(mode);
+        let (action, answer) = on_stop(mode);
+        tracing::warn!("`zkminer stop` asked for {word}: {answer}");
+        match action {
+            OnStop::Refuse => write_stop_response(word, &Err(answer.to_string())),
+            OnStop::Force => {
+                write_stop_response(word, &Ok(answer.to_string()));
+                force_exit();
+            }
+            OnStop::Keep(code) => {
+                write_stop_response(word, &Ok(answer.to_string()));
+                let report = stopped_report(&self.record());
+                tracing::warn!("{report}");
+                return Err(anyhow::Error::new(StoppedWaiting { code, report }));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `ChainClient::new` for `run` and the refused-account hold, waiting for an endpoint that does not
+/// answer while the journal holds locks (see the module docs). Each try runs as a task of its own,
+/// so that no call inside it (the network guard's facts read has no time-out) can hold the start
+/// past [`ATTEMPT_DEADLINE`]; stop requests are answered while it runs. `journal`: as loaded;
+/// `unusable`: it could not be loaded. `splash`: where a dashboard start shows what it is doing.
+pub(super) async fn connect(
+    config: &ZkMinerConfig,
+    signer: alloy::signers::local::PrivateKeySigner,
+    journal: &JobJournal,
+    unusable: bool,
+    splash: Option<&zkminer_tui::splash::Splash>,
+) -> Result<ChainClient> {
+    let mut w = Waiting {
+        journal,
+        unusable,
+        failures: 0,
+        since: None,
+        paged: false,
+        watch: None,
+        why: String::new(),
+    };
+    // A try still running from before (it did not end in time): waited on, never started again.
+    let mut running: Option<tokio::task::JoinHandle<Result<ChainClient>>> = None;
+    loop {
+        let mut attempt = running.take().unwrap_or_else(|| {
+            let (config, signer) = (config.clone(), signer.clone());
+            tokio::spawn(async move { ChainClient::new(&config, signer).await })
+        });
+        let started = Instant::now();
+        let joined = loop {
+            match tokio::time::timeout(Duration::from_secs(1), &mut attempt).await {
+                Ok(joined) => break Some(joined),
+                Err(_) if started.elapsed() >= ATTEMPT_DEADLINE => break None,
+                Err(_) => w.tend()?,
+            }
+        };
+        let err = match joined {
+            Some(Ok(Ok(client))) => {
+                if let Some(since) = w.since {
+                    tracing::warn!(
+                        "the chain answered after {}s of failed reads: starting",
+                        since.elapsed().as_secs()
+                    );
+                }
+                return Ok(client);
+            }
+            Some(Ok(Err(e))) if !waited_out(&e) => return Err(e),
+            Some(Ok(Err(e))) => e,
+            // A panic in it (paged as MINER-PANIC) is a defect, not something a wait mends.
+            Some(Err(e)) => return Err(anyhow::anyhow!("setting up the chain client failed: {e}")),
+            None => {
+                running = Some(attempt);
+                anyhow::Error::new(AttemptHung(ATTEMPT_DEADLINE))
+            }
+        };
+        w.failures = w.failures.saturating_add(1);
+        w.since.get_or_insert_with(Instant::now);
+        let record = w.record();
+        let wait = match after_failure(&record, w.failures) {
+            Step::Exit => return Err(err.context(exit_reason(&record))),
+            Step::Retry(wait) => wait,
+        };
+        if w.failures == 1 {
+            // Asleep it would try nothing, and its locks would run to their cutoffs meanwhile.
+            keep_awake(true);
+        }
+        // The error can quote the endpoint's URL, whose key it must not carry into a log.
+        w.why = zkminer_chain::programs::clean_error_text(&format!("{err:#}"));
+        tracing::warn!("{}", retry_line(&record, &w.why, wait));
+        if let Some(splash) = splash {
+            splash.status(format!(
+                "Cannot reach the chain, with {}: trying again in {}s (Ctrl+C or `zkminer stop \
+                 --keep-locks` exits keeping them)",
+                what(&record),
+                wait.as_secs()
+            ));
+        }
+        let until = Instant::now() + wait;
+        loop {
+            w.tend()?;
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -433,6 +534,18 @@ mod tests {
             unreachable_page(&on_record(&JobJournal::default(), true, NOW), 75, "x")
                 .contains("could not be read")
         );
+    }
+
+    /// A try that did not end in time is waited out like an endpoint that does not answer; an
+    /// error of the configuration is not.
+    #[test]
+    fn a_try_that_hangs_is_waited_out_like_an_endpoint_that_does_not_answer() {
+        let hung = anyhow::Error::new(AttemptHung(ATTEMPT_DEADLINE));
+        assert!(waited_out(&hung));
+        assert!(format!("{hung:#}").contains("within 60s"), "{hung:#}");
+        assert!(!waited_out(&anyhow::anyhow!("Invalid RPC URL")));
+        // Longer than the RPC client's own request time-out, which bounds the chain-id read.
+        assert!(ATTEMPT_DEADLINE > Duration::from_secs(45));
     }
 
     /// `zkminer stop` while the start waits: a drain or a keep-locks stop exits at once with 75,
