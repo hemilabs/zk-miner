@@ -1092,6 +1092,11 @@ escape its executor:
   The count itself is saved when a worker accepts the proof; if that save fails, the proof goes on
   (stopping it would only cost the lock) and the save is tried again every 30 s while it runs, so
   a crash in that window is not counted.
+  The miner cannot tell which proof ended it: every proof running at that moment counts, so on a
+  host proving several jobs at once the jobs proving beside such a guest are counted too and,
+  driven again together at each start, can be released with it (at the release penalty, their
+  submitters' jobs of those programs held for a day). Known limit: proving them one after another
+  after a crash would make honest locks wait for one another's proofs, which costs more.
 - **Other workers.** A Low worker cannot open another's process or first thread (the same
   label), nor its other threads but to see them: each worker narrows every thread it has first
   thing in its `main` (the loader's own workers among them, which run no start-up hook) and
