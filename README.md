@@ -1219,7 +1219,10 @@ due first (the lock nearest its deadline goes first), that release takes the hel
 and the fulfil goes on at a fresh one. The self-transfers the miner sends to keep its nonces in
 order (a filler, a gap fill) are raised the same way while they stay unmined. While the going tip is
 above the ceiling (a fee spike) the miner's transactions wait, and a lock whose fulfil and release
-both wait past its deadline is slashed. A fixed `[chain] gas_price_gwei` is every
+both wait past its deadline is slashed: raise `fee_ceiling_gwei` if you want the miner to bid
+higher in a spike, and fund the key for it (`fulfill_gas_limit` x the ceiling per lock held). A
+fulfil that reaches its top bid while the tip is still above it stops new claims and pages
+`NONCE-JAMMED` at once, with the time to act by. A fixed `[chain] gas_price_gwei` is every
 transaction's first tip, and a fulfil bids at most about 0.79 x the ceiling (3.16 gwei at
 the default), so a fixed price from about 0.7 x the ceiling up leaves a fulfil no step: it is
 never re-sent higher, and one held out by higher tips is never out-bid by its own ladder. From

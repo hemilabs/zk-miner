@@ -2976,6 +2976,20 @@ impl ChainClient {
                             // what is out there is another transaction: the same fees would be an
                             // underpriced replacement, refused on every round with nothing sent.
                             JobBid::Hold(t, m) if published => {
+                                // Fees are above what the ceiling lets this fulfil bid: it waits at
+                                // its last fees for as long as they stay up. Marked as a jam at the
+                                // first hold (not only when the release runs out of room at the
+                                // margin, past the time a restart could still help): the claim gate
+                                // shuts and the miner pages NONCE-JAMMED while the lock has time.
+                                if !held {
+                                    tracing::warn!(
+                                        "{what} at nonce {nonce} is held at the fee ceiling ({} \
+                                         wei of tip, [chain] fee_ceiling_gwei): re-published at \
+                                         its last fees until they come down",
+                                        self.fee_ceiling
+                                    );
+                                    self.note_nonce_undisplaceable(nonce);
+                                }
                                 held = true;
                                 (t, m)
                             }
@@ -5638,5 +5652,16 @@ mod hashed_fulfil_tests {
         let mut f = base;
         f.hashed.journalFields = B256::ZERO;
         assert_ne!(f.descriptor_hash(), h0);
+    }
+
+    /// A published fulfil held at the fee ceiling marks its nonce as a jam at the first hold, so
+    /// the miner pages NONCE-JAMMED while the lock still has time (not only once the release runs
+    /// out of fee room at the margin).
+    #[test]
+    fn a_fulfil_held_at_the_ceiling_marks_a_jam() {
+        let src = include_str!("jobs.rs");
+        let hold = &src[src.find("JobBid::Hold(t, m) if published => {").unwrap()..];
+        let hold = &hold[..hold.find("held = true;").unwrap()];
+        assert!(hold.contains("if !held {") && hold.contains("self.note_nonce_undisplaceable(nonce);"));
     }
 }
