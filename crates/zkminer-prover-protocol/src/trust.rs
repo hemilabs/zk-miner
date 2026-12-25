@@ -886,15 +886,19 @@ mod windows {
                     .collect::<Vec<_>>()
                     .join(" ");
                 steps.push(if found.link {
+                    // An entry the link inherited is taken off only once it is its own: `/remove`
+                    // takes off explicit entries alone.
                     format!(
                         "name the directory the link points to instead of the link, or take those \
-                         entries off the link itself (`icacls \"{path}\" /L /remove:g {sids}`)"
+                         entries off the link itself (`icacls \"{path}\" /L /inheritance:d`, then \
+                         `icacls \"{path}\" /L /remove:g {sids}`)"
                     )
                 } else {
                     format!(
-                        "take those entries off (`icacls \"{path}\" /inheritance:d`, then \
-                         `icacls \"{path}\" /remove:g {sids}`), or {elsewhere}: a folder made at \
-                         the root of a drive inherits the drive's Modify for Authenticated Users"
+                        "take that access off (`icacls \"{path}\" /inheritance:d`, then {}), or \
+                         {elsewhere}: a folder made at the root of a drive inherits the drive's \
+                         Modify for Authenticated Users",
+                        writers_off(&path.to_string(), &found.writers, dir)
                     )
                 });
             }
@@ -905,6 +909,40 @@ mod windows {
                 .map(|first| first.to_uppercase().chain(chars).collect())
                 .unwrap_or_default()
         }
+    }
+
+    /// Groups whose members are other people's accounts and the miner's own alike (a service
+    /// account is one of Users): what they may write is cut down to read and run, not taken away,
+    /// or the miner's own account could lose its only read of its files (`C:\\ProgramData`'s
+    /// folders give Users read and run, nothing else of the account's).
+    const SHARED_GROUPS: [&str; 6] = [
+        "S-1-1-0",
+        "S-1-5-11",
+        "S-1-5-32-545",
+        "S-1-5-4",
+        "S-1-5-32-546",
+        "S-1-15-2-1",
+    ];
+
+    /// The `icacls` commands, backquoted and joined, that leave `writers` no more than read and run
+    /// on `path` (a directory: `dir`, for it and what is in it): a group's grants replaced by read
+    /// and run ([`SHARED_GROUPS`]), an account's taken off. Run after `/inheritance:d`, which makes
+    /// the inherited entries its own: `/grant:r` and `/remove` change only those.
+    fn writers_off(path: &str, writers: &[String], dir: bool) -> String {
+        let (groups, accounts): (Vec<&String>, Vec<&String>) = writers
+            .iter()
+            .partition(|sid| SHARED_GROUPS.contains(&sid.as_str()));
+        let read = if dir { "(OI)(CI)(RX)" } else { "(RX)" };
+        let mut commands = Vec::new();
+        if !groups.is_empty() {
+            let grants: Vec<String> = groups.iter().map(|sid| format!("*{sid}:{read}")).collect();
+            commands.push(format!("`icacls \"{path}\" /grant:r {}`", grants.join(" ")));
+        }
+        if !accounts.is_empty() {
+            let sids: Vec<String> = accounts.iter().map(|sid| format!("*{sid}")).collect();
+            commands.push(format!("`icacls \"{path}\" /remove:g {}`", sids.join(" ")));
+        }
+        commands.join(" and ")
     }
 
     impl std::fmt::Display for Refusal {
@@ -1785,9 +1823,24 @@ mod tests {
             );
             assert!(
                 text.contains(&format!("icacls \"{dir}\" /inheritance:d"))
-                    && text.contains(&format!("icacls \"{dir}\" /remove:g *S-1-5-11"))
+                    && text.contains(&format!("icacls \"{dir}\" /grant:r *S-1-5-11:(OI)(CI)(RX)"))
                     && text.contains(r"%USERPROFILE%\.zkminer\provers")
                     && text.contains("inherits the drive's Modify for Authenticated Users"),
+                "{text}"
+            );
+            // An account's entry is taken off; a group's, on a file, cut down to read and run.
+            let text = said(
+                &file,
+                Replacers {
+                    writers: vec![OTHER.to_string(), "S-1-5-32-545".to_string()],
+                    ..Replacers::default()
+                },
+            );
+            assert!(
+                text.contains(&format!(
+                    "icacls \"{}\" /grant:r *S-1-5-32-545:(RX)",
+                    file.display()
+                )) && text.contains(&format!("icacls \"{}\" /remove:g *{OTHER}", file.display())),
                 "{text}"
             );
             let text = said(
@@ -1800,6 +1853,7 @@ mod tests {
             );
             assert!(
                 text.contains("Name the directory the link points to instead of the link")
+                    && text.contains(&format!("icacls \"{dir}\" /L /inheritance:d"))
                     && text.contains(&format!("icacls \"{dir}\" /L /remove:g *S-1-5-32-545")),
                 "{text}"
             );
@@ -1892,6 +1946,105 @@ mod tests {
             let _ = std::fs::remove_dir(&above);
             assert!(named(&why, &above), "{why:?}");
             assert!(why.unwrap().contains("Users (S-1-5-32-545)"));
+        }
+
+        /// The `icacls` commands a remedy prints (each between backquotes), as argument lists.
+        fn icacls_commands(remedy: &str) -> Vec<Vec<String>> {
+            remedy
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .filter_map(|command| command.strip_prefix("icacls "))
+                .map(|command| {
+                    let (mut args, mut arg, mut quoted) = (Vec::new(), String::new(), false);
+                    for c in command.chars() {
+                        match c {
+                            '"' => quoted = !quoted,
+                            ' ' if !quoted => {
+                                if !arg.is_empty() {
+                                    args.push(std::mem::take(&mut arg));
+                                }
+                            }
+                            c => arg.push(c),
+                        }
+                    }
+                    if !arg.is_empty() {
+                        args.push(arg);
+                    }
+                    args
+                })
+                .collect()
+        }
+
+        /// Run the `icacls` commands `program`'s refusal prints, as printed, until it passes: the
+        /// number of rounds that took (at most `rounds`).
+        fn mend(program: &Path, rounds: usize) -> usize {
+            for round in 0..rounds {
+                let Some(found) = refusal(program).unwrap() else {
+                    return round;
+                };
+                let commands = icacls_commands(&found.remedy());
+                assert!(!commands.is_empty(), "{found}");
+                for args in commands {
+                    let out = Command::new("icacls").args(&args).output().unwrap();
+                    assert!(out.status.success(), "icacls {args:?}: {out:?}");
+                }
+            }
+            panic!(
+                "{} still refused after {rounds} rounds: {:?}",
+                program.display(),
+                refusal(program)
+            );
+        }
+
+        /// On this host's file system: the commands each refusal prints, run as printed, mend what
+        /// it names, and a group keeps read and run: a folder that gives Users and Authenticated
+        /// Users Modify (as one made at a drive's root does), a junction that inherits what
+        /// `C:\ProgramData` gives Users, a Low label.
+        #[test]
+        fn the_printed_remedies_mend_what_they_name() {
+            let base = Scratch::new("mend");
+            let make = |name: &str| {
+                let dir = base.path().join(name);
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::write(dir.join("tool.exe"), b"MZ").unwrap();
+                dir
+            };
+            let clean = make("clean");
+            // Whatever stands above the temporary directory on this host is not this test's.
+            if refusal(&clean.join("tool.exe")).unwrap().is_some() {
+                return;
+            }
+            let open = make("open");
+            icacls(
+                &open,
+                &["/grant", "*S-1-5-11:(OI)(CI)M", "*S-1-5-32-545:(OI)(CI)M"],
+            );
+            assert!(mend(&open.join("tool.exe"), 4) > 0);
+            for path in [open.clone(), open.join("tool.exe")] {
+                let readers =
+                    dacl_grantees(&owner_and_dacl(&path).unwrap(), 0x1 | 0x20, false).unwrap();
+                for group in ["S-1-5-11", "S-1-5-32-545"] {
+                    assert!(readers.contains(&group.to_string()), "{path:?} {readers:?}");
+                }
+            }
+            let data = base.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            icacls(&data, &["/grant", "*S-1-5-32-545:(CI)(WD,AD,WEA,WA)"]);
+            let link = data.join("link");
+            let made = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&clean)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+            let rounds = mend(&link.join("tool.exe"), 3);
+            let _ = std::fs::remove_dir(&link);
+            assert!(rounds > 0);
+            let low = make("low");
+            icacls(&low, &["/setintegritylevel", "(OI)(CI)L"]);
+            assert!(mend(&low.join("tool.exe"), 3) > 0);
         }
 
         /// Put a third party's reparse tag on the file `path` (`on`), or take it off, through a
