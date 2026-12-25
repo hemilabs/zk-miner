@@ -2300,6 +2300,56 @@ fn keccak_stark_route(
         .map(|(_, r)| *r)
 }
 
+/// The verified route of `ps` for a lock this miner already holds: the one this process verified,
+/// else read now (`Ok(None)`: the chain refuses it; `Err`: it could not be read, after a few tries).
+/// Not verified in this process is not the same as refused: a failed read at the start, or the
+/// opt-out `ZKMINER_DISABLE_KECCAK_STARK` (which stops new claims only), released a finished proof's
+/// lock at the penalty. The claim gate's record (`PQ_ROUTES`) is left as it is.
+async fn held_lock_keccak_route(
+    client: &ChainClient,
+    ps: zkminer_chain::auction::ProofSystem,
+) -> Result<Option<zkminer_chain::deployment::KeccakStarkRoute>> {
+    if let Some(route) = keccak_stark_route(ps) {
+        return Ok(Some(route));
+    }
+    if RISC0_SELECTOR_REFUSAL.get().is_some() {
+        return Ok(None);
+    }
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let read = async {
+            let (adapter, status) = client.adapter_entry(ps).await?;
+            if !matches!(status, 1 | 2) {
+                return Err(anyhow::Error::new(
+                    zkminer_chain::deployment::ProofSystemRefused(format!(
+                        "{} adapter status is {status} (not Active/Deprecated)",
+                        ps.label()
+                    )),
+                ));
+            }
+            client
+                .verify_keccak_stark(ps, adapter, risc0_seal_selector())
+                .await
+        }
+        .await;
+        match read {
+            Ok(route) => return Ok(Some(route)),
+            Err(e)
+                if e.downcast_ref::<zkminer_chain::deployment::ProofSystemRefused>()
+                    .is_some() =>
+            {
+                tracing::warn!("{} refused for a held lock: {e:#}", ps.label());
+                return Ok(None);
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("not read")))
+}
+
 /// Whether new claims of a Keccak STARK id may be made: the deployment verified, the id's adapter
 /// verified, and the CPU unit ready with this build's parameters.
 fn keccak_stark_claimable(ps: zkminer_chain::auction::ProofSystem) -> bool {
@@ -21749,13 +21799,21 @@ async fn process_job_lifecycle(
     // is read back before the fulfil, whose `proofBytes` it returns. Any failure here releases the
     // job like a failed proof (nothing of the fulfil is sent).
     if let Some(ps) = keccak_ps {
-        let route = keccak_stark_route(ps).with_context(|| {
-            format!(
+        let route = match held_lock_keccak_route(client, ps).await {
+            Ok(Some(route)) => route,
+            Ok(None) => anyhow::bail!(
                 "{} is no longer verified: releasing {}",
                 ps.label(),
                 short_id(job_id)
-            )
-        })?;
+            ),
+            Err(e) => {
+                return Err(HandBack(format!(
+                    "{}'s adapter could not be read to verify it ({e:#}): kept for recovery",
+                    ps.label()
+                ))
+                .into())
+            }
+        };
         let succinct = proof.succinct.clone().with_context(|| {
             format!(
                 "the risc0 worker returned no succinct receipt for {} (a worker older than \
@@ -32055,6 +32113,22 @@ mod r2_sizing_tests {
         assert!(arm.contains("waiting_for_card = true;"));
         assert!(arm.contains("attempt = attempt.saturating_sub(1);"));
         assert!(arm.contains("continue;"));
+    }
+
+    /// A held Keccak STARK lock whose route this process has not verified (a failed read at the
+    /// start, the opt-out) has it read for itself after its proof: a refusal releases as before, a
+    /// read that keeps failing hands the lock back; it is never released for "not verified here".
+    #[test]
+    fn a_held_keccak_lock_is_not_released_for_a_route_this_process_did_not_verify() {
+        let src = include_str!("run.rs");
+        assert!(src.contains("let route = match held_lock_keccak_route(client, ps).await {"));
+        let f = &src[src.find("\nasync fn held_lock_keccak_route(").unwrap()..];
+        let f = &f[..f.find("\n}\n").unwrap()];
+        assert!(
+            !f.contains("keccak_stark_disabled()"),
+            "the opt-out stops new claims only"
+        );
+        assert!(f.contains("ProofSystemRefused"));
     }
 
     /// The breaker's marks, its failures and its hold come back after a restart (kept in the slash
