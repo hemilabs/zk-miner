@@ -67,7 +67,7 @@ impl DeviceToggles {
                     .map(|(id, _)| id.clone()),
             }
         };
-        let mut note_away = |away: &mut DeviceToggles, device: &str| {
+        let note_away = |away: &mut DeviceToggles, device: &str| {
             if let Some(bus) = self.cards.get(device) {
                 away.cards.insert(device.to_string(), bus.clone());
             }
@@ -107,7 +107,7 @@ impl DeviceToggles {
             other: self.other.clone(),
             ..Default::default()
         };
-        let mut record = |out: &mut DeviceToggles, d: &str| {
+        let record = |out: &mut DeviceToggles, d: &str| {
             if let Some(bus) = now.get(d) {
                 out.cards.insert(d.to_string(), bus.clone());
             }
