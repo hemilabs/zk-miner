@@ -544,6 +544,23 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
         for (level, finding) in secret_label_findings(&unlabelled, running) {
             report.say(level, "key", finding);
         }
+        // PowerShell's histories: labelled on this PC; on a network share, read for the key's
+        // variables, as the miner does (no label holds there).
+        if let Some(appdata) = dirs::config_dir() {
+            let histories = zkminer_prover::windows_sandbox::histories_unlabelled(&appdata);
+            for (level, finding) in secret_label_findings(&histories, running) {
+                report.say(level, "key", finding);
+            }
+            for (refuses, finding) in
+                zkminer_prover::windows_sandbox::remote_history_findings(&config.wallet, &appdata)
+            {
+                report.say(
+                    if refuses { Level::Fail } else { Level::Warn },
+                    "key",
+                    finding,
+                );
+            }
+        }
         let exposed = zkminer_prover::windows_sandbox::broker_files_exposed(
             &super::run::broker_files(config),
         );

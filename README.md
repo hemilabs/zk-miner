@@ -1596,7 +1596,10 @@ Worth knowing:
 
   On Windows the workers run at Low integrity. They read neither the key file, `.env`, the job
   journal, the config file (whose RPC URLs may carry a provider's key) nor PowerShell's command
-  histories (which the miner labels too: a key typed at a prompt stays in them), nor the witness
+  histories (which the miner labels too: a key typed at a prompt stays in them; a history on a
+  network share, with AppData redirected to a server, keeps no label that holds, so the miner
+  reads it instead: while it names the key's variable no Low worker starts, and the page gives
+  the commands that clear it; otherwise it is warned of), nor the witness
   broker's config and key files (given a DACL that grants them to the miner and the broker's
   AppContainer only: the broker runs at Low too, and the DACL's grant to its capability is what
   lets it in and keeps the workers out); a copy of the

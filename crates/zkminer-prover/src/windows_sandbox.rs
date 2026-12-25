@@ -1874,9 +1874,165 @@ fn command_histories(appdata: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Whether `path` lies on a network volume: a UNC path (`\\server\share\...`, `\\?\UNC\...`) or a
+/// drive letter mapped to one (`DRIVE_REMOTE`). This computer's integrity labels do not hold there:
+/// the server checks the label against its own session's token, whose level came from the user's
+/// network logon (Medium), not against a Low worker's, so a label set there keeps no worker out.
+fn on_network_volume(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    const DRIVE_REMOTE: u32 = 4;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVolumePathNameW(path: *const u16, mount: *mut u16, length: u32) -> i32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)) {
+            return true;
+        }
+    }
+    let name = wide(path.as_os_str());
+    let mut root = vec![0u16; 1024];
+    // SAFETY: a NUL-terminated path and a buffer of the length given; the root it writes is
+    // NUL-terminated.
+    unsafe {
+        GetVolumePathNameW(name.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
+            && GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE
+    }
+}
+
+/// What a PowerShell history on a network volume holds, as the miner read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteHistory {
+    /// It names this one of the key's variables.
+    Names(String),
+    /// It names none of them.
+    Clean,
+    /// It could not be read (why): a Low worker of this account cannot read it either.
+    Unreadable(String),
+}
+
+/// What to say of the PowerShell history `path`, kept on a network volume, that holds `found`:
+/// `Err` (Low workers refused until it is gone) when it names one of the key's variables, with the
+/// commands that clear it; a warning otherwise. No label is set there: none would keep a worker
+/// out ([`on_network_volume`]).
+fn remote_history_finding(path: &Path, found: &RemoteHistory) -> Result<String, String> {
+    let local = "`Set-PSReadLineOption -HistorySaveStyle SaveNothing` in your PowerShell profile \
+                 (the file `$PROFILE` names), or keep the history on this PC: `mkdir \
+                 \"$env:LOCALAPPDATA\\PowerShell\"`, then `Set-PSReadLineOption -HistorySavePath \
+                 \"$env:LOCALAPPDATA\\PowerShell\\ConsoleHost_history.txt\"` in that profile";
+    let shared = format!(
+        "PowerShell's command history {} is on a network share (AppData redirected to a server), \
+         where this computer's integrity labels do not hold: a Low-integrity worker can read it",
+        path.display()
+    );
+    match found {
+        RemoteHistory::Names(var) => Err(format!(
+            "{shared}, and it names the key's variable {var}, so the key may be in it. Keep \
+             PowerShell from writing it there ({local}), close every PowerShell window, then \
+             delete it (in PowerShell: `Remove-Item -LiteralPath \"{}\"`); if the key was typed \
+             there, treat it as exposed and rotate it. It is looked at again before each worker \
+             and every 2 minutes: the workers start once it names none",
+            path.display()
+        )),
+        RemoteHistory::Clean => Ok(format!(
+            "{shared}. It names none of the key's variables, so the workers start; never type the \
+             key at a prompt, or stop the history going there ({local})"
+        )),
+        RemoteHistory::Unreadable(why) => Ok(format!(
+            "{shared}, if this account could read it: it could not ({why}), so a worker of this \
+             account cannot either, and the workers start. Stop the history going there ({local})"
+        )),
+    }
+}
+
+/// The PowerShell histories below `appdata` that are on a network volume, each with
+/// [`remote_history_finding`] for the key's variables of `wallet` (`wallet::key_env_names`, and
+/// the default): the miner reads them (at Medium it is trusted with the key) rather than label
+/// them.
+fn remote_histories(
+    wallet: Option<&zkminer_config::config::WalletConfig>,
+    appdata: &Path,
+) -> Vec<(PathBuf, Result<String, String>)> {
+    let names = crate::windows_snapshots::key_var_names(
+        &wallet
+            .map(zkminer_config::wallet::key_env_names)
+            .unwrap_or_default(),
+    );
+    command_histories(appdata)
+        .into_iter()
+        .filter(|path| on_network_volume(path))
+        .map(|path| {
+            let found = match crate::windows_snapshots::names_in_file(&path, &names) {
+                Ok(Some(var)) => RemoteHistory::Names(var),
+                Ok(None) => RemoteHistory::Clean,
+                Err(why) => RemoteHistory::Unreadable(why),
+            };
+            let finding = remote_history_finding(&path, &found);
+            (path, finding)
+        })
+        .collect()
+}
+
+/// [`remote_histories`] as the start and the re-check take it: the refusals, and each warning once
+/// in this process.
+fn remote_history_refusals(
+    wallet: Option<&zkminer_config::config::WalletConfig>,
+    appdata: Option<&Path>,
+) -> Vec<String> {
+    static WARNED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let mut refusals = Vec::new();
+    for (path, finding) in appdata
+        .map(|a| remote_histories(wallet, a))
+        .unwrap_or_default()
+    {
+        match finding {
+            Err(refusal) => refusals.push(refusal),
+            Ok(warning) => {
+                if WARNED
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(path)
+                {
+                    tracing::warn!("{warning}");
+                }
+            }
+        }
+    }
+    refusals
+}
+
+/// For `zkminer doctor`, read only: the PowerShell histories below `appdata` on a network volume,
+/// each said as the miner says it ([`remote_history_finding`]: `true` when it refuses Low workers).
+pub fn remote_history_findings(
+    wallet: &zkminer_config::config::WalletConfig,
+    appdata: &Path,
+) -> Vec<(bool, String)> {
+    remote_histories(Some(wallet), appdata)
+        .into_iter()
+        .map(|(_, finding)| match finding {
+            Err(refusal) => (true, refusal),
+            Ok(warning) => (false, warning),
+        })
+        .collect()
+}
+
+/// For `zkminer doctor`, read only: the PowerShell histories below `appdata` on this PC that carry
+/// no label that keeps Low processes from reading them, as [`secrets_unlabelled`] gives the
+/// secrets (the miner labels them at its start).
+pub fn histories_unlabelled(appdata: &Path) -> Vec<(PathBuf, Result<bool, String>)> {
+    command_histories(appdata)
+        .into_iter()
+        .filter(|path| !on_network_volume(path))
+        .filter_map(|path| unlabelled_secret(&path))
+        .collect()
+}
+
 /// What else may hold the key where a Low worker can read it, beside the files [`label_secrets`]
 /// labels: PowerShell's command histories below `appdata`, labelled like them (labelled, never
-/// read: one may hold an `env` key typed at a prompt); and, with the wallet configuration
+/// read: one may hold an `env` key typed at a prompt), but one on a network volume, where no label
+/// holds, read for the key's variables instead ([`remote_history_finding`]); and, with the wallet
+/// configuration
 /// `wallet`, a copy kept in this user's registry environment (`setx`) of any variable the key is or
 /// was given as (`wallet::key_env_names`: the configured one, the one `init` imported from, the
 /// default; whatever the key source, as a copy outlives a move of the key to a key file), which
@@ -1891,14 +2047,20 @@ fn other_key_copies(
 ) -> Result<(), String> {
     let mut wrong = Vec::new();
     // The directory too, so that a history PowerShell starts later (each host keeps its own file)
-    // is born labelled. Best effort: each file is labelled by name below and looked at again.
-    if let Some(dir) = appdata.map(history_dir).filter(|d| d.is_dir()) {
+    // is born labelled. Best effort: each file is labelled by name below and looked at again. Not
+    // on a network volume, where no label holds.
+    if let Some(dir) = appdata
+        .map(history_dir)
+        .filter(|d| d.is_dir() && !on_network_volume(d))
+    {
         let _ = make_no_read_up_dir(&dir);
     }
+    wrong.extend(remote_history_refusals(wallet, appdata));
     let unlabelled: Vec<String> = appdata
         .map(command_histories)
         .unwrap_or_default()
         .iter()
+        .filter(|path| !on_network_volume(path))
         .filter_map(|path| {
             label_secret(path)
                 .err()
@@ -2080,7 +2242,12 @@ fn recheck(
         }
     }
     let defaults = state.as_deref().map(default_secrets);
-    let histories = appdata.map(command_histories).unwrap_or_default();
+    let histories: Vec<PathBuf> = appdata
+        .map(command_histories)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| !on_network_volume(path))
+        .collect();
     for path in protected
         .key_file
         .iter()
@@ -2125,7 +2292,17 @@ fn recheck(
     };
     // The registry's copies of the key's variable: the user's, the machine's and the services'.
     let copies = other_key_copies(Some(&protected.wallet), None, user_copies);
-    (reopened, both(both(files, brokers), copies))
+    // A history on a network volume, read again: a key typed there since refuses Low workers.
+    let remote = remote_history_refusals(Some(&protected.wallet), appdata);
+    let remote = if remote.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}; no Low worker is started until it is fixed",
+            remote.join("; ")
+        ))
+    };
+    (reopened, both(both(files, brokers), both(copies, remote)))
 }
 
 /// What [`recheck_secrets`] pages of `path`, which had lost its label (or DACL) and has it again.
@@ -2418,7 +2595,6 @@ pub fn secrets_unlabelled(
     journal: &Path,
     config: Option<&Path>,
 ) -> Vec<(PathBuf, Result<bool, String>)> {
-    const READ_CONTROL: u32 = 0x0002_0000;
     let state = home.join(".zkminer");
     let defaults = default_secrets(&state);
     // The state directory itself (its label keeps Low processes from holding it open): one whose
@@ -2438,17 +2614,24 @@ pub fn secrets_unlabelled(
             seen.push(path);
             new
         })
-        .filter_map(|path| {
-            let labellable = match secret_present(path) {
-                Ok(false) => return None,
-                Ok(true) if has_no_read_up_label(path).unwrap_or(false) => return None,
-                Ok(true) => Ok(open_for(path, WRITE_OWNER).is_ok()
-                    || open_for(path, READ_CONTROL | WRITE_DAC).is_ok()),
-                Err(e) => Err(e),
-            };
-            Some((path.to_path_buf(), labellable))
-        })
+        .filter_map(unlabelled_secret)
         .collect()
+}
+
+/// [`secrets_unlabelled`]'s look at one file: `None` when it is missing or labelled; otherwise
+/// whether this account could label it (it may change the file's label, or, as its owner, its
+/// DACL), or why its presence could not be told.
+fn unlabelled_secret(path: &Path) -> Option<(PathBuf, Result<bool, String>)> {
+    const READ_CONTROL: u32 = 0x0002_0000;
+    let labellable =
+        match secret_present(path) {
+            Ok(false) => return None,
+            Ok(true) if has_no_read_up_label(path).unwrap_or(false) => return None,
+            Ok(true) => Ok(open_for(path, WRITE_OWNER).is_ok()
+                || open_for(path, READ_CONTROL | WRITE_DAC).is_ok()),
+            Err(e) => Err(e),
+        };
+    Some((path.to_path_buf(), labellable))
 }
 
 /// Write `contents` to a new `path` (an existing one is replaced), labelled from its creation so Low
@@ -6634,6 +6817,57 @@ mod tests {
                 "{file}: {start} without secrets_closed_to_sandboxes before it"
             );
         }
+    }
+
+    /// A PowerShell history on a network share is never taken as labelled (no label holds there):
+    /// it refuses Low workers only while it names one of the key's variables, with the commands that
+    /// clear it, and is warned of otherwise; a UNC path is a network one without asking the volume,
+    /// and a local path is not.
+    #[test]
+    fn a_history_on_a_network_share_refuses_only_while_it_names_the_key() {
+        assert!(on_network_volume(Path::new(
+            r"\\files\home\me\AppData\Roaming\x"
+        )));
+        assert!(on_network_volume(Path::new(r"\\?\UNC\files\home\me\x")));
+        let local = std::env::temp_dir();
+        assert!(!on_network_volume(&local));
+        let path = Path::new(r"\\files\home\me\PSReadLine\ConsoleHost_history.txt");
+        let refusal =
+            remote_history_finding(path, &RemoteHistory::Names("ZKMINER_PRIVATE_KEY".into()))
+                .unwrap_err();
+        for part in [
+            "network share",
+            "names the key's variable ZKMINER_PRIVATE_KEY",
+            r#"`Remove-Item -LiteralPath "\\files\home\me\PSReadLine\ConsoleHost_history.txt"`"#,
+            "`Set-PSReadLineOption -HistorySaveStyle SaveNothing`",
+            r#"`Set-PSReadLineOption -HistorySavePath "$env:LOCALAPPDATA\PowerShell\ConsoleHost_history.txt"`"#,
+            r#"`mkdir "$env:LOCALAPPDATA\PowerShell"`"#,
+            "the workers start once it names none",
+        ] {
+            assert!(refusal.contains(part), "{part}: {refusal}");
+        }
+        let clean = remote_history_finding(path, &RemoteHistory::Clean).unwrap();
+        assert!(clean.contains("so the workers start"), "{clean}");
+        let unread =
+            remote_history_finding(path, &RemoteHistory::Unreadable("offline".into())).unwrap();
+        assert!(
+            unread.contains("(offline)") && unread.contains("workers start"),
+            "{unread}"
+        );
+        // What is read: the names, in the file as the miner reads it.
+        let dir = tempfile::tempdir().unwrap();
+        let typed = dir.path().join("typed_history.txt");
+        std::fs::write(&typed, "cd zk\n$env:My_Key = 'not a key'\n").unwrap();
+        let names = crate::windows_snapshots::key_var_names(&["MY_KEY".into()]);
+        assert_eq!(
+            crate::windows_snapshots::names_in_file(&typed, &names),
+            Ok(Some("MY_KEY".to_string()))
+        );
+        std::fs::write(&typed, "cd zk\n").unwrap();
+        assert_eq!(
+            crate::windows_snapshots::names_in_file(&typed, &names),
+            Ok(None)
+        );
     }
 
     /// A Low-writable directory is walked only the first time this process labels it, and only

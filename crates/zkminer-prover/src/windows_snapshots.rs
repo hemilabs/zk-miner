@@ -419,7 +419,7 @@ pub fn inspect(
 
 /// The variable names searched for: the default, and `key_env_vars` (every name the key is or was
 /// given as: `wallet::key_env_names`), each once.
-fn key_var_names(key_env_vars: &[String]) -> Vec<String> {
+pub(crate) fn key_var_names(key_env_vars: &[String]) -> Vec<String> {
     let mut names = vec![DEFAULT_KEY_ENV_VAR.to_string()];
     for var in key_env_vars.iter().filter(|v| !v.is_empty()) {
         if !names.iter().any(|n| n.eq_ignore_ascii_case(var)) {
@@ -702,6 +702,18 @@ fn search_file(copy: &Path, names: &[String]) -> Content {
         Ok(_) => Content::Miss,
         Err(e) => Content::Unreadable(e),
     }
+}
+
+/// Which of `names` the file at `path` names ([`mentions_name`]), read whole (at most
+/// [`MAX_TEXT_BYTES`]) into a buffer zeroed afterwards; `Err` when it cannot be read. For a live
+/// file the miner trusts itself with (a PowerShell history on a network share, where no label
+/// holds: `windows_sandbox`).
+pub(crate) fn names_in_file(path: &Path, names: &[String]) -> Result<Option<String>, String> {
+    let bytes = read_copy(path)?;
+    Ok(names
+        .iter()
+        .find(|name| mentions_name(&bytes.0, name))
+        .cloned())
 }
 
 /// The bytes of `copy`, at most [`MAX_TEXT_BYTES`], in a buffer zeroed when dropped.
