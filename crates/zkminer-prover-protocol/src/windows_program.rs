@@ -152,6 +152,40 @@ pub fn long_paths_on() -> Option<bool> {
     Some(enabled() != 0)
 }
 
+/// Bytes free to this user on the disk holding `dir` (`GetDiskFreeSpaceExW`), `None` where that
+/// cannot be read. For the workers' installs, which check there is room before they unpack.
+#[cfg(windows)]
+pub fn free_bytes(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let dir: Vec<u16> = std::path::absolute(dir)
+        .ok()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated path and an out-pointer that outlives the call; the other two are
+    // optional.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            dir.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
 /// For a test of a crate that builds programs: whether this test program, which the crate's build
 /// script links as it links the crate's programs, embeds the manifest with both settings, and runs
 /// with UTF-8 as its code page. What is wrong, otherwise.

@@ -390,6 +390,8 @@ use zkminer_prover_protocol::{
 };
 
 mod bundled_server;
+/// SP1's Groth16 circuit: its pinned download and its unpack, for the warm-up's install (`warmup`).
+mod circuit_install;
 mod confinement;
 mod executor_build;
 #[cfg(test)]

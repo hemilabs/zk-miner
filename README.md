@@ -400,8 +400,13 @@ publishes (`.github/workflows/release.yml`).
   and SP1 declines if there is none. It is NVIDIA's software, under NVIDIA's CUDA EULA rather
   than zkminer's license: see `libcudart.so.12.LICENSE.txt`.
 - The Groth16 circuit artifacts (~8 GB, in `~/.sp1/circuits/groth16/`) are downloaded once, when
-  the miner starts, before it claims any SP1 job; until then SP1 jobs are skipped. A download cut
-  short is detected and redone. Final Groth16 proofs on one host take turns through lock files in
+  the miner starts, before it claims any SP1 job; until then SP1 jobs are skipped. The 6.2 GB
+  download must be exactly the pinned archive (its length and SHA-256, checked as it arrives), and
+  it is kept until the install is in place: an attempt that fails after it (too little disk to
+  unpack 8.4 GB beside it, a file held open) unpacks the kept copy next time instead of
+  downloading again. On Windows the unpack uses the system's own `tar.exe` (Windows 10 version
+  1803 or later), and the install works in `~/.sp1/circuits/groth16/.zkminer-install/`, which no
+  Low-integrity process can open. Final Groth16 proofs on one host take turns through lock files in
   `~/.zkminer/locks/` (hemilabs/sp1 v6.8.1 and later).
 
 The first job of an SP1 program this miner has not seen waits for one CPU set-up before it can be
