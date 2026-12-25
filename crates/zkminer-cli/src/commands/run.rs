@@ -636,6 +636,26 @@ fn nonce_jam_page(nonce: Option<u64>, held: usize, ceiling: u128, by: Option<Str
     )
 }
 
+/// Whether to page a jam now: `jammed` is the stuck nonce (`None`: no jam, which forgets the last
+/// one paged), `held` the locks and claims held. Once per jammed nonce, only with something held,
+/// never when watching. Returns the nonce to page.
+fn jam_page_due(
+    jammed: Option<u64>,
+    held: usize,
+    watching: bool,
+    paged: &mut Option<Option<u64>>,
+) -> Option<Option<u64>> {
+    let Some(nonce) = jammed else {
+        *paged = None;
+        return None;
+    };
+    if held == 0 || watching || *paged == Some(Some(nonce)) {
+        return None;
+    }
+    *paged = Some(Some(nonce));
+    Some(Some(nonce))
+}
+
 /// "start it by HH:MM UTC" for the earliest of `cutoffs` (unix seconds, 0 = unknown), or `None`.
 pub(crate) fn start_by(cutoffs: impl IntoIterator<Item = u64>) -> Option<String> {
     cutoffs
@@ -14241,6 +14261,56 @@ async fn miner_brain(
             }
         }
 
+        // Before any of the claim gate's early exits (slots full, no job open, paused, stopping,
+        // memory): those are the states in which locks are held, and a jam or a protocol pause
+        // must be paged while the operator can still act, not first as LOCK-LATE.
+        if let Some(page) = jam_page_due(
+            client.jammed_nonce().filter(|_| client.signer_is_jammed()),
+            in_flight.len(),
+            watch_only(),
+            &mut jam_paged,
+        ) {
+            let now = zkminer_chain::client::chain_now_floor();
+            let cutoffs: Vec<u64> = journal
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|e| e.lock_deadline > now)
+                .map(|e| e.lock_deadline)
+                .collect();
+            tracing::error!(
+                "{}",
+                nonce_jam_page(page, in_flight.len(), client.fee_ceiling, start_by(cutoffs))
+            );
+        }
+        // The pause poll (which also refreshes the chain-vs-wall clock skew the deadline guards
+        // use); its claim hold stays below. Not while stopping: the releases need the RPC budget.
+        if !SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst)
+            && pause_seen.is_none_or(|(t, _)| t.elapsed() >= PAUSE_POLL_EVERY)
+        {
+            client.refresh_chain_time().await;
+            match client.protocol_paused().await {
+                Ok(p) => {
+                    if p != pause_seen.is_some_and(|(_, was)| was) {
+                        if p {
+                            tracing::warn!(
+                                "PAGE: PROTOCOL-PAUSED — the router or Registry is paused: no job \
+                                 is claimed; held locks are kept (their deadlines are credited), \
+                                 and nothing is needed from you. Claiming resumes by itself when \
+                                 the pause is lifted"
+                            );
+                        } else if pause_seen.is_some() {
+                            tracing::info!("UNPAUSED: protocol pause lifted — claiming resumes");
+                            // Locks kept through the pause are re-driven (or released) now.
+                            request_recovery();
+                        }
+                    }
+                    pause_seen = Some((std::time::Instant::now(), p));
+                }
+                Err(e) => tracing::debug!("pause read failed: {e:#}"),
+            }
+        }
+
         if paused || held_locks_only() || open_jobs.is_empty() {
             if paused || held_locks_only() {
                 let (code, why) = if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
@@ -14540,34 +14610,7 @@ async fn miner_brain(
         //
         // This gates only NEW work. Jobs already held keep being driven: their fulfill can
         // still land the moment the jam clears, and that is the outcome worth protecting.
-        if !client.signer_is_jammed() {
-            jam_paged = None;
-        }
         if client.signer_is_jammed() {
-            // With locks held, their fulfils and releases wait behind the stuck nonce: paged at the
-            // first sight of the jam, while raising the ceiling or stopping another sender can
-            // still help, not first as LOCK-LATE after a deadline.
-            let nonce = client.jammed_nonce();
-            if !in_flight.is_empty() && jam_paged != Some(nonce) && !watch_only() {
-                jam_paged = Some(nonce);
-                let now = zkminer_chain::client::chain_now_floor();
-                let cutoffs: Vec<u64> = journal
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .iter()
-                    .filter(|e| e.lock_deadline > now)
-                    .map(|e| e.lock_deadline)
-                    .collect();
-                tracing::error!(
-                    "{}",
-                    nonce_jam_page(
-                        nonce,
-                        in_flight.len(),
-                        client.fee_ceiling,
-                        start_by(cutoffs)
-                    )
-                );
-            }
             if tick_count.is_multiple_of(WEDGE_CHECK_TICKS) {
                 tracing::warn!(
                     "signer jammed at nonce {:?} — not claiming new work until it clears; \
@@ -14607,32 +14650,7 @@ async fn miner_brain(
         // deadlines. Held jobs continue — their fulfil loops hold sends until the lift. The same poll
         // refreshes the chain-vs-wall clock skew the deadline guards use.
         {
-            let stale = pause_seen.is_none_or(|(t, _)| t.elapsed() >= PAUSE_POLL_EVERY);
-            if stale {
-                client.refresh_chain_time().await;
-                match client.protocol_paused().await {
-                    Ok(p) => {
-                        if p != pause_seen.is_some_and(|(_, was)| was) {
-                            if p {
-                                tracing::warn!(
-                                    "PAGE: PROTOCOL-PAUSED — the router or Registry is paused: no \
-                                     job is claimed; held locks are kept (their deadlines are \
-                                     credited), and nothing is needed from you. Claiming resumes \
-                                     by itself when the pause is lifted"
-                                );
-                            } else if pause_seen.is_some() {
-                                tracing::info!(
-                                    "UNPAUSED: protocol pause lifted — claiming resumes"
-                                );
-                                // Locks kept through the pause are re-driven (or released) now.
-                                request_recovery();
-                            }
-                        }
-                        pause_seen = Some((std::time::Instant::now(), p));
-                    }
-                    Err(e) => tracing::debug!("pause read failed: {e:#}"),
-                }
-            }
+            // Polled above, before the claim gate's early exits.
             if pause_seen.is_some_and(|(_, p)| p) {
                 publish_claim_hold(
                     &state,
@@ -35840,5 +35858,28 @@ mod nonce_jam_page_tests {
             page.contains("2 lock(s)") && page.contains("slashed"),
             "{page}"
         );
+    }
+    /// The jam is paged once per stuck nonce while something is held, again for a new nonce or
+    /// after the jam cleared, never with nothing held: the brain asks every pass, before the
+    /// claim gate's exits (slots full, no job open), so a busy miner is paged too.
+    #[test]
+    fn a_jam_is_paged_once_per_nonce_while_locks_are_held() {
+        use super::jam_page_due as due;
+        let mut paged = None;
+        assert_eq!(due(Some(7), 0, false, &mut paged), None, "nothing held");
+        assert_eq!(due(Some(7), 2, true, &mut paged), None, "watching");
+        assert_eq!(due(Some(7), 2, false, &mut paged), Some(Some(7)));
+        assert_eq!(due(Some(7), 2, false, &mut paged), None, "once");
+        assert_eq!(due(Some(8), 2, false, &mut paged), Some(Some(8)), "a new nonce");
+        assert_eq!(due(None, 2, false, &mut paged), None);
+        assert_eq!(due(Some(8), 2, false, &mut paged), Some(Some(8)), "after it cleared");
+        // Asked before every early exit of the claim gate.
+        let src = include_str!("run.rs");
+        let brain = &src[src.find("async fn miner_brain(").unwrap()..];
+        let ask = brain.find("if let Some(page) = jam_page_due(").unwrap();
+        let first_exit = brain.find("if paused || held_locks_only() || open_jobs.is_empty() {").unwrap();
+        assert!(ask < first_exit);
+        let poll = brain.find("client.protocol_paused().await").unwrap();
+        assert!(poll < first_exit);
     }
 }
