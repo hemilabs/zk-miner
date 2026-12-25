@@ -194,6 +194,7 @@ impl JobMonitor {
         const MONITOR_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(30);
         let mut last_query = tokio::time::Instant::now();
         let mut backfill_announced = false;
+        let mut window = LogWindow::new();
 
         loop {
             // The backfill range is fully delivered once `last_block` reaches the startup head.
@@ -255,10 +256,15 @@ impl JobMonitor {
             // request at CHUNK blocks (always under the cap) and, on a mid-range failure,
             // keeps the progress from the chunks that DID succeed so the range can't grow.
             // Matches find_locked_jobs.
-            const CHUNK: u64 = 9000;
+            //
+            // The window itself adapts ([`LogWindow`]): a range that fails is halved, down to one
+            // block, and grown back after clean reads. A fixed window that the endpoint refused
+            // (its result or size cap: anyone can add to these events) was asked for again
+            // unchanged, for ever: one over-full stretch of history stopped job discovery, also
+            // after a restart, which reads the same history again.
             let mut start = last_block + 1;
             while start <= current_block {
-                let end = (start + CHUNK - 1).min(current_block);
+                let end = window.end(start, current_block);
                 let mut filter = Filter::new()
                     .address(self.client.hemi_prove)
                     .from_block(start)
@@ -324,24 +330,161 @@ impl JobMonitor {
                                 }
                             }
                         }
+                        window.on_ok();
                         last_block = end; // advance per successful chunk
                         start = end + 1;
                     }
                     Err(e) => {
+                        let refused = refused_the_range(&e);
+                        // One block the endpoint has refused poll after poll. Move past it only
+                        // when another block reads now (so it is this block, not the endpoint),
+                        // and say so in a page: a job submitted in it is not seen.
+                        if let Some(block) = window.on_failed(start, end, refused) {
+                            let other = block.saturating_sub(1);
+                            let reads_elsewhere = other != block
+                                && self
+                                    .client
+                                    .provider
+                                    .get_logs(&filter.clone().from_block(other).to_block(other))
+                                    .await
+                                    .is_ok();
+                            if reads_elsewhere {
+                                let gap = format!(
+                                    "LOG-GAP — the endpoint cannot return the HemiProve events of \
+                                     block {block} ({e}), though it returns block {other}'s. The job \
+                                     monitor has moved past block {block}: a job submitted in it is \
+                                     not seen by this miner. Check the endpoint of [chain] rpc_url; \
+                                     a restart reads the block again."
+                                );
+                                tracing::error!("PAGE: {gap}");
+                                let _ = tx.send(MonitorEvent::Error(gap)).await;
+                                last_block = block;
+                                start = block + 1;
+                                continue;
+                            }
+                        }
+                        // A range of several blocks the endpoint refused: ask again now, for half
+                        // of it. (A transport failure or a rate limit waits for the next poll.)
+                        if refused && end > start {
+                            tracing::warn!(
+                                "monitor: the endpoint refused the logs of blocks {start}..={end} \
+                                 ({e}); asking for {} block(s) at a time",
+                                window.size
+                            );
+                            continue;
+                        }
                         let _ = tx
                             .send(MonitorEvent::Error(format!(
                                 "Failed to get logs {start}..={end}: {}",
                                 e
                             )))
                             .await;
-                        // Stop this poll; retry the FAILED chunk next poll. last_block has
-                        // already advanced past the successful chunks, so the range never grows.
+                        // Stop this poll; retry from the FAILED block next poll (in a smaller
+                        // window after a failed range). last_block has already advanced past the
+                        // successful chunks, so the range never grows.
                         break;
                     }
                 }
             }
         }
     }
+}
+
+/// The widest block range one `eth_getLogs` of the monitor asks for.
+const MAX_LOG_WINDOW: u64 = 9000;
+/// Requests answered in a row before the window is doubled again.
+const GROW_AFTER_OK: u32 = 4;
+/// Refusals of one single block in a row (one a poll) before the monitor may move past it.
+const GIVE_UP_AFTER: u32 = 5;
+
+/// How many blocks the monitor asks one `eth_getLogs` for.
+///
+/// It starts at [`MAX_LOG_WINDOW`]. A request that fails, for whatever reason, halves it (down to
+/// one block), so a range the endpoint will never answer (more logs than its result cap, a block
+/// range wider than it allows) is narrowed until it does; [`GROW_AFTER_OK`] answers in a row
+/// double it again. Doubling only after a run of answers keeps an endpoint with a fixed range cap
+/// to one refused request in several, instead of every other one.
+///
+/// A single block is given up only on evidence that it is the block: [`GIVE_UP_AFTER`] refusals
+/// in a row that the endpoint ANSWERED (an outage, a timeout or a rate limit says nothing about
+/// the block and does not count), and then only if the caller can read another block.
+#[derive(Debug)]
+struct LogWindow {
+    size: u64,
+    ok_streak: u32,
+    /// The single block last refused, and how many times in a row.
+    stuck: Option<(u64, u32)>,
+}
+
+impl LogWindow {
+    fn new() -> Self {
+        Self {
+            size: MAX_LOG_WINDOW,
+            ok_streak: 0,
+            stuck: None,
+        }
+    }
+
+    /// The last block of the request that starts at `start`, with the chain's head at `head`.
+    fn end(&self, start: u64, head: u64) -> u64 {
+        start.saturating_add(self.size - 1).min(head)
+    }
+
+    fn on_ok(&mut self) {
+        self.stuck = None;
+        self.ok_streak += 1;
+        if self.ok_streak >= GROW_AFTER_OK {
+            self.ok_streak = 0;
+            self.size = self.size.saturating_mul(2).min(MAX_LOG_WINDOW);
+        }
+    }
+
+    /// The request for `start..=end` failed; `refused`: the endpoint answered it with an error
+    /// ([`refused_the_range`]). Returns a single block that has now been refused
+    /// [`GIVE_UP_AFTER`] times in a row: the caller moves past it if another block reads.
+    fn on_failed(&mut self, start: u64, end: u64, refused: bool) -> Option<u64> {
+        self.ok_streak = 0;
+        if end > start {
+            self.size = ((end - start + 1) / 2).max(1);
+            self.stuck = None;
+            return None;
+        }
+        self.size = 1;
+        if !refused {
+            return None;
+        }
+        let times = match self.stuck {
+            Some((block, n)) if block == start => n + 1,
+            _ => 1,
+        };
+        if times >= GIVE_UP_AFTER {
+            // Counted afresh if the caller cannot move past it this time.
+            self.stuck = None;
+            return Some(start);
+        }
+        self.stuck = Some((start, times));
+        None
+    }
+}
+
+/// Whether the endpoint ANSWERED a log request with a refusal of the request itself: a JSON-RPC
+/// error that is not a rate limit, nor a replica that has not reached the block yet. A transport
+/// failure (no answer, an HTTP error, a timeout) is not one either.
+fn refused_the_range(e: &alloy::transports::TransportError) -> bool {
+    e.as_error_resp().is_some_and(|p| {
+        let m = p.message.to_ascii_lowercase();
+        let rate_limit = p.code == 429
+            || [
+                "rate limit",
+                "rate exceeded",
+                "too many requests",
+                "request limit",
+                "credits",
+            ]
+            .iter()
+            .any(|w| m.contains(w));
+        !rate_limit && !m.contains("header not found")
+    })
 }
 
 /// Dispatch a raw log to the right per-event parser, keyed STRICTLY on
@@ -477,6 +620,110 @@ mod tests {
         assert_eq!(scanned_through_at_start(10_000, 500, 0), 9_500);
         // A floor above the head (a node behind the deployment) scans nothing yet.
         assert_eq!(scanned_through_at_start(5_000, 500, 7_000), 5_000);
+    }
+
+    /// A failed window is halved (from what was asked, whatever failed), a run of answers doubles
+    /// it again, and it never passes the maximum.
+    #[test]
+    fn a_failed_window_is_halved_and_grows_back_after_clean_reads() {
+        let mut w = LogWindow::new();
+        assert_eq!(w.end(1, 100_000), 9_000);
+        assert_eq!(w.end(99_990, 100_000), 100_000, "never past the head");
+        assert_eq!(w.on_failed(1, 9_000, true), None);
+        assert_eq!(w.end(1, 100_000), 4_500);
+        // A transport failure narrows too: a wide range may be what times out.
+        assert_eq!(w.on_failed(1, 4_500, false), None);
+        assert_eq!(w.size, 2_250);
+        // A short range near the head halves from what was asked, not from the window.
+        assert_eq!(w.on_failed(50, 59, true), None);
+        assert_eq!(w.size, 5);
+        for round in 1..=3 * GROW_AFTER_OK {
+            w.on_ok();
+            assert_eq!(
+                w.size,
+                5 << (round / GROW_AFTER_OK),
+                "after {round} answers"
+            );
+        }
+        for _ in 0..40 * GROW_AFTER_OK {
+            w.on_ok();
+        }
+        assert_eq!(w.size, MAX_LOG_WINDOW);
+        // An answer in between starts the run again.
+        w.on_failed(1, 9_000, true);
+        for _ in 0..GROW_AFTER_OK - 1 {
+            w.on_ok();
+        }
+        w.on_failed(1, 4_500, true);
+        for _ in 0..GROW_AFTER_OK - 1 {
+            w.on_ok();
+        }
+        assert_eq!(w.size, 2_250);
+    }
+
+    /// Only a single block the endpoint refused poll after poll is offered for giving up: not a
+    /// range, not a block that failed for want of an answer, and a clean read starts the count
+    /// again.
+    #[test]
+    fn only_a_block_refused_poll_after_poll_is_given_up() {
+        let mut w = LogWindow::new();
+        assert_eq!(w.on_failed(500, 501, true), None, "a range is narrowed");
+        assert_eq!(w.size, 1);
+        for _ in 0..GIVE_UP_AFTER - 1 {
+            assert_eq!(w.on_failed(500, 500, true), None);
+            // An outage in between neither counts nor forgives.
+            assert_eq!(w.on_failed(500, 500, false), None);
+        }
+        assert_eq!(w.on_failed(500, 500, true), Some(500));
+        // Not passed by the caller (nothing else read either): counted from the start again.
+        for _ in 0..GIVE_UP_AFTER - 1 {
+            assert_eq!(w.on_failed(500, 500, true), None);
+        }
+        // An outage alone never gives a block up.
+        for _ in 0..10 * GIVE_UP_AFTER {
+            assert_eq!(w.on_failed(700, 700, false), None);
+        }
+        // A clean read, or another block, starts the count again.
+        let mut w = LogWindow::new();
+        for _ in 0..GIVE_UP_AFTER - 1 {
+            assert_eq!(w.on_failed(500, 500, true), None);
+        }
+        w.on_ok();
+        assert_eq!(w.on_failed(500, 500, true), None);
+        assert_eq!(w.on_failed(501, 501, true), None);
+        assert_eq!(w.stuck, Some((501, 1)));
+    }
+
+    #[test]
+    fn a_rate_limit_a_lagging_replica_or_no_answer_is_not_a_refusal_of_the_range() {
+        use alloy::transports::{RpcError, TransportErrorKind};
+        let answered = |code: i64, message: &str| -> alloy::transports::TransportError {
+            RpcError::ErrorResp(alloy_json_rpc::ErrorPayload {
+                code,
+                message: message.to_string().into(),
+                data: None,
+            })
+        };
+        for (code, message) in [
+            (-32602, "query returned more than 10000 results"),
+            (-32005, "query returned more than 10000 results"),
+            (-32000, "block range is too wide"),
+            (-32603, "internal error"),
+        ] {
+            assert!(refused_the_range(&answered(code, message)), "{message}");
+        }
+        for (code, message) in [
+            (429, "slow down"),
+            (-32005, "project ID request rate exceeded"),
+            (-32016, "rate limit exceeded"),
+            (-32000, "header not found"),
+            (-32007, "100/second request limit reached"),
+        ] {
+            assert!(!refused_the_range(&answered(code, message)), "{message}");
+        }
+        assert!(!refused_the_range(&TransportErrorKind::custom_str(
+            "error sending request: connection refused"
+        )));
     }
 
     fn mk_log(topics: Vec<B256>, data: Vec<u8>) -> Log {
