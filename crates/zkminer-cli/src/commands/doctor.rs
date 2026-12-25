@@ -197,69 +197,80 @@ fn key_on_disk_warning(
     })
 }
 
+/// What `doctor` says of a secret whose presence could not be told (`why`): the miner refuses Low
+/// workers beside it as beside one it cannot protect.
+#[cfg(any(windows, test))]
+fn unexaminable_secret_finding(file: &Path, why: &str) -> (Level, String) {
+    (
+        Level::Fail,
+        format!(
+            "{} {why}, so it may be there unprotected, and the miner starts no worker while it \
+             cannot be examined (PAGE: SECRETS-UNLABELLED)",
+            file.display()
+        ),
+    )
+}
+
 /// Windows, Low-integrity workers on: what to say of the key file, `.env` and the journal found
 /// without a label that keeps the workers from reading them
-/// (`windows_sandbox::secrets_unlabelled`), given as (file, whether this account can label it).
+/// (`windows_sandbox::secrets_unlabelled`), given as (file, whether this account can label it, or
+/// why it could not be examined).
 #[cfg(any(windows, test))]
-fn secret_label_findings(unlabelled: &[(PathBuf, bool)]) -> Vec<(Level, String)> {
+fn secret_label_findings(unlabelled: &[(PathBuf, Result<bool, String>)]) -> Vec<(Level, String)> {
     unlabelled
         .iter()
-        .map(|(file, labellable)| {
-            if *labellable {
-                (
-                    Level::Info,
-                    format!(
-                        "{} is not labelled yet, or carries an older label: the miner labels \
-                         it closed to its Low-integrity workers when it starts",
-                        file.display()
-                    ),
-                )
-            } else {
-                (
-                    Level::Fail,
-                    format!(
-                        "{} cannot be labelled unreadable to Low-integrity workers by this account \
-                         (it is private to it without the right to change its owner), so the \
-                         miner starts no worker (PAGE: SECRETS-UNLABELLED). As an administrator, \
-                         run `icacls \"{}\" /grant <account>:(WO)`, or make the account its owner",
-                        file.display(),
-                        file.display()
-                    ),
-                )
-            }
+        .map(|(file, labellable)| match labellable {
+            Ok(true) => (
+                Level::Info,
+                format!(
+                    "{} is not labelled yet, or carries an older label: the miner labels it \
+                     closed to its Low-integrity workers when it starts",
+                    file.display()
+                ),
+            ),
+            Ok(false) => (
+                Level::Fail,
+                format!(
+                    "{} cannot be labelled unreadable to Low-integrity workers by this account (it \
+                     is private to it without the right to change its owner), so the miner starts \
+                     no worker (PAGE: SECRETS-UNLABELLED). As an administrator, run `icacls \"{}\" \
+                     /grant <account>:(WO)`, or make the account its owner",
+                    file.display(),
+                    file.display()
+                ),
+            ),
+            Err(why) => unexaminable_secret_finding(file, why),
         })
         .collect()
 }
 
 /// Windows, Low-integrity workers on: what to say of the witness broker's config and key files a
 /// Low worker could read (`windows_sandbox::broker_files_exposed`), given as (file, whether this
-/// account can change its DACL).
+/// account can change its DACL, or why it could not be examined).
 #[cfg(any(windows, test))]
-fn broker_file_findings(exposed: &[(PathBuf, bool)]) -> Vec<(Level, String)> {
+fn broker_file_findings(exposed: &[(PathBuf, Result<bool, String>)]) -> Vec<(Level, String)> {
     exposed
         .iter()
-        .map(|(file, fixable)| {
-            if *fixable {
-                (
-                    Level::Info,
-                    format!(
-                        "{} is readable to Low-integrity workers yet: the miner gives it a DACL \
-                         that grants it to itself and the broker only when it starts",
-                        file.display()
-                    ),
-                )
-            } else {
-                (
-                    Level::Fail,
-                    format!(
-                        "{} is readable to Low-integrity workers, and this account cannot change \
-                         its DACL, so the miner starts no worker (PAGE: SECRETS-UNLABELLED). As \
-                         an administrator, run `icacls \"{}\" /setowner <account>`",
-                        file.display(),
-                        file.display()
-                    ),
-                )
-            }
+        .map(|(file, fixable)| match fixable {
+            Ok(true) => (
+                Level::Info,
+                format!(
+                    "{} is readable to Low-integrity workers yet: the miner gives it a DACL that \
+                     grants it to itself and the broker only when it starts",
+                    file.display()
+                ),
+            ),
+            Ok(false) => (
+                Level::Fail,
+                format!(
+                    "{} is readable to Low-integrity workers, and this account cannot change its \
+                     DACL, so the miner starts no worker (PAGE: SECRETS-UNLABELLED). As an \
+                     administrator, run `icacls \"{}\" /setowner <account>`",
+                    file.display(),
+                    file.display()
+                ),
+            ),
+            Err(why) => unexaminable_secret_finding(file, why),
         })
         .collect()
 }
@@ -2266,10 +2277,14 @@ mod tests {
     fn doctor_fails_a_secret_the_miner_cannot_label() {
         assert!(secret_label_findings(&[]).is_empty());
         let found = secret_label_findings(&[
-            (PathBuf::from(r"C:\keys\miner.key"), false),
-            (PathBuf::from(r"C:\Users\z\.zkminer\.env"), true),
+            (PathBuf::from(r"C:\keys\miner.key"), Ok(false)),
+            (PathBuf::from(r"C:\Users\z\.zkminer\.env"), Ok(true)),
+            (
+                PathBuf::from(r"C:\keys\other.key"),
+                Err("it could not be examined: denied".into()),
+            ),
         ]);
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 3);
         assert_eq!(found[0].0, Level::Fail);
         assert!(
             found[0]
@@ -2280,6 +2295,15 @@ mod tests {
         );
         assert_eq!(found[1].0, Level::Info);
         assert!(found[1].1.contains("labels it"), "{}", found[1].1);
+        // One whose presence could not be told is no missing file: a failure.
+        assert_eq!(found[2].0, Level::Fail);
+        assert!(
+            found[2]
+                .1
+                .contains("other.key it could not be examined: denied"),
+            "{}",
+            found[2].1
+        );
     }
 
     /// Windows, Low-integrity workers: a broker file a Low worker could read is only noted when the
@@ -2288,10 +2312,15 @@ mod tests {
     fn doctor_fails_a_broker_file_the_miner_cannot_close() {
         assert!(broker_file_findings(&[]).is_empty());
         let found = broker_file_findings(&[
-            (PathBuf::from(r"C:\broker\rpc.key"), false),
-            (PathBuf::from(r"C:\Users\z\.zkminer\broker.toml"), true),
+            (PathBuf::from(r"C:\broker\rpc.key"), Ok(false)),
+            (PathBuf::from(r"C:\Users\z\.zkminer\broker.toml"), Ok(true)),
+            (
+                PathBuf::from(r"C:\broker\x.key"),
+                Err("it could not be examined: x".into()),
+            ),
         ]);
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[2].0, Level::Fail);
         assert_eq!(found[0].0, Level::Fail);
         assert!(
             found[0]

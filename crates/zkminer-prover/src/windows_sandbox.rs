@@ -1420,10 +1420,20 @@ fn label_secret(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Whether the secret `path` is there to be protected: `Ok(false)` only for one that is not
+/// (`try_exists`: missing, or below a file), the error for one whose presence could not be told (a
+/// name Windows refuses to look up, a volume that does not answer, a filter's refusal). Such a file
+/// may well be there, unlabelled: it is one that could not be protected, never one skipped.
+fn secret_present(path: &Path) -> Result<bool, String> {
+    path.try_exists()
+        .map_err(|e| format!("it could not be examined: {e}"))
+}
+
 /// [`label_secret`] on each of the key file (if the key comes from one), `<home>/.zkminer/.env`, the
 /// journal and the miner's config file (`config`: its `[chain]` and `[artifacts]` RPC URLs may
 /// carry a provider's key) that exists: those that could not be labelled, in one message with the
-/// remedy. No Low process reads the config: the workers are told what they need by the miner.
+/// remedy, one whose presence could not be told among them ([`secret_present`]). No Low process
+/// reads the config: the workers are told what they need by the miner.
 fn label_secrets(
     key_file: Option<&Path>,
     home: Option<&Path>,
@@ -1436,9 +1446,9 @@ fn label_secrets(
         .chain(env_file.as_deref())
         .chain([journal])
         .chain(config)
-        .filter(|path| path.exists())
         .filter_map(|path| {
-            label_secret(path)
+            secret_present(path)
+                .and_then(|present| if present { label_secret(path) } else { Ok(()) })
                 .err()
                 .map(|e| format!("{} ({e})", path.display()))
         })
@@ -1676,24 +1686,29 @@ fn secrets_labelled() -> Result<(), String> {
 /// For `zkminer doctor`, read only: those of the key file, `<home>/.zkminer/.env`, the journal and
 /// the config file that exist and have no label that keeps Low processes from reading them, each
 /// with whether this account could label it ([`protect_secrets`] does at the miner's start): it
-/// may change the file's label, or, as its owner, its DACL. Nothing is changed.
+/// may change the file's label, or, as its owner, its DACL; or, for one whose presence could not be
+/// told ([`secret_present`]), why. Nothing is changed.
 pub fn secrets_unlabelled(
     key_file: Option<&Path>,
     home: &Path,
     journal: &Path,
     config: Option<&Path>,
-) -> Vec<(PathBuf, bool)> {
+) -> Vec<(PathBuf, Result<bool, String>)> {
     const READ_CONTROL: u32 = 0x0002_0000;
     let env_file = home.join(".zkminer").join(".env");
     key_file
         .into_iter()
         .chain([env_file.as_path(), journal])
         .chain(config)
-        .filter(|path| path.exists() && !has_no_read_up_label(path).unwrap_or(false))
-        .map(|path| {
-            let labellable = open_for(path, WRITE_OWNER).is_ok()
-                || open_for(path, READ_CONTROL | WRITE_DAC).is_ok();
-            (path.to_path_buf(), labellable)
+        .filter_map(|path| {
+            let labellable = match secret_present(path) {
+                Ok(false) => return None,
+                Ok(true) if has_no_read_up_label(path).unwrap_or(false) => return None,
+                Ok(true) => Ok(open_for(path, WRITE_OWNER).is_ok()
+                    || open_for(path, READ_CONTROL | WRITE_DAC).is_ok()),
+                Err(e) => Err(e),
+            };
+            Some((path.to_path_buf(), labellable))
         })
         .collect()
 }
@@ -1791,21 +1806,26 @@ fn own_broker_file_sddl() -> io::Result<(String, String)> {
 
 /// Give each of `files` that exists (the witness broker's config and the key files it names)
 /// [`broker_file_sddl`]'s DACL, through a handle opened for `WRITE_DAC` (this user's own file, or
-/// one it owns), and check that it keeps Low workers out: those it does not, in one message with
-/// the remedy. Nothing is read. With the workers keeping the marker
-/// (`ZKMINER_WORKER_KEEP_MARKER=1`) no DACL can tell them from the miner: said, not refused.
+/// one it owns), and check that it keeps Low workers out: those it does not, and those whose
+/// presence could not be told ([`secret_present`]), in one message with the remedy. Nothing is
+/// read. With the workers keeping the marker (`ZKMINER_WORKER_KEEP_MARKER=1`) no DACL can tell
+/// them from the miner: said, not refused.
 pub fn protect_broker_files(files: &[PathBuf]) -> Result<(), String> {
-    let files: Vec<&PathBuf> = files.iter().filter(|p| p.exists()).collect();
-    if files.is_empty() {
-        return Ok(());
+    let mut failed = Vec::new();
+    let mut present = Vec::new();
+    for path in files {
+        match secret_present(path) {
+            Ok(true) => present.push(path),
+            Ok(false) => {}
+            Err(e) => failed.push(format!("{} ({e})", path.display())),
+        }
     }
-    let (sddl, marker) = match own_broker_file_sddl() {
-        Ok(v) => v,
-        Err(e) => return Err(format!("the witness broker's files: their DACL ({e})")),
-    };
-    let failed: Vec<String> = files
-        .iter()
-        .filter_map(|path| {
+    if !present.is_empty() {
+        let (sddl, marker) = match own_broker_file_sddl() {
+            Ok(v) => v,
+            Err(e) => return Err(format!("the witness broker's files: their DACL ({e})")),
+        };
+        failed.extend(present.iter().filter_map(|path| {
             let set = Descriptor::from_sddl(&sddl).and_then(|d| {
                 let file = open_for(path, READ_CONTROL_RIGHT | WRITE_DAC)?;
                 set_dacl(file.as_raw_handle(), d.0)
@@ -1816,13 +1836,13 @@ pub fn protect_broker_files(files: &[PathBuf]) -> Result<(), String> {
                 (Ok(false), Ok(())) => Some(format!("{} (the DACL did not take)", path.display())),
                 (Err(e), _) => Some(format!("{} ({e})", path.display())),
             }
-        })
-        .collect();
-    if std::env::var_os("ZKMINER_WORKER_KEEP_MARKER").is_some_and(|v| v == "1") {
-        tracing::warn!(
-            "ZKMINER_WORKER_KEEP_MARKER=1: the workers hold the marker group, so the witness \
-             broker's config and key files are readable to a Low worker"
-        );
+        }));
+        if std::env::var_os("ZKMINER_WORKER_KEEP_MARKER").is_some_and(|v| v == "1") {
+            tracing::warn!(
+                "ZKMINER_WORKER_KEEP_MARKER=1: the workers hold the marker group, so the witness \
+                 broker's config and key files are readable to a Low worker"
+            );
+        }
     }
     if failed.is_empty() {
         return Ok(());
@@ -1843,23 +1863,23 @@ pub fn protect_broker_files(files: &[PathBuf]) -> Result<(), String> {
 
 /// For `zkminer doctor`, read only: those of `files` (the broker's config and key files) that
 /// exist and that a Low worker could read, each with whether this account could fix it
-/// ([`protect_broker_files`] does at the miner's start): it may change the file's DACL.
-pub fn broker_files_exposed(files: &[PathBuf]) -> Vec<(PathBuf, bool)> {
-    let Ok(marker) = zkminer_prover_protocol::logon::marker_sid() else {
-        return files
-            .iter()
-            .filter(|p| p.exists())
-            .map(|p| (p.clone(), false))
-            .collect();
-    };
+/// ([`protect_broker_files`] does at the miner's start): it may change the file's DACL; or, for one
+/// whose presence could not be told ([`secret_present`]), why.
+pub fn broker_files_exposed(files: &[PathBuf]) -> Vec<(PathBuf, Result<bool, String>)> {
+    let marker = zkminer_prover_protocol::logon::marker_sid().ok();
     files
         .iter()
-        .filter(|p| p.exists() && !broker_file_kept(p, &marker).unwrap_or(false))
-        .map(|p| {
-            (
-                p.clone(),
-                open_for(p, READ_CONTROL_RIGHT | WRITE_DAC).is_ok(),
-            )
+        .filter_map(|p| {
+            let fixable = match (secret_present(p), &marker) {
+                (Ok(false), _) => return None,
+                (Err(e), _) => Err(e),
+                (Ok(true), None) => Ok(false),
+                (Ok(true), Some(marker)) if broker_file_kept(p, marker).unwrap_or(false) => {
+                    return None
+                }
+                (Ok(true), Some(_)) => Ok(open_for(p, READ_CONTROL_RIGHT | WRITE_DAC).is_ok()),
+            };
+            Some((p.clone(), fixable))
         })
         .collect()
 }
@@ -3593,7 +3613,7 @@ mod tests {
         let out = read_all(&mut child);
         let status = child.wait().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(before, vec![(config, true), (key, true)]);
+        assert_eq!(before, vec![(config, Ok(true)), (key, Ok(true))]);
         assert_eq!(protected, Ok(()));
         assert!(after.is_empty(), "{after:?}");
         assert_eq!(readable.map_err(|e| e.raw_os_error()), Ok(true));
@@ -3670,7 +3690,7 @@ mod tests {
         assert_eq!(after, private, "the DACL was not put back");
         assert_eq!(
             before,
-            vec![(key.clone(), true)],
+            vec![(key.clone(), Ok(true))],
             "doctor: labellable as its owner"
         );
         assert!(unlabelled_after.is_empty(), "{unlabelled_after:?}");
@@ -3712,7 +3732,46 @@ mod tests {
                 && why.contains("(WO)"),
             "{why}"
         );
-        assert_eq!(unlabelled, vec![(key, false)]);
+        assert_eq!(unlabelled, vec![(key, Ok(false))]);
+    }
+
+    /// A secret whose presence cannot be told is not taken for one that is not there: a path below
+    /// a file is missing (skipped, as before), but one Windows refuses to look up (a name longer
+    /// than a component may be: error 123) may be a file there, unlabelled, and refuses Low
+    /// workers, for the key file and `.env` as for the broker's files, and `doctor` names it.
+    #[test]
+    fn a_secret_that_cannot_be_examined_is_not_taken_for_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let journal = dir.path().join("job_journal.json");
+        let below_a_file = file.join("key");
+        let unexaminable = dir.path().join("k".repeat(300));
+        assert_eq!(
+            label_secrets(Some(&below_a_file), None, &journal, None),
+            Ok(())
+        );
+        assert_eq!(
+            protect_broker_files(std::slice::from_ref(&below_a_file)),
+            Ok(())
+        );
+        assert!(secrets_unlabelled(Some(&below_a_file), dir.path(), &journal, None).is_empty());
+        assert!(broker_files_exposed(std::slice::from_ref(&below_a_file)).is_empty());
+
+        let why = label_secrets(Some(&unexaminable), None, &journal, None).unwrap_err();
+        assert!(
+            why.contains("could not be examined") && why.contains("no worker is started"),
+            "{why}"
+        );
+        let why = protect_broker_files(std::slice::from_ref(&unexaminable)).unwrap_err();
+        assert!(why.contains("could not be examined"), "{why}");
+        let doctor = secrets_unlabelled(Some(&unexaminable), dir.path(), &journal, None);
+        assert!(
+            matches!(&doctor[..], [(p, Err(e))] if *p == unexaminable && e.contains("examined")),
+            "{doctor:?}"
+        );
+        let doctor = broker_files_exposed(std::slice::from_ref(&unexaminable));
+        assert!(matches!(&doctor[..], [(_, Err(_))]), "{doctor:?}");
     }
 
     /// PowerShell's command histories are labelled unreadable to Low processes (never read), and a
