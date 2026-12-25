@@ -63,28 +63,22 @@ fn main() {
 /// Workers that run requester guests are confined: before the first command that carries a
 /// requester's ELF (`Execute`, `Prove`, `ProgramId`), the worker confines itself, its threads and
 /// everything it starts, for the rest of its life (`zkminer_witness_sandbox::confine`: no socket of
-/// any kind, Landlock to the system's files and its own directory, no reaching other processes), as
+/// any kind, Landlock to the system's files and what a release ships beside this binary (never its
+/// directory as a whole, which beside the miner holds the key), no reaching other processes), as
 /// the risc0 and SP1 workers do. This worker parses no ELF yet (it declines all three), so this only
 /// keeps it so when it does. It has nothing to download.
 ///
 /// An error means the command must not run: the caller answers it with that.
 #[cfg(target_os = "linux")]
 fn confine() -> Result<(), String> {
-    use zkminer_witness_sandbox::confine::{self, Confinement, Rights, Sockets};
+    use zkminer_witness_sandbox::confine::{self, Confinement, Sockets};
     if confine::report().is_some() {
         // Confined already: the sockets and the filesystems within reach, again.
         return confine::recheck().map_err(|e| e.to_string());
     }
     let mut c = Confinement::with_system(Sockets::None);
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(std::path::PathBuf::from))
-    {
-        c.allow(dir, Rights::READ);
-    }
-    for dir in confine::library_path_dirs() {
-        c.allow(dir, Rights::READ);
-    }
+    c.allow_own_dir();
+    c.allow_library_dirs();
     let report = confine::confine_all_threads(&c).map_err(|e| e.to_string())?;
     tracing::info!("worker confined: {report}");
     Ok(())

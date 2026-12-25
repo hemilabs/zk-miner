@@ -6,7 +6,9 @@
 //!
 //! - no socket of any kind, Unix ones included (the CUDA driver's own listener, which it opens at
 //!   `cuInit`, is opened first and can accept nothing);
-//! - read access to the system's files, this binary's directory, `LD_LIBRARY_PATH`, the
+//! - read access to the system's files, to what a release ships beside this binary (the workers,
+//!   `zkminer-rocm/`, `zkminer-intel/`, shared libraries: never its directory as a whole, which
+//!   beside the miner is the one that holds the key), to `LD_LIBRARY_PATH`, the
 //!   `risc0-groth16` component (`RISC0_HOME`, `RISC0_GROTH16_DIR`) and, for CUDA, the driver's JIT
 //!   cache; write access to a private temporary directory (`TMPDIR`, made at startup by [`prepare`]),
 //!   to its own proofs' segment directory (`crate::segments`: its witness proofs' segments go inside
@@ -117,15 +119,11 @@ mod imp {
 
     fn policy(tmp: &std::path::Path) -> Confinement {
         let mut c = Confinement::with_system(Sockets::None);
-        if let Some(dir) = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(PathBuf::from))
-        {
-            c.allow(dir, Rights::READ);
-        }
-        for dir in confine::library_path_dirs() {
-            c.allow(dir, Rights::READ);
-        }
+        // Of its own directory only what a release ships beside a worker (the GPU runtimes it
+        // loads from there), and no library directory that would hand over the rest: installed
+        // beside the miner, that directory holds the key file, the config and the lock journal.
+        c.allow_own_dir();
+        c.allow_library_dirs();
         c.allow(tmp, Rights::WRITE);
         // Its proofs' segment files (segments.rs), made at startup.
         if let Some(dir) = crate::segments::dir() {
@@ -236,6 +234,40 @@ mod imp {
                     tracing::warn!("cuInit failed before confinement: {rc}");
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The directory this worker is in is never granted, whole or for listing, and neither is
+        /// one above it: only entries of it, and only those a release ships beside a worker. In
+        /// `~/.zkminer`, beside the miner, the key file is then out of reach.
+        #[test]
+        fn the_workers_own_directory_is_not_granted() {
+            let tmp =
+                std::env::temp_dir().join(format!("zkminer-r0-policy-{}", std::process::id()));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let dir = exe.parent().unwrap();
+            let c = policy(&tmp);
+            assert!(c.rules().iter().any(|(p, _)| p == &exe));
+            for (path, rights) in c.rules() {
+                assert!(
+                    !dir.starts_with(path),
+                    "the rule on {} ({rights:?}) reaches this worker's directory",
+                    path.display()
+                );
+                if path.parent() == Some(dir) && path != &exe {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    assert!(
+                        !zkminer_witness_sandbox::reach::is_miner_state(&name),
+                        "{name}"
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
         }
     }
 }

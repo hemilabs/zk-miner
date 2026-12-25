@@ -13,8 +13,11 @@
 //!   names with [`Rights::READ`], execute only what it names with [`Rights::EXEC`] (and the dynamic
 //!   loader), write only below what it names with [`Rights::WRITE`] (its private temporary
 //!   directory, GPU caches it needs, `/dev/shm` where needed), open only the device nodes it names
-//!   with [`Rights::DEVICE`]. Anything else, the user's home first of all (dotfiles, `~/.config`,
-//!   `~/.zkminer`, the provers, keys), is out of reach, for reading and writing alike, and so are
+//!   with [`Rights::DEVICE`]. Of the directory its executable is in it reads only what a release
+//!   ships beside a worker ([`Confinement::allow_own_dir`]), never the directory as a whole: a
+//!   worker may be installed beside the miner, in the directory that holds the key. Anything else,
+//!   the user's home first of all (dotfiles, `~/.config`, `~/.zkminer` with the key file, the
+//!   config and the lock journal), is out of reach, for reading and writing alike, and so are
 //!   the miner's files and the host's secrets in `/etc` ([`ETC_DENIED`]). TCP bind and connect are
 //!   refused by Landlock too;
 //! - **other processes**: no signal to, and no `ptrace`-class access (`/proc/<pid>/mem`, `environ`,
@@ -48,6 +51,7 @@ use landlock::{
 };
 
 pub use crate::netdeny::{OpenSocket, Sockets};
+use crate::reach::{self, EntryKind, LibraryDir};
 use crate::restrict::{landlock_abi, thread_count, MIN_LANDLOCK_ABI};
 use crate::{localfs, netdeny, SandboxError};
 
@@ -189,6 +193,59 @@ impl Confinement {
     /// can be reached through it then either).
     pub fn allow(&mut self, path: impl Into<PathBuf>, rights: Rights) -> &mut Self {
         self.rules.push((path.into(), rights));
+        self
+    }
+
+    /// Reading what a release ships beside a program in `dir` ([`program_dir_read_paths`]), and
+    /// nothing else of `dir`: not the directory as a whole, and not the list of its names.
+    pub fn allow_program_dir(&mut self, dir: &Path) -> &mut Self {
+        for path in program_dir_read_paths(dir) {
+            self.allow(path, Rights::READ);
+        }
+        self
+    }
+
+    /// Reading this process's executable and what a release ships beside it
+    /// ([`Confinement::allow_program_dir`] of the directory it is in). Never that directory as a
+    /// whole: a worker installed beside the miner (`~/.zkminer/zkminer-prove-sp1`) would read the
+    /// key file, the config and the lock journal with it.
+    pub fn allow_own_dir(&mut self) -> &mut Self {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                self.allow_program_dir(dir);
+            }
+            self.allow(exe, Rights::READ);
+        }
+        self
+    }
+
+    /// Reading the directories of `LD_LIBRARY_PATH` ([`library_path_dirs`]), which a GPU runtime
+    /// loads libraries from: each whole, but one that is this executable's directory or holds it,
+    /// or is or holds the miner's state directory (`~/.zkminer`, so the home directory too), which
+    /// is granted like the executable's own ([`reach::library_dir_rule`]). An SP1 worker puts its
+    /// own directory there for its server's CUDA runtime.
+    pub fn allow_library_dirs(&mut self) -> &mut Self {
+        let real = |p: PathBuf| std::fs::canonicalize(p).ok();
+        let own_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .and_then(real);
+        let home = std::env::home_dir().and_then(real);
+        for dir in library_path_dirs() {
+            // With its links resolved, as the kernel sees what a rule on it reaches. One that does
+            // not exist grants nothing.
+            let Some(dir) = real(dir) else {
+                continue;
+            };
+            match reach::library_dir_rule(&dir, own_dir.as_deref(), home.as_deref()) {
+                LibraryDir::Whole => {
+                    self.allow(dir, Rights::READ);
+                }
+                LibraryDir::Entries => {
+                    self.allow_program_dir(&dir);
+                }
+            }
+        }
         self
     }
 
@@ -756,6 +813,41 @@ fn read_paths_without(dir: &Path, denied: &[Vec<&str>], out: &mut Vec<PathBuf>) 
     }
 }
 
+/// What a confined process may read of `dir`, the directory a program of a release is in: its
+/// entries that a release ships beside a worker ([`reach::ships_beside_a_worker`]: the worker
+/// binaries, `sp1-gpu-server*` and their `-lib` directories, `zkminer-rocm/`, `zkminer-intel/`,
+/// `cuda12/`, shared libraries and their licence files), each a file or a directory of its own
+/// (a directory with everything below it). Nothing else: no file of the miner's state, whatever
+/// the directory is, and no symbolic link (what one points to is read where a rule grants that:
+/// the release's `sp1-gpu-server-sycl-lib` points into `zkminer-intel/`, which is granted). As
+/// with [`etc_read_paths`], an entry put there after the rules are applied cannot be read.
+pub fn program_dir_read_paths(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        // Not listable: nothing of it is granted.
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return false;
+            };
+            // The entry itself, as `lstat` sees it: never what a link points to.
+            let kind = match entry.file_type() {
+                Ok(t) if t.is_symlink() => EntryKind::Symlink,
+                Ok(t) if t.is_dir() => EntryKind::Dir,
+                Ok(t) if t.is_file() => EntryKind::File,
+                _ => EntryKind::Other,
+            };
+            reach::ships_beside_a_worker(name, kind)
+        })
+        .map(|entry| entry.path())
+        .collect();
+    out.sort();
+    out
+}
+
 /// The dynamic loader, which the kernel opens for execution with every dynamically linked program.
 pub fn loader_paths() -> Vec<PathBuf> {
     #[cfg(target_arch = "x86_64")]
@@ -955,6 +1047,86 @@ mod tests {
         }
         assert!(!denied("ld.so.cache"));
         assert!(!denied("OpenCL/vendors/nvidia.icd"));
+    }
+
+    /// A worker beside the miner in `~/.zkminer`: it reads what a release ships beside a worker
+    /// and nothing of the miner's there, not the key, the config, `.env`, the journal or the logs,
+    /// and not through a link either.
+    #[test]
+    fn a_program_directory_is_granted_without_the_miners_state() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".zkminer");
+        for f in [
+            "zkminer",
+            "zkminer-prove-sp1",
+            "zkminer-prove-risc0-cpu",
+            "zkminer-witness-broker",
+            "sp1-gpu-server",
+            "libcudart.so.12",
+            "libcudart.so.12.LICENSE.txt",
+            "zkminer-intel/lib/libsycl.so.8",
+            "zkminer-rocm/lib/libamdhip64.so.7",
+            "sp1-gpu-server-hip-lib/libamdhip64.so.7",
+            "key",
+            "config.toml",
+            ".env",
+            "job_journal.json",
+            "slash_latch.json",
+            "miner.lock",
+            "logs/zkminer.log",
+            "pq-seals/1",
+            "provers/zkminer-prove-risc0-cuda",
+        ] {
+            touch(&dir.join(f));
+        }
+        // The release's link into the Intel runtime, and links to the key under shipped names.
+        std::os::unix::fs::symlink("zkminer-intel/lib", dir.join("sp1-gpu-server-sycl-lib"))
+            .unwrap();
+        std::os::unix::fs::symlink(dir.join("key"), dir.join("libkey.so")).unwrap();
+        std::os::unix::fs::symlink(home.path(), dir.join("cuda12")).unwrap();
+        let mut got: Vec<String> = program_dir_read_paths(&dir)
+            .iter()
+            .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned())
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "libcudart.so.12",
+                "libcudart.so.12.LICENSE.txt",
+                "sp1-gpu-server",
+                "sp1-gpu-server-hip-lib",
+                "zkminer-intel",
+                "zkminer-prove-risc0-cpu",
+                "zkminer-prove-sp1",
+                "zkminer-rocm",
+            ]
+        );
+        // A directory that cannot be listed, or is not there, grants nothing.
+        assert!(program_dir_read_paths(&dir.join("absent")).is_empty());
+        let mut c = Confinement::new(Sockets::None);
+        c.allow_program_dir(&dir);
+        assert!(c.rules().iter().all(|(p, r)| *r == Rights::READ
+            && p != &dir
+            && !reach::is_miner_state(&p.file_name().unwrap().to_string_lossy())));
+        assert_eq!(c.rules().len(), 8);
+    }
+
+    /// This process's own directory is never a rule, only entries of it and the executable.
+    #[test]
+    fn the_executables_directory_is_not_granted_whole() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        let mut c = Confinement::new(Sockets::None);
+        c.allow_own_dir();
+        assert!(c
+            .rules()
+            .iter()
+            .any(|(p, r)| p == &exe && *r == Rights::READ));
+        for (path, _) in c.rules() {
+            assert!(path != dir && !dir.starts_with(path), "{}", path.display());
+            assert_eq!(path.parent(), Some(dir), "{}", path.display());
+        }
     }
 
     /// The rules of every inline worker: no grant on `/etc` itself or the miner's files there, only

@@ -7,7 +7,9 @@
 //! Unix stream and seqpacket pairs, which the SDK's tokio runtime and Rust's `Command` make, and
 //! which connect only their two ends). A worker that only measures ([`crate::sp1_measure_only`])
 //! keeps no socket. A proving worker first starts its server and connects to it (`build_prover`),
-//! then confines itself keeping that one connection and nothing else. Files: read the system's, this binary's directory,
+//! then confines itself keeping that one connection and nothing else. Files: read the system's, what
+//! a release ships beside this binary (the server builds and their libraries: never its directory
+//! as a whole, which beside the miner is the one that holds the key),
 //! `LD_LIBRARY_PATH` and `~/.sp1`; write only its private temporary directory (`TMPDIR`, made at
 //! startup by [`prepare`], where the SDK's executor puts its runner, which it may also execute).
 //! Nothing in `/dev/shm`: SP1's executor shares the guest's memory and trace ring with its runner
@@ -422,15 +424,12 @@ mod imp {
 
     /// What the worker and its server both need.
     fn common_rules(c: &mut Confinement, tmp: &Path) {
-        if let Some(dir) = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(PathBuf::from))
-        {
-            c.allow(dir, Rights::READ);
-        }
-        for dir in confine::library_path_dirs() {
-            c.allow(dir, Rights::READ);
-        }
+        // Of this binary's directory only what a release ships beside a worker (the server's CUDA
+        // runtime, the HIP and SYCL builds' libraries), and no library directory that would hand
+        // over the rest: `main` puts this directory on the server's library path, and installed
+        // beside the miner it holds the key file, the config and the lock journal.
+        c.allow_own_dir();
+        c.allow_library_dirs();
         // The SDK's executor extracts its runner here and runs it. (It shares the guest's memory
         // image and trace ring with the runner through file descriptors, which need no path.)
         c.allow(tmp, Rights::WRITE | Rights::EXEC);
@@ -497,8 +496,9 @@ mod imp {
         if let Some(dir) = queue.filter(|dir| !reaches_dev_shm(dir)) {
             c.allow(dir, Rights::WRITE);
         }
+        // What is shipped beside the server (its `-lib` directory), as for the worker's own.
         if let Some(dir) = real.parent() {
-            c.allow(dir, Rights::READ);
+            c.allow_program_dir(dir);
         }
         c.allow_gpu_devices();
         if crate::warmup::server_name().ends_with("-hip") {
@@ -660,6 +660,41 @@ mod imp {
                             *rights == Rights::LIST && path == Path::new("/dev"),
                             "the {what}'s rule on {} ({rights:?}) reaches /dev/shm",
                             path.display()
+                        );
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        /// Neither the worker nor its server is granted the directory this binary is in, whole or
+        /// for listing, nor one above it: only entries of it that a release ships beside a worker.
+        /// In `~/.zkminer`, beside the miner, the key file is then out of their reach.
+        #[test]
+        fn the_workers_own_directory_is_not_granted() {
+            let tmp =
+                std::env::temp_dir().join(format!("zkminer-sp1-owndir-{}", std::process::id()));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let dir = exe.parent().unwrap();
+            for (what, c) in [
+                ("measuring worker", worker_policy(&tmp, false, None)),
+                ("proving worker", worker_policy(&tmp, true, None)),
+                // A server installed beside the worker.
+                ("server", server_policy(&exe, &tmp, &tmp, None)),
+            ] {
+                assert!(c.rules().iter().any(|(p, _)| p == &exe), "{what}");
+                for (path, rights) in c.rules() {
+                    assert!(
+                        !dir.starts_with(path),
+                        "the {what}'s rule on {} ({rights:?}) reaches this binary's directory",
+                        path.display()
+                    );
+                    if path.parent() == Some(dir) && path != &exe {
+                        let name = path.file_name().unwrap().to_string_lossy();
+                        assert!(
+                            !zkminer_witness_sandbox::reach::is_miner_state(&name),
+                            "{what}: {name}"
                         );
                     }
                 }

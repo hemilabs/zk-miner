@@ -44,31 +44,50 @@
 //!   systemd manager (`systemctl [--user] show --property=Delegate`) and fails with
 //!   [`SandboxError::NotDelegated`] otherwise, before changing anything.
 
-#![cfg(target_os = "linux")]
+// Linux only. Elsewhere the crate is empty, but for its own unit tests: the modules without a
+// `cfg` below hold the decisions that need no Linux call, so that they are tested on every host.
+#![cfg(any(target_os = "linux", test))]
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
 mod caps;
+#[cfg(target_os = "linux")]
 mod cgroup;
+#[cfg(target_os = "linux")]
 pub mod confine;
+#[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod confine_probe;
+#[cfg(target_os = "linux")]
 pub mod localfs;
+#[cfg(target_os = "linux")]
 pub mod netdeny;
+#[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod probe;
+pub mod reach;
+#[cfg(target_os = "linux")]
 mod restrict;
+#[cfg(target_os = "linux")]
 mod selftest;
+#[cfg(target_os = "linux")]
 mod spawn;
+#[cfg(target_os = "linux")]
 pub mod supervise;
 
+#[cfg(target_os = "linux")]
 pub use caps::{capabilities_cleared, drop_all_capabilities};
+#[cfg(target_os = "linux")]
 pub use cgroup::{delegated_root, delegation_status, own_systemd_unit, Cgroup, SystemdUnit};
+#[cfg(target_os = "linux")]
 pub use restrict::{
     landlock_abi, restrict_self, seal_socket_creation, set_socket_option, SocketOption,
     BROKER_SOCKET_OPTION, MIN_LANDLOCK_ABI, REFUSED_SOCKET_OPTIONS, SOCKET_TIMEOUT_OPTIONS,
 };
+#[cfg(target_os = "linux")]
 pub use selftest::{self_test, self_test_profile};
+#[cfg(target_os = "linux")]
 pub use spawn::{cgroup_procs_fd, join_cgroup_in_child, prepare_command};
 
 /// Which mode the operator configured (`[witness] sandbox_mode`).
