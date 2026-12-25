@@ -19269,12 +19269,20 @@ impl WorkerPool {
                 // charge. Then the card's figure is not raised (it covered this job), and the
                 // operator is told the host itself is short. Otherwise the figure did not cover the
                 // job: raise it. Never a reason to excuse the attempt: a worker can hold commit
-                // where the miner does not see it.
+                // where the miner does not see it. And only on what the miner saw itself (free
+                // commit at the low-water mark, or the kernel's OOM kill): an exit code beside free
+                // commit merely under what the proof still had to take spares the card and
+                // teaches it nothing, as the worker chose the code.
                 let foreign = low_water.foreign_shortage();
                 if foreign {
                     note_host_commit_short(key, low_water.lowest());
                 }
-                if !(foreign && self.stayed_within_charge(key, po2, want, &low_water)) {
+                let seen_short = !cfg!(windows)
+                    || low_water
+                        .lowest()
+                        .is_some_and(|l| l <= crate::memory::HOST_SHORT_LOW_WATER_BYTES);
+                if seen_short && !(foreign && self.stayed_within_charge(key, po2, want, &low_water))
+                {
                     self.raise_learned_after_shortage(key, po2);
                 }
                 Self::mark_slot_dead(&mut slot, entry);
@@ -30160,7 +30168,7 @@ mod learned_host_peak_tests {
         let calls: Vec<usize> = src.match_indices(raise).map(|(i, _)| i).collect();
         assert_eq!(calls.len(), 2, "one raise per shortage path");
         let gates = [
-            "if !(foreign && self.stayed_within_charge(key, po2, want, &low_water)) {",
+            "if seen_short && !(foreign && self.stayed_within_charge(key, po2, want, &low_water))",
             "if !self.stayed_within_charge(key, po2, want, &low_water) {",
         ];
         for (at, gate) in calls.into_iter().zip(gates) {
