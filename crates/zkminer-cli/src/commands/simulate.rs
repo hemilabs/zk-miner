@@ -2789,7 +2789,8 @@ mod tests {
             "at (https://host:8545/…) down"
         );
         assert_eq!(redact_urls("https://host#SECRET"), "https://host/…");
-        // A password with an unencoded `/`, `?` or `#`: nothing of the userinfo is shown.
+        // A password with an unencoded `/`, `?` or `#`: nothing of the userinfo is shown, nor a
+        // host (which of the two parts is the host is ambiguous: see redact_urls).
         for url in [
             "https://alice:pa/ss@rpc.example/v1",
             "https://alice:pa?ss@rpc.example",
@@ -2798,7 +2799,7 @@ mod tests {
             let out = redact_urls(&format!("at {url} down"));
             assert!(!out.contains("alice") && !out.contains("pa"), "{out}");
             assert!(
-                out.starts_with("at https://rpc.example") && out.ends_with("/… down"),
+                out.starts_with("at https://…") && out.ends_with("/… down"),
                 "{out}"
             );
         }

@@ -90,7 +90,17 @@ pub fn redact_urls(text: &str) -> String {
         let host_start = span.rfind('@').map_or(0, |p| p + 1);
         let tail = &span[host_start..];
         let authority_end = host_start + tail.find(['/', '?', '#']).unwrap_or(tail.len());
-        let host = &span[host_start..authority_end];
+        // An `@` after a `/`, `?` or `#` makes the host ambiguous: a password with an unencoded
+        // `/`, or a path that only looks like userinfo (`https://a.example/x@b.example/`, whose
+        // host is `a.example`). Showing the part after the `@` would let a requester's URI pass
+        // for another host's, and showing the part before it could show a password: neither is
+        // shown.
+        let ambiguous = host_start > 0 && span[..host_start - 1].contains(['/', '?', '#']);
+        let host = if ambiguous {
+            "…"
+        } else {
+            &span[host_start..authority_end]
+        };
         out.push_str(&rest[..scheme_start]);
         if scheme_start == i {
             // No scheme letters: not a URL, keep the text as it is.
@@ -2005,6 +2015,11 @@ mod security_tests {
             "at http://[::1]:8545/… down"
         );
         assert_eq!(redact_urls("no url here :// odd"), "no url here :// odd");
+        // A path that only looks like userinfo shows no host rather than the wrong one.
+        assert_eq!(
+            redact_urls("at https://attacker.example/x@trusted.example/y down"),
+            "at https://…/… down"
+        );
     }
 
     #[test]
