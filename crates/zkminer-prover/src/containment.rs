@@ -281,8 +281,13 @@ impl Prepared {
 }
 
 /// Before a worker is spawned: the reaper and the mount watch running (an error means no worker may
-/// start), and, below a delegated root, a cgroup of its own with `memory_max` as its ceiling.
+/// start), and, below a delegated root, a cgroup of its own with `memory_max` as its ceiling. No
+/// worker at all while a secret of the miner lies where a worker's confinement lets it read (the
+/// miner's start-up check, `PAGE: SECRETS-IN-WORKER-REACH`): every worker runs guests.
 pub(crate) fn prepare(memory_max: Option<u64>) -> Result<Option<Prepared>, String> {
+    if let Some(why) = zkminer_witness_sandbox::confine::guest_workers_refused() {
+        return Err(why);
+    }
     ensure_reaper()?;
     start_mount_watch()?;
     let Some(root) = delegated_root() else {
