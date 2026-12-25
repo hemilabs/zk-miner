@@ -923,21 +923,11 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join(".zkminer")
             .join("logs");
-        // The directory first: the builder prunes old files before it creates the directory, and on
-        // a fresh install (no ~/.zkminer/logs yet) its read_dir failure went to stderr as "Error
-        // reading the log directory/files: No such file or directory", ahead of the real outcome
-        // (W10-DOC). A failure here is left to the builder, which reports its own.
-        let _ = std::fs::create_dir_all(&log_dir);
-        // Cap log retention so a submitter who floods log-worthy events (bad jobs, rejected URIs,
-        // failed proofs) cannot fill the operator's disk via unbounded daily files. Keep ~2 weeks
-        // of daily logs; fall back to the simple appender if the builder errors.
-        let file_appender = tracing_appender::rolling::Builder::new()
-            .rotation(tracing_appender::rolling::Rotation::DAILY)
-            .filename_prefix("zkminer.log")
-            .max_log_files(14)
-            .build(&log_dir)
-            .unwrap_or_else(|_| tracing_appender::rolling::daily(&log_dir, "zkminer.log"));
-        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+        // Two weeks of daily files, so a submitter who floods log-worthy events (bad jobs, rejected
+        // URIs, failed proofs) cannot fill the operator's disk. A file that cannot be opened stops
+        // nothing: it is paged below and tried again (`logging::LogFile`).
+        let (log_file, log_unopened) = logging::LogFile::open(&log_dir);
+        let (non_blocking, guard) = tracing_appender::non_blocking(log_file);
         // Kept until the process exits, so the non-blocking writer flushes then.
         logging::keep_file_guard(guard);
 
@@ -955,7 +945,7 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
         tracing_subscriber::registry()
             .with(
                 tracing_subscriber::fmt::layer()
-                    .with_writer(logging::RedactingMake(non_blocking))
+                    .with_writer(logging::RedactingMake(non_blocking.clone()))
                     .with_target(false)
                     .with_ansi(false)
                     .with_filter(logging::writer_filter(&filter)),
@@ -966,10 +956,18 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             // And to `pages.log` and the event log (review 6 D1), except a mock run's.
             .with(
                 matches!(cli.command, Commands::Run { mock: false, .. }).then(|| {
-                    logging::PageSink::new(log_dir.clone()).with_filter(logging::page_filter())
+                    logging::PageSink::new(log_dir.clone(), Some(non_blocking))
+                        .with_filter(logging::page_filter())
                 }),
             )
             .init();
+        // On the dashboard's banner (and in pages.log): its lines are kept nowhere else.
+        if let Some(why) = log_unopened {
+            tracing::error!(
+                "{}",
+                logging::log_file_unwritable_page(&log_dir, &why, "the log is not kept")
+            );
+        }
     } else {
         // Worker (guest) output is counted, not shown, unless ZKMINER_WORKER_OUTPUT=stderr: a
         // service wrapper keeps stderr in a file nothing bounds while the miner runs (review 7 LD-2).

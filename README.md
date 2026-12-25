@@ -1758,7 +1758,13 @@ Worth knowing:
   lock is at risk. The dashboard shows them; headless, they go to stderr. Either way `zkminer
   run` also keeps its log in `~/.zkminer/logs/zkminer.log.<date>` (a file per UTC day, two weeks; worker output
   stays out of it) and every page in `~/.zkminer/logs/pages.log` (1 MB and one `.1`), with URLs
-  cut to their host in both (an RPC URL's key never reaches a file). A page is a log line whose
+  cut to their host in both (an RPC URL's key never reaches a file). Neither stops the miner when
+  it cannot be written: a log file that cannot be opened (another program holds today's file
+  open, the folder is not writable) is paged (`LOG-FILE-UNWRITABLE`) and tried again every
+  minute; a page `pages.log` cannot take is marked in the log file, raises one
+  `PAGE: PAGES-UNWRITABLE`, and the next page written there follows a `PAGES-LOST` line that says
+  how many it missed; a `pages.log` a reader holds open is not rotated but appended to, up to
+  4 MB, until it can be. A page is a log line whose
   message starts with `PAGE`, right after the timestamp and the `WARN` or `ERROR` level. A log
   line may also quote what a worker or an RPC sent, and that text can hold the words `PAGE:`.
   Every log event is written as one line (a line break or other control character inside it

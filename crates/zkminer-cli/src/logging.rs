@@ -6,6 +6,7 @@
 //! sends each `PAGE:` line to [`PageSink`]:
 //! - `~/.zkminer/logs/pages.log`, one timestamped line per page, capped at [`PAGES_CAP`] with one
 //!   `.1` generation, which `zkminer status` reads (and exits 2 on while one is unacknowledged);
+//!   a page it cannot get is never dropped unsaid ([`append_page`], [`PageSink`]);
 //! - on Windows, the Application event log (source `zkminer`, an event id per page code, at most
 //!   once per code every [`EVENT_EVERY`]), where Event Viewer, a Task Scheduler trigger or a
 //!   monitoring agent sees it.
@@ -24,9 +25,18 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The most `pages.log` holds before it is moved to `pages.log.1` (and the old `.1` dropped).
 pub const PAGES_CAP: u64 = 1024 * 1024;
+
+/// How long a log file that could not be opened is left before it is tried again ([`LogFile`]).
+const LOG_RETRY_EVERY: Duration = Duration::from_secs(60);
+
+/// How often [`PageSink`] looks whether pages could not be written to `pages.log`, to page that
+/// once ([`Unwritten::page_due`]).
+const PAGE_FILE_LOOK_EVERY: Duration = Duration::from_secs(10);
 
 /// How often one page code reaches the event log at most.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -132,6 +142,8 @@ pub fn event_id(code: &str) -> u32 {
         "BACKEND-UNAVAILABLE" => 155,
         "SETUP-FAILING" => 156,
         "SEGMENT-DISK-UNREADABLE" => 157,
+        "PAGES-UNWRITABLE" => 158,
+        "LOG-FILE-UNWRITABLE" => 159,
         // Key copies.
         "KEY-FILE-READABLE" => 160,
         "SECRETS-IN-SNAPSHOT" => 161,
@@ -143,22 +155,63 @@ pub fn event_id(code: &str) -> u32 {
 }
 
 /// Append `line` to `pages.log` in `dir` (made if missing), first moving a file that `line` would
-/// take past `cap` bytes to `pages.log.1`.
+/// take past `cap` bytes to `pages.log.1`. A move that fails (a reader holds the file open without
+/// delete sharing, as Python's `open()` does: measured) loses no page: the file is appended to
+/// past `cap` meanwhile, up to four times it, and the move is tried again with every page; only a
+/// page that would take it past that is refused, and its caller says so ([`PageSink`]).
 pub fn append_page(dir: &Path, line: &str, cap: u64) -> std::io::Result<()> {
+    append_page_with(dir, line, cap, cap.saturating_mul(4), |from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+/// [`append_page`] with the hard cap `hard_cap` and the move `rename` (a test's that fails).
+fn append_page_with(
+    dir: &Path,
+    line: &str,
+    cap: u64,
+    hard_cap: u64,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = pages_path(dir);
     let len = std::fs::metadata(&path).map_or(0, |m| m.len());
-    if len > 0 && len + line.len() as u64 + 1 > cap {
+    let add = line.len() as u64 + 1;
+    if len > 0 && len + add > cap {
         let mut old = path.as_os_str().to_owned();
         old.push(".1");
         // A rename over an existing file is atomic on both platforms (MoveFileEx with replace).
-        std::fs::rename(&path, PathBuf::from(old))?;
+        if let Err(e) = rename(&path, Path::new(&old)) {
+            if len + add > hard_cap {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "it is full ({len} bytes) and could not be moved to {}: {e}",
+                        Path::new(&old).display()
+                    ),
+                ));
+            }
+        }
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)?;
     file.write_all(format!("{line}\n").as_bytes())
+}
+
+/// [`append_page`], tried twice more after a short wait: a program that holds `pages.log` for a
+/// moment (a scanner, a reader) costs no page.
+fn append_retrying(dir: &Path, line: &str, cap: u64) -> std::io::Result<()> {
+    let mut result = append_page(dir, line, cap);
+    for wait in [20, 80] {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(wait));
+        result = append_page(dir, line, cap);
+    }
+    result
 }
 
 /// The pages in `dir` (`pages.log.1`, then `pages.log`), oldest first, as (unix seconds, line).
@@ -211,8 +264,21 @@ pub fn write_ack(dir: &Path, now: i64) -> std::io::Result<()> {
         f.write_all(now.to_string().as_bytes())?;
         f.sync_all()
     });
-    // A rename over an existing file is atomic on both platforms (MoveFileEx with replace).
-    match written.and_then(|()| std::fs::rename(&tmp, &path)) {
+    // A rename over an existing file is atomic on both platforms (MoveFileEx with replace). Tried
+    // twice more after a short wait: a program that holds `pages.ack` for a moment (a scanner, a
+    // reader) does not fail the acknowledgement.
+    let renamed = written.and_then(|()| {
+        let mut result = std::fs::rename(&tmp, &path);
+        for wait in [20, 80] {
+            if result.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(wait));
+            result = std::fs::rename(&tmp, &path);
+        }
+        result
+    });
+    match renamed {
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -221,8 +287,70 @@ pub fn write_ack(dir: &Path, now: i64) -> std::io::Result<()> {
     }
 }
 
+/// Pages that could not be written to `pages.log` since the last that was ([`PageSink`]).
+#[derive(Debug, Default)]
+struct Unwritten {
+    /// How many, the stamp of the first, and why the last could not be written.
+    count: u64,
+    since: String,
+    why: String,
+    /// Whether the page about them was raised for this stretch: once.
+    raised: bool,
+}
+
+impl Unwritten {
+    /// The page stamped `stamp` could not be written: `why`.
+    fn missed(&mut self, stamp: &str, why: &str) {
+        if self.count == 0 {
+            self.since = stamp.to_string();
+        }
+        self.count += 1;
+        self.why = why.to_string();
+    }
+
+    /// The line `pages.log` gets before the next page once it can be written again, so that
+    /// `zkminer status` and the dashboard's banner show pages are missing from it; `None` when
+    /// none are.
+    fn lost_line(&self, stamp: &str) -> Option<String> {
+        (self.count > 0).then(|| {
+            format!(
+                "{stamp} PAGE: PAGES-LOST — {} page(s) from {} on could not be written to this \
+                 file ({}): each is in the log file (zkminer.log) and, on Windows, the Application \
+                 event log",
+                self.count, self.since, self.why
+            )
+        })
+    }
+
+    /// The page about the pages not written to `pages` (the file), once a stretch. Raised later,
+    /// from a thread of its own: an event cannot be logged from inside the layer that records one.
+    fn page_due(&mut self, pages: &Path) -> Option<String> {
+        if self.count == 0 || self.raised {
+            return None;
+        }
+        self.raised = true;
+        Some(format!(
+            "PAGE: PAGES-UNWRITABLE — {} could not be written since {} ({}): {} page(s) since then \
+             are only in the log file (zkminer.log) and, on Windows, the Application event log, \
+             and `zkminer status` does not show them. Another program may hold it open (close \
+             it), or the disk is full; it is tried again with every page, and the first one \
+             written says how many it missed",
+            pages.display(),
+            self.since,
+            self.why,
+            self.count
+        ))
+    }
+}
+
 /// A `tracing` layer that sends each WARN or ERROR event whose message starts with `PAGE` (and
 /// that is not worker output) to `pages.log` and, on Windows, the event log.
+///
+/// A page `pages.log` cannot take (held open by another program, the disk full) is never dropped
+/// unsaid: it is tried again at once, then marked in the log file after the page's own line (the
+/// log layers wrote it before this one), the next page written there is preceded by a
+/// `PAGES-LOST` line that says how many were not, and one `PAGES-UNWRITABLE` page is raised for
+/// the stretch, from a thread of its own ([`Unwritten`]).
 pub struct PageSink {
     dir: PathBuf,
     /// Whether pages also go to the event log (not from tests).
@@ -230,20 +358,41 @@ pub struct PageSink {
     event_log: bool,
     #[cfg(windows)]
     last_event: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    unwritten: Arc<Mutex<Unwritten>>,
+    /// The log file's writer, for the mark of a page `pages.log` did not get.
+    marker: Option<tracing_appender::non_blocking::NonBlocking>,
 }
 
 impl PageSink {
     /// The miner's sink. The dashboard reads its pages back from `dir` too, so the PAGE banner
     /// shows the unacknowledged pages of an earlier run before `[A]` can acknowledge them
     /// ([`zkminer_tui::state::set_page_log`]).
-    pub fn new(dir: PathBuf) -> Self {
+    /// `marker` is the log file's writer, where a page `pages.log` did not get is marked.
+    pub fn new(dir: PathBuf, marker: Option<tracing_appender::non_blocking::NonBlocking>) -> Self {
         let read_dir = dir.clone();
         zkminer_tui::state::set_page_log(move || read_pages(&read_dir));
+        let unwritten = Arc::new(Mutex::new(Unwritten::default()));
+        let (watched, pages) = (unwritten.clone(), pages_path(&dir));
+        // The page about pages not written, from outside the layer that records them.
+        let _ = std::thread::Builder::new()
+            .name("zkminer-pages".into())
+            .spawn(move || loop {
+                std::thread::sleep(PAGE_FILE_LOOK_EVERY);
+                let due = watched
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .page_due(&pages);
+                if let Some(page) = due {
+                    tracing::error!("{page}");
+                }
+            });
         Self {
             dir,
             event_log: true,
             #[cfg(windows)]
             last_event: Default::default(),
+            unwritten,
+            marker,
         }
     }
 
@@ -255,14 +404,40 @@ impl PageSink {
             event_log: false,
             #[cfg(windows)]
             last_event: Default::default(),
+            unwritten: Default::default(),
+            marker: None,
         }
     }
 
     /// Record one page (already cleaned).
     fn page(&self, text: &str) {
-        let stamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
-        // Nowhere to say it: the log line itself has gone to the other layers.
-        let _ = append_page(&self.dir, &format!("{stamp} {text}"), PAGES_CAP);
+        let stamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        {
+            let mut unwritten = self.unwritten.lock().unwrap_or_else(|p| p.into_inner());
+            let line = format!("{stamp} {text}");
+            let lines = match unwritten.lost_line(&stamp) {
+                Some(lost) => format!("{lost}\n{line}"),
+                None => line,
+            };
+            match append_retrying(&self.dir, &lines, PAGES_CAP) {
+                Ok(()) => *unwritten = Unwritten::default(),
+                Err(e) => {
+                    unwritten.missed(&stamp, &e.to_string());
+                    // Written to the file's writer as it is, never logged: no event may be logged
+                    // from inside this layer.
+                    if let Some(mut file) = self.marker.clone() {
+                        let _ = file.write_all(
+                            format!(
+                                "{stamp}  WARN the page above is not in {} ({e}): `zkminer \
+                                 status` does not show it\n",
+                                pages_path(&self.dir).display()
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                }
+            }
+        }
         #[cfg(windows)]
         if self.event_log {
             let code = page_code(text).to_string();
@@ -465,7 +640,7 @@ impl<'a, M: tracing_subscriber::fmt::MakeWriter<'a>> tracing_subscriber::fmt::Ma
     }
 }
 
-/// Today's file of [`rolling_file`] in [`logs_dir`], for messages that send the operator to it:
+/// Today's file of [`LogFile`] in [`logs_dir`], for messages that send the operator to it:
 /// the appender names each day's file `zkminer.log.<UTC date>`, so a bare `zkminer.log` does not
 /// exist.
 pub fn todays_log_path() -> PathBuf {
@@ -518,17 +693,111 @@ pub fn flush_file_log() {
     }
 }
 
-/// The daily rolling `zkminer.log` in `dir`, two weeks of it (the dashboard's and a headless run's).
-pub fn rolling_file(dir: &Path) -> tracing_appender::rolling::RollingFileAppender {
-    // The directory first, as the dashboard's path does (W10-DOC): the builder prunes old files
-    // before it creates it, and on a fresh install its read_dir failure reached stderr.
+/// The daily rolling `zkminer.log` in `dir`, two weeks of it, opened now.
+fn open_rolling(dir: &Path) -> Result<tracing_appender::rolling::RollingFileAppender, String> {
+    // The directory first (W10-DOC): the builder prunes old files before it creates it, and on a
+    // fresh install its read_dir failure reached stderr.
     let _ = std::fs::create_dir_all(dir);
     tracing_appender::rolling::Builder::new()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
         .filename_prefix("zkminer.log")
         .max_log_files(14)
         .build(dir)
-        .unwrap_or_else(|_| tracing_appender::rolling::daily(dir, "zkminer.log"))
+        .map_err(|e| e.to_string())
+}
+
+/// The daily rolling `zkminer.log` in a directory, two weeks of it (the dashboard's and a headless
+/// run's), as a writer that never stops the miner. One that cannot be opened (the directory
+/// unwritable or a file, today's file held by a program that denies write sharing: measured) is
+/// tried again as lines come, at most every [`LOG_RETRY_EVERY`]; the lines meanwhile are counted,
+/// not kept (a headless run still writes them to stderr, and the pages still reach `pages.log` and,
+/// on Windows, the event log), and the first line once the file opens says how many were not. It
+/// used to fall back to `rolling::daily`, which opens the same file and panics when it cannot: the
+/// miner did not start, every lock it held undriven, for as long as the cause lasted.
+pub struct LogFile {
+    dir: PathBuf,
+    file: Option<tracing_appender::rolling::RollingFileAppender>,
+    retry_every: Duration,
+    tried: Instant,
+    /// Lines not kept since the file could not be opened, when the first came, and why.
+    missed: u64,
+    since: String,
+    why: String,
+}
+
+impl LogFile {
+    /// The writer for `dir` (made if missing), and why the file could not be opened, if it could
+    /// not.
+    pub fn open(dir: &Path) -> (Self, Option<String>) {
+        Self::open_retrying(dir, LOG_RETRY_EVERY)
+    }
+
+    /// [`LogFile::open`], tried again at most every `retry_every`.
+    fn open_retrying(dir: &Path, retry_every: Duration) -> (Self, Option<String>) {
+        let (file, why) = match open_rolling(dir) {
+            Ok(file) => (Some(file), None),
+            Err(why) => (None, Some(why)),
+        };
+        let log = Self {
+            dir: dir.to_path_buf(),
+            file,
+            retry_every,
+            tried: Instant::now(),
+            missed: 0,
+            since: String::new(),
+            why: why.clone().unwrap_or_default(),
+        };
+        (log, why)
+    }
+}
+
+impl Write for LogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.file.is_none() && self.tried.elapsed() >= self.retry_every {
+            self.tried = Instant::now();
+            match open_rolling(&self.dir) {
+                Ok(file) => self.file = Some(file),
+                Err(why) => self.why = why,
+            }
+        }
+        let stamp = || chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let Some(file) = &mut self.file else {
+            if self.missed == 0 {
+                self.since = stamp();
+            }
+            self.missed += 1;
+            return Ok(buf.len());
+        };
+        if self.missed > 0 {
+            let note = format!(
+                "{}  WARN the log file could not be opened from {} on ({}): {} line(s) of the log \
+                 since then are not in it\n",
+                stamp(),
+                self.since,
+                self.why,
+                self.missed
+            );
+            file.write_all(note.as_bytes())?;
+            self.missed = 0;
+        }
+        file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), |file| file.flush())
+    }
+}
+
+/// The page of a log file that could not be opened (`why`) in `dir`, where its lines go meanwhile
+/// (`meanwhile`: stderr, or nowhere for the dashboard): `LOG-FILE-UNWRITABLE`.
+pub fn log_file_unwritable_page(dir: &Path, why: &str, meanwhile: &str) -> String {
+    format!(
+        "PAGE: LOG-FILE-UNWRITABLE — the log file in {} could not be opened ({why}): {meanwhile} \
+         until it can be, tried again every minute as lines come (another program may hold today's \
+         file open, or the folder is not writable). Pages still reach pages.log and, on Windows, \
+         the Application event log",
+        dir.display()
+    )
 }
 
 /// The variable that forwards worker (guest) output to stderr line by line: `stderr`. Unset, a
@@ -611,22 +880,30 @@ where
 }
 
 /// Logging for a headless `zkminer run` ([`headless_subscriber`] on stderr and the daily rolling
-/// file in `dir`). Returns the file writer's guard, to hold until exit. Stderr is written through
+/// file in `dir`, [`LogFile`]: one that cannot be opened is paged, `LOG-FILE-UNWRITABLE`, and
+/// tried again). Returns the file writer's guard, to hold until exit. Stderr is written through
 /// the run's console queue (`console::stderr_writer`): a console or pipe that stops taking output
 /// then costs console lines, never a thread of the miner's.
 pub fn init_headless_run(filter: &str, dir: &Path) -> tracing_appender::non_blocking::WorkerGuard {
     use tracing_subscriber::util::SubscriberInitExt;
-    let (file, guard) = tracing_appender::non_blocking(rolling_file(dir));
+    let (log_file, unopened) = LogFile::open(dir);
+    let (file, guard) = tracing_appender::non_blocking(log_file);
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr());
     headless_subscriber(
         filter,
         crate::console::stderr_writer(),
         ansi,
         worker_output_to_stderr(),
-        file,
-        PageSink::new(dir.to_path_buf()),
+        file.clone(),
+        PageSink::new(dir.to_path_buf(), Some(file)),
     )
     .init();
+    if let Some(why) = unopened {
+        tracing::error!(
+            "{}",
+            log_file_unwritable_page(dir, &why, "the log goes to stderr only")
+        );
+    }
     guard
 }
 
@@ -669,6 +946,8 @@ mod tests {
         assert_eq!(event_id("LOW-DIR-REPLACED"), 123);
         assert_eq!(event_id("SEGMENT-DISK-UNREADABLE"), 157);
         assert_eq!(event_id("CONFIG-READABLE"), 164);
+        assert_eq!(event_id("PAGES-UNWRITABLE"), 158);
+        assert_eq!(event_id("LOG-FILE-UNWRITABLE"), 159);
         assert_eq!(event_id("PAGE"), 199);
         assert_eq!(event_id("SOMETHING-NEW"), 199);
     }
@@ -771,6 +1050,194 @@ mod tests {
             .filter(|n| n.starts_with("pages.ack"))
             .collect();
         assert_eq!(left, ["pages.ack"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `pages.log` that cannot be moved to `.1` (a reader holds it open without delete sharing)
+    /// loses no page: it is appended to past the cap, the move is tried again with every page, and
+    /// only a page that would take it past the hard cap is refused (its caller says so); once the
+    /// move works, the file is rotated as before.
+    #[test]
+    fn a_rotation_that_fails_loses_no_page() {
+        let dir = temp_dir("pages-held");
+        // 95 bytes a line with its newline: two fit in 200, four in 400.
+        let line = |n: u32| format!("2026-11-21T10:00:{n:02}Z PAGE: P {}", "x".repeat(65));
+        assert_eq!(line(0).len() + 1, 95);
+        let tries = std::cell::Cell::new(0);
+        let held = |_: &Path, _: &Path| {
+            tries.set(tries.get() + 1);
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        };
+        let written: Vec<bool> = (0..5)
+            .map(|n| append_page_with(&dir, &line(n), 200, 400, held).is_ok())
+            .collect();
+        assert_eq!(written, [true, true, true, true, false]);
+        assert_eq!(
+            tries.get(),
+            3,
+            "the move is tried again with every page past the cap"
+        );
+        let kept = std::fs::read_to_string(pages_path(&dir)).unwrap();
+        assert_eq!(kept.lines().count(), 4, "{kept}");
+        assert!(!dir.join("pages.log.1").exists());
+        // The move works again: rotated, nothing lost.
+        append_page_with(&dir, &line(5), 200, 400, |a, b| std::fs::rename(a, b)).unwrap();
+        let old = std::fs::read_to_string(dir.join("pages.log.1")).unwrap();
+        assert_eq!(old.lines().count(), 4);
+        let current = std::fs::read_to_string(pages_path(&dir)).unwrap();
+        assert!(
+            current.lines().count() == 1 && current.contains(":05Z"),
+            "{current}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the sink keeps of pages `pages.log` did not get: how many from when, one page about
+    /// them a stretch (never two), and a line before the next page written that says how many were
+    /// lost; a page written again starts a new stretch.
+    #[test]
+    fn pages_not_written_are_counted_said_once_and_noted_when_writing_works_again() {
+        let pages = Path::new("pages.log");
+        let mut unwritten = Unwritten::default();
+        assert_eq!(unwritten.page_due(pages), None);
+        assert_eq!(unwritten.lost_line("t9"), None);
+        unwritten.missed("t1", "held open (os error 32)");
+        unwritten.missed("t2", "held open (os error 32)");
+        let page = unwritten.page_due(pages).expect("a page");
+        assert!(
+            page.starts_with("PAGE: PAGES-UNWRITABLE — pages.log could not be written since t1")
+                && page.contains("2 page(s)"),
+            "{page}"
+        );
+        unwritten.missed("t3", "held open (os error 32)");
+        assert_eq!(unwritten.page_due(pages), None, "once a stretch");
+        let lost = unwritten.lost_line("t4").unwrap();
+        assert!(
+            lost.starts_with("t4 PAGE: PAGES-LOST — 3 page(s) from t1 on"),
+            "{lost}"
+        );
+        assert_eq!(page_code(lost.split_once(' ').unwrap().1), "PAGES-LOST");
+    }
+
+    /// A log file that cannot be opened stops nothing (it used to panic in `rolling::daily`, before
+    /// the miner did anything): what comes meanwhile is counted, the file is tried again (here at
+    /// once), and once it opens its first line says how many were not kept.
+    #[test]
+    fn a_log_file_that_cannot_be_opened_stops_nothing_and_is_tried_again() {
+        let dir = temp_dir("logfile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs = dir.join("logs");
+        std::fs::write(&logs, b"a file where the folder goes").unwrap();
+        let (mut file, why) = LogFile::open_retrying(&logs, Duration::ZERO);
+        assert!(why.is_some());
+        file.write_all(b"one\n").unwrap();
+        file.write_all(b"two\n").unwrap();
+        file.flush().unwrap();
+        std::fs::remove_file(&logs).unwrap();
+        file.write_all(b"three\n").unwrap();
+        file.flush().unwrap();
+        let today = logs.join(format!(
+            "zkminer.log.{}",
+            chrono::Utc::now().format("%Y-%m-%d")
+        ));
+        let text = std::fs::read_to_string(&today).unwrap();
+        assert!(
+            text.contains("could not be opened") && text.contains("2 line(s)"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("three\n") && !text.contains("one\n"),
+            "{text}"
+        );
+        let page = log_file_unwritable_page(&logs, why.as_deref().unwrap(), "the log is not kept");
+        assert_eq!(page_code(&page), "LOG-FILE-UNWRITABLE");
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows: today's log file held by a program that denies write sharing stops nothing, and
+    /// is written again once it lets go; a reader of `pages.log` that denies delete sharing (as
+    /// Python's `open()` does) keeps it from rotating, and no page is lost.
+    #[cfg(windows)]
+    #[test]
+    fn files_held_open_by_another_program_lose_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 0x1;
+        const SHARE_WRITE: u32 = 0x2;
+        let dir = temp_dir("held-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let today = dir.join(format!(
+            "zkminer.log.{}",
+            chrono::Utc::now().format("%Y-%m-%d")
+        ));
+        std::fs::write(&today, b"").unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .open(&today)
+            .unwrap();
+        let (mut file, why) = LogFile::open_retrying(&dir, Duration::ZERO);
+        assert!(
+            why.is_some(),
+            "opened beside a holder that denies write sharing"
+        );
+        file.write_all(b"held\n").unwrap();
+        drop(holder);
+        file.write_all(b"free\n").unwrap();
+        file.flush().unwrap();
+        drop(file);
+        let text = std::fs::read_to_string(&today).unwrap();
+        assert!(
+            text.contains("1 line(s)") && text.ends_with("free\n"),
+            "{text}"
+        );
+
+        let line = |n: u32| format!("2026-11-21T10:00:{n:02}Z PAGE: P {}", "x".repeat(65));
+        for n in 0..2 {
+            append_page(&dir, &line(n), 200).unwrap();
+        }
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ | SHARE_WRITE)
+            .open(pages_path(&dir))
+            .unwrap();
+        for n in 2..4 {
+            append_page(&dir, &line(n), 200).unwrap();
+        }
+        assert!(!dir.join("pages.log.1").exists(), "moved while held");
+        assert_eq!(read_pages(&dir).len(), 4);
+        drop(reader);
+        append_page(&dir, &line(4), 200).unwrap();
+        assert!(dir.join("pages.log.1").exists());
+        assert_eq!(read_pages(&dir).len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows: the sink with `pages.log` held open with no sharing at all marks the page in the
+    /// log file, and the first page written once it lets go is preceded by the line that says how
+    /// many were lost.
+    #[cfg(windows)]
+    #[test]
+    fn a_page_the_page_file_cannot_take_is_marked_and_counted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir("pages-locked");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(pages_path(&dir), b"").unwrap();
+        let sink = PageSink::files_only(dir.clone());
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(pages_path(&dir))
+            .unwrap();
+        sink.page("PAGE: LOCK-LATE — one");
+        assert_eq!(sink.unwritten.lock().unwrap().count, 1);
+        drop(holder);
+        sink.page("PAGE: LOCK-LATE — two");
+        let pages = read_pages(&dir);
+        assert_eq!(pages.len(), 2, "{pages:?}");
+        assert!(pages[0].1.contains("PAGES-LOST — 1 page(s)"), "{pages:?}");
+        assert!(pages[1].1.ends_with("PAGE: LOCK-LATE — two"), "{pages:?}");
+        assert_eq!(sink.unwritten.lock().unwrap().count, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
