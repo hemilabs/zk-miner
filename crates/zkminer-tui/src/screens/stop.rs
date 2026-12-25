@@ -155,7 +155,40 @@ fn fmt_penalty(held: &HeldJobs) -> String {
 
 fn choose(state: &mut MinerState, mode: StopMode) {
     state.stop_prompt = None;
+    state.stop_prompt_at = None;
     state.stop_request = Some(mode);
+}
+
+/// What an answer that came too soon says ([`answer`]).
+const ANSWER_TOO_SOON: &str = "That answer came too soon after the question, or after the key \
+     before it (typed ahead, or pasted text?): nothing was chosen, and the question is closed. Ask \
+     again with its key.";
+
+/// Ask `question` at `now` (the asking key's arrival).
+fn ask(state: &mut MinerState, question: StopPrompt, now: std::time::Instant) {
+    state.stop_prompt = Some(question);
+    state.stop_prompt_at = Some(now);
+}
+
+/// An answer at `now` (its key's arrival) to the open question: `mode`, unless it came sooner than
+/// `stake::CONFIRM_MIN_DELAY` after the question or after the key before it. Keys that fast are
+/// typed ahead or pasted (the Windows console sends a paste as key presses, and "equal" or a log
+/// line's "…qua…" would otherwise open the question and answer it): the question is then closed
+/// and nothing is chosen.
+fn answer(state: &mut MinerState, mode: StopMode, now: std::time::Instant) {
+    let too_soon = match state.stop_prompt_at {
+        Some(asked) => crate::stake::confirm_too_soon(asked, state.key_before, now),
+        None => state
+            .key_before
+            .is_some_and(|k| now.saturating_duration_since(k) < crate::stake::CONFIRM_MIN_DELAY),
+    };
+    if too_soon {
+        state.stop_prompt = None;
+        state.stop_prompt_at = None;
+        state.add_log(LogLevel::Warn, ANSWER_TOO_SOON);
+        return;
+    }
+    choose(state, mode);
 }
 
 /// Handle a key while the miner owns the shutdown (`stop_handled_by_miner`). Returns true when
@@ -163,6 +196,8 @@ fn choose(state: &mut MinerState, mode: StopMode) {
 pub fn handle_key(state: &mut MinerState, key: KeyEvent) -> bool {
     let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
     let quit = ctrl_c || matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'));
+    // When this key arrived: an answer must come a pause after its question and the key before.
+    let now = state.key_now();
     if state.shutdown.is_some() && state.stop_prompt == Some(StopPrompt::Quit) {
         // A stop began elsewhere (`zkminer stop`, a signal) while the question was open: it no
         // longer applies, and its keys would skip the confirmations the panel asks for.
@@ -172,35 +207,43 @@ pub fn handle_key(state: &mut MinerState, key: KeyEvent) -> bool {
         match prompt {
             StopPrompt::Quit => match key.code {
                 KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Enter => {
-                    choose(state, StopMode::Drain)
+                    answer(state, StopMode::Drain, now)
                 }
-                KeyCode::Char('k') | KeyCode::Char('K') => choose(state, StopMode::KeepLocks),
-                KeyCode::Char('a') | KeyCode::Char('A') => choose(state, StopMode::Abandon),
-                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => state.stop_prompt = None,
+                KeyCode::Char('k') | KeyCode::Char('K') => answer(state, StopMode::KeepLocks, now),
+                // Every lock's penalty at once: asked again, as during a stop.
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    ask(state, StopPrompt::Confirm(StopMode::Abandon), now)
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    state.stop_prompt = None;
+                    state.stop_prompt_at = None;
+                }
                 // Anything else, a second q or Ctrl+C included, leaves the question open: a
                 // reflexive double press must not choose for the operator.
                 _ => {}
             },
             StopPrompt::Confirm(mode) => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => choose(state, mode),
-                _ => state.stop_prompt = None,
+                KeyCode::Char('y') | KeyCode::Char('Y') => answer(state, mode, now),
+                _ => {
+                    state.stop_prompt = None;
+                    state.stop_prompt_at = None;
+                }
             },
         }
         return true;
     }
     if let Some(stage) = state.shutdown.as_ref().map(|v| v.stage) {
-        let ask =
-            |state: &mut MinerState, mode| state.stop_prompt = Some(StopPrompt::Confirm(mode));
+        let confirm = |state: &mut MinerState, mode| ask(state, StopPrompt::Confirm(mode), now);
         match key.code {
             KeyCode::Char('a') | KeyCode::Char('A')
                 if matches!(stage, ShutdownStage::Draining | ShutdownStage::KeepingLocks) =>
             {
-                ask(state, StopMode::Abandon)
+                confirm(state, StopMode::Abandon)
             }
             KeyCode::Char('k') | KeyCode::Char('K') if stage == ShutdownStage::Draining => {
-                ask(state, StopMode::KeepLocks)
+                confirm(state, StopMode::KeepLocks)
             }
-            KeyCode::Char('x') | KeyCode::Char('X') => ask(state, StopMode::Force),
+            KeyCode::Char('x') | KeyCode::Char('X') => confirm(state, StopMode::Force),
             KeyCode::Char('a') | KeyCode::Char('A') => state.add_log(
                 LogLevel::Warn,
                 "Too late to abandon: the miner is already releasing, or exiting.",
@@ -235,7 +278,7 @@ pub fn handle_key(state: &mut MinerState, key: KeyEvent) -> bool {
             return true;
         }
         if held_jobs(state, now_secs()).total() > 0 {
-            state.stop_prompt = Some(StopPrompt::Quit);
+            ask(state, StopPrompt::Quit, now);
         } else {
             choose(state, StopMode::Drain);
         }
@@ -354,7 +397,10 @@ pub fn render_prompt(f: &mut Frame, area: Rect, state: &MinerState) {
             if held.proving + held.held_idle > 0 {
                 lines.push(key_line(
                     "a",
-                    format!("Abandon: release them now, penalty {}", fmt_penalty(&held)),
+                    format!(
+                        "Abandon: release them now, penalty {} (asks again first)",
+                        fmt_penalty(&held)
+                    ),
                 ));
             }
             lines.push(key_line("Esc", "Keep mining".into()));
@@ -536,6 +582,24 @@ mod tests {
         }
     }
 
+    /// The open question asked a pause ago, as a person answers it.
+    fn a_pause_later(s: &mut MinerState) {
+        s.stop_prompt_at = s
+            .stop_prompt_at
+            .map(|at| at.checked_sub(crate::stake::CONFIRM_MIN_DELAY).unwrap());
+    }
+
+    fn proving() -> TrackedJob {
+        job(
+            MinerJobStatus::Proving {
+                progress: 0.5,
+                elapsed_secs: 9,
+            },
+            0,
+            0,
+        )
+    }
+
     /// Nothing held: quit stops at once (a drain with nothing to wait for).
     #[test]
     fn quit_with_nothing_held_stops_without_asking() {
@@ -545,7 +609,8 @@ mod tests {
         assert_eq!(s.stop_prompt, None);
     }
 
-    /// Jobs held: quit asks, a second Ctrl+C leaves the question open, and each key picks its mode.
+    /// Jobs held: quit asks, a second Ctrl+C leaves the question open, and each key picks its mode
+    /// (abandon asks again first).
     #[test]
     fn quit_with_jobs_held_asks_and_a_double_ctrl_c_chooses_nothing() {
         for (k, want) in [
@@ -554,20 +619,20 @@ mod tests {
             ('a', Some(StopMode::Abandon)),
         ] {
             let mut s = miner();
-            s.active_jobs.push(job(
-                MinerJobStatus::Proving {
-                    progress: 0.5,
-                    elapsed_secs: 9,
-                },
-                0,
-                0,
-            ));
+            s.active_jobs.push(proving());
             assert!(handle_key(&mut s, ctrl_c()));
             assert_eq!(s.stop_prompt, Some(StopPrompt::Quit));
             assert!(handle_key(&mut s, ctrl_c()));
             assert!(handle_key(&mut s, key(KeyCode::Char('q'))));
             assert_eq!(s.stop_request, None, "a repeated quit key must not choose");
+            a_pause_later(&mut s);
             assert!(handle_key(&mut s, key(KeyCode::Char(k))));
+            if k == 'a' {
+                assert_eq!(s.stop_request, None, "abandon is asked again");
+                assert_eq!(s.stop_prompt, Some(StopPrompt::Confirm(StopMode::Abandon)));
+                a_pause_later(&mut s);
+                assert!(handle_key(&mut s, key(KeyCode::Char('y'))));
+            }
             assert_eq!(s.stop_request, want);
             assert_eq!(s.stop_prompt, None);
         }
@@ -598,6 +663,7 @@ mod tests {
         assert!(handle_key(&mut s, key(KeyCode::Char('n'))));
         assert_eq!((s.stop_prompt, s.stop_request), (None, None));
         handle_key(&mut s, key(KeyCode::Char('k')));
+        a_pause_later(&mut s);
         handle_key(&mut s, key(KeyCode::Char('y')));
         assert_eq!(s.stop_request, Some(StopMode::KeepLocks));
         // Once releasing, keeping the locks is no longer on offer (and `k` does nothing).
@@ -605,6 +671,39 @@ mod tests {
         s.shutdown = Some(ShutdownView::new(ShutdownStage::Abandoning));
         assert!(handle_key(&mut s, key(KeyCode::Char('k'))));
         assert_eq!(s.stop_prompt, None);
+    }
+
+    /// An answer that comes sooner than a person answers (typed ahead, or a paste's next key) after
+    /// its question, or after the key before it, chooses nothing and closes the question: from the
+    /// quit prompt, from its abandon's confirmation, and from a drain's force exit.
+    #[test]
+    fn an_answer_too_soon_chooses_nothing() {
+        let mut s = miner();
+        s.active_jobs.push(proving());
+        handle_key(&mut s, key(KeyCode::Char('q')));
+        handle_key(&mut s, key(KeyCode::Char('d')));
+        assert_eq!((s.stop_prompt, s.stop_request), (None, None));
+        assert!(
+            s.activity_log
+                .back()
+                .is_some_and(|e| e.message.contains("too soon")),
+            "said why"
+        );
+        handle_key(&mut s, key(KeyCode::Char('q')));
+        handle_key(&mut s, key(KeyCode::Char('a')));
+        handle_key(&mut s, key(KeyCode::Char('y')));
+        assert_eq!((s.stop_prompt, s.stop_request), (None, None));
+        // The key before counts too: a question asked long ago, answered right after a key.
+        handle_key(&mut s, key(KeyCode::Char('q')));
+        a_pause_later(&mut s);
+        s.key_before = Some(std::time::Instant::now());
+        handle_key(&mut s, key(KeyCode::Char('k')));
+        assert_eq!((s.stop_prompt, s.stop_request), (None, None));
+        let mut s = miner();
+        s.shutdown = Some(ShutdownView::new(ShutdownStage::Draining));
+        handle_key(&mut s, key(KeyCode::Char('x')));
+        handle_key(&mut s, key(KeyCode::Char('y')));
+        assert_eq!((s.stop_prompt, s.stop_request), (None, None));
     }
 
     /// The penalty quoted is the contract's: 5% at the deadline, up to 30% with the whole

@@ -830,8 +830,15 @@ pub struct MinerState {
     pub wallet_stake_note: Option<String>,
     /// When the last key event (or paste) came, and the one before the key being handled: a stake's
     /// `y` right after another key is typed-ahead or pasted text (`crate::stake::confirm_too_soon`).
+    /// A key's time is when it arrived (`crate::event::KeyArrival`), not when it was handled.
     pub last_key_at: Option<std::time::Instant>,
     pub key_before: Option<std::time::Instant>,
+    /// Whether the key being handled came in a burst faster than anyone types
+    /// (`crate::event::BurstClassifier`): pasted text, on a terminal that sends a paste as keys.
+    pub key_in_burst: bool,
+    /// When the stop question open now (`stop_prompt`) was asked: an answer that comes too soon
+    /// after it is no answer (`crate::stake::confirm_too_soon`).
+    pub stop_prompt_at: Option<std::time::Instant>,
     /// What this session's finished jobs earned and cost (`record_finished`).
     pub session_money: SessionMoney,
     /// Wei of gas this key's transactions spent this session, as far as their receipts were seen
@@ -1492,6 +1499,8 @@ impl Default for MinerState {
             wallet_stake_note: None,
             last_key_at: None,
             key_before: None,
+            key_in_burst: false,
+            stop_prompt_at: None,
             session_money: SessionMoney::default(),
             gas_spent: 0,
         }
@@ -1603,6 +1612,11 @@ impl MiningState {
 }
 
 impl MinerState {
+    /// When the key being handled arrived (`last_key_at`; outside a key's handling, now).
+    pub fn key_now(&self) -> std::time::Instant {
+        self.last_key_at.unwrap_or_else(std::time::Instant::now)
+    }
+
     /// The mining state now, in the badge's order (see [`MiningState`]), with `link` the chain
     /// link (`chain_link()`, passed in so a test can fix it).
     pub fn mining_state_with(&self, link: ChainLink) -> MiningState {

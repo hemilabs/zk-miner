@@ -1230,8 +1230,13 @@ Worth knowing:
   - **Abandon**: release everything now, then exit.
 
   In the dashboard, `q` or Ctrl+C asks which one when jobs are held: `d` drain, `k` keep
-  locks, `a` abandon, `Esc` to keep mining. The dashboard stays open while the miner stops,
-  and `a`, `k` and `x` (force exit) still change course; a second Ctrl+C does nothing.
+  locks, `a` abandon (then `y` to confirm), `Esc` to keep mining. The dashboard stays open while
+  the miner stops, and `a`, `k` and `x` (force exit) still change course, each confirmed with
+  `y`; a second Ctrl+C does nothing. An answer that comes within 0.4 s of its question, or of
+  the key before it, chooses nothing and closes the question. Keys that arrive faster than
+  anyone types, as text pasted into a Windows console does (it sends a paste as key presses),
+  only move between tabs and type into the Logs filter: a paste never stops the miner, stakes,
+  changes a setting or acknowledges a page.
 
   From another terminal or a script, `zkminer stop` drains, `zkminer stop --keep-locks` keeps
   the locks, `zkminer stop --abandon` releases everything and `zkminer stop --force-exit`

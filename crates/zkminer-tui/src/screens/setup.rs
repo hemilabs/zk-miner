@@ -423,7 +423,8 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
             {
                 return SetupAction::None;
             }
-            let now = std::time::Instant::now();
+            // When the key arrived, not when it was handled (`MinerState::key_now`).
+            let now = state.key_now();
             if !crate::stake::offer_stands(at, now) {
                 state.setup_status.last_error = Some(
                     "The stake offer lapsed; nothing was sent. Press s to be asked again.".into(),
@@ -447,7 +448,7 @@ pub fn handle_setup_key(state: &mut MinerState, key: crossterm::event::KeyCode) 
             {
                 return SetupAction::None;
             }
-            let now = std::time::Instant::now();
+            let now = state.key_now();
             // An `s` while the offer stands (a held key's auto-repeat, or a second press): the
             // offer stays, and nothing is sent.
             if let Some(at) = armed.filter(|at| crate::stake::offer_stands(*at, now)) {

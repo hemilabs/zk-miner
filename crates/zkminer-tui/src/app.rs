@@ -17,7 +17,7 @@ use ratatui::{
 use std::io;
 use std::time::Duration;
 
-use crate::event::{spawn_event_reader, AppEvent};
+use crate::event::{spawn_event_reader, AppEvent, KeyArrival};
 use crate::gpu_tuning::GpuTuningState;
 use crate::screens;
 use crate::screens::settings::SettingsAction;
@@ -89,8 +89,9 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
     )?;
     // Bracketed paste (not on Windows, `set_bracketed_paste`): a terminal that supports it delivers
     // pasted text as one paste event, not as key presses that could offer and confirm a stake
-    // (`s`, `y`). Where it does not, a paste still comes as keys, and the confirmation's minimum
-    // delay (`stake::confirm_too_soon`) stops it.
+    // (`s`, `y`) or stop the miner. Where it does not, a paste still comes as keys, faster than
+    // anyone types: such keys only move around (`burst_may_act`), and every answer needs a pause
+    // after its question and the key before it (`stake::confirm_too_soon`, on arrival times).
     set_bracketed_paste(&mut stdout, true);
     enable_raw_mode()?;
     // Restore on EVERY exit path, not just the `q` break below. `run()` in zkminer-cli
@@ -155,9 +156,9 @@ pub async fn run_tui(state: SharedState, chain_client: Option<ChainClient>) -> R
         // Handle events
         if let Some(event) = events.recv().await {
             let action = match event {
-                AppEvent::Key(key) => {
+                AppEvent::Key(key, arrival) => {
                     let mut s = state.write().await;
-                    handle_key(&mut s, key)
+                    handle_key_at(&mut s, key, arrival)
                 }
                 AppEvent::Tick => {
                     let mut s = state.write().await;
@@ -327,9 +328,68 @@ fn handle_paste(state: &mut MinerState, text: &str) {
 /// What a stake cancelled by another key says (the Wallet tab's note, the wizard's message line).
 const STAKE_CANCELLED: &str = "Stake cancelled; nothing was sent.";
 
+/// What keys that came as a paste ([`burst_may_act`]) say, once per run of them.
+const PASTED_KEYS_IGNORED: &str = "Keys that came faster than anyone types (pasted text?) were \
+     ignored: pasted text only moves around the dashboard and types into the Logs filter.";
+
+/// Whether a key that came in a burst faster than anyone types (pasted text, on a terminal that
+/// sends a paste as key presses: the Windows console) still acts: only what moves around the
+/// dashboard or closes what is open. A paste must never stop the miner or choose how, stake,
+/// change a setting, start a benchmark, pause claiming or acknowledge pages. Typing into the Logs
+/// filter is handled before this.
+fn burst_may_act(state: &MinerState, key: &crossterm::event::KeyEvent) -> bool {
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return false;
+    }
+    if state.stop_prompt.is_some() {
+        // Only what closes the question.
+        return matches!(
+            key.code,
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N')
+        );
+    }
+    let stopping = state.shutdown.is_some();
+    match key.code {
+        KeyCode::Char('1'..='7')
+        | KeyCode::Char('j')
+        | KeyCode::Char('?')
+        | KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::PageUp
+        | KeyCode::PageDown => true,
+        // During a stop `k` asks to keep the locks; otherwise it moves up.
+        KeyCode::Char('k') => !stopping,
+        KeyCode::Tab | KeyCode::BackTab => state.current_screen == Screen::Settings,
+        KeyCode::Char('/') => state.current_screen == Screen::Logs && !stopping,
+        // Opens a job's detail; with a benchmark's question open it would hold new claims.
+        KeyCode::Enter => {
+            state.current_screen == Screen::Jobs && state.benchmark_request.is_none() && !stopping
+        }
+        // Closes a question (a benchmark's) or the wizard: never more than that.
+        KeyCode::Esc => true,
+        _ => false,
+    }
+}
+
+/// [`handle_key_at`] for a key that arrives now, on its own.
+#[cfg(test)]
 fn handle_key(state: &mut MinerState, key: crossterm::event::KeyEvent) -> PostKeyAction {
-    // The key event before this one, for a stake's confirmation (`stake::confirm_too_soon`).
-    state.key_before = state.last_key_at.replace(std::time::Instant::now());
+    handle_key_at(state, key, KeyArrival::now())
+}
+
+/// A key, which arrived as `arrival` says (when, and whether in a burst: pasted text).
+fn handle_key_at(
+    state: &mut MinerState,
+    key: crossterm::event::KeyEvent,
+    arrival: KeyArrival,
+) -> PostKeyAction {
+    // The key event before this one, for a confirmation (`stake::confirm_too_soon`): when each
+    // ARRIVED, so that frames slow to draw do not space out a paste's keys.
+    state.key_before = state.last_key_at.replace(arrival.at);
+    state.key_in_burst = arrival.burst;
     // A two-press stake (Wallet `[s]`, the wizard's `s`, both confirmed with `y`) is disarmed by
     // every key but its own `s` and `y`: each key takes the arm here, before any key handler can return early, and only
     // the stake's own handler gives it back (or sends). A key handled anywhere else (`?`, a help
@@ -361,6 +421,14 @@ fn handle_key_inner(
     setup_armed: Option<std::time::Instant>,
 ) -> PostKeyAction {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    // A character typed with AltGr (`@ [ ] { } \ | ~ €` on German, Nordic or Polish keyboards)
+    // comes from the Windows console as Ctrl+Alt with that character: text where text is typed,
+    // not a Ctrl chord that ends the typing.
+    let typed = !ctrl
+        || (matches!(key.code, KeyCode::Char(_))
+            && key
+                .modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::ALT));
     // The `?` overlay is on top of everything: any key closes it.
     if state.help_open {
         state.help_open = false;
@@ -370,11 +438,11 @@ fn handle_key_inner(
     // A stop began (`zkminer stop`, a signal) while the Logs filter was being typed: the keys being
     // typed are no commands, and must never reach the stop's keys ('a' then 'y', as in "payout",
     // would abandon every lock). They are dropped until Enter (keep the filter) or Esc (clear it)
-    // ends the typing; then the stop's keys work.
-    if state.log_filter_editing && stopping && !ctrl {
+    // ends the typing; then the stop's keys work. Nothing in pasted text (a burst) ends it.
+    if state.log_filter_editing && stopping && (typed || state.key_in_burst) {
         match key.code {
-            KeyCode::Enter => state.log_filter_editing = false,
-            KeyCode::Esc => {
+            KeyCode::Enter if !state.key_in_burst => state.log_filter_editing = false,
+            KeyCode::Esc if !state.key_in_burst => {
                 state.log_filter_editing = false;
                 state.log_filter = None;
             }
@@ -388,10 +456,14 @@ fn handle_key_inner(
         }
         return PostKeyAction::None;
     }
-    // Typing the Logs tab's filter (`/`): keys are text until Enter (keep it) or Esc (clear it).
-    if state.log_filter_editing && !stopping && !ctrl {
+    // Typing the Logs tab's filter (`/`): keys are text until Enter (keep it) or Esc (clear it). In
+    // pasted text (a burst) every other key is dropped, a line break included, so the rest of a
+    // multi-line paste is typed into the filter too rather than run as commands.
+    if state.log_filter_editing && !stopping && (typed || state.key_in_burst) {
         match key.code {
-            KeyCode::Char(c) => state.log_filter.get_or_insert_with(String::new).push(c),
+            KeyCode::Char(c) if c.is_control() => {}
+            KeyCode::Char(c) if typed => state.log_filter.get_or_insert_with(String::new).push(c),
+            _ if state.key_in_burst => {}
             KeyCode::Backspace => {
                 if let Some(f) = state.log_filter.as_mut() {
                     f.pop();
@@ -411,6 +483,14 @@ fn handle_key_inner(
         return PostKeyAction::None;
     }
     state.log_filter_editing = false;
+    // Keys faster than anyone types are pasted text (the Windows console sends a paste as key
+    // presses): of them, only those that move around act ([`burst_may_act`]).
+    if state.key_in_burst && !burst_may_act(state, &key) {
+        if state.activity_log.back().map(|e| e.message.as_str()) != Some(PASTED_KEYS_IGNORED) {
+            state.add_log(LogLevel::Warn, PASTED_KEYS_IGNORED);
+        }
+        return PostKeyAction::None;
+    }
     // A benchmark's question (proofs are in flight), then its wait: Enter and Esc answer it.
     if !stopping {
         match (state.benchmark_request, key.code) {
@@ -663,7 +743,7 @@ fn wallet_stake_key(
     armed: Option<(u128, std::time::Instant)>,
 ) -> PostKeyAction {
     use zkminer_chain::staking::fmt_hemi_ceil;
-    let now = std::time::Instant::now();
+    let now = state.key_now();
     if let Some((amount, at)) = armed {
         if crate::stake::offer_stands(at, now) {
             state.wallet_stake_armed = Some((amount, at));
@@ -720,7 +800,7 @@ fn wallet_confirm_key(
     at: std::time::Instant,
 ) -> PostKeyAction {
     use zkminer_chain::staking::fmt_hemi_ceil;
-    let now = std::time::Instant::now();
+    let now = state.key_now();
     if !crate::stake::offer_stands(at, now) {
         state.wallet_stake_note =
             Some("The stake offer lapsed; nothing was sent. Press s to be asked again.".into());
@@ -2644,5 +2724,209 @@ mod hostile_text_tests {
             detail.contains("Held, not being proven: kept (mark1 ]52;c;QUJD  [1A [2K"),
             "{detail}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pasted_key_tests {
+    use super::*;
+    use crate::state::{MinerJobStatus, StopMode, StopPrompt, TrackedJob};
+    use crossterm::event::{KeyEvent, KeyEventKind, KeyEventState};
+    use std::time::{Duration, Instant};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    /// A miner (`zkminer run`'s dashboard) holding a job being proven.
+    fn holding() -> MinerState {
+        let mut s = MinerState {
+            stop_handled_by_miner: true,
+            ..MinerState::default()
+        };
+        s.active_jobs.push(TrackedJob {
+            info: zkminer_chain::jobs::JobInfo::default(),
+            status: MinerJobStatus::Proving {
+                progress: 0.5,
+                elapsed_secs: 9,
+            },
+            current_price: 0,
+            gpu_bus_id: None,
+            prover_backend: String::new(),
+            estimated_cycles: 0,
+        });
+        s
+    }
+
+    /// `text` as the Windows console delivers a paste: a key per character, microseconds apart,
+    /// from `from` on; when the last arrived.
+    fn paste(s: &mut MinerState, text: &str, from: Instant) -> Instant {
+        let mut at = from;
+        for c in text.chars() {
+            at += Duration::from_micros(30);
+            handle_key_at(s, key(KeyCode::Char(c)), KeyArrival { at, burst: true });
+        }
+        at
+    }
+
+    /// A key typed at `at`, on its own.
+    fn typed(s: &mut MinerState, code: KeyCode, at: Instant) -> PostKeyAction {
+        handle_key_at(s, key(code), KeyArrival { at, burst: false })
+    }
+
+    /// A paste never opens the stop question nor answers it: "equal", a log line's "…requester
+    /// 0x3a…", during a drain "payout" and "proxy". Said once, not per key.
+    #[test]
+    fn a_paste_reaches_no_stop_key() {
+        let t0 = Instant::now();
+        let mut s = holding();
+        paste(&mut s, "equal", t0);
+        paste(&mut s, "requester 0x3a quick", t0 + Duration::from_secs(1));
+        assert_eq!((s.stop_prompt, s.stop_request), (None, None));
+        let said = s
+            .activity_log
+            .iter()
+            .filter(|e| e.message == PASTED_KEYS_IGNORED)
+            .count();
+        assert_eq!(said, 1, "said once, not per key");
+        let mut s = holding();
+        s.shutdown = Some(crate::state::ShutdownView::new(
+            crate::state::ShutdownStage::Draining,
+        ));
+        paste(&mut s, "payout", t0);
+        paste(&mut s, "proxy", t0 + Duration::from_secs(1));
+        assert_eq!((s.stop_prompt, s.stop_request), (None, None));
+    }
+
+    /// Typed, the stop still works, abandon asked again; pasted keys inside the question answer
+    /// nothing; an answer typed too soon after the question chooses nothing.
+    #[test]
+    fn typed_stop_keys_still_work_and_abandon_is_asked_again() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut s = holding();
+        typed(&mut s, KeyCode::Char('q'), ms(0));
+        assert_eq!(s.stop_prompt, Some(StopPrompt::Quit));
+        typed(&mut s, KeyCode::Char('a'), ms(600));
+        assert_eq!(s.stop_prompt, Some(StopPrompt::Confirm(StopMode::Abandon)));
+        assert_eq!(s.stop_request, None, "abandon is asked again");
+        paste(&mut s, "yy", ms(1200));
+        assert_eq!(s.stop_prompt, Some(StopPrompt::Confirm(StopMode::Abandon)));
+        assert_eq!(s.stop_request, None, "a pasted y answers nothing");
+        typed(&mut s, KeyCode::Char('y'), ms(1800));
+        assert_eq!(s.stop_request, Some(StopMode::Abandon));
+        // Typed ahead: "qd" a person types fast is no answer.
+        let mut s = holding();
+        typed(&mut s, KeyCode::Char('q'), ms(0));
+        typed(&mut s, KeyCode::Char('d'), ms(120));
+        assert_eq!((s.stop_prompt, s.stop_request), (None, None));
+        typed(&mut s, KeyCode::Char('q'), ms(1000));
+        typed(&mut s, KeyCode::Char('d'), ms(1600));
+        assert_eq!(s.stop_request, Some(StopMode::Drain));
+    }
+
+    /// A paste pauses nothing, acknowledges no page and stakes nothing; it still moves between
+    /// tabs. A stake's `s` and `y` that ARRIVED a moment apart are no confirmation, however late
+    /// the dashboard got to them.
+    #[test]
+    fn a_paste_changes_nothing_and_arrival_times_count() {
+        let t0 = Instant::now();
+        let mut s = holding();
+        s.active_pages.insert(
+            "LOCK-LATE".into(),
+            crate::state::ActivePage {
+                text: "PAGE: LOCK-LATE — job".into(),
+                at: 1,
+            },
+        );
+        paste(&mut s, "happy A", t0);
+        assert!(!s.paused);
+        assert_eq!(s.active_pages.len(), 1);
+        paste(&mut s, "4", t0 + Duration::from_secs(1));
+        assert_eq!(
+            s.current_screen,
+            Screen::Wallet,
+            "a paste still moves around"
+        );
+        paste(&mut s, "sy", t0 + Duration::from_secs(2));
+        assert!(s.wallet_stake_armed.is_none());
+        // Typed, but arriving 30 ms apart (handled now, much later): too soon.
+        let mut s = MinerState {
+            current_screen: Screen::Wallet,
+            hemi_balance: u128::MAX / 4,
+            stake_ladder: vec![1, 2, 3],
+            stake_info: Some(zkminer_chain::staking::StakeInfo {
+                total_staked: 1,
+                locked_collateral: 0,
+                available_collateral: 1,
+                unstake_amount: 0,
+                unstake_request_time: 0,
+                deposit_block: 1,
+                read_block: None,
+            }),
+            ..MinerState::default()
+        };
+        let before = t0.checked_sub(Duration::from_secs(5)).unwrap();
+        typed(&mut s, KeyCode::Char('s'), before);
+        assert!(s.wallet_stake_armed.is_some(), "{:?}", s.wallet_stake_note);
+        let action = typed(
+            &mut s,
+            KeyCode::Char('y'),
+            before + Duration::from_millis(30),
+        );
+        assert!(matches!(action, PostKeyAction::None));
+        assert_eq!(
+            s.wallet_stake_note.as_deref(),
+            Some(crate::stake::CONFIRM_TOO_SOON)
+        );
+    }
+
+    /// The Logs filter types an AltGr character (Ctrl+Alt with it, from the Windows console) and
+    /// a whole pasted line, its line break and Esc dropped; typed, Enter still ends it.
+    #[test]
+    fn the_logs_filter_takes_altgr_characters_and_whole_pastes() {
+        let t0 = Instant::now();
+        let mut s = MinerState {
+            current_screen: Screen::Logs,
+            stop_handled_by_miner: true,
+            ..MinerState::default()
+        };
+        typed(&mut s, KeyCode::Char('/'), t0);
+        assert!(s.log_filter_editing);
+        let altgr = KeyEvent {
+            modifiers: KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ..key(KeyCode::Char('@'))
+        };
+        handle_key_at(
+            &mut s,
+            altgr,
+            KeyArrival {
+                at: t0 + Duration::from_millis(500),
+                burst: false,
+            },
+        );
+        assert_eq!(s.log_filter.as_deref(), Some("@"));
+        assert!(s.log_filter_editing, "an AltGr character ends nothing");
+        let mut at = t0 + Duration::from_secs(1);
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Char('q'),
+        ] {
+            at += Duration::from_micros(30);
+            handle_key_at(&mut s, key(code), KeyArrival { at, burst: true });
+        }
+        assert_eq!(s.log_filter.as_deref(), Some("@aq"));
+        assert!(s.log_filter_editing);
+        assert_eq!((s.stop_prompt, s.stop_request), (None, None));
+        typed(&mut s, KeyCode::Enter, t0 + Duration::from_secs(2));
+        assert!(!s.log_filter_editing);
+        assert_eq!(s.log_filter.as_deref(), Some("@aq"));
     }
 }
