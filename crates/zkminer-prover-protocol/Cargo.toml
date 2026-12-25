@@ -9,3 +9,7 @@ bincode = "1"
 thiserror = { workspace = true }
 # `sys_rand::risc0_seed` / `rule_id`: the one implementation of the public seed rule.
 sha2 = "0.10"
+
+# `gpu_devices`: the GPU runtimes are opened at run time (`dlopen`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -4365,6 +4365,15 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 );
             }
 
+            // Which card this worker's server will open (protocol 24), asked right after the
+            // handshake: the miner refuses a worker that is not on its slot's card alone.
+            WorkerCommand::Devices => {
+                let resp = WorkerResponse::Devices {
+                    seen: server_devices_seen(cuda_device_id),
+                };
+                write_message(&mut stdout, &resp)?;
+            }
+
             WorkerCommand::Capabilities => {
                 let (gpu_available, gpu_name) = detect_gpu();
                 let resp = WorkerResponse::CapabilitiesReport {
@@ -5153,6 +5162,26 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
 
 fn detect_gpu() -> (bool, Option<String>) {
     detect_gpu_within(NVIDIA_SMI_TIMEOUT)
+}
+
+/// The PCI address of the card this worker's server will open (`WorkerCommand::Devices`), by the
+/// server it runs (`warmup::server_name`). The CUDA server is given CUDA device `cuda_device_id`
+/// by the SDK (`CUDA_VISIBLE_DEVICES` on the server, under the `CUDA_DEVICE_ORDER` it inherits), so
+/// that device is asked of the CUDA driver; the HIP and SYCL servers pin themselves with the
+/// `HIP_VISIBLE_DEVICES` / `ZE_AFFINITY_MASK` this worker has too, so its own HIP runtime or Level
+/// Zero loader shows what they will. No answer for the Metal server (not on PCI), or a worker the
+/// miner gave no card.
+fn server_devices_seen(cuda_device_id: Option<u32>) -> Result<Vec<String>, String> {
+    use zkminer_prover_protocol::gpu_devices as gpu;
+    match warmup::server_name().as_str() {
+        "sp1-gpu-server" => {
+            let id = cuda_device_id.ok_or("this worker was given no CUDA device")?;
+            gpu::cuda::pci_bus_id(id).map(|pci| pci.into_iter().collect())
+        }
+        "sp1-gpu-server-hip" => gpu::hip::pci_bus_ids(),
+        "sp1-gpu-server-sycl" => gpu::ze::pci_bus_ids(),
+        other => Err(format!("{other} does not open a PCI device")),
+    }
 }
 
 /// [`detect_gpu`], giving `nvidia-smi` `timeout`.

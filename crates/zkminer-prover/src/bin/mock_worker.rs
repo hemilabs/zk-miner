@@ -47,6 +47,8 @@
 //!   if it cannot, so the child can never eat the host.
 //! - `MOCK_HOLD_SHM`: a `/dev/shm` name to create and map before hanging on an Execute, as SP1's native
 //!   executor stages a guest there, and leaves it behind if killed.
+//! - `MOCK_DEVICES`: the PCI addresses a `Devices` is answered with, comma-separated (empty:
+//!   none). Unset, the answer is that it cannot say (`Err`), which the miner lets through.
 //! - `MOCK_BACKEND`: backend name for the HelloAck response. Default: `"mock"`.
 //! - `MOCK_SDK_VERSION` / `MOCK_PROTOCOL_VERSION`: the HelloAck's `sdk_version` (default
 //!   `"mock 0.1.0"`) and `protocol_version` (default this build's), to stand in for a worker built on
@@ -372,6 +374,20 @@ fn main() {
                     worker_version: "0.1.0".to_string(),
                 };
                 write_message(&mut stdout, &resp).unwrap();
+            }
+
+            // `MOCK_DEVICES`: the PCI addresses it answers, comma-separated (empty: none); unset,
+            // it cannot say.
+            WorkerCommand::Devices => {
+                let seen = match std::env::var("MOCK_DEVICES") {
+                    Ok(list) => Ok(list
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()),
+                    Err(_) => Err("mock: not read".to_string()),
+                };
+                write_message(&mut stdout, &WorkerResponse::Devices { seen }).unwrap();
             }
 
             WorkerCommand::Capabilities => {

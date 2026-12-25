@@ -121,7 +121,12 @@ use serde::{Deserialize, Serialize};
 /// rules, so the handshake must refuse a worker that reads more: a v22 worker may read all of
 /// its own directory. As with every version, each worker binary must be from the miner's
 /// release.
-pub const PROTOCOL_VERSION: u32 = 23;
+/// 24: which card a worker is on. `WorkerCommand::Devices` / `WorkerResponse::Devices`, appended
+/// last: right after the handshake the miner asks a worker pinned to a card which GPUs its runtime
+/// shows it, and refuses one that does not see its slot's card alone ([`GPU_PCI_BUS_ID_ENV`]).
+/// `HelloAck` is unchanged, so a v23 worker is still refused by version at its handshake, before it
+/// could be asked a command it cannot read.
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// What a risc0 job proof must end in (`WorkerCommand::Prove::output`, protocol 20).
 ///
@@ -439,6 +444,11 @@ pub enum WorkerCommand {
     /// `request_id` (the `Rewrap`'s): a nonce a card found (the unit checks it), or `None`, when the
     /// unit grinds on its own CPU. Outside a `Rewrap` it is dropped.
     GrindNonce { request_id: u64, nonce: Option<u64> },
+    /// Which GPUs the worker's runtime shows it, under the miner's pin (protocol 24): answered with
+    /// `WorkerResponse::Devices`. The miner asks a worker pinned to a card
+    /// ([`GPU_PCI_BUS_ID_ENV`]) right after its handshake, before anything else is sent, and
+    /// refuses one that does not see its slot's card alone. Appended last.
+    Devices,
 }
 
 /// Responses sent from worker to host via stdout.
@@ -670,6 +680,13 @@ pub enum WorkerResponse {
         bits: u32,
         start: u64,
     },
+    /// Answer to `Devices` (protocol 24): the PCI address of each GPU the worker's runtime shows
+    /// it with the miner's pin applied (`zkminer_prover_protocol::gpu_devices`), in the runtime's
+    /// spelling; for an SP1 worker, of the card its server will open. `Ok` and empty for a worker
+    /// that drives no GPU, or whose pin names no card. `Err` with why where the runtime could not
+    /// be asked, or does not put its devices on PCI (an Apple GPU): no answer, which the miner
+    /// lets through. Appended last.
+    Devices { seen: Result<Vec<String>, String> },
 }
 
 impl WorkerResponse {
@@ -695,6 +712,7 @@ impl WorkerResponse {
             Self::RewrapResult { .. } => "RewrapResult",
             Self::GrindResult { .. } => "GrindResult",
             Self::GrindNeeded { .. } => "GrindNeeded",
+            Self::Devices { .. } => "Devices",
         }
     }
 
@@ -2296,6 +2314,13 @@ pub fn sp1_min_available_vram_bytes(gpu: Sp1Gpu, total: Option<u64>, lean: Optio
 ///
 /// Absent means "let the SDK choose", which is device 0.
 pub const CUDA_DEVICE_ID_ENV: &str = "ZKMINER_CUDA_DEVICE_ID";
+
+/// The PCI address (`0000:01:00.0`) of the card a worker is pinned to, set by the dispatcher beside
+/// the pin for a worker of an NVIDIA, AMD or Intel card (`gpu_env`). The miner checks it against
+/// the worker's answer to `WorkerCommand::Devices` at every spawn: a pin is a vendor index, and the
+/// cards are renumbered when one leaves the device list, so after that a respawned worker would run
+/// on another slot's card.
+pub const GPU_PCI_BUS_ID_ENV: &str = "ZKMINER_GPU_PCI_BUS_ID";
 
 /// Marker in a spawn error meaning the worker SPOKE the protocol and deliberately
 /// DECLINED: it can run, but it cannot prove on this host (e.g. an SP1 worker whose

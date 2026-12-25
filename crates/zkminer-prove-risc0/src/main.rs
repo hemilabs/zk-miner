@@ -612,6 +612,15 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 write_message(&mut stdout, &resp)?;
             }
 
+            // Which card the miner's pin left this worker (protocol 24), asked right after the
+            // handshake: the miner refuses a worker that does not see its slot's card alone.
+            WorkerCommand::Devices => {
+                let resp = WorkerResponse::Devices {
+                    seen: devices_seen(),
+                };
+                write_message(&mut stdout, &resp)?;
+            }
+
             WorkerCommand::Capabilities => {
                 let (gpu_available, gpu_name) = detect_gpu();
                 let resp = WorkerResponse::CapabilitiesReport {
@@ -1226,6 +1235,28 @@ fn prove_panic_response(request_id: u64, panic: Box<dyn std::any::Any + Send>) -
         kind,
         message: format!("risc0 prover panicked: {detail}"),
     }
+}
+
+/// The PCI address of each GPU this worker's runtime shows it, with the miner's pin applied
+/// (`WorkerCommand::Devices`): the CUDA driver under `CUDA_VISIBLE_DEVICES`, HIP under
+/// `HIP_VISIBLE_DEVICES` (on Windows the runtime this build links), Level Zero under
+/// `ZE_AFFINITY_MASK`. None for the CPU build; no answer for an Apple GPU, which is not on PCI.
+#[allow(unreachable_code)]
+fn devices_seen() -> Result<Vec<String>, String> {
+    #[cfg(feature = "cuda")]
+    return zkminer_prover_protocol::gpu_devices::cuda::pci_bus_ids();
+    #[cfg(all(not(feature = "cuda"), feature = "rocm", windows))]
+    return hip::devices().map(|d| d.into_iter().map(|d| d.pci_bus_id).collect());
+    #[cfg(all(not(feature = "cuda"), feature = "rocm", not(windows)))]
+    return zkminer_prover_protocol::gpu_devices::hip::pci_bus_ids();
+    #[cfg(all(not(any(feature = "cuda", feature = "rocm")), feature = "intel"))]
+    return zkminer_prover_protocol::gpu_devices::ze::pci_bus_ids();
+    #[cfg(all(
+        not(any(feature = "cuda", feature = "rocm", feature = "intel")),
+        feature = "metal"
+    ))]
+    return Err("an Apple GPU is not on PCI".to_string());
+    Ok(Vec::new())
 }
 
 /// The answer to a Prove that failed with an error (inline and witness proofs alike).

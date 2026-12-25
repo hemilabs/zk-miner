@@ -7652,6 +7652,18 @@ impl WorkerPool {
                 }
             }
         }
+        // The card the pin above selects today: every spawn checks that the worker sees it alone
+        // (`WorkerHandle::check_devices`), since a pin is an index and the cards are renumbered
+        // when one leaves the device list. An Apple GPU is not on PCI.
+        if let (Some(_), Some(pci)) = (device_index, pci_bus_id) {
+            let pci = crate::discovery::normalize_pci_bus_id(pci);
+            if matches!(gpu_tag, "cuda" | "rocm" | "intel") && !pci.is_empty() {
+                env.insert(
+                    zkminer_prover_protocol::types::GPU_PCI_BUS_ID_ENV.into(),
+                    pci,
+                );
+            }
+        }
         env
     }
 
@@ -22892,6 +22904,37 @@ mod tests {
         let env = WorkerPool::gpu_env("risc0", "cuda", Some("0000:01:00.0"), Some(1));
         assert_eq!(env.get("CUDA_DEVICE_ORDER").unwrap(), "PCI_BUS_ID");
         assert_eq!(env.get("CUDA_VISIBLE_DEVICES").unwrap(), "1");
+    }
+
+    /// W11-e-multigpu-1: a worker pinned to an NVIDIA, AMD or Intel card is told the card's
+    /// address, which its spawn checks it sees alone (`WorkerHandle::check_devices`); a worker
+    /// pinned to no card, or to an Apple GPU, is not.
+    #[test]
+    fn gpu_env_names_the_card_a_pin_selects() {
+        use zkminer_prover_protocol::types::GPU_PCI_BUS_ID_ENV as PCI;
+        for (backend, tag) in [
+            ("risc0", "cuda"),
+            ("sp1", "cuda"),
+            ("risc0", "rocm"),
+            ("sp1", "rocm"),
+            ("risc0", "intel"),
+            ("sp1", "intel"),
+        ] {
+            let env = WorkerPool::gpu_env(backend, tag, Some("00000000:0A:00.0"), Some(1));
+            assert_eq!(
+                env.get(PCI).map(String::as_str),
+                Some("0000:0a:00.0"),
+                "{backend} {tag}"
+            );
+            let unpinned = WorkerPool::gpu_env(backend, tag, Some("0000:0a:00.0"), None);
+            assert_eq!(unpinned.get(PCI), None, "{backend} {tag}");
+        }
+        assert_eq!(
+            WorkerPool::gpu_env("risc0", "cuda", None, Some(1)).get(PCI),
+            None
+        );
+        let metal = WorkerPool::gpu_env("risc0", "metal", Some("apple:gpu"), Some(0));
+        assert_eq!(metal.get(PCI), None);
     }
 
     #[test]

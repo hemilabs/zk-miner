@@ -100,6 +100,48 @@ fn a_worker_on_another_risc0_or_protocol_is_refused_at_the_handshake() {
 
 // ---- Handshake ----
 
+/// W11-e-multigpu-1: a worker pinned to a card (`GPU_PCI_BUS_ID_ENV`) is asked, after its
+/// handshake, which GPUs its runtime shows it. One on its card alone is taken. One that sees
+/// another card (the cards were renumbered after one left the device list), none, or two is
+/// declined, so its slot is set aside rather than run a proof on another slot's card. One that
+/// cannot say is let through, and a worker pinned to no card is not asked.
+#[test]
+fn a_worker_not_on_its_card_is_declined() {
+    use zkminer_prover::worker::WorkerHandle;
+    use zkminer_prover_protocol::types::{GPU_PCI_BUS_ID_ENV, WORKER_DECLINED};
+    let spawn = |expected: Option<&str>, seen: Option<&str>| {
+        let mut env = mock_env("", "");
+        if let Some(pci) = expected {
+            env.insert(GPU_PCI_BUS_ID_ENV.to_string(), pci.to_string());
+        }
+        if let Some(seen) = seen {
+            env.insert("MOCK_DEVICES".to_string(), seen.to_string());
+        }
+        env.insert("CUDA_VISIBLE_DEVICES".to_string(), "1".to_string());
+        WorkerHandle::spawn("mock", &mock_worker_path(), &env).map_err(|e| format!("{e:#}"))
+    };
+    // Its card, in the runtime's spelling (CUDA's 4-digit domain, nvidia-smi's 8, any case).
+    assert!(spawn(Some("00000000:02:00.0"), Some("0000:02:00.0")).is_ok());
+    assert!(spawn(Some("0000:0a:00.0"), Some("0000:0A:00.0")).is_ok());
+    for (seen, says) in [
+        ("0000:03:00.0", "instead of the card at 0000:02:00.0"),
+        ("", "no device"),
+        ("0000:02:00.0,0000:00:02.0", "2 devices"),
+    ] {
+        let err = match spawn(Some("0000:02:00.0"), Some(seen)) {
+            Ok(_) => panic!("a worker that sees {seen:?} was taken"),
+            Err(e) => e,
+        };
+        assert!(err.contains(WORKER_DECLINED), "not a decline: {err}");
+        assert!(err.contains(says), "{err}");
+        assert!(err.contains("CUDA_VISIBLE_DEVICES=1"), "{err}");
+    }
+    // It cannot say: no opinion.
+    assert!(spawn(Some("0000:02:00.0"), None).is_ok());
+    // Not pinned to a card: not asked, whatever it would say.
+    assert!(spawn(None, Some("0000:03:00.0")).is_ok());
+}
+
 /// A worker built for another protocol version (an old one left in `~/.zkminer/provers`, which is
 /// searched first) is a DECLINE, not a transient spawn failure: otherwise its slot stays "healthy",
 /// is respawned on every dispatch, and the miner claims jobs only a stale worker would take.

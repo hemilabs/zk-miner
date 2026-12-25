@@ -642,6 +642,113 @@ use zkminer_prover_protocol::proc::HANDSHAKE_TIMEOUT;
 /// for the error (W10-BFIX). A worker that died closes it at once; a live one costs this wait.
 const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(300);
 
+/// How long a worker may take to say which GPUs it sees (`WorkerCommand::Devices`): its GPU
+/// runtime's start, which on a card in trouble can hang as `nvidia-smi` does. Past it the worker is
+/// ended and the spawn fails like any other, not as a card that is gone.
+const DEVICES_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a worker whose GPU runtime shows it `seen` is not on the card at `expected`, or `None` when
+/// it shows it that card and no other. Addresses are compared as discovery spells them
+/// (`normalize_pci_bus_id`); one a runtime could not give (empty) matches no card.
+pub(crate) fn device_mismatch(expected: &str, seen: &[String]) -> Option<String> {
+    let expected = crate::discovery::normalize_pci_bus_id(expected);
+    let seen: Vec<String> = seen
+        .iter()
+        .map(|s| crate::discovery::normalize_pci_bus_id(s))
+        .collect();
+    let named = |list: &[String]| {
+        list.iter()
+            .map(|s| {
+                if s.is_empty() {
+                    "one with no PCI address"
+                } else {
+                    s
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match seen.as_slice() {
+        [one] if *one == expected => None,
+        [] => Some(format!(
+            "its GPU runtime shows it no device, where the card at {expected} should be"
+        )),
+        list if list.contains(&expected) => Some(format!(
+            "its GPU runtime shows it {} devices ({}), not the card at {expected} alone",
+            list.len(),
+            named(list)
+        )),
+        list => Some(format!(
+            "its GPU runtime shows it {} instead of the card at {expected}",
+            named(list)
+        )),
+    }
+}
+
+#[cfg(test)]
+mod device_mismatch_tests {
+    use super::device_mismatch;
+
+    /// A worker sees its card alone in any of the runtimes' spellings; anything else says what it
+    /// saw instead.
+    #[test]
+    fn only_the_card_alone_matches() {
+        let seen = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            device_mismatch("00000000:01:00.0", &seen(&["0000:01:00.0"])),
+            None
+        );
+        assert_eq!(
+            device_mismatch("0000:0a:00.0", &seen(&["0000:0A:00.0"])),
+            None
+        );
+        let why = device_mismatch("0000:01:00.0", &seen(&["0000:02:00.0"])).unwrap();
+        assert!(
+            why.contains("0000:02:00.0 instead of the card at 0000:01:00.0"),
+            "{why}"
+        );
+        let why = device_mismatch("0000:01:00.0", &seen(&[])).unwrap();
+        assert!(why.contains("no device"), "{why}");
+        let why = device_mismatch("0000:01:00.0", &seen(&["0000:01:00.0", ""])).unwrap();
+        assert!(
+            why.contains("2 devices") && why.contains("no PCI address"),
+            "{why}"
+        );
+        assert!(device_mismatch("0000:01:00.0", &seen(&[""])).is_some());
+    }
+}
+
+/// What a worker is pinned by, as `gpu_env` set it in `env`: for the page.
+fn pin_of(env: &HashMap<String, String>) -> String {
+    [
+        "CUDA_VISIBLE_DEVICES",
+        zkminer_prover_protocol::types::CUDA_DEVICE_ID_ENV,
+        "HIP_VISIBLE_DEVICES",
+        "ZE_AFFINITY_MASK",
+    ]
+    .iter()
+    .find_map(|var| env.get(*var).map(|v| format!("{var}={v}")))
+    .unwrap_or_else(|| "its device index".to_string())
+}
+
+/// `PAGE: GPU-GONE`, once a process for each card (`expected`); after that a warning.
+fn page_gpu_gone(expected: &str, message: &str) {
+    static PAGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let first = {
+        let mut paged = PAGED.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !paged.iter().any(|p| p == expected);
+        if first {
+            paged.push(expected.to_string());
+        }
+        first
+    };
+    if first {
+        tracing::error!("PAGE: GPU-GONE — {message}");
+    } else {
+        tracing::warn!("{message}");
+    }
+}
+
 /// Outcome of a NON-REAPING exit check. See `probe_exit_nowait`.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1828,6 +1935,8 @@ impl WorkerHandle {
                 );
                 return Err(e);
             }
+            // After it, not inside: a worker on the wrong card is no Low-integrity failure.
+            handle.check_devices(env_overrides)?;
             return Ok(handle);
         }
         // A worker that fails it (died at exec, a missing dylib, a crash before the handshake) has
@@ -1840,6 +1949,7 @@ impl WorkerHandle {
                 _ => e,
             });
         }
+        handle.check_devices(env_overrides)?;
 
         Ok(handle)
     }
@@ -1999,12 +2109,99 @@ impl WorkerHandle {
         }
     }
 
+    /// After a good handshake, for a worker pinned to a card (`GPU_PCI_BUS_ID_ENV` in `env`, its
+    /// spawn's overrides): that its GPU runtime shows it that card and no other
+    /// (`device_mismatch`). A pin is a vendor index set at discovery, so once a card has left the
+    /// device list (disabled, removed, switched off, stopped by its driver) the others are
+    /// renumbered and the pin names another slot's card, or none. Such a worker is ended and its
+    /// spawn declined, which sets the slot aside (`WORKER_DECLINED`) instead of running a second
+    /// proof on another card, with `PAGE: GPU-GONE`. A worker that cannot say (its runtime would not
+    /// answer) is let through with a warning: no opinion. One that does not answer at all within
+    /// `DEVICES_TIMEOUT` is ended, and its spawn fails as any other.
+    fn check_devices(&mut self, env: &HashMap<String, String>) -> Result<()> {
+        let Some(expected) = env.get(zkminer_prover_protocol::types::GPU_PCI_BUS_ID_ENV) else {
+            return Ok(());
+        };
+        self.send(&WorkerCommand::Devices)?;
+        let child_pid = self.child.id();
+        let started = self.started;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_clone = cancel.clone();
+        let backend = self.backend.clone();
+        let watchdog = std::thread::Builder::new()
+            .name(format!("devices-watchdog-{backend}"))
+            .spawn(move || {
+                let deadline = Instant::now() + DEVICES_TIMEOUT;
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if cancel_clone.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+                if !cancel_clone.load(Ordering::Relaxed) {
+                    tracing::error!(
+                        "worker {backend} (PID {child_pid}) did not say which GPU it sees within \
+                         {DEVICES_TIMEOUT:?}, killing"
+                    );
+                    crate::stop::end(&backend, child_pid, started);
+                }
+            })
+            .ok();
+        let result = self.recv();
+        cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = watchdog {
+            let _ = handle.join();
+        }
+        let seen = match result.map_err(|e| {
+            anyhow::anyhow!("Worker {} did not say which GPU it sees: {e}", self.backend)
+        })? {
+            WorkerResponse::Devices { seen } => seen,
+            other => bail!(
+                "Expected Devices from worker {}, got: {}",
+                self.backend,
+                other.describe()
+            ),
+        };
+        let seen = match seen {
+            Ok(seen) => seen,
+            Err(why) => {
+                tracing::warn!(
+                    "worker {} could not say which GPU it sees ({why}), so it is not checked to be \
+                     on the card at {expected}",
+                    self.backend
+                );
+                return Ok(());
+            }
+        };
+        let Some(why) = device_mismatch(expected, &seen) else {
+            return Ok(());
+        };
+        let pin = pin_of(env);
+        page_gpu_gone(
+            &crate::discovery::normalize_pci_bus_id(expected),
+            &format!(
+                "the {} worker for the card at {expected} ({pin}) is not on that card: {why}. The \
+                 cards were renumbered since the miner started (one disabled, removed, switched off \
+                 or stopped by its driver), so the slot is set aside rather than run a proof on \
+                 another slot's card. Put the card back and restart the miner, or leave it out with \
+                 [prover] exclude_devices and restart",
+                self.backend
+            ),
+        );
+        bail!(
+            "{} Worker {} is not on its card ({pin}, the card at {expected}): {why}",
+            zkminer_prover_protocol::types::WORKER_DECLINED,
+            self.backend
+        )
+    }
+
     /// Send a command to the worker.
     pub fn send(&mut self, cmd: &WorkerCommand) -> Result<()> {
         if !matches!(
             cmd,
             WorkerCommand::Hello { .. }
                 | WorkerCommand::Capabilities
+                | WorkerCommand::Devices
                 | WorkerCommand::Warmup { .. }
                 | WorkerCommand::Cancel { .. }
                 | WorkerCommand::Shutdown

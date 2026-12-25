@@ -2267,6 +2267,12 @@ the miner's own numbering would run on the other GPU. `PAGE: INTEL-GPU-UNPINNED`
 and why; where no Intel worker is installed (an Arc card kept for the display), an info line does
 instead, as no worker was going to run there.
 
+Do not take a card away while the miner runs (disabled in Device Manager, an eGPU unplugged, a
+laptop's GPU mode switched): the vendor renumbers the cards left, and each worker is pinned by its
+card's number. Every worker started says which card its GPU runtime shows it, and one that is not
+on its slot's card is not used, with `PAGE: GPU-GONE` naming the card. To take a card out of
+mining, set `[prover] exclude_devices` and restart the miner.
+
 The dashboard's Settings screen turns devices, backends and device x backend pairs off and on while
 the miner runs; it saves them to `~/.zkminer/devices.toml`, which every start applies (headless
 too) among the workers the config started. So the config decides what starts, and the file what

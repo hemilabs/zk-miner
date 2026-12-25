@@ -34,6 +34,11 @@ impl Worker {
     /// one with no server it could run: its `HOME` has none, and on Windows it is not the worker's
     /// profile either, which the SDK's server lookup refuses.
     fn start(measure_only: bool) -> Worker {
+        Worker::start_with(measure_only, &[])
+    }
+
+    /// [`Worker::start`], with `extra` in its environment.
+    fn start_with(measure_only: bool, extra: &[(&str, &str)]) -> Worker {
         let home = tempfile::tempdir().unwrap();
         let profile = tempfile::tempdir().unwrap();
         let mut cmd = Command::new(WORKER);
@@ -50,6 +55,7 @@ impl Worker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        cmd.envs(extra.iter().copied());
         if measure_only {
             cmd.env(SP1_MEASURE_ONLY_ENV, "1");
         } else {
@@ -148,4 +154,48 @@ fn a_declined_handshake_exits_declined() {
         other => panic!("expected a declined handshake, got {}", other.describe()),
     }
     assert_eq!(worker.exit_code(), Some(WORKER_EXIT_DECLINED));
+}
+
+/// W11-e-multigpu-1: the worker says which card its CUDA server will open, the CUDA device the miner
+/// gave it, as the CUDA driver names it under the miner's `CUDA_DEVICE_ORDER`; none for a device id
+/// no card has, and no answer without a device id. Where nvidia-smi lists a card, the first is
+/// device 0.
+#[test]
+fn it_names_the_card_its_server_will_open() {
+    let ask = |extra: &[(&str, &str)]| {
+        let mut worker = Worker::start_with(true, extra);
+        assert!(matches!(worker.hello(), WorkerResponse::HelloAck { .. }));
+        worker.send(&WorkerCommand::Devices);
+        let answer = worker.answer().expect("an answer to Devices");
+        drop(worker.stdin.take());
+        assert_eq!(worker.exit_code(), Some(0));
+        match answer {
+            WorkerResponse::Devices { seen } => seen,
+            other => panic!("expected Devices, got {}", other.describe()),
+        }
+    };
+    let order = ("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    assert!(ask(&[order]).is_err(), "no device id, no answer");
+    let first = zkminer_prover_protocol::trust::nvidia_smi()
+        .args(["--query-gpu=pci.bus_id", "--format=csv,noheader"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .map(|l| l.trim().to_lowercase())
+        });
+    let Some(first) = first else {
+        eprintln!("nvidia-smi lists no card: skipping the rest");
+        return;
+    };
+    let seen = ask(&[order, ("ZKMINER_CUDA_DEVICE_ID", "0")]).expect("the driver answers");
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(first.ends_with(&seen[0]), "{first} against {seen:?}");
+    assert_eq!(
+        ask(&[order, ("ZKMINER_CUDA_DEVICE_ID", "57")]),
+        Ok(Vec::new())
+    );
 }

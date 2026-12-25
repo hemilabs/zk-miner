@@ -334,11 +334,12 @@ mod tests {
     /// `power_state`): every one of them is a different wire from 17. v18: the beta's 17 and
     /// max/usability's 17 (`Benchmark.po2`, `ProveStage`) are two different wires from 18. v23:
     /// a v22 worker speaks the same wire, and is refused for what it may read once confined (all
-    /// of its own directory, where a v23 worker reads only what is shipped beside it).
+    /// of its own directory, where a v23 worker reads only what is shipped beside it). v24: a v23
+    /// worker cannot read `Devices`, and is refused at its handshake, before it is asked.
     #[test]
     fn a_worker_of_either_v13_is_refused() {
-        assert_eq!(PROTOCOL_VERSION, 23);
-        for version in [13, 14, 15, 16, 17, 18, 19, 20, 21, 22] {
+        assert_eq!(PROTOCOL_VERSION, 24);
+        for version in [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] {
             let hello = bincode::serialize(&WorkerResponse::HelloAck {
                 protocol_version: version,
                 backend: "risc0".to_string(),
@@ -355,6 +356,36 @@ mod tests {
                 other => panic!("wrong variant: {other:?}"),
             }
         }
+    }
+
+    /// v24: `Devices` and its answer travel whole, the answer's "could not be asked" included, and
+    /// both are appended: every earlier variant keeps its bincode index.
+    #[test]
+    fn the_devices_frames_round_trip() {
+        let mut buf = Vec::new();
+        write_message(&mut buf, &WorkerCommand::Devices).unwrap();
+        assert!(matches!(
+            read_message::<_, WorkerCommand>(&mut Cursor::new(buf)).unwrap(),
+            WorkerCommand::Devices
+        ));
+        for seen in [
+            Ok(vec!["0000:01:00.0".to_string()]),
+            Ok(Vec::new()),
+            Err("cannot load the CUDA driver (nvcuda.dll)".to_string()),
+        ] {
+            let mut buf = Vec::new();
+            write_message(&mut buf, &WorkerResponse::Devices { seen: seen.clone() }).unwrap();
+            match read_message::<_, WorkerResponse>(&mut Cursor::new(buf)).unwrap() {
+                WorkerResponse::Devices { seen: got } => assert_eq!(got, seen),
+                other => panic!("wrong variant: {other:?}"),
+            }
+        }
+        // Appended: the first variants keep index 0.
+        let hello = bincode::serialize(&WorkerCommand::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        })
+        .unwrap();
+        assert_eq!(&hello[..4], &0u32.to_le_bytes());
     }
 
     /// v13 (P31-19, risc0 3.1): a v12 worker proves risc0 3.0 receipts, which no 3.1 seal selector

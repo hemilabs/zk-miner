@@ -165,6 +165,9 @@ pub fn event_id(code: &str) -> u32 {
         "PQ-UNIT-FAILED" => 207,
         "PQ-TIP-ABOVE-CEILING" => 208,
         "RATE-INVALID" => 209,
+        // Which card a worker is on.
+        "GPU-GONE" => 185,
+        "INTEL-GPU-UNPINNED" => 186,
         // A worker the miner will not start, for something on this host it does not trust.
         "WORKER-REPLACEABLE" => 187,
         "AMD-DEVDRIVER-PIPE" => 188,
@@ -959,6 +962,8 @@ mod tests {
             page_code("PAGE: SETUP-FAILING (SP1, unpack) — SP1's one-time setup"),
             "SETUP-FAILING"
         );
+        assert_eq!(event_id("GPU-GONE"), 185);
+        assert_eq!(event_id("INTEL-GPU-UNPINNED"), 186);
         assert_eq!(event_id("SECRETS-IN-SNAPSHOT"), 161);
         assert_eq!(event_id("SECRET-WAS-OPEN"), 163);
         assert_eq!(event_id("LOW-DIR-REPAIRED"), 122);

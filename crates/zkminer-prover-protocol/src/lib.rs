@@ -1,6 +1,7 @@
 pub mod codec;
 pub mod elf_intake;
 pub mod env_flag;
+pub mod gpu_devices;
 #[cfg(windows)]
 pub mod ipc;
 #[cfg(windows)]
