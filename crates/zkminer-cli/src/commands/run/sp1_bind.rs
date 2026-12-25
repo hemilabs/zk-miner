@@ -415,6 +415,20 @@ struct Store {
     writable: bool,
 }
 
+/// The keys to write to the store after a derivation: where, for which workers, and all of them.
+#[derive(Debug)]
+pub(crate) struct KeysToWrite {
+    path: PathBuf,
+    build: String,
+    keys: Vec<(B256, B256)>,
+}
+
+impl KeysToWrite {
+    fn write(&self) -> std::io::Result<()> {
+        write_file(&self.path, &self.build, &self.keys)
+    }
+}
+
 /// The keys and the derivation budget of one miner.
 #[derive(Debug)]
 pub(crate) struct Binder {
@@ -493,18 +507,18 @@ impl Binder {
         elf: B256,
         end: Derived,
         now: Instant,
-    ) -> Option<(PathBuf, String, Vec<(B256, B256)>)> {
+    ) -> Option<KeysToWrite> {
         self.budget.finish(submitter, elf, end, now);
         let Derived::Vkey(vkey) = end else {
             return None;
         };
         self.vkeys.insert(elf, vkey);
         let store = self.store.as_ref().filter(|s| s.writable)?;
-        Some((
-            store.path.clone(),
-            store.build.clone(),
-            self.vkeys.in_order(),
-        ))
+        Some(KeysToWrite {
+            path: store.path.clone(),
+            build: store.build.clone(),
+            keys: self.vkeys.in_order(),
+        })
     }
 }
 
@@ -627,12 +641,12 @@ struct Admitted {
 impl Drop for Admitted {
     fn drop(&mut self) {
         let save = binder().end(self.submitter, self.elf, self.end, Instant::now());
-        if let Some((path, build, keys)) = save {
-            if let Err(e) = write_file(&path, &build, &keys) {
+        if let Some(keys) = save {
+            if let Err(e) = keys.write() {
                 tracing::warn!(
                     "{}: could not be written ({e}); SP1 programs set up in this run are set up \
                      again after a restart",
-                    path.display()
+                    keys.path.display()
                 );
             }
         }
@@ -873,10 +887,11 @@ mod tests {
         let mut first = Binder::new(8);
         attach(&mut first, &path, build, true);
         first.begin(a, elf(1), now).unwrap();
-        let (p, b, keys) = first
+        first
             .end(a, elf(1), Derived::Vkey(elf(0xA1)), now)
-            .expect("a key is written");
-        write_file(&p, &b, &keys).unwrap();
+            .expect("a key is written")
+            .write()
+            .unwrap();
         // A failure writes nothing.
         first.begin(a, elf(2), now).unwrap();
         assert!(first.end(a, elf(2), Derived::Failed, now).is_none());
