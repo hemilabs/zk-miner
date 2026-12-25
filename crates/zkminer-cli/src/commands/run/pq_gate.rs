@@ -1075,22 +1075,40 @@ pub(super) fn log_hold(h: &Hold) {
 }
 
 /// The post-proof reserve of a hash job being proven now (`bound`: nothing withheld), with
-/// `ahead` stages running on the CPU unit, at the last backlog reading's band.
+/// `ahead` stages running on the CPU unit, at the last backlog reading's band ([`reserve_band`]).
 pub(super) fn prove_reserve_secs(bound: bool, ahead: usize, cores: usize) -> u64 {
-    let band = CACHE
-        .try_lock()
-        .ok()
-        .and_then(|c| {
-            c.readings
-                .backlog
-                .as_ref()
-                .and_then(|r| live_band(r.backlog))
-        })
-        .unwrap_or(Band::BelowHold);
+    static LAST: Mutex<Option<Band>> = Mutex::new(None);
+    let read = CACHE.try_lock().ok().map(|c| {
+        c.readings
+            .backlog
+            .as_ref()
+            .and_then(|r| live_band(r.backlog))
+    });
+    let band = {
+        let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+        let band = reserve_band(read, *last);
+        if read.is_some() {
+            *last = Some(band);
+        }
+        band
+    };
     let seen = seen();
     let wrap = pq_wrap_secs(cores, seen.stage, seen.slowest_wall);
     let budget = upload_budget_secs(session_txs(band, bound).len(), seen.p95_tx);
     post_proof_reserve_secs(wrap, ahead, budget)
+}
+
+/// The band the post-proof reserve plans the upload at: `read` is the live band at the last
+/// backlog reading (`Some(None)`: none to go by), `None` while a refresh holds the readings, when
+/// the band `last` read stands. With no band to go by (no reading yet, an unknown one, a backlog
+/// above every band's) it is the deepest band, the longest session: a proof's budget then leaves
+/// room for the upload the DA may come to need, and a proof that runs long is given up while its
+/// release is on time, not after the proof with too little left to upload it.
+fn reserve_band(read: Option<Option<Band>>, last: Option<Band>) -> Band {
+    match read {
+        Some(band) => band.unwrap_or(Band::SplitTwo),
+        None => last.unwrap_or(Band::SplitTwo),
+    }
 }
 
 /// The cores the CPU unit grinds on (this process's, which it inherits).
@@ -1410,6 +1428,33 @@ mod tests {
             ahead: 0,
             own_claim_in_flight: false,
             callback_gas: callback_gas(0),
+        }
+    }
+
+    /// The reserve a proof's budget gives up plans the upload at the live band; with none to go by
+    /// (no reading yet, an unknown one, a backlog above every band's) at the deepest band, the
+    /// longest session, where it used to plan the shortest; while a refresh holds the readings,
+    /// at the band last read.
+    #[test]
+    fn the_reserve_plans_the_longest_session_when_the_band_is_not_known() {
+        assert_eq!(reserve_band(Some(Some(Band::Three)), None), Band::Three);
+        assert_eq!(
+            reserve_band(Some(None), Some(Band::BelowHold)),
+            Band::SplitTwo
+        );
+        assert_eq!(reserve_band(None, Some(Band::Four)), Band::Four);
+        assert_eq!(reserve_band(None, None), Band::SplitTwo);
+        assert_eq!(live_band(Backlog::Unknown), None);
+        // The deepest band is the longest session, and its budget the largest.
+        for bound in [false, true] {
+            let len = |b: Band| session_txs(b, bound).len();
+            for b in [Band::BelowHold, Band::Four, Band::Three, Band::SplitThree] {
+                assert!(len(b) <= len(Band::SplitTwo), "{b:?}");
+            }
+            assert!(
+                upload_budget_secs(len(Band::SplitTwo), None)
+                    > upload_budget_secs(len(Band::BelowHold), None)
+            );
         }
     }
 
