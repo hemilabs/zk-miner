@@ -362,6 +362,30 @@ impl Lane {
 tokio::task_local! {
     // A cell, so that a task can move the scope it runs in to another lane ([`switch_lane`]).
     static CURRENT_LANE: std::cell::Cell<Lane>;
+    // The urgency requests issued here are served by inside their lane ([`with_urgency`]).
+    static CURRENT_URGENCY: u64;
+}
+
+/// The urgency of a request no [`with_urgency`] scope names one for: after every request that has
+/// one, in call order among themselves.
+pub const NO_URGENCY: u64 = u64::MAX;
+
+/// Run `fut` with every request it issues served, inside its lane, ahead of every waiting request
+/// of a later `urgency` and of every one with none ([`NO_URGENCY`]); requests of equal urgency keep
+/// call order. Lower is sooner: a lock's cutoff (unix seconds) orders a stop's releases nearest
+/// cutoff first, so each lock's send goes out before the next lock's reads, not after all of them.
+/// It reorders a lane only: never a request of a higher lane, never the rate. Tasks spawned from
+/// inside do NOT inherit it.
+pub fn with_urgency<F: std::future::Future>(
+    urgency: u64,
+    fut: F,
+) -> tokio::task::futures::TaskLocalFuture<u64, F> {
+    CURRENT_URGENCY.scope(urgency, fut)
+}
+
+/// The urgency a request issued here would take.
+pub fn current_urgency() -> u64 {
+    CURRENT_URGENCY.try_with(|u| *u).unwrap_or(NO_URGENCY)
 }
 
 /// Run `fut` with every RPC request it issues (through any [`ChainClient`](crate::client::ChainClient)
@@ -464,8 +488,8 @@ impl Gcra {
 struct SchedState {
     /// The earliest instant the next request may be dispatched (the pacing slot).
     next_slot: tokio::time::Instant,
-    /// Waiting tickets, FIFO per lane.
-    queues: [std::collections::VecDeque<u64>; LANES],
+    /// Waiting tickets per lane, as (urgency, ticket): by urgency, then in call order.
+    queues: [std::collections::BTreeSet<(u64, u64)>; LANES],
     next_ticket: u64,
     pre_claim: Gcra,
     dispatched: [u64; LANES],
@@ -476,7 +500,7 @@ impl SchedState {
     /// now. The pre-claim lane is passed over while its budget is spent (lower lanes may then go).
     fn select(&self, now: tokio::time::Instant) -> Option<(usize, u64)> {
         self.queues.iter().enumerate().find_map(|(lane, q)| {
-            let head = *q.front()?;
+            let &(_, head) = q.first()?;
             if lane == Lane::PreClaim.idx() && now < self.pre_claim.ready_at() {
                 return None;
             }
@@ -501,15 +525,17 @@ impl LaneScheduler {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Take a place in `lane`'s queue now (so FIFO order is call order, as before lanes).
-    fn enqueue(self: &Arc<Self>, lane: Lane) -> Ticket {
+    /// Take a place in `lane`'s queue now, at `urgency` (so order among equals is call order, as
+    /// before lanes).
+    fn enqueue(self: &Arc<Self>, lane: Lane, urgency: u64) -> Ticket {
         let mut st = self.lock();
         let id = st.next_ticket;
         st.next_ticket += 1;
-        st.queues[lane.idx()].push_back(id);
+        st.queues[lane.idx()].insert((urgency, id));
         Ticket {
             sched: self.clone(),
             lane,
+            urgency,
             id,
             dispatched: false,
         }
@@ -529,6 +555,7 @@ impl LaneScheduler {
 struct Ticket {
     sched: Arc<LaneScheduler>,
     lane: Lane,
+    urgency: u64,
     id: u64,
     dispatched: bool,
 }
@@ -549,7 +576,7 @@ impl Ticket {
                 match st.select(now) {
                     Some((lane, id)) if id == self.id => {
                         if now >= st.next_slot {
-                            st.queues[lane].pop_front();
+                            st.queues[lane].pop_first();
                             st.next_slot = now + sched.min_interval;
                             if lane == Lane::PreClaim.idx() {
                                 st.pre_claim.take(now);
@@ -565,7 +592,8 @@ impl Ticket {
                     // A pre-claim head passed over for its budget: nobody else will wake it when the
                     // budget refills, so it sets its own timer.
                     _ if self.lane == Lane::PreClaim
-                        && st.queues[self.lane.idx()].front() == Some(&self.id) =>
+                        && st.queues[self.lane.idx()].first().map(|&(_, id)| id)
+                            == Some(self.id) =>
                     {
                         Some(st.pre_claim.ready_at().max(st.next_slot).max(now))
                     }
@@ -592,10 +620,7 @@ impl Drop for Ticket {
         }
         let removed = {
             let mut st = self.sched.lock();
-            let q = &mut st.queues[self.lane.idx()];
-            let before = q.len();
-            q.retain(|&t| t != self.id);
-            q.len() != before
+            st.queues[self.lane.idx()].remove(&(self.urgency, self.id))
         };
         if removed {
             self.sched.wake.notify_waiters();
@@ -608,8 +633,9 @@ impl Drop for Ticket {
 /// tripped no matter how many lifecycles (monitor + refresh + brain + N concurrent
 /// claim/fulfill/release) fire in the same instant.
 ///
-/// Waiting requests are served by [`Lane`], highest first, FIFO within a lane; pre-claim reads are
-/// also held to their budget ([`LaneConfig`]). A request is charged to the lane of the scope it was
+/// Waiting requests are served by [`Lane`], highest first, and inside a lane by urgency
+/// ([`with_urgency`]), then in call order (FIFO for requests that name no urgency); pre-claim
+/// reads are also held to their budget ([`LaneConfig`]). A request is charged to the lane of the scope it was
 /// issued from ([`with_lane`]), [`Lane::Default`] outside any scope — so a client that names no lanes
 /// paces exactly as the single FIFO limiter did. Lanes reorder the queue; they never raise the rate:
 /// a held-lock request still waits for the next slot.
@@ -703,7 +729,7 @@ where
         // for its turn and its pacing slot before the request reaches the transport. inner.call() is
         // lazy (the HTTP request is not issued until the returned future is polled), so constructing
         // it before the wait does not send anything early.
-        let ticket = self.sched.enqueue(current_lane());
+        let ticket = self.sched.enqueue(current_lane(), current_urgency());
         let fut = self.inner.call(req);
         Box::pin(async move {
             ticket.wait().await;
@@ -867,6 +893,104 @@ mod lane_tests {
         assert_eq!(d[0].1, 100, "{d:?}");
         assert_eq!(layer.lane_stats().dispatched(Lane::HeldLock), 1);
         assert_eq!(layer.lane_stats().dispatched(Lane::Default), 6);
+    }
+
+    /// `count` requests one after another in `lane` at `urgency`, ids `first..`: each issued once
+    /// the one before it is answered, as a lock's release issues its reads and then its send.
+    fn sequence(
+        svc: &ThrottleService<MockTransport>,
+        lane: Lane,
+        urgency: u64,
+        first: u64,
+        count: u64,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut svc = svc.clone();
+        tokio::spawn(with_lane(
+            lane,
+            with_urgency(urgency, async move {
+                for i in 0..count {
+                    svc.call(req(first + i)).await.unwrap();
+                }
+            }),
+        ))
+    }
+
+    /// A stop's releases, all started at once in the held-lock lane, each a lock's six reads one
+    /// after another and then its send (ids `lock * 1000 + 0..=6`). In call order they advance in
+    /// lock-step, and the first send waits for almost every lock's reads: some 8-9 s at 4/s with
+    /// six locks. By urgency (each lock's cutoff), the nearest lock's send goes first, after its own
+    /// seven slots (some 1.5-1.75 s), and one more follows every seven slots.
+    #[tokio::test(start_paused = true)]
+    async fn urgency_sends_the_nearest_locks_release_first() {
+        const LOCKS: u64 = 6;
+        const REQUESTS: u64 = 7;
+        let sends = |log: &Dispatches| -> Vec<(Duration, u64)> {
+            let mut d: Vec<_> = snapshot(log)
+                .into_iter()
+                .filter(|(_, id)| id % 1000 == REQUESTS - 1)
+                .collect();
+            d.sort();
+            d
+        };
+        let (_, svc, log) = setup(4);
+        let hs: Vec<_> = (0..LOCKS)
+            .map(|k| sequence(&svc, Lane::HeldLock, NO_URGENCY, k * 1000, REQUESTS))
+            .collect();
+        join(hs).await;
+        let fifo = sends(&log);
+        spacing_ok(&snapshot(&log), 250 * MS);
+        assert_eq!(fifo.len(), LOCKS as usize);
+        // Almost every lock's reads go before the first send (36 slots in strict lock-step; the
+        // first lock to start gains a slot or so a round).
+        assert!(fifo[0].0 >= 250 * MS * 30, "in call order: {fifo:?}");
+
+        // Cutoffs in the reverse of the start order: the order is the urgency's, not the start's.
+        let (layer, svc, log) = setup(4);
+        let hs: Vec<_> = (0..LOCKS)
+            .map(|k| {
+                let cutoff = 1_800_000_000 + (LOCKS - k) * 60;
+                sequence(&svc, Lane::HeldLock, cutoff, k * 1000, REQUESTS)
+            })
+            .collect();
+        join(hs).await;
+        spacing_ok(&snapshot(&log), 250 * MS);
+        let by_urgency = sends(&log);
+        let order: Vec<u64> = by_urgency.iter().map(|(_, id)| id / 1000).collect();
+        assert_eq!(order, (0..LOCKS).rev().collect::<Vec<_>>());
+        // Its seven slots (and one the first task to start may take before the rest have
+        // queued), then one send every seven slots at most.
+        assert!(by_urgency[0].0 <= 250 * MS * 7, "{by_urgency:?}");
+        for w in by_urgency.windows(2) {
+            assert!(w[1].0 - w[0].0 <= 250 * MS * 7, "{by_urgency:?}");
+        }
+        assert_eq!(layer.lane_stats().waiting, [0; LANES]);
+    }
+
+    /// Urgency orders a lane only: a request of a higher lane with none is still served before an
+    /// urgent one of a lower lane, and inside a lane the urgent go before those with none.
+    #[tokio::test(start_paused = true)]
+    async fn urgency_never_crosses_lanes() {
+        let (_, mut svc, log) = setup(4);
+        // All four take their places before the first is dispatched.
+        let mut hs = vec![issue(&mut svc, Lane::Default, 1)];
+        let urgent_default = with_lane_sync(Lane::Default, || {
+            CURRENT_URGENCY.sync_scope(5, || svc.call(req(2)))
+        });
+        hs.push(tokio::spawn(async move {
+            urgent_default.await.unwrap();
+        }));
+        hs.push(issue(&mut svc, Lane::HeldLock, 3));
+        let urgent_held = with_lane_sync(Lane::HeldLock, || {
+            CURRENT_URGENCY.sync_scope(9, || svc.call(req(4)))
+        });
+        hs.push(tokio::spawn(async move {
+            urgent_held.await.unwrap();
+        }));
+        join(hs).await;
+        // The held-lock lane first, its urgent request before the one with none; then the
+        // default lane's, likewise.
+        let order: Vec<u64> = snapshot(&log).iter().map(|&(_, id)| id).collect();
+        assert_eq!(order, vec![4, 3, 2, 1]);
     }
 
     /// No lane named anywhere: exactly the single FIFO limiter (call order, one slot per interval,
