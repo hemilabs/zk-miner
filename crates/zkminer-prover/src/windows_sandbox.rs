@@ -3164,31 +3164,41 @@ fn install_sp1_server(program: &Path, env: &[(OsString, OsString)]) {
     if !sp1_server_install_due(failed.get(&key).copied(), std::time::Instant::now()) {
         return;
     }
-    let ran = medium_command(program)
+    // Bounded: the spawn of every Low SP1 worker waits on these locks meanwhile.
+    let mut command = medium_command(program);
+    command
         .arg(zkminer_prover_protocol::types::INSTALL_BUNDLED_SERVER_ARG)
         .env_clear()
-        .envs(env.iter().map(|(k, v)| (k, v)))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output();
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    let ran = zkminer_prover_protocol::proc::output_with_timeout(
+        &mut command,
+        SP1_SERVER_INSTALL_LIMIT,
+        64 * 1024,
+    );
+    let last_line = |stderr: &str| stderr.lines().last().unwrap_or_default().trim().to_string();
     let why = match ran {
-        Ok(out) if out.status.success() => {
+        zkminer_prover_protocol::proc::Outcome::Ran { success: true, .. } => {
             failed.remove(&key);
             done.insert(key);
             return;
         }
-        Ok(out) => format!(
+        zkminer_prover_protocol::proc::Outcome::Ran { stderr, .. } => format!(
             "{} could not install the SP1 server it ships ({})",
             program.display(),
-            String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .last()
-                .unwrap_or_default()
-                .trim()
+            last_line(&stderr)
         ),
-        Err(e) => format!(
-            "{} could not be run to install the SP1 server it ships ({e})",
+        zkminer_prover_protocol::proc::Outcome::TimedOut { stderr } => format!(
+            "{} did not install the SP1 server it ships within {} min, and was ended ({})",
+            program.display(),
+            SP1_SERVER_INSTALL_LIMIT.as_secs() / 60,
+            last_line(&stderr)
+        ),
+        zkminer_prover_protocol::proc::Outcome::SpawnFailed { err, .. } => format!(
+            "{} could not be run to install the SP1 server it ships ({err})",
+            program.display()
+        ),
+        zkminer_prover_protocol::proc::Outcome::Unsettled(err) => format!(
+            "{} was run to install the SP1 server it ships, and how it ended is not known ({err})",
             program.display()
         ),
     };
@@ -3212,6 +3222,10 @@ fn install_sp1_server(program: &Path, env: &[(OsString, OsString)]) {
         );
     }
 }
+
+/// The longest an SP1 server install ([`install_sp1_server`]) runs: a copy of one file of a few
+/// hundred MB, given many times what it takes on a slow disk.
+const SP1_SERVER_INSTALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// How long after its `times`-th failure in a row an SP1 server install waits before it is tried
 /// again: a minute, doubling, at most an hour.
