@@ -431,7 +431,8 @@ publishes (`.github/workflows/release.yml`).
   download must be exactly the pinned archive (its length and SHA-256, checked as it arrives), and
   it is kept until the install is in place: an attempt that fails after it (too little disk to
   unpack 8.4 GB beside it, a file held open) unpacks the kept copy next time instead of
-  downloading again. On Windows the unpack uses the system's own `tar.exe` (Windows 10 version
+  downloading again. A transfer that was cut is kept too, and the next attempt asks the server for
+  only the rest (an HTTP range); the whole is still checked against the pin. On Windows the unpack uses the system's own `tar.exe` (Windows 10 version
   1803 or later), and the install works in `~/.sp1/circuits/groth16/.zkminer-install/`, which no
   Low-integrity process can open. A setup that fails (SP1's or RISC Zero's) is tried again a minute
   later, then twice as long each time: up to four hours apart for a cause that comes back until it is

@@ -98,10 +98,13 @@ pub(crate) fn fetch_archive(
             )
         })
     });
-    if downloaded.is_err() {
-        // A partial archive is of no use (a download starts over), and a write that failed is
-        // most often a full disk, which the partial file would keep full.
-        let _ = std::fs::remove_file(&paths.part);
+    if let Err(e) = &downloaded {
+        // A transfer that was cut is kept, and the next attempt asks for the rest of it
+        // (`download_archive`). Anything else (a body that is not the pinned archive, a write that
+        // failed, most often on a full disk the partial file would keep full) starts over.
+        if setup_failure::Kind::of(&format!("{e:#}")) != setup_failure::Kind::Download {
+            let _ = std::fs::remove_file(&paths.part);
+        }
     }
     downloaded.map(|()| true)
 }
@@ -162,24 +165,50 @@ pub(crate) fn download_archive(part: &Path) -> Result<()> {
             .read_timeout(Duration::from_secs(120))
             .build()
             .context("cannot start an HTTP client for the download")?;
-        let mut response = client
-            .get(&url)
+        // What an earlier, cut transfer left, hashed again from the file: the rest is asked for.
+        let (resumed, kept) = Body::resume(ARCHIVE, part)?;
+        let mut request = client.get(&url);
+        if kept > 0 {
+            tracing::info!("resuming the Groth16 circuit download after {kept} bytes");
+            request = request.header(reqwest::header::RANGE, format!("bytes={kept}-"));
+        }
+        let mut response = request
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
             .with_context(|| format!("{url}: {}", setup_failure::DOWNLOAD))?;
+        let content_range = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let rest = answer_from(
+            response.status().as_u16(),
+            content_range.as_deref(),
+            kept,
+            ARCHIVE.bytes,
+        )
+        .with_context(|| url.clone())?;
         if let Some(announced) = response.content_length() {
             ensure!(
-                announced == ARCHIVE.bytes,
-                "{url} announces {announced} bytes, not the Groth16 circuit archive's {}: not \
-                 downloaded ({})",
+                announced == ARCHIVE.bytes - rest,
+                "{url} announces {announced} bytes, not the Groth16 circuit archive's {} (after \
+                 the {rest} kept): not downloaded ({})",
                 ARCHIVE.bytes,
                 setup_failure::VERIFY
             );
         }
-        let mut out =
-            File::create(part).with_context(|| format!("cannot write {}", part.display()))?;
-        let mut body = Body::new(ARCHIVE);
+        let (mut out, mut body) = if rest > 0 {
+            let out = std::fs::OpenOptions::new()
+                .append(true)
+                .open(part)
+                .with_context(|| format!("cannot write {}", part.display()))?;
+            (out, resumed)
+        } else {
+            let out =
+                File::create(part).with_context(|| format!("cannot write {}", part.display()))?;
+            (out, Body::new(ARCHIVE))
+        };
         while let Some(chunk) = response
             .chunk()
             .await
@@ -193,6 +222,35 @@ pub(crate) fn download_archive(part: &Path) -> Result<()> {
         out.sync_all()
             .with_context(|| format!("cannot write {}", part.display()))
     })
+}
+
+/// Where the body of an answer to a request for the archive starts in the archive: `kept` when
+/// a request for the rest after `kept` bytes (`kept > 0`) was answered with exactly that rest
+/// (`206`, `Content-Range: bytes kept-last/length`), 0 for a whole archive (`200`). Anything else
+/// is refused.
+pub(crate) fn answer_from(
+    status: u16,
+    content_range: Option<&str>,
+    kept: u64,
+    length: u64,
+) -> Result<u64> {
+    match status {
+        200 => Ok(0),
+        206 if kept > 0 => {
+            let want = format!("bytes {kept}-{}/{length}", length - 1);
+            ensure!(
+                content_range.map(str::trim) == Some(want.as_str()),
+                "the rest of the Groth16 circuit download was answered with {}, not {want} ({})",
+                content_range.unwrap_or("no Content-Range"),
+                setup_failure::DOWNLOAD
+            );
+            Ok(kept)
+        }
+        other => bail!(
+            "the Groth16 circuit download was answered with status {other} ({})",
+            setup_failure::DOWNLOAD
+        ),
+    }
 }
 
 /// A download checked as it streams against its [`Pin`].
@@ -209,6 +267,35 @@ impl<'a> Body<'a> {
             hasher: Sha256::new(),
             bytes: 0,
         }
+    }
+
+    /// A body that starts with what an earlier transfer left at `part`, and how many bytes that is:
+    /// none when there is no such file, or it is not shorter than the archive (it is removed then).
+    pub(crate) fn resume(pin: Pin<'a>, part: &Path) -> Result<(Self, u64)> {
+        let mut body = Body::new(pin);
+        let Ok(mut file) = File::open(part) else {
+            return Ok((body, 0));
+        };
+        let len = file
+            .metadata()
+            .with_context(|| format!("cannot read {}", part.display()))?
+            .len();
+        if len == 0 || len >= pin.bytes {
+            drop(file);
+            let _ = std::fs::remove_file(part);
+            return Ok((body, 0));
+        }
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = std::io::Read::read(&mut file, &mut buf)
+                .with_context(|| format!("cannot read {}", part.display()))?;
+            if n == 0 {
+                break;
+            }
+            body.take(&buf[..n])?;
+        }
+        let kept = body.bytes;
+        Ok((body, kept))
     }
 
     /// The next `chunk`, which the caller writes only if this accepts it: never one that would take
@@ -511,6 +598,62 @@ mod tests {
         let err = fetch_archive(&paths, pin, &hashed, cut).unwrap_err();
         assert!(format!("{err:#}").contains("connection reset"), "{err:#}");
         assert!(!paths.part.exists() && !paths.archive.exists());
+
+        // A cut transfer is kept for the next attempt to resume; a body that is not the archive is not.
+        let cut = |part: &Path| -> Result<()> {
+            std::fs::write(part, b"a small")?;
+            Err(anyhow!("connection reset: {}", setup_failure::DOWNLOAD))
+        };
+        fetch_archive(&paths, pin, &hashed, cut).unwrap_err();
+        assert_eq!(std::fs::read(&paths.part).unwrap(), b"a small");
+        let wrong = |part: &Path| -> Result<()> {
+            std::fs::write(part, b"a small archivE")?;
+            Err(anyhow!("wrong hash ({})", setup_failure::VERIFY))
+        };
+        fetch_archive(&paths, pin, &hashed, wrong).unwrap_err();
+        assert!(!paths.part.exists());
+    }
+
+    /// A kept partial archive is hashed again and its length asked past; only the exact rest is
+    /// accepted, and a server that sends the whole archive again is followed from its start.
+    #[test]
+    fn a_cut_download_resumes_after_what_was_kept() {
+        let root = TestDir::new();
+        let part = root.path().join(".v6.1.0-groth16.tar.gz.part");
+        let bytes = b"a small archive".to_vec();
+        let sha = sha256_hex(&bytes);
+        let pin = Pin {
+            bytes: bytes.len() as u64,
+            sha256: &sha,
+        };
+        let (_, kept) = Body::resume(pin, &part).unwrap();
+        assert_eq!(kept, 0, "nothing kept");
+        std::fs::write(&part, &bytes[..7]).unwrap();
+        let (mut body, kept) = Body::resume(pin, &part).unwrap();
+        assert_eq!(kept, 7);
+        body.take(&bytes[7..]).unwrap();
+        body.finish().unwrap();
+        std::fs::write(&part, &bytes).unwrap();
+        assert_eq!(Body::resume(pin, &part).unwrap().1, 0, "a whole file is not resumed");
+        assert!(!part.exists());
+
+        assert_eq!(answer_from(206, Some("bytes 7-14/15"), 7, 15).unwrap(), 7);
+        assert_eq!(answer_from(200, None, 7, 15).unwrap(), 0);
+        for (status, range) in [
+            (206, Some("bytes 6-14/15")),
+            (206, Some("bytes 7-13/15")),
+            (206, Some("bytes 7-14/16")),
+            (206, None),
+            (416, None),
+        ] {
+            let err = answer_from(status, range, 7, 15).unwrap_err();
+            assert_eq!(
+                setup_failure::Kind::of(&format!("{err:#}")),
+                setup_failure::Kind::Download,
+                "{err:#}"
+            );
+        }
+        assert!(answer_from(206, Some("bytes 0-14/15"), 0, 15).is_err(), "not asked for");
     }
 
     /// `tar` gets the archive by a relative name from the staging directory, and unpacks there even
