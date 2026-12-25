@@ -2702,6 +2702,15 @@ fn program_vkey_mismatched_for(
     resolve_backend(proof_system_id).is_some_and(|b| program_vkey_mismatched(program_id, b))
 }
 
+/// Whether a job's hash-verified descriptor names another program than its `JobSubmitted` event
+/// did (`event_program_id`, which everything before the claim is keyed by).
+fn descriptor_names_another_program(
+    descriptor: &zkminer_contracts::bindings::JobDescriptor,
+    event_program_id: alloy::primitives::B256,
+) -> bool {
+    descriptor.programId != event_program_id
+}
+
 /// What the lifecycle does with an SP1 job right before its claim, from what this host derived of
 /// the verifying key of the ELF it would prove (`sp1_bind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14752,6 +14761,27 @@ async fn process_job_lifecycle(
             requeue_open_job(state, requeue_job.clone()).await;
             return Ok(());
         }
+        // The descriptor names the program the fulfil is verified against; the JobSubmitted event
+        // named the one this job was measured on, its registry entry read for and its ELF fetched
+        // by. The router makes the two equal, so they differ only when the endpoint served a wrong
+        // event word. Found after the lock, that was a release at the penalty on an endpoint's
+        // answer: found here, nothing is locked. The event is not read again, so the job goes.
+        if descriptor_names_another_program(&d, program_id) {
+            tracing::warn!(
+                "not claiming {}: its descriptor names program {} and its JobSubmitted event \
+                 named {} (the chain endpoint served a wrong event) — nothing locked",
+                short_id(job_id),
+                d.programId,
+                program_id
+            );
+            mark_job_undecodable(job_id);
+            skip(
+                "its descriptor and its JobSubmitted event name different programs".into(),
+                true,
+            )
+            .await;
+            return Ok(());
+        }
         // A binding MARKER in journalFields slot 0 (0xffffffff journal prefix `jobId ‖ prover`,
         // 0xfffffffe SP1 proof nonce) needs a guest input / patched prover this build does not have.
         let marker = u32::from_be_bytes(d.journalFields.0[..4].try_into().unwrap());
@@ -15553,7 +15583,8 @@ async fn process_job_lifecycle(
         )
         .into());
     }
-    // programId in descriptor must match what the JobSubmitted event told us.
+    // programId in descriptor must match what the JobSubmitted event told us. A fresh claim was
+    // held to this before the lock; this is for a lock from before a restart.
     if descriptor.programId != program_id {
         return Err(anyhow::anyhow!(
             "descriptor.programId {} != event.programId {}",
@@ -18218,6 +18249,21 @@ async fn measure_cycles(
             short_id(program_id),
             short_id(job_id)
         );
+        return;
+    }
+    // The program measured is the one the JobSubmitted event named (its registry entry, its ELF,
+    // the cache key); the one proven and verified is the descriptor's. They differ only when the
+    // endpoint served a wrong event: no measurement of the event's program says anything about this
+    // job, and nothing of it is claimed (the lifecycle makes the same check before its claim).
+    if descriptor_names_another_program(&descriptor, program_id) {
+        tracing::warn!(
+            "measure {}: job {}'s descriptor names program {} — not the program its JobSubmitted \
+             event named; not measured or claimed",
+            short_id(program_id),
+            short_id(job_id),
+            descriptor.programId
+        );
+        mark_job_undecodable(job_id);
         return;
     }
     // (Pre-claim strikes are cleared only once this job's measurement OUTCOME is final — below — never
@@ -23035,6 +23081,63 @@ mod tests {
             .unwrap()..];
         assert!(deferred.contains("return;"));
         assert!(!deferred.contains("mark_program_vkey_mismatch"));
+    }
+
+    /// A descriptor that names another program than the job's event did is found before the
+    /// guest is fetched or executed and before anything is recorded or sent for a claim, and the
+    /// job is dropped there.
+    #[test]
+    fn a_descriptor_for_another_program_is_refused_before_the_claim() {
+        let d = zkminer_contracts::bindings::JobDescriptor {
+            programId: B256::repeat_byte(0xA1),
+            proofSystemId: zkminer_chain::auction::sp1_groth16_v1_id(),
+            callbackContract: alloy::primitives::Address::ZERO,
+            assignedProver: alloy::primitives::Address::ZERO,
+            tag: B256::ZERO,
+            inputData: alloy::primitives::Bytes::new(),
+            callbackExtraData: alloy::primitives::Bytes::new(),
+            extraVerifierData: alloy::primitives::Bytes::new(),
+            expectedJournalHash: B256::repeat_byte(0x22),
+            journalFields: B256::ZERO,
+        };
+        assert!(!descriptor_names_another_program(
+            &d,
+            B256::repeat_byte(0xA1)
+        ));
+        assert!(descriptor_names_another_program(
+            &d,
+            B256::repeat_byte(0xA2)
+        ));
+
+        let src = include_str!("run.rs");
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let check = job
+            .find("if descriptor_names_another_program(&d, program_id) {")
+            .expect("the lifecycle compares the two before its claim");
+        let arm = &job[check..job[check..].find("\n        }\n").unwrap() + check];
+        assert!(arm.contains("mark_job_undecodable(job_id);"));
+        assert!(arm.contains("return Ok(());"));
+        for later in [
+            "match preclaim_elf_action(&fetched",
+            "if watch_only() {",
+            "j.record_claim_intent(job_id",
+            ".claim_job_idempotent(job_id",
+        ] {
+            let at = job.find(later).unwrap_or_else(|| panic!("{later} moved"));
+            assert!(check < at, "compared before `{later}`");
+        }
+        let measure = body(src, "\nasync fn measure_cycles(");
+        let check = measure
+            .find("if descriptor_names_another_program(&descriptor, program_id) {")
+            .expect("the measure path compares the two");
+        let arm = &measure[check..measure[check..].find("\n    }\n").unwrap() + check];
+        assert!(arm.contains("mark_job_undecodable(job_id);\n        return;"));
+        for later in ["fetch_elf_before_claim(", "pool.execute_cycles("] {
+            let at = measure
+                .find(later)
+                .unwrap_or_else(|| panic!("{later} moved"));
+            assert!(check < at, "compared before `{later}`");
+        }
     }
 
     /// `f`'s body in `src`, up to the next item at module or impl depth.
