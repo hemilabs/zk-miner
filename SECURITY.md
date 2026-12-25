@@ -973,10 +973,13 @@ escape its executor:
   last point), with Windows' legacy extension points off (no global hook, AppInit DLL, Winsock
   layered provider or legacy IME of another program is loaded into it; its own children, such as
   SP1's server, are not created so), lowered to Low and resumed. A worker Windows cannot create in its
-  job is not started (`PAGE: WORKER-JOB-REFUSED`: the miner runs inside a job that limits the
-  user interface, made by whatever started it, where Windows nests no other such job; or, on a
-  Windows that nests no such job under any job as Microsoft documents, every worker, which the
-  page names with the build: not seen on Windows 11, not tested on Windows 10).
+  job is not started (`PAGE: WORKER-JOB-REFUSED`). Where Windows will not nest the worker's
+  job with its user-interface limits (the miner runs inside a job that limits the user interface,
+  made by whatever started it; or a Windows that nests no such job under any job, as Microsoft
+  documents: not seen on Windows 11, not tested on Windows 10), the worker is created in a job with
+  every other limit and without those (`PAGE: WORKER-UI-LIMITS-OFF`): it still ends with the miner
+  and is capped and watched, but the desktop, clipboard, global-atom and system-settings limits are
+  off; at Low integrity Windows still keeps it from the miner's windows.
   `ZKMINER_WINDOWS_LOW_IL_WORKERS=0`
   runs them at Medium instead, as the operator's own processes; that is paged at every start
   (`PAGE: MEDIUM-WORKERS`) and `zkminer doctor` warns. A Low worker's token is the operator's

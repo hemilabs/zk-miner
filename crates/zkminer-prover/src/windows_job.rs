@@ -217,6 +217,12 @@ pub(crate) fn end_with_this_process(process: RawHandle, pid: u32) {
 /// and `nvidia-smi`) nor on memory: Windows charges a process's VRAM to its commit, so a commit
 /// limit would fail GPU allocations.
 pub(crate) fn new_worker_job() -> std::io::Result<OwnedHandle> {
+    worker_job(true)
+}
+
+/// [`new_worker_job`] without its user-interface limits (`ui` false), every other limit kept: for a
+/// Windows that nests no job with such limits under another (`windows_sandbox::spawn`).
+pub(crate) fn worker_job(ui: bool) -> std::io::Result<OwnedHandle> {
     #[repr(C)]
     struct UiRestrictions {
         class: u32,
@@ -260,7 +266,10 @@ pub(crate) fn new_worker_job() -> std::io::Result<OwnedHandle> {
                 std::mem::size_of::<UiRestrictions>() as u32,
             ) != 0
         };
-        if !set(classic | JOB_OBJECT_UILIMIT_IME | JOB_OBJECT_UILIMIT_INJECTION) && !set(classic) {
+        if ui
+            && !set(classic | JOB_OBJECT_UILIMIT_IME | JOB_OBJECT_UILIMIT_INJECTION)
+            && !set(classic)
+        {
             return Err(std::io::Error::last_os_error());
         }
         Ok(job)

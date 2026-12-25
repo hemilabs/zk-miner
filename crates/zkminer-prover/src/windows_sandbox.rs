@@ -1308,36 +1308,42 @@ fn job_refused_why(starter: Option<u32>, build: u32) -> String {
             "the miner runs inside a job that limits the user interface (limits {ui:#x}), made by \
              the program that started it (a launcher, a remote-application shell or a \
              supervisor), and Windows puts no such job inside another. Start the miner outside \
-             that program (from a console of its own, as a service, or as a scheduled task)"
+             that program (from a console of its own, as a service, or as a scheduled task) to \
+             have the limits back"
         ),
         Some(_) => format!(
             "the miner was started inside another program's job (a launcher, a remote-application \
-             shell or a supervisor), and Windows would not nest the worker's job, which limits \
-             the user interface, there: a job above that one limits the user interface, or this \
+             shell or a supervisor): a job above that one limits the user interface, or this \
              Windows (build {build}) nests no such job at all. Start the miner outside that \
-             program; if it is refused started on its own too, this Windows cannot run the \
-             workers in their jobs: report it, with build {build}"
+             program; if this is paged again, this Windows nests none: report it, with build \
+             {build}"
         ),
         None => format!(
-            "the miner was started in no other job, so this Windows (build {build}) does not nest \
-             a job that limits the user interface (the worker's) inside another (the miner's own, \
-             which ends the workers with it). No worker can start on it however the miner is \
-             started, and nothing the operator does changes that: report it, with build {build}"
+            "the miner was started in no other job, so this Windows (build {build}) nests no job \
+             that limits the user interface inside another (the miner's own, which ends the \
+             workers with it), as Microsoft's \"Nested Jobs\" documents; nothing the operator \
+             does changes that: report it, with build {build}"
         ),
     }
 }
 
-/// A worker of `backend` (`program`) could not be created in a job of its own (error 50, see
-/// [`job_refused_why`]). The worker is not started without it: its job is what keeps it from the
-/// desktop and the clipboard and ends what it starts with it.
+/// A worker of `backend` (`program`) could not be created in a job of its own even without the
+/// user-interface limits ([`spawn`]): it is not started, as outside a job nothing would end it with
+/// the miner or keep its children counted.
 pub(crate) fn worker_job_refused(backend: &str, program: &Path) {
     let name = worker_name(program);
-    let why = job_refused_why(crate::windows_job::starter_job_ui_limits(), windows_build());
+    let build = windows_build();
+    let starter = match crate::windows_job::starter_job_ui_limits() {
+        Some(ui) => format!("inside another program's job (limits {ui:#x})"),
+        None => "in no other job".to_string(),
+    };
     tracing::error!(
-        "PAGE: WORKER-JOB-REFUSED ({backend}, {name}) — Windows would not create the worker in a \
-         job of its own (error 50): {why}. A worker is not started without its job, which keeps \
-         it from the desktop and the clipboard and ends what it starts: this {backend} slot \
-         proves nothing"
+        "PAGE: WORKER-JOB-REFUSED ({backend}, {name}) — Windows (build {build}) would not create \
+         the worker in a job of its own, even one without user-interface limits (error 50; the \
+         miner was started {starter}). A worker is not started outside a job, which is what ends \
+         it and what it starts with the miner: this {backend} slot proves nothing. Start the \
+         miner from a console of its own, as a service or as a scheduled task; if it is refused \
+         there too, report it with build {build}"
     );
 }
 
@@ -4686,12 +4692,66 @@ pub(crate) fn medium_command(program: &Path) -> std::process::Command {
 const WORKER_MITIGATIONS: u64 = 1 << 32;
 
 /// [`spawn_worker`] for any program: `args` after it, exactly `env`, at Low integrity if `low`, in
-/// its own directory ([`worker_directory`]).
+/// its own directory ([`worker_directory`]). Where Windows will not nest the worker's job with its
+/// user-interface limits (error 50: the miner was started in a job with such limits, or this
+/// Windows nests none, as Microsoft's "Nested Jobs" documents), the worker is created in a job
+/// with every other limit, paged once ([`ui_limits_off`]): it is never started outside a job.
 fn spawn(
     program: &Path,
     args: &[&OsStr],
     env: &[(OsString, OsString)],
     low: bool,
+) -> io::Result<WorkerChild> {
+    #[cfg(test)]
+    let refuse_ui = TEST_REFUSE_UI_JOB.with(|r| r.get());
+    #[cfg(not(test))]
+    let refuse_ui = false;
+    let first = if refuse_ui {
+        Err(io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED))
+    } else {
+        spawn_in(program, args, env, low, true)
+    };
+    match first {
+        Err(e) if e.raw_os_error() == Some(ERROR_NOT_SUPPORTED) => {
+            let child = spawn_in(program, args, env, low, false)?;
+            ui_limits_off(program);
+            Ok(child)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the worker's job with its user-interface limits is refused (error 50), as on a
+    /// Windows that nests no such job.
+    static TEST_REFUSE_UI_JOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A worker (`program`) was created in a job without user-interface limits ([`spawn`]): paged once a
+/// run, naming why by what the miner was started in and the Windows build.
+fn ui_limits_off(program: &Path) {
+    static PAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if PAGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let name = worker_name(program);
+    let why = job_refused_why(crate::windows_job::starter_job_ui_limits(), windows_build());
+    tracing::error!(
+        "PAGE: WORKER-UI-LIMITS-OFF ({name}) — Windows would not create the workers in jobs that \
+         limit the user interface (error 50): {why}. They run in jobs with every other limit (they \
+         end with the miner, are capped and watched as before), but without the desktop, \
+         clipboard, global-atom and system-settings limits; at Low integrity Windows still keeps \
+         them from the miner's windows"
+    );
+}
+
+fn spawn_in(
+    program: &Path,
+    args: &[&OsStr],
+    env: &[(OsString, OsString)],
+    low: bool,
+    ui_limits: bool,
 ) -> io::Result<WorkerChild> {
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -4747,7 +4807,7 @@ fn spawn(
     // the job all workers share, which keeps them at the Normal priority class and under a CPU
     // cap that leaves the miner a CPU of its own (`windows_job::workers_job`): the first job
     // listed is joined first, and the worker's own then nests in it.
-    let job = std::sync::Arc::new(crate::windows_job::new_worker_job()?);
+    let job = std::sync::Arc::new(crate::windows_job::worker_job(ui_limits)?);
     let jobs: [Handle; 2] = [crate::windows_job::workers_job()?, job.as_raw_handle()];
     // No legacy extension point loads into it: no global hook, AppInit DLL, Winsock layered
     // provider or legacy IME of another program (`WORKER_MITIGATIONS`).
@@ -6982,7 +7042,11 @@ mod tests {
                             &mut in_job,
                         )
                     };
-                    println!("SPAWN low={low} Ok in_job={}", ok != 0 && in_job != 0);
+                    println!(
+                        "SPAWN low={low} Ok in_job={} ui={:#x}",
+                        ok != 0 && in_job != 0,
+                        job_ui_class(child.job.as_raw_handle())
+                    );
                     let _ = child.kill();
                     let _ = child.wait();
                 }
@@ -7095,6 +7159,62 @@ mod tests {
         assert_eq!(describe_code(0xC0E9_0002u32 as i32), "status 0xC0E90002");
     }
 
+    /// The user-interface limits of `job` (`JOBOBJECT_BASIC_UI_RESTRICTIONS`).
+    fn job_ui_class(job: Handle) -> u32 {
+        #[link(name = "kernel32")]
+        extern "system" {
+            // As `windows_job` declares it.
+            fn QueryInformationJobObject(
+                job: *mut c_void,
+                class: i32,
+                info: *mut c_void,
+                length: u32,
+                returned: *mut u32,
+            ) -> i32;
+        }
+        let mut class = 0u32;
+        // SAFETY: a valid job handle and a 4-byte buffer.
+        unsafe {
+            QueryInformationJobObject(
+                job,
+                4,
+                (&mut class as *mut u32).cast(),
+                4,
+                std::ptr::null_mut(),
+            );
+        }
+        class
+    }
+
+    /// A Windows that nests no job with user-interface limits (error 50 for the first try): the
+    /// worker is created in a job without them, in its job and running, not refused.
+    #[test]
+    fn a_worker_whose_ui_limited_job_is_refused_runs_in_a_job_without_them() {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let cmd = system.join("System32").join("cmd.exe");
+        let env = vec![("SystemRoot".into(), system.into_os_string())];
+        for low in [false, true] {
+            TEST_REFUSE_UI_JOB.with(|r| r.set(true));
+            let spawned = spawn(&cmd, &["/c", "set /p X="].map(OsStr::new), &env, low);
+            TEST_REFUSE_UI_JOB.with(|r| r.set(false));
+            let mut child = spawned.unwrap();
+            let mut in_job = 0;
+            // SAFETY: valid process and job handles.
+            let ok = unsafe {
+                IsProcessInJob(
+                    child.process.as_raw_handle(),
+                    child.job.as_raw_handle(),
+                    &mut in_job,
+                )
+            };
+            let ui = job_ui_class(child.job.as_raw_handle());
+            drop(child.stdin.take());
+            let _ = child.wait();
+            assert!(ok != 0 && in_job != 0, "low {low}: not in its job");
+            assert_eq!(ui, 0, "low {low}");
+        }
+    }
+
     /// The job refusal's page tells the three cases apart: a starter's job that limits the user
     /// interface (start outside it), one that does not, and none (this Windows nests no such job:
     /// nothing the operator does helps), naming the build.
@@ -7134,10 +7254,12 @@ mod tests {
             eprintln!("skipped: this test's process could not be put in a job ({line})");
             return;
         }
+        // Windows nests no job with user-interface limits there (error 50): the worker is created
+        // in a job without them, never outside one.
         for low in [false, true] {
             assert!(
-                limited.contains(&format!("SPAWN low={low} Err(Some({ERROR_NOT_SUPPORTED}))")),
-                "a worker was started (or failed otherwise) under a UI-limited job:\n{limited}"
+                limited.contains(&format!("SPAWN low={low} Ok in_job=true ui=0x0")),
+                "a worker was not started in its job under a UI-limited starter:\n{limited}"
             );
         }
         // The page can tell why: the starter's job and its limits are on record.
@@ -7146,7 +7268,8 @@ mod tests {
         assert!(plain.contains("STARTER Some(0)"), "{plain}");
         for low in [false, true] {
             assert!(
-                plain.contains(&format!("SPAWN low={low} Ok in_job=true")),
+                plain.contains(&format!("SPAWN low={low} Ok in_job=true ui=0x3ff"))
+                    || plain.contains(&format!("SPAWN low={low} Ok in_job=true ui=0xff")),
                 "{plain}"
             );
         }

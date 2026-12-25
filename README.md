@@ -1741,21 +1741,23 @@ Worth knowing:
   released at its release point. Every worker is created in a job of its own, which keeps it from
   the desktop and the clipboard and ends what it starts; a miner started inside another program's
   job that limits the user interface (some launchers, remote-application shells and supervisors do
-  that) cannot give it one, starts no worker, and pages `WORKER-JOB-REFUSED`: start it outside
-  that program. Microsoft documents that no such job nests under any job; Windows 11 nests it
-  under one without user-interface limits, but a Windows that follows the documentation refuses
-  every worker, however the miner is started, and the page then says so with the Windows build
-  (not tested on Windows 10 yet). The workers share one more job, which keeps them at the Normal
-  priority class and lets them use together all of the PC's logical CPUs but one, so the miner
-  always has one to itself (a worker's CPU-bound phases, SP1's execution and risc0's witness
-  generation, run up to that share slower on a busy CPU). Where Windows refuses a CPU cap (Dynamic
-  Fair Share Scheduling, on by default on a Remote Desktop session host), the workers run without
-  it and `PAGE: CPU-CAP-UNAVAILABLE` says so. A worker the miner ended that does not exit (a call
-  into a GPU driver that does not recover keeps a process from exiting) is not waited for: its
-  slot starts no new worker on that card and claims nothing until the process is gone, and after
-  30 s that is paged (`PAGE: WORKER-UNKILLABLE`; restart the PC if it stays). Out of memory to
-  commit, Windows refuses new threads: the miner does not start a worker or a Keccak STARK stage
-  without the thread that watches it, and pages that once (`PAGE: THREAD-REFUSED`). A job whose
+  that) cannot give it those limits: the workers then run in jobs with every other limit, and
+  `PAGE: WORKER-UI-LIMITS-OFF` says so (start the miner outside that program to have them back).
+  Microsoft documents that no such job nests under any job; Windows 11 nests it under one without
+  user-interface limits, and a Windows that follows the documentation gets the same fallback,
+  paged with its build (not tested on Windows 10 yet). A worker that cannot be created in any job
+  of its own is not started (`PAGE: WORKER-JOB-REFUSED`). The workers share one more job, which
+  keeps them at the Normal priority class and lets them use together all of the PC's logical CPUs
+  but one, so the miner always has one to itself (a worker's CPU-bound phases, SP1's execution and
+  risc0's witness generation, run up to that share slower on a busy CPU). Where Windows refuses a
+  CPU cap (Dynamic Fair Share Scheduling, on by default on a Remote Desktop session host), the
+  workers run without it and `PAGE: CPU-CAP-UNAVAILABLE` says so. A worker the miner ended that
+  does not exit (a call into a GPU driver that does not recover keeps a process from exiting) is
+  not waited for: its slot starts no new worker on that card and claims nothing until the process
+  is gone, and after 30 s that is paged (`PAGE: WORKER-UNKILLABLE`; restart the PC if it stays).
+  Out of memory to commit, Windows refuses new threads: the miner does not start a worker or a
+  Keccak STARK stage without the thread that watches it, and pages that once
+  (`PAGE: THREAD-REFUSED`). A job whose
   proof (once a worker accepted it) the miner has died in the middle of three runs in a row (a
   crash, or a guest that broke out and ended it) is released, with `PAGE: JOB-CRASH-LOOP`, rather
   than proven again, and is not claimed again for a week (nor its submitter's jobs of the same
