@@ -16204,6 +16204,11 @@ async fn miner_brain(
                 // A risc0 job only on a card that proves risc0 jobs (the padded fallback can name
                 // others).
                 device_throughputs.retain(|(d, _)| risc0_job_device(job_backend, &risc0_cards, d));
+                // Only the cards the dispatcher may give it (`eligible_devices`: those that finish
+                // it inside the per-attempt cap and the window; none named: any). Planned on
+                // another, the job was claimed on that card's finish time and then waited, unseen
+                // by the model, behind the eligible card's backlog.
+                narrow_to_eligible(&mut device_throughputs, &snapshot.eligible_devices);
                 let slots = queue_model.slots(&device_throughputs);
                 match zkminer_strategy::queue::plan_admission(
                     &slots,
@@ -21667,6 +21672,14 @@ fn planner_throughputs_for_backend(
         throughputs_for_backend(rows, backend)
     } else {
         genuine
+    }
+}
+
+/// Keep, of the planner's `slots` (device, throughput), only the cards in `eligible` (the cards
+/// the dispatcher may send the job to); an empty `eligible` names none, so every card stays.
+fn narrow_to_eligible(slots: &mut Vec<(String, f64)>, eligible: &[String]) {
+    if !eligible.is_empty() {
+        slots.retain(|(d, _)| eligible.contains(d));
     }
 }
 
@@ -29587,6 +29600,27 @@ async fn release_and_clean_with_nonce(",
             .expect("the breadcrumb");
         assert!(held < gate && gate < intent);
         assert!(job[gate..intent].contains("requeue_open_job(state, requeue_job.clone()).await;"));
+    }
+
+    /// The look-ahead planner places a job only on a card the dispatcher may give it: with the
+    /// fast card past the horizon and the slow one not eligible (over the per-attempt cap), there
+    /// is no slot for it, so it is refused rather than claimed on the idle slow card's time.
+    #[test]
+    fn the_planner_places_a_job_only_where_the_dispatcher_may_send_it() {
+        let mut slots = vec![("F".to_string(), 5.0e6), ("S".to_string(), 1.0e6)];
+        narrow_to_eligible(&mut slots, &["F".to_string()]);
+        assert_eq!(slots, vec![("F".to_string(), 5.0e6)]);
+        let mut all = vec![("F".to_string(), 5.0e6), ("S".to_string(), 1.0e6)];
+        narrow_to_eligible(&mut all, &[]);
+        assert_eq!(all.len(), 2);
+        let brain = body(include_str!("run.rs"), "\nasync fn miner_brain(");
+        let narrowed = brain
+            .find("narrow_to_eligible(&mut device_throughputs, &snapshot.eligible_devices);")
+            .expect("the planner narrows to the eligible cards");
+        let plan = brain[narrowed..]
+            .find("zkminer_strategy::queue::plan_admission(")
+            .expect("before it plans");
+        assert!(plan > 0);
     }
 
     /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
