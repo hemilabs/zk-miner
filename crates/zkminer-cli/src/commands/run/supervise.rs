@@ -466,8 +466,11 @@ impl<F: Future> Future for CatchPanic<F> {
 /// proof (`MAX_UNFINISHED_PROVE_STARTS`).
 pub(super) const MAX_LIFECYCLE_PANICS: u8 = 3;
 
-/// What tokio's blocking pool panics with when the OS refuses it a new thread.
-const THREAD_REFUSED_PANIC: &str = "OS can't spawn worker thread";
+/// What tokio's blocking pool panics with when the OS refuses it a new thread (its message's
+/// start: `OS can't spawn worker thread: <the OS error>`). Matched at the start of the text only:
+/// a panic that merely quotes it (an unwrapped error carrying a worker's or an endpoint's text)
+/// is a defect like any other, and counts.
+const THREAD_REFUSED_PANIC: &str = "OS can't spawn worker thread: ";
 
 /// Jobs counted at most: past it the counts start over (a count lost only delays a release).
 const LIFECYCLE_PANICS_CAP: usize = 4096;
@@ -504,7 +507,7 @@ pub(super) fn after_lifecycle_panic(job_id: B256, text: &str, held: bool) -> Aft
     // its caller with this text): a condition of the host, not of the job, so it is no strike
     // toward the crash-loop release. Recovery drives the lock again, and releases it in time if
     // the host stays short.
-    if text.contains(THREAD_REFUSED_PANIC) {
+    if text.starts_with(THREAD_REFUSED_PANIC) {
         return AfterPanic::HandBack(format!(
             "the host refused a thread ({text}): not counted against the job"
         ));
@@ -807,6 +810,12 @@ mod tests {
         assert!(matches!(
             after_lifecycle_panic(job, "boom", true),
             AfterPanic::HandBack(why) if why.contains("time 1 of")
+        ));
+        // Quoted inside another panic's text, it is that panic's: counted.
+        let quoted = format!("called `Result::unwrap()` on an `Err` value: \"{refused}\"");
+        assert!(matches!(
+            after_lifecycle_panic(job, &quoted, true),
+            AfterPanic::HandBack(why) if why.contains("time 2 of")
         ));
         lifecycle_ended_well(job);
     }
