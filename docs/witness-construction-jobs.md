@@ -1918,9 +1918,11 @@ random ids, strict answer checks, fuzzed) aimed at `[dns] servers` (default: the
 query volume. **A name only ever resolves to a global address:** an endpoint configured by host name
 without explicit `cidrs` admits only answers that are global and outside the deny CIDRs, the
 connected prefixes and the host's own addresses (at startup and on every re-resolution, every
-`reresolve_secs`); a local or LAN node must be configured by IP literal or explicit `cidrs`, which
-then form its role entry. A stub at `127.0.0.53` still applies systemd-resolved's own `/etc/hosts`,
-LLMNR and mDNS handling; the global-only filter is what makes that harmless.
+`reresolve_secs`; a re-resolution that fails, also when one family's query fails and the other's
+names no address, keeps the addresses pinned before); a local or LAN node must be configured by IP
+literal or explicit `cidrs`, which then form its role entry. A stub at `127.0.0.53` still applies
+systemd-resolved's own `/etc/hosts`, LLMNR and mDNS handling; the global-only filter is what makes
+that harmless.
 
 Requester names — ProgramRegistry storage URIs, their redirects, and the fixed IPFS and Arweave
 gateway names — never reach the host's resolver, `/etc/hosts` or NSS: in public mode netguard
