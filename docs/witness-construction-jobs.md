@@ -954,7 +954,8 @@ Each property has a mechanism; none is assumed.
   overwrite secret environment bytes in place before `remove_var` (`/proc/<pid>/environ` serves the
   initial block).
 - Filesystem (path) Unix sockets are filesystem objects any network namespace can reach; host
-  sockets such as the SP1 server's `/tmp/...sock` are protected by the private `/tmp`, the mount
+  sockets such as the SP1 server's (in its worker's private temporary directory, by default below
+  `/tmp`) are protected by the private `/tmp`, the mount
   namespace and Landlock, not by the network namespace. The measure and prove workers cannot make or
   reach a socket of any kind once confined (§10.3).
 - A socket the connector hands over is connected by the miner, and no sandbox can point it anywhere

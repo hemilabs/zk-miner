@@ -431,7 +431,8 @@ items that make the code changes are in `docs/metal-port-notes/SP1-ZS8.md`. The 
 - **Linux.** An SP1 worker confines itself before the first command that runs a guest or reaches the
   server (`zkminer-prove-sp1/src/confinement.rs`, `zkminer_witness_sandbox::confine`: Landlock and
   seccomp, no new socket, writes only to a private `TMPDIR`). It starts `sp1-gpu-server` through a
-  confining shim (`zkminer-confined-<name>`, socket `/tmp/zkminer-confined-<name>-<id>.sock`). The
+  confining shim (`zkminer-confined-<name>`, socket `zkminer-confined-<name>-<id>.sock` in the
+  worker's private temporary directory, no longer in `/tmp`). The
   miner puts every worker in a cgroup of its own, with a reaper and a mount watch
   (`zkminer-prover/src/containment.rs`), and sets `PR_SET_PDEATHSIG`.
 - **macOS: none of that.** On macOS `confinement::confine` returns `Ok`, `is_confined` is `false`, and
