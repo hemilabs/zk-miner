@@ -158,8 +158,8 @@ pub(crate) fn end_with_this_process(process: RawHandle, pid: u32) {
     }
 }
 
-/// A job for one worker, to be assigned before the worker runs (it is started suspended). It nests
-/// in the miner's job, so the worker still ends with the miner. It ends everything in it when its
+/// A job for one worker, which the worker is created in (`windows_sandbox::spawn`). It nests in
+/// the miner's job, so the worker still ends with the miner. It ends everything in it when its
 /// handle closes (the worker's handle holds it), lets nothing in it break away, ends a process on an
 /// unhandled exception rather than waiting on an error dialog, and keeps its processes from the
 /// desktop: other processes' windows and hooks, the clipboard, the global atom table, other
@@ -216,7 +216,9 @@ pub(crate) fn new_worker_job() -> std::io::Result<OwnedHandle> {
     }
 }
 
-/// Put `process` in `job` (a [`new_worker_job`]).
+/// Put `process` in `job` (a [`new_worker_job`]). For tests: a worker is created in its job
+/// (`windows_sandbox::spawn`), never put in one afterwards.
+#[cfg(test)]
 pub(crate) fn assign(job: &OwnedHandle, process: RawHandle) -> std::io::Result<()> {
     // SAFETY: a valid job handle and a live process handle.
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {

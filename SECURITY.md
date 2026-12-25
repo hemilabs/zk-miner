@@ -945,9 +945,12 @@ from the operator's key by the Windows integrity levels instead
 (`crates/zkminer-prover/src/windows_sandbox.rs`), on the same assumption that a guest can
 escape its executor:
 
-- **Low integrity, by default.** Each worker is created suspended, lowered to Low and resumed
-  in a job of its own (no switching or making desktops, no clipboard, no breakaway; it still
-  shares the operator's desktop, see the last point). `ZKMINER_WINDOWS_LOW_IL_WORKERS=0`
+- **Low integrity, by default.** Each worker is created suspended in a job of its own (no
+  switching or making desktops, no clipboard, no breakaway; it still shares the operator's
+  desktop, see the last point), lowered to Low and resumed. A worker Windows cannot create in its
+  job is not started (`PAGE: WORKER-JOB-REFUSED`: the miner runs inside a job that limits the
+  user interface, made by whatever started it, where Windows nests no other such job).
+  `ZKMINER_WINDOWS_LOW_IL_WORKERS=0`
   runs them at Medium instead, as the operator's own processes; that is paged at every start
   (`PAGE: MEDIUM-WORKERS`) and `zkminer doctor` warns. A Low worker's token is the operator's
   with one rarely granted group deny-only (the *marker*, `zkminer_prover_protocol::logon`): the

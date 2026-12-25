@@ -15,9 +15,10 @@
 //!   run` with Low workers gives it the same label when it starts ([`protect_console_host`]), so a
 //!   Low worker cannot end it and take the miner's terminal away. Its label only, and only that
 //!   process: a terminal program around it, and every other program of the user's, stays as it is.
-//! - Every worker starts suspended in a job of its own (`windows_job::new_worker_job`: no switching
-//!   desktops, no clipboard, no breakaway; it still shares the operator's desktop, where it may
-//!   open windows of its own) and is resumed once it is in it ([`spawn_worker`]).
+//! - Every worker is created suspended in a job of its own (`windows_job::new_worker_job`: no
+//!   switching desktops, no clipboard, no breakaway; it still shares the operator's desktop, where
+//!   it may open windows of its own) and resumed; one that Windows cannot create in it is not
+//!   started at all ([`spawn_worker`], [`worker_job_refused`]).
 //! - Every worker runs at Low integrity ([`low_il_workers`]): it cannot open the miner at all
 //!   (another process of the user's at Medium, only to see and end it), nor write a file or
 //!   registry key at Medium. Its temporary, cache and segment directories are made writable at Low
@@ -1153,6 +1154,27 @@ pub(crate) fn low_il_setup_failed(key: &str, program: &Path, why: &str) {
          warm-up: {why}. If {name} warms up on this card at Medium ({LOW_IL_WORKERS_ENV}=0, where \
          a guest that breaks out can read the key), its GPU runtime needs something Low integrity \
          denies: the call above is the one to report"
+    );
+}
+
+/// What `CreateProcess` fails with when the worker cannot be created in its job (`spawn`).
+const ERROR_NOT_SUPPORTED: i32 = 50;
+
+/// A worker of `backend` (`program`) could not be created in a job of its own: Windows puts no job
+/// that limits the user interface, as a worker's does, inside another such job, so the miner is
+/// running inside one, made by whatever started it (a launcher, a remote-application shell, a
+/// supervisor). The worker is not started without it: its job is what keeps it from the desktop
+/// and the clipboard and ends what it starts with it.
+pub(crate) fn worker_job_refused(backend: &str, program: &Path) {
+    let name = worker_name(program);
+    tracing::error!(
+        "PAGE: WORKER-JOB-REFUSED ({backend}, {name}) — Windows would not create the worker in a \
+         job of its own (error 50): the miner itself runs inside a job that limits the user \
+         interface, made by the program that started it (a launcher, a remote-application shell or \
+         a supervisor), and Windows puts no such job inside another. A worker is not started \
+         without its job, which keeps it from the desktop and the clipboard and ends what it \
+         starts: this {backend} slot proves nothing. Start the miner outside that program (from a \
+         console of its own, as a service, or as a scheduled task)"
     );
 }
 
@@ -3549,10 +3571,10 @@ pub(crate) struct WorkerChild {
     /// given to another process.
     process: std::sync::Arc<OwnedHandle>,
     pid: u32,
-    /// Its job (`windows_job::new_worker_job`), if it could be put in one. Closing it ends
-    /// whatever is still in it. Shared only weakly, with the outage recycle's socket check
+    /// Its job (`windows_job::new_worker_job`), which it was created in. Closing it ends whatever
+    /// is still in it. Shared only weakly, with the outage recycle's socket check
     /// (`netwatch::register_job`), so this is still its only owner.
-    job: Option<std::sync::Arc<OwnedHandle>>,
+    job: std::sync::Arc<OwnedHandle>,
     low: bool,
 }
 
@@ -3581,11 +3603,9 @@ impl WorkerChild {
     /// Ends the worker and everything it started (its job), as Unix ends its process group. Ok if it
     /// had ended already.
     pub fn kill(&mut self) -> io::Result<()> {
-        if let Some(job) = &self.job {
-            // SAFETY: a valid job handle.
-            if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } != 0 {
-                return Ok(());
-            }
+        // SAFETY: a valid job handle.
+        if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } != 0 {
+            return Ok(());
         }
         // SAFETY: a valid process handle.
         if unsafe { TerminateProcess(self.process.as_raw_handle(), 1) } == 0 {
@@ -3735,25 +3755,31 @@ pub(crate) fn spawn_worker(
                 if let Some(dir) = progress {
                     lowdir::remove_later(dir);
                 }
-                // Refused at any integrity: not one for the Medium-integrity advice.
-                if let Some(feature) = application_control_in(e) {
-                    application_control_refused(backend, program, feature, e);
-                } else {
-                    low_il_worker_failed(
-                        backend,
-                        program,
-                        &format!("it could not be started at Low: {e}"),
-                    );
-                }
+                spawn_refused(backend, program, true, e);
             });
     }
     #[cfg(test)]
     TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
     spawn(program, &[], &env, low).inspect_err(|e| {
-        if let Some(feature) = application_control_in(e) {
-            application_control_refused(backend, program, feature, e);
-        }
+        spawn_refused(backend, program, low, e);
     })
+}
+
+/// Pages why a worker of `backend` (`program`, at Low integrity if `low`) was not started, from
+/// the error `e` its start failed with.
+fn spawn_refused(backend: &str, program: &Path, low: bool, e: &io::Error) {
+    // Refused at any integrity: not one for the Medium-integrity advice.
+    if let Some(feature) = application_control_in(e) {
+        application_control_refused(backend, program, feature, e);
+    } else if e.raw_os_error() == Some(ERROR_NOT_SUPPORTED) {
+        worker_job_refused(backend, program);
+    } else if low {
+        low_il_worker_failed(
+            backend,
+            program,
+            &format!("it could not be started at Low: {e}"),
+        );
+    }
 }
 
 /// The application-control feature of Windows that refused a start with the error `e`, if that
@@ -4286,6 +4312,7 @@ fn spawn(
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
 
     let application = wide(program.as_os_str());
     let mut line = command_line(program, args)?;
@@ -4322,16 +4349,22 @@ fn spawn(
         stdout_child.as_raw_handle(),
         stderr_child.as_raw_handle(),
     ];
+    // Its job, which it is created in (`PROC_THREAD_ATTRIBUTE_JOB_LIST`): it runs no instruction
+    // outside it, and a worker Windows cannot create in it is not created at all. (Assigned after
+    // the creation, a refusal left the worker to run without it: the miner started inside another
+    // program's job that limits the user interface, where Windows nests no such job.)
+    let job = std::sync::Arc::new(crate::windows_job::new_worker_job()?);
+    let jobs: [Handle; 1] = [job.as_raw_handle()];
 
     // SAFETY: the attribute list is sized by the first call, initialised once, deleted below, and
-    // `inherited` outlives every use of it; every structure passed to CreateProcess outlives the
-    // call; every handle it returns is owned at once.
-    let (process, job, pid) = unsafe {
+    // `inherited` and `jobs` outlive every use of it; every structure passed to CreateProcess
+    // outlives the call; every handle it returns is owned at once.
+    let (process, pid) = unsafe {
         let mut size = 0usize;
-        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size);
         let mut list = vec![0u64; size.div_ceil(8)];
         let list = list.as_mut_ptr().cast::<c_void>();
-        if InitializeProcThreadAttributeList(list, 1, 0, &mut size) == 0 {
+        if InitializeProcThreadAttributeList(list, 2, 0, &mut size) == 0 {
             return Err(io::Error::last_os_error());
         }
         struct List(*mut c_void);
@@ -4342,17 +4375,30 @@ fn spawn(
             }
         }
         let list = List(list);
-        if UpdateProcThreadAttribute(
-            list.0,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            inherited.as_ptr().cast(),
-            std::mem::size_of_val(&inherited),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
+        for (attribute, value, size) in [
+            (
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherited.as_ptr().cast::<c_void>(),
+                std::mem::size_of_val(&inherited),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobs.as_ptr().cast(),
+                std::mem::size_of_val(&jobs),
+            ),
+        ] {
+            if UpdateProcThreadAttribute(
+                list.0,
+                0,
+                attribute,
+                value,
+                size,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
         let mut startup: StartupInfoExW = std::mem::zeroed();
         startup.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
@@ -4437,26 +4483,10 @@ fn spawn(
                 return Err(e);
             }
         }
-        // Into the jobs while it is suspended: once running, the SP1 worker puts itself in a job of
-        // its own, and could then no longer be put in this one.
+        // In the miner's job too, while it is suspended (it is in it already, as the miner's
+        // child, unless the miner could not join it).
         crate::windows_job::end_with_this_process(process.as_raw_handle(), info.process_id);
-        let job = match crate::windows_job::new_worker_job()
-            .and_then(|job| crate::windows_job::assign(&job, process.as_raw_handle()).map(|()| job))
-        {
-            Ok(job) => {
-                let job = std::sync::Arc::new(job);
-                crate::netwatch::register_job(info.process_id, &job);
-                Some(job)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "worker pid {} runs without its job ({e}): it is not kept from the desktop and \
-                     the clipboard",
-                    info.process_id
-                );
-                None
-            }
-        };
+        crate::netwatch::register_job(info.process_id, &job);
         // Out of Windows' power throttling (EcoQoS: the most efficient CPU speed and cores for a
         // minimized console, a service, a laptop on battery): the choice is per process and not
         // inherited from the miner, so it is made for each worker before it runs.
@@ -4471,7 +4501,7 @@ fn spawn(
             TerminateProcess(process.as_raw_handle(), 1);
             return Err(e);
         }
-        (process, job, info.process_id)
+        (process, info.process_id)
     };
     // The child's ends are the child's alone now: closed here, so the miner sees EOF when it exits.
     drop((stdin_child, stdout_child, stderr_child));
@@ -4956,7 +4986,7 @@ mod tests {
         let ok = unsafe {
             IsProcessInJob(
                 child.process.as_raw_handle(),
-                child.job.as_ref().unwrap().as_raw_handle(),
+                child.job.as_raw_handle(),
                 &mut in_job,
             )
         };
@@ -6213,6 +6243,117 @@ mod tests {
                     "thread {tid}'s {what} was not refused:\n{probed_out}"
                 );
             }
+        }
+    }
+
+    /// Put in a job that sets the user-interface limits `ZKMINER_TEST_UI_LIMITS` (as a launcher
+    /// might start the miner), it joins the miner's job as the miner does, then starts a worker,
+    /// at Medium and at Low, and says what became of each.
+    #[test]
+    #[ignore = "run by a_worker_is_never_started_outside_its_job"]
+    fn ui_limited_starter_helper() {
+        if std::env::var(HELPER).as_deref() != Ok("ui-job") {
+            return;
+        }
+        // As `windows_job` declares them (one signature per symbol in a crate).
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(
+                job: *mut c_void,
+                class: i32,
+                info: *const c_void,
+                length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        }
+        const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
+        let limits: u32 = std::env::var("ZKMINER_TEST_UI_LIMITS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        // SAFETY: plain kernel32 calls; the starter's job is kept open for this process's life.
+        let joined = unsafe {
+            let outer = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            assert!(!outer.is_null(), "{}", io::Error::last_os_error());
+            assert!(
+                SetInformationJobObject(
+                    outer,
+                    JOB_OBJECT_BASIC_UI_RESTRICTIONS,
+                    (&limits as *const u32).cast(),
+                    4,
+                ) != 0,
+                "{}",
+                io::Error::last_os_error()
+            );
+            AssignProcessToJobObject(outer, GetCurrentProcess()) != 0
+        };
+        if !joined {
+            println!("OUTER {:?}", io::Error::last_os_error().raw_os_error());
+            return;
+        }
+        crate::windows_job::join();
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let env: Vec<_> = std::env::vars_os().collect();
+        for low in [false, true] {
+            match spawn(&cmd, &["/c", "exit 0"].map(OsStr::new), &env, low) {
+                Ok(mut child) => {
+                    let mut in_job = 0;
+                    // SAFETY: valid process and job handles.
+                    let ok = unsafe {
+                        IsProcessInJob(
+                            child.process.as_raw_handle(),
+                            child.job.as_raw_handle(),
+                            &mut in_job,
+                        )
+                    };
+                    println!("SPAWN low={low} Ok in_job={}", ok != 0 && in_job != 0);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                Err(e) => println!("SPAWN low={low} Err({:?})", e.raw_os_error()),
+            }
+        }
+    }
+
+    /// A miner started inside another program's job that limits the user interface (where
+    /// Windows nests no job of a worker's) starts no worker at all, rather than one outside its
+    /// job; under a job that sets no such limit, every worker is in its own.
+    #[test]
+    fn a_worker_is_never_started_outside_its_job() {
+        let run = |limits: u32| -> String {
+            let out = helper(
+                "windows_sandbox::tests::ui_limited_starter_helper",
+                &[
+                    (HELPER, "ui-job".into()),
+                    ("ZKMINER_TEST_UI_LIMITS", limits.to_string()),
+                ],
+            )
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        const JOB_OBJECT_UILIMIT_HANDLES: u32 = 0x0001;
+        let limited = run(JOB_OBJECT_UILIMIT_HANDLES);
+        if let Some(line) = limited.lines().find(|l| l.contains("OUTER")) {
+            eprintln!("skipped: this test's process could not be put in a job ({line})");
+            return;
+        }
+        for low in [false, true] {
+            assert!(
+                limited.contains(&format!("SPAWN low={low} Err(Some({ERROR_NOT_SUPPORTED}))")),
+                "a worker was started (or failed otherwise) under a UI-limited job:\n{limited}"
+            );
+        }
+        let plain = run(0);
+        for low in [false, true] {
+            assert!(
+                plain.contains(&format!("SPAWN low={low} Ok in_job=true")),
+                "{plain}"
+            );
         }
     }
 
