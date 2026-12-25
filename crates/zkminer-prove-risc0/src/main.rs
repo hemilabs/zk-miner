@@ -1217,6 +1217,10 @@ fn prove_error_response(request_id: u64, e: anyhow::Error) -> WorkerResponse {
         || lower.contains("session limit")
         || lower.contains("exceeded cycle")
         || lower.contains("non-zero exit code")
+        // `verify_program_id`'s refusals before risc0 reads the ELF (`elf_intake`): the bytes'
+        // fault, and every card would refuse them alike.
+        || msg.starts_with("invalid ELF: ")
+        || msg.starts_with("invalid program binary: ")
     {
         ErrorKind::InvalidInput
     } else if msg.contains("does not match job programId") {
@@ -1460,7 +1464,14 @@ fn program_id_check_disabled() -> bool {
 /// when the host did not supply a programId (benchmark/calibration/mock) or the check is disabled.
 /// Catches a submitter who registers programId X but serves an ELF for a different program,
 /// *before* a full Groth16 proof (or a sizing execute) is spent on a proof the chain will reject.
+/// Before risc0 decodes anything, the ELF is held to `elf_intake::risc0_refusal`: risc0 maps every
+/// word of every loadable segment, so segments that overlap multiply that work (256 of them over one
+/// range, 256 times) for an image, and an image id, no larger. The miner refuses such an ELF before
+/// it sends it; this is the worker's own check, on every path that decodes a job's ELF.
 fn verify_program_id(elf: &[u8], program_id: Option<[u8; 32]>) -> anyhow::Result<[u8; 32]> {
+    if let Some(why) = zkminer_prover_protocol::elf_intake::risc0_refusal(elf) {
+        anyhow::bail!("{why}");
+    }
     let image_id =
         risc0_zkvm::compute_image_id(elf).context("compute_image_id for programId binding")?;
     let image_bytes: [u8; 32] = image_id
@@ -3666,6 +3677,104 @@ mod program_id_tests {
         // No programId supplied (benchmark/calibration/mock): nothing to match, but the image id is
         // still computed (it keys the `sys_rand` seed), so bytes that are no ELF are refused.
         assert!(verify_program_id(&[0u8; 8], None).is_err());
+    }
+
+    /// A little-endian RV32 ELF header with one `PT_LOAD` program header per `(p_vaddr, p_memsz)`,
+    /// no file bytes behind any of them.
+    fn elf32(segments: &[(u32, u32)]) -> Vec<u8> {
+        let mut b = vec![0u8; 52];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        (b[4], b[5], b[6]) = (1, 1, 1); // ELFCLASS32, little-endian, version 1
+        b[0x10..0x12].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        b[0x12..0x14].copy_from_slice(&0xF3u16.to_le_bytes()); // EM_RISCV
+        b[0x1C..0x20].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+        b[0x2A..0x2C].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        b[0x2C..0x2E].copy_from_slice(&(segments.len() as u16).to_le_bytes()); // e_phnum
+        for &(vaddr, memsz) in segments {
+            let mut p = [0u8; 32];
+            p[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            p[8..12].copy_from_slice(&vaddr.to_le_bytes());
+            p[20..24].copy_from_slice(&memsz.to_le_bytes());
+            p[24..28].copy_from_slice(&6u32.to_le_bytes()); // R|W
+            b.extend_from_slice(&p);
+        }
+        b
+    }
+
+    /// `user` and `kernel` as a risc0 program binary (`R0BF`, format version 1).
+    fn program_binary(user: &[u8], kernel: &[u8]) -> Vec<u8> {
+        let header = [1u8, 0, 0, 0, 2, 0, 0, 0, 0, 1];
+        let mut b = b"R0BF".to_vec();
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        b.extend_from_slice(&header);
+        b.extend_from_slice(&(user.len() as u32).to_le_bytes());
+        b.extend_from_slice(user);
+        b.extend_from_slice(kernel);
+        b
+    }
+
+    /// A program binary whose user ELF maps one 64 MiB range 256 times (risc0 maps each segment
+    /// word by word: 256 times one segment's work, for the same image and image id) is refused
+    /// before risc0 reads it, as the job's fault on a proof too, and so is one whose kernel ELF
+    /// does. Every guest this worker embeds passes, though its user and kernel ELF each map a
+    /// segment at the same address: each ELF is decoded on its own.
+    #[test]
+    fn overlapping_segments_are_refused_before_risc0_reads_the_elf() {
+        let user = elf32(&[(0x20_0000, 64 << 20); 256]);
+        let kernel = elf32(&[(0xC000_0000, 0x1000)]);
+        let e = verify_program_id(&program_binary(&user, &kernel), None).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(
+            msg.starts_with("invalid ELF: two of its user ELF's loadable segments overlap"),
+            "{msg}"
+        );
+        assert!(matches!(
+            prove_error_response(1, e),
+            WorkerResponse::Error {
+                kind: ErrorKind::InvalidInput,
+                ..
+            }
+        ));
+        let e = verify_program_id(&program_binary(&kernel, &user), None).unwrap_err();
+        assert!(format!("{e:#}").contains("its kernel ELF's"), "{e:#}");
+        let e = verify_program_id(b"R0BF", None).unwrap_err();
+        assert!(matches!(
+            prove_error_response(1, e),
+            WorkerResponse::Error {
+                kind: ErrorKind::InvalidInput,
+                ..
+            }
+        ));
+        for (name, elf) in [
+            ("fibonacci", FIBONACCI_ELF),
+            ("sha256-chain", SHA256_CHAIN_ELF),
+            ("ecdsa-verify", ECDSA_VERIFY_ELF),
+            ("bigint-mul", BIGINT_MUL_ELF),
+            ("memory-merkle", MEMORY_MERKLE_ELF),
+            ("chacha-mix", CHACHA_MIX_ELF),
+            ("zkop-mix", ZKOP_MIX_ELF),
+            ("rv32im-torture", RV32IM_TORTURE_ELF),
+            ("edge-case-arith", EDGE_CASE_ARITH_ELF),
+            ("memory-stress", MEMORY_STRESS_ELF),
+            ("precompile-interleave", PRECOMPILE_INTERLEAVE_ELF),
+            ("segment-boundary", SEGMENT_BOUNDARY_ELF),
+            ("babybear-stress", BABYBEAR_STRESS_ELF),
+            ("minimal-proof", MINIMAL_PROOF_ELF),
+            ("sys-rand-echo", SYS_RAND_ECHO_ELF),
+            ("segment-size-steer", SEGMENT_SIZE_STEER_ELF),
+        ] {
+            if elf.is_empty() {
+                eprintln!("skipping {name}: its ELF is stubbed (RISC0_SKIP_BUILD)");
+                continue;
+            }
+            assert_eq!(
+                zkminer_prover_protocol::elf_intake::risc0_refusal(elf),
+                None,
+                "{name}"
+            );
+            verify_program_id(elf, None).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        }
     }
 
     /// W7-M11: a Metal worker reports the power state each benchmark entry was measured under

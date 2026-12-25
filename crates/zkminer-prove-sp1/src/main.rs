@@ -5265,7 +5265,11 @@ const SP1_MAX_LOADABLE_BYTES: u64 = 1 << 30;
 
 /// Refuse an ELF whose loadable segments would decode past [`SP1_MAX_LOADABLE_BYTES`], from its
 /// program headers alone, before the SDK sees it. An ELF whose headers cannot be read here is refused
-/// too: the decoder parses the same fields, so one it accepts is one this reads.
+/// too: the decoder parses the same fields, so one it accepts is one this reads. Then what the
+/// decoder would spend on the rest of the file before it decodes any of it, which is outside the
+/// verifying key (`zkminer_prover_protocol::elf_intake::sp1_refusal`): a symbol lookup that reads
+/// more than 256 MiB (a padded symbol table makes it last minutes, on every decode), or segments
+/// that overlap. The miner refuses such an ELF before it sends it; this is the worker's own check.
 fn refuse_oversized_elf(elf: &[u8]) -> anyhow::Result<()> {
     let total = elf_loadable_bytes(elf)
         .ok_or_else(|| anyhow::anyhow!("invalid ELF: its program headers cannot be read"))?;
@@ -5274,6 +5278,9 @@ fn refuse_oversized_elf(elf: &[u8]) -> anyhow::Result<()> {
             "invalid ELF: its loadable segments span {total} bytes in memory, over the {} byte limit",
             SP1_MAX_LOADABLE_BYTES
         );
+    }
+    if let Some(why) = zkminer_prover_protocol::elf_intake::sp1_refusal(elf) {
+        anyhow::bail!("{why}");
     }
     Ok(())
 }
@@ -5500,6 +5507,9 @@ fn prove_error_kind(msg: &str) -> ErrorKind {
         || msg.starts_with(NOT_SHA256_DIGEST)
         || msg.starts_with(DEFERRED_PROOFS)
         || msg.starts_with(UNPROVABLE)
+        // `refuse_oversized_elf`'s refusals, before the SDK has read the ELF: the bytes' fault,
+        // and every card would refuse them alike.
+        || msg.starts_with("invalid ELF: ")
     {
         ErrorKind::InvalidInput
     } else if is_gpu_oom(msg) || msg.contains("allocation failed") {
@@ -5655,6 +5665,11 @@ fn run_proof(
     measured: Option<zkminer_prover_protocol::MeasuredRun>,
 ) -> Result<(Vec<u8>, Vec<u8>, f64, u64)> {
     use sp1_sdk::blocking::{ProveRequest, Prover, SP1Stdin};
+
+    // Checked as on every other path before the SDK decodes the ELF, which a proof does at least
+    // twice (its key's set-up, then the prover's own). The miner checked these bytes when it
+    // fetched them; this is the worker's own check.
+    refuse_oversized_elf(elf)?;
 
     let mut stdin = SP1Stdin::new();
     // NOTE: this pushes the ENTIRE input as ONE SP1 input element (SP1Stdin.buffer
@@ -6899,6 +6914,97 @@ mod oversized_elf_tests {
         let total = elf_loadable_bytes(super::FIBONACCI_SP1_GUEST_ELF).unwrap();
         assert!(total > 0 && total < 64 << 20, "{total}");
         refuse_oversized_elf(super::FIBONACCI_SP1_GUEST_ELF).unwrap();
+    }
+
+    /// `elf` with a symbol table of `count` symbols that all name one `name_len`-byte string, and
+    /// the three section headers that point at it (null, `.symtab`, `.strtab`), as a requester
+    /// would pad a guest: the program headers, and so the verifying key, are untouched.
+    fn with_padded_symbols(mut elf: Vec<u8>, count: usize, name_len: usize) -> Vec<u8> {
+        let symoff = elf.len() as u64;
+        elf.extend(std::iter::repeat_n(0u8, count * 24));
+        let stroff = elf.len() as u64;
+        elf.extend(std::iter::repeat_n(b'A', name_len));
+        elf.push(0);
+        while !elf.len().is_multiple_of(8) {
+            elf.push(0);
+        }
+        let shoff = elf.len() as u64;
+        let section = |kind: u32, offset: u64, size: u64, link: u32, entsize: u64| {
+            let mut s = [0u8; 64];
+            s[4..8].copy_from_slice(&kind.to_le_bytes());
+            s[24..32].copy_from_slice(&offset.to_le_bytes());
+            s[32..40].copy_from_slice(&size.to_le_bytes());
+            s[40..44].copy_from_slice(&link.to_le_bytes());
+            s[56..64].copy_from_slice(&entsize.to_le_bytes());
+            s
+        };
+        elf.extend_from_slice(&[0u8; 64]);
+        elf.extend_from_slice(&section(2, symoff, count as u64 * 24, 2, 24));
+        elf.extend_from_slice(&section(3, stroff, name_len as u64 + 1, 0, 0));
+        elf[0x28..0x30].copy_from_slice(&shoff.to_le_bytes()); // e_shoff
+        elf[0x3A..0x3C].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf[0x3C..0x3E].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        elf
+    }
+
+    /// A padded symbol table, which the decoder reads N x S bytes of looking one name up (here
+    /// 300 MB, from a 7 MB file; a 17 MB one takes about 15 minutes), is refused before the SDK
+    /// sees it, as the job's fault on a proof too; a modest one is not.
+    #[test]
+    fn a_padded_symbol_table_is_refused_before_the_sdk_sees_it() {
+        let padded = with_padded_symbols(elf64(1, 16), 300_000, 999);
+        let e = refuse_oversized_elf(&padded).unwrap_err().to_string();
+        assert!(e.starts_with("invalid ELF: looking up its symbols"), "{e}");
+        assert!(matches!(
+            super::prove_error_kind(&e),
+            zkminer_prover_protocol::ErrorKind::InvalidInput
+        ));
+        refuse_oversized_elf(&with_padded_symbols(elf64(1, 16), 1_000, 999)).unwrap();
+        // The header refusals are the job's on a proof too.
+        let headers = refuse_oversized_elf(b"").unwrap_err().to_string();
+        assert!(matches!(
+            super::prove_error_kind(&headers),
+            zkminer_prover_protocol::ErrorKind::InvalidInput
+        ));
+    }
+
+    /// Every guest this worker embeds passes, its symbol lookup reading under a thousandth of the
+    /// bound.
+    #[test]
+    fn every_embedded_guest_passes_with_a_wide_margin() {
+        use zkminer_prover_protocol::elf_intake::{
+            sp1_symbol_lookup_bytes, SP1_MAX_SYMBOL_LOOKUP_BYTES,
+        };
+        for (name, elf) in [
+            ("fibonacci", super::FIBONACCI_SP1_GUEST_ELF),
+            ("sha256-chain", super::SHA256_CHAIN_SP1_GUEST_ELF),
+            ("ecdsa-verify", super::ECDSA_VERIFY_SP1_GUEST_ELF),
+            ("bigint-mul", super::BIGINT_MUL_SP1_GUEST_ELF),
+            ("memory-merkle", super::MEMORY_MERKLE_SP1_GUEST_ELF),
+            ("chacha-mix", super::CHACHA_MIX_SP1_GUEST_ELF),
+            ("zkop-mix", super::ZKOP_MIX_SP1_GUEST_ELF),
+        ] {
+            if elf.is_empty() {
+                eprintln!("skipping {name}: its ELF is stubbed (SP1_SKIP_PROGRAM_BUILD)");
+                continue;
+            }
+            refuse_oversized_elf(elf).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let read = sp1_symbol_lookup_bytes(elf, u64::MAX).unwrap();
+            assert!(read < SP1_MAX_SYMBOL_LOOKUP_BYTES / 1_000, "{name}: {read}");
+        }
+    }
+
+    /// A proof checks the ELF before the SDK decodes it: before the execute of a recovered lock
+    /// and before the proving key's set-up.
+    #[test]
+    fn a_proof_checks_the_elf_before_the_sdk_reads_it() {
+        let source = include_str!("main.rs");
+        let body = source.split_once("\nfn run_proof(").unwrap().1;
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let check = body.find("refuse_oversized_elf(elf)?;").expect("checked");
+        for later in ["execute_before_proof(", "bound_proving_key("] {
+            assert!(check < body.find(later).expect(later), "{later}");
+        }
     }
 
     #[test]

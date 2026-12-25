@@ -841,6 +841,11 @@ mod execute {
         // Still the only thread (see the module docs): `ExecutorEnvBuilder::build` reads it.
         std::env::set_var("RISC0_KECCAK_PO2", req.keccak_po2.to_string());
         let input = read_w(&req, open_w())?;
+        // As every inline path does before risc0 reads the ELF (`verify_program_id`).
+        if let Some(why) = zkminer_prover_protocol::elf_intake::risc0_refusal(&req.elf) {
+            tracing::error!("the ELF: {why}");
+            return Err(Failure::InvalidElf);
+        }
         let image_id = risc0_zkvm::compute_image_id(&req.elf).map_err(|e| {
             tracing::error!("the ELF: {e:#}");
             Failure::InvalidElf
