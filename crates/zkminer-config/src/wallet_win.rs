@@ -138,12 +138,59 @@ pub fn powershell_logging() -> Vec<&'static str> {
         ),
     ];
     let mut on = Vec::new();
+    // PowerShell 7 also takes its policy from `powershell.config.json` (its install folder's, and
+    // the user's in Documents\PowerShell), with no registry value at all.
+    let mut configs: Vec<std::path::PathBuf> = std::env::var_os("ProgramFiles")
+        .map(|p| std::path::PathBuf::from(p).join("PowerShell"))
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path().join("powershell.config.json"))
+                .collect()
+        })
+        .unwrap_or_default();
+    configs
+        .extend(dirs::document_dir().map(|d| d.join("PowerShell").join("powershell.config.json")));
+    for file in configs {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            for name in json_policies_on(&text) {
+                if !on.contains(&name) {
+                    on.push(name);
+                }
+            }
+        }
+    }
     for (path, value, name) in PLACES {
         let set = [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
             .iter()
             .any(|root| dword(*root as Hkey, path, value) == Some(1));
         if set && !on.contains(&name) {
             on.push(name);
+        }
+    }
+    on
+}
+
+/// The logging a `powershell.config.json` (`text`) turns on in its `PowerShellPolicies`:
+/// `"EnableScriptBlockLogging": true` (or 1), `"EnableTranscripting": true`. Read without a JSON
+/// parser: blanks ignored, the value right after the name.
+pub fn json_policies_on(text: &str) -> Vec<&'static str> {
+    let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let set = |name: &str| {
+        let key = format!("\"{name}\":");
+        flat.match_indices(&key).any(|(at, _)| {
+            let value = &flat[at + key.len()..];
+            value.starts_with("true") || value.starts_with('1')
+        })
+    };
+    let mut on = Vec::new();
+    if flat.contains("PowerShellPolicies") {
+        if set("EnableScriptBlockLogging") {
+            on.push("script block logging (PowerShell 7)");
+        }
+        if set("EnableTranscripting") {
+            on.push("transcription (PowerShell 7)");
         }
     }
     on

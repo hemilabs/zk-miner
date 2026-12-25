@@ -2361,7 +2361,19 @@ mod tests {
             .unwrap()
             .contains("$env:OLD_KEY"));
         #[cfg(windows)]
-        let _ = crate::wallet_win::powershell_logging();
+        {
+            let _ = crate::wallet_win::powershell_logging();
+            let json = r#"{ "PowerShellPolicies": { "ScriptBlockLogging": {
+                "EnableScriptBlockLogging" : true }, "Transcription": { "EnableTranscripting": false } } }"#;
+            assert_eq!(
+                crate::wallet_win::json_policies_on(json),
+                ["script block logging (PowerShell 7)"]
+            );
+            assert!(
+                crate::wallet_win::json_policies_on(r#"{"ExecutionPolicy":"RemoteSigned"}"#)
+                    .is_empty()
+            );
+        }
     }
 
     /// A temporary or a mandatory profile is refused (Windows deletes or resets it at sign-out),

@@ -511,10 +511,11 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
     {
         let logging = zkminer_config::wallet_win::powershell_logging();
         match zkminer_config::wallet::powershell_logging_text(&config.wallet, &logging) {
+            // A warning: whether the key ever went through PowerShell cannot be told from here.
             Some(text) => report.say(
-                Level::Fail,
+                Level::Warn,
                 "key",
-                format!("{text} (PAGE: KEY-IN-POWERSHELL-LOG)"),
+                format!("{text} (PAGE: KEY-IN-POWERSHELL-LOG, once for a key)"),
             ),
             None if !logging.is_empty() => report.say(
                 Level::Warn,

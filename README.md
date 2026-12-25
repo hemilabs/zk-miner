@@ -1605,7 +1605,7 @@ Worth knowing:
   script block logging or transcription, as DISA STIG and CIS L2 do, a key typed into PowerShell
   is also kept in the PowerShell Operational event log, which no label closes and every account
   that signs in here may read: for a key given as a variable the miner pages it, `PAGE:
-  KEY-IN-POWERSHELL-LOG`, with the rotation and the `wevtutil cl` that clears the log, and doctor
+  KEY-IN-POWERSHELL-LOG` once for a key (the miner cannot tell whether it went through PowerShell), with the rotation and the `wevtutil cl` that clears the log, and doctor
   says it. Never type or paste the key into PowerShell; use a key file), nor the witness
   broker's config and key files (given a DACL that grants them to the miner and the broker's
   AppContainer only: the broker runs at Low too, and the DACL's grant to its capability is what

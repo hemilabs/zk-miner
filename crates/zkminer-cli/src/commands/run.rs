@@ -1521,6 +1521,19 @@ mod stop_ladder_tests {
         assert!(src.contains(&needle));
     }
 
+    /// A one-time page is due once for a key, again for another one, and every time when the
+    /// key is not known.
+    #[test]
+    fn a_one_time_page_is_said_once_for_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("said");
+        assert!(first_said_for(&record, Some("0xaa")));
+        assert!(!first_said_for(&record, Some("0xaa")));
+        assert!(first_said_for(&record, Some("0xbb")), "a rotated key");
+        assert!(!first_said_for(&record, Some("0xbb")));
+        assert!(first_said_for(&record, None));
+    }
+
     /// A stop request is this account's when it owns it: one written as an older `zkminer stop`
     /// wrote it (a plain file, 0644 on Unix, inheriting its folder's ACL on Windows) is obeyed, not
     /// ignored; on Windows one with an entry for another account is not.
@@ -6138,6 +6151,21 @@ pub(crate) fn config_replace_refusal(
     })
 }
 
+/// Whether a one-time page about the key `address` is due: not when `record` (a state file in
+/// `~/.zkminer`) names that key already, which it then does. Due every time when the address is
+/// not known (nothing to remember it by) or the record cannot be written.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn first_said_for(record: &Path, address: Option<&str>) -> bool {
+    let Some(address) = address else {
+        return true;
+    };
+    if std::fs::read_to_string(record).is_ok_and(|said| said.trim() == address) {
+        return false;
+    }
+    let _ = std::fs::write(record, address);
+    true
+}
+
 /// The page of a `file` key whose key file is in a folder a sync client uploads
 /// (`wallet::cloud_synced_folder`): `KEY-IN-CLOUD-FOLDER`.
 fn key_in_cloud_folder_page(wallet: &zkminer_config::config::WalletConfig) -> Option<String> {
@@ -6524,15 +6552,24 @@ pub async fn run(
         }
     }
     // Windows: PowerShell logging turned on by policy keeps a key typed into PowerShell in an event
-    // log others read. Paged; not a refusal (no file to label, no copy to delete from here).
+    // log others read. Paged once for a key (the miner cannot tell whether it went through
+    // PowerShell): acknowledged like any page, and said again only for another key; not a refusal.
     #[cfg(windows)]
     if let Some(text) = zkminer_config::wallet::powershell_logging_text(
         &config.wallet,
         &zkminer_config::wallet_win::powershell_logging(),
     ) {
-        let msg = format!("PAGE: KEY-IN-POWERSHELL-LOG — {text}");
-        tracing::error!("{msg}");
-        note_page(msg);
+        let address = load_signer(&config.wallet)
+            .ok()
+            .map(|s| format!("{:?}", s.address()));
+        if first_said_for(
+            &ZkMinerConfig::default_dir().join("powershell-log-said"),
+            address.as_deref(),
+        ) {
+            let msg = format!("PAGE: KEY-IN-POWERSHELL-LOG — {text}");
+            tracing::error!("{msg}");
+            note_page(msg);
+        }
     }
     // A key file in a folder a sync client uploads (OneDrive, a SharePoint library, Dropbox...):
     // `init` refuses one, but a key file moved there later was uploaded with no word. Paged; not a
