@@ -3838,6 +3838,16 @@ impl WorkerChild {
     }
 }
 
+/// [`spawn_worker_limited`] with no commit limit, as the tests start workers.
+#[cfg(test)]
+pub(crate) fn spawn_worker(
+    backend: &str,
+    program: &Path,
+    env: Vec<(OsString, OsString)>,
+) -> io::Result<WorkerChild> {
+    spawn_worker_limited(backend, program, env, None)
+}
+
 /// Start the worker `program` for `backend` with exactly `env`, its stdin, stdout and stderr piped
 /// to the miner, in a console of its own with no window (`CREATE_NO_WINDOW`: the miner's console
 /// events, Ctrl+C above all, must not reach it), in the miner's job and a job of its own, at Low
@@ -3847,15 +3857,8 @@ impl WorkerChild {
 /// read ([`protect_secrets`]), is not started at all (the flag fails closed,
 /// [`low_il_worker_failed`]), and before the first SP1 worker the server it runs is installed from
 /// here ([`install_sp1_server`]).
-pub(crate) fn spawn_worker(
-    backend: &str,
-    program: &Path,
-    env: Vec<(OsString, OsString)>,
-) -> io::Result<WorkerChild> {
-    spawn_worker_limited(backend, program, env, None)
-}
-
-/// [`spawn_worker`], its job's commit limited to `memory_limit` bytes when that is given
+///
+/// Its job's commit is limited to `memory_limit` bytes when that is given
 /// (`windows_job::new_worker_job_limited`): for a worker that only measures. Such a worker is not
 /// started at all if its job cannot be given the limit.
 pub(crate) fn spawn_worker_limited(
@@ -4712,11 +4715,8 @@ pub(crate) fn medium_command(program: &Path) -> std::process::Command {
 /// processes, not others from hooking it. Its children (SP1's server) are not created with it.
 const WORKER_MITIGATIONS: u64 = 1 << 32;
 
-/// [`spawn_worker`] for any program: `args` after it, exactly `env`, at Low integrity if `low`, in
-/// its own directory ([`worker_directory`]). Where Windows will not nest the worker's job with its
-/// user-interface limits (error 50: the miner was started in a job with such limits, or this
-/// Windows nests none, as Microsoft's "Nested Jobs" documents), the worker is created in a job
-/// with every other limit, paged once ([`ui_limits_off`]): it is never started outside a job.
+/// [`spawn_limited`] with no commit limit, as the tests start their children.
+#[cfg(test)]
 fn spawn(
     program: &Path,
     args: &[&OsStr],
@@ -4726,8 +4726,12 @@ fn spawn(
     spawn_limited(program, args, env, low, None)
 }
 
-/// [`spawn`], with its job's commit limited to `memory_limit` bytes when that is given
-/// ([`spawn_worker_limited`]).
+/// [`spawn_worker_limited`] for any program: `args` after it, exactly `env`, at Low integrity if
+/// `low`, in its own directory ([`worker_directory`]), its job's commit limited to `memory_limit`
+/// bytes when that is given. Where Windows will not nest the worker's job with its user-interface
+/// limits (error 50: the miner was started in a job with such limits, or this Windows nests none,
+/// as Microsoft's "Nested Jobs" documents), the worker is created in a job with every other limit
+/// (its commit limit included), paged once ([`ui_limits_off`]): it is never started outside a job.
 fn spawn_limited(
     program: &Path,
     args: &[&OsStr],
