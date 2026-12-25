@@ -1956,9 +1956,12 @@ Worth knowing:
   service with `Restart=on-failure` starts it again, and that start takes the kept locks up
   again; without one, start it again yourself (its last lines say by when). `PAGE: MINER-PANIC`
   reports any panic in the miner and where it happened (the same place at most every 10
-  minutes). A job whose task panicked is handed back to the recovery pass and proven again, and
-  is released with `PAGE: JOB-CRASH-LOOP` if its task panics three times. Please report either
-  page.
+  minutes). A job whose task panicked (its proving thread included) is handed back to the
+  recovery pass and proven again, and is released with `PAGE: JOB-CRASH-LOOP` if its task panics
+  three times; a panic because Windows refused the miner a new thread (the commit limit) is not
+  counted against the job. A panic in the miner's own start or stop ends the process within 10
+  seconds (exit code 101): a service starts it again, otherwise start it yourself. Please report
+  either page.
   `PAGE: ESTIMATE-OVERRUN <card>` says jobs claimed on that card's benchmark rate overran their
   cutoff (a release penalty each) after its learned rate had refused them: the card is proving
   slower than benchmarked (a VRAM spill, heat, a smaller shard size). For the next 6 hours claims

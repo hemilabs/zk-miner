@@ -889,11 +889,27 @@ fn run_cli() -> Result<()> {
     {
         early.password_fd = Some(commands::artifact::keys::take_password_fd(*fd)?);
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
+        // Blocking threads made in ordinary operation stay for reuse: when none is idle and the OS
+        // refuses a new one (at the Windows commit limit), `spawn_blocking` panics in its caller.
+        // An idle thread costs its stack's reserve and a few pages.
+        .thread_keep_alive(std::time::Duration::from_secs(24 * 3600))
         .enable_all()
-        .build()?
-        .block_on(run(cli, early))
+        .build()?;
+    // A panic in the run's own body (not in a task: its start-up, its stop) unwinds out of here.
+    // Dropping the runtime then waited, without a limit, for every blocking task still running (a
+    // proof, a hung driver call), with the instance lock held: nothing restarted the miner and
+    // `zkminer stop` got no answer. It now waits 10 s at most before the panic goes on (exit 101).
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(run(cli, early))
+    })) {
+        Ok(result) => result,
+        Err(panic) => {
+            runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+            std::panic::resume_unwind(panic)
+        }
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]

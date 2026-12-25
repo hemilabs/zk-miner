@@ -92,8 +92,9 @@ fn panic_line(thread: &str, site: &str, message: &str, paged: bool) -> String {
         format!(
             "PAGE: MINER-PANIC — the miner panicked in thread '{thread}' at {site}: {message}. This \
              is a defect in the miner: please report this line. What it was doing there has ended: \
-             a job's task hands its lock back to recovery, and when one of the miner's long-lived \
-             tasks ends the miner stops to be started again (PAGE: MINER-TASK-DIED)"
+             a job's task hands its lock back to recovery, when one of the miner's long-lived tasks \
+             ends the miner stops to be started again (PAGE: MINER-TASK-DIED), and a panic in the \
+             miner's start or stop ends the process (exit 101): start it again"
         )
     } else {
         format!(
@@ -465,6 +466,9 @@ impl<F: Future> Future for CatchPanic<F> {
 /// proof (`MAX_UNFINISHED_PROVE_STARTS`).
 pub(super) const MAX_LIFECYCLE_PANICS: u8 = 3;
 
+/// What tokio's blocking pool panics with when the OS refuses it a new thread.
+const THREAD_REFUSED_PANIC: &str = "OS can't spawn worker thread";
+
 /// Jobs counted at most: past it the counts start over (a count lost only delays a release).
 const LIFECYCLE_PANICS_CAP: usize = 4096;
 
@@ -495,6 +499,15 @@ pub(super) fn after_lifecycle_panic(job_id: B256, text: &str, held: bool) -> Aft
             why: format!("its task panicked before it held a lock ({text})"),
             crash_loop: false,
         };
+    }
+    // The host refused a thread (at the Windows commit limit tokio's `spawn_blocking` panics in
+    // its caller with this text): a condition of the host, not of the job, so it is no strike
+    // toward the crash-loop release. Recovery drives the lock again, and releases it in time if
+    // the host stays short.
+    if text.contains(THREAD_REFUSED_PANIC) {
+        return AfterPanic::HandBack(format!(
+            "the host refused a thread ({text}): not counted against the job"
+        ));
     }
     let mut guard = LIFECYCLE_PANICS.lock().unwrap_or_else(|p| p.into_inner());
     let counts = guard.get_or_insert_with(Default::default);
@@ -776,6 +789,26 @@ mod tests {
                 crash_loop: false
             }
         );
+    }
+
+    /// A held lock whose task panicked because the host refused a thread (tokio's text at the
+    /// Windows commit limit) is handed back however often, and the refusals are no strike: a
+    /// later defect's panic is still counted from 1.
+    #[test]
+    fn a_thread_the_host_refused_is_no_strike_against_the_job() {
+        let job = B256::repeat_byte(0xa9);
+        let refused = "OS can't spawn worker thread: The paging file is too small (os error 1455)";
+        for _ in 0..(2 * MAX_LIFECYCLE_PANICS) {
+            match after_lifecycle_panic(job, refused, true) {
+                AfterPanic::HandBack(why) => assert!(why.contains("not counted"), "{why}"),
+                other => panic!("a refused thread must hand back, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            after_lifecycle_panic(job, "boom", true),
+            AfterPanic::HandBack(why) if why.contains("time 1 of")
+        ));
+        lifecycle_ended_well(job);
     }
 
     /// A lifecycle that panics ends, for its task, as a hand-back of its lock to recovery (the

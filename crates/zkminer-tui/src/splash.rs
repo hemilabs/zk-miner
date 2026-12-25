@@ -77,7 +77,9 @@ impl Splash {
         let painter = {
             let stop = stop.clone();
             let status = status.clone();
-            thread::spawn(move || {
+            // Not a thread the OS refuses (the Windows commit limit): no splash then, rather
+            // than a start that ends before the journal's locks are driven.
+            thread::Builder::new().spawn(move || {
                 // Blank line, art, blank line, then the status line the cursor rests on.
                 let lines_above = if art.is_empty() {
                     0
@@ -98,7 +100,7 @@ impl Splash {
         Self {
             stop,
             status,
-            painter: Some(painter),
+            painter: painter.ok(),
         }
     }
 
@@ -142,7 +144,24 @@ pub fn run_setup(status: &StatusLine, backends: &[&str]) -> Vec<String> {
             .map(|&backend| {
                 (
                     backend,
-                    scope.spawn(move || pool.warm_up(backend, WARMUP_TIMEOUT)),
+                    // A thread the OS refuses: that set-up is retried in the background.
+                    thread::Builder::new()
+                        .spawn_scoped(scope, move || pool.warm_up(backend, WARMUP_TIMEOUT)),
+                )
+            })
+            .collect();
+        let (running, refused): (Vec<_>, Vec<_>) =
+            running.into_iter().partition(|(_, setup)| setup.is_ok());
+        let running: Vec<_> = running
+            .into_iter()
+            .filter_map(|(backend, setup)| setup.ok().map(|s| (backend, s)))
+            .collect();
+        let refused: Vec<String> = refused
+            .into_iter()
+            .map(|(backend, _)| {
+                format!(
+                    "{} setup could not start (no thread), retrying in the background",
+                    crate::state::zkvm_label(backend)
                 )
             })
             .collect();
@@ -172,6 +191,7 @@ pub fn run_setup(status: &StatusLine, backends: &[&str]) -> Vec<String> {
                     Err(_) => Some(format!("{zkvm} setup panicked")),
                 }
             })
+            .chain(refused)
             .collect()
     })
 }

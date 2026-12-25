@@ -271,12 +271,17 @@ impl HwMonitor {
         // rather than blocking the monitor thread.
         let (tx, rx) = tokio::sync::mpsc::channel::<HwRefreshOutput>(2);
 
-        std::thread::Builder::new()
+        // A thread the OS refuses (at the Windows commit limit) costs the dashboard its live
+        // hardware readings, not the start: this runs before the journal's locks are driven. The
+        // receiver then reads as closed.
+        if let Err(e) = std::thread::Builder::new()
             .name("hw-monitor".into())
             .spawn(move || {
                 Self::run(initial, poll_interval, stop_rx, tx);
             })
-            .expect("failed to spawn hw-monitor thread");
+        {
+            tracing::warn!("the hardware monitor could not start ({e}): no live GPU readings");
+        }
 
         (Self { _stop: stop_tx }, rx)
     }

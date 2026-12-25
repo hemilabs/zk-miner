@@ -7490,7 +7490,16 @@ pub async fn run(
         (hw, tuning)
     });
     let (hw, tuning) = match tokio::time::timeout(HARDWARE_PROBE_DEADLINE, probe).await {
-        Ok(probed) => probed.expect("hardware probe panicked"),
+        Ok(Ok(probed)) => probed,
+        // The details are the dashboard's only: a probe that panicked (its page says where) must
+        // not end the start before the journal's locks are driven.
+        Ok(Err(e)) => {
+            tracing::warn!(
+                "the GPU hardware probe failed ({e}): starting without the dashboard's hardware \
+                 details"
+            );
+            Default::default()
+        }
         Err(_) => {
             tracing::warn!(
                 "the GPU hardware probe (driver queries) did not finish within {}s: starting \
