@@ -165,6 +165,10 @@ pub fn event_id(code: &str) -> u32 {
         "PQ-UNIT-FAILED" => 207,
         "PQ-TIP-ABOVE-CEILING" => 208,
         "RATE-INVALID" => 209,
+        // A worker the miner will not start, for something on this host it does not trust.
+        "WORKER-REPLACEABLE" => 187,
+        "AMD-DEVDRIVER-PIPE" => 188,
+        "KFD-TREE-PLANTED" => 189,
         _ => 199,
     }
 }
@@ -969,6 +973,9 @@ mod tests {
         assert_eq!(event_id("LOG-FILE-UNWRITABLE"), 159);
         assert_eq!(event_id("PQ-RECORD-UNWRITABLE"), 206);
         assert_eq!(event_id("RATE-INVALID"), 209);
+        assert_eq!(event_id("WORKER-REPLACEABLE"), 187);
+        assert_eq!(event_id("AMD-DEVDRIVER-PIPE"), 188);
+        assert_eq!(event_id("KFD-TREE-PLANTED"), 189);
         assert_eq!(event_id("PAGE"), 199);
         assert_eq!(event_id("SOMETHING-NEW"), 199);
     }
