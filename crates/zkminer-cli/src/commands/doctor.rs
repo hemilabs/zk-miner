@@ -505,6 +505,31 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
     }
     // The state directory (or what it links to): this account's alone, or the miner refuses to
     // start (`wallet::ensure_private_state_dir`, which repairs one this account owns).
+    // Windows: PowerShell logging on by policy keeps a key typed into PowerShell in an event log
+    // others read: said whenever it is on, and as a failure when the key was given as a variable.
+    #[cfg(windows)]
+    {
+        let logging = zkminer_config::wallet_win::powershell_logging();
+        match zkminer_config::wallet::powershell_logging_text(&config.wallet, &logging) {
+            Some(text) => report.say(
+                Level::Fail,
+                "key",
+                format!("{text} (PAGE: KEY-IN-POWERSHELL-LOG)"),
+            ),
+            None if !logging.is_empty() => report.say(
+                Level::Warn,
+                "key",
+                format!(
+                    "this PC's policy turns on PowerShell {}: never type or paste the key into \
+                     PowerShell (it would be kept in an event log every account that signs in \
+                     here and this account's Low-integrity workers may read); keep it in a key \
+                     file (`zkminer init --generate-key`)",
+                    logging.join(", ")
+                ),
+            ),
+            None => {}
+        }
+    }
     // Windows: a profile Windows deletes or resets at sign-out keeps nothing of the miner's; a
     // roaming one carries the key to a server and every PC the account signs in to.
     #[cfg(windows)]

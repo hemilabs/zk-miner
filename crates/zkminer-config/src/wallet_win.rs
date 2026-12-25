@@ -108,6 +108,67 @@ pub fn persisted_key_env_copies(name: &str) -> Vec<KeyEnvCopy> {
     copies
 }
 
+/// The PowerShell logging this PC's policy turns on, by name: script block logging (Windows
+/// PowerShell's and PowerShell 7's: DISA STIG and CIS L2 require it) records every command typed
+/// at a prompt, `$env:ZKMINER_PRIVATE_KEY = '0x...'` included, in the PowerShell Operational event
+/// log, which every interactive account, every service and this account's Low-integrity
+/// processes may read (measured by the reviewer); transcription keeps a text copy of the session.
+/// Machine and user policy both. Empty when none is on.
+pub fn powershell_logging() -> Vec<&'static str> {
+    const PLACES: [(&str, &str, &str); 4] = [
+        (
+            r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging",
+            "EnableScriptBlockLogging",
+            "script block logging",
+        ),
+        (
+            r"SOFTWARE\Policies\Microsoft\PowerShellCore\ScriptBlockLogging",
+            "EnableScriptBlockLogging",
+            "script block logging (PowerShell 7)",
+        ),
+        (
+            r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\Transcription",
+            "EnableTranscripting",
+            "transcription",
+        ),
+        (
+            r"SOFTWARE\Policies\Microsoft\PowerShellCore\Transcription",
+            "EnableTranscripting",
+            "transcription (PowerShell 7)",
+        ),
+    ];
+    let mut on = Vec::new();
+    for (path, value, name) in PLACES {
+        let set = [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+            .iter()
+            .any(|root| dword(*root as Hkey, path, value) == Some(1));
+        if set && !on.contains(&name) {
+            on.push(name);
+        }
+    }
+    on
+}
+
+/// The `REG_DWORD` value `name` of `path` under `root`, if there is one.
+fn dword(root: Hkey, path: &str, name: &str) -> Option<u32> {
+    const REG_DWORD: u32 = 4;
+    let key = Key::open(root, path, KEY_QUERY_VALUE)?;
+    let name = wide(name);
+    let (mut kind, mut data, mut length) = (0u32, 0u32, 4u32);
+    // SAFETY: an open key, a NUL-terminated name, and a 4-byte buffer whose length is given.
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            (&mut data as *mut u32).cast(),
+            &mut length,
+        )
+    };
+    (status == ERROR_SUCCESS && kind == REG_DWORD && length == 4).then_some(data)
+}
+
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain([0]).collect()
 }

@@ -6523,6 +6523,17 @@ pub async fn run(
             }
         }
     }
+    // Windows: PowerShell logging turned on by policy keeps a key typed into PowerShell in an event
+    // log others read. Paged; not a refusal (no file to label, no copy to delete from here).
+    #[cfg(windows)]
+    if let Some(text) = zkminer_config::wallet::powershell_logging_text(
+        &config.wallet,
+        &zkminer_config::wallet_win::powershell_logging(),
+    ) {
+        let msg = format!("PAGE: KEY-IN-POWERSHELL-LOG — {text}");
+        tracing::error!("{msg}");
+        note_page(msg);
+    }
     // A key file in a folder a sync client uploads (OneDrive, a SharePoint library, Dropbox...):
     // `init` refuses one, but a key file moved there later was uploaded with no word. Paged; not a
     // refusal (the key is loaded already, and refusing would leave held locks undriven).

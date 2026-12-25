@@ -1478,6 +1478,32 @@ pub fn profile_verdict(
     Ok(None)
 }
 
+/// What to say when PowerShell logging (`logging`: `wallet_win::powershell_logging`) is on and the
+/// key has been given as a variable (`wallet`: an `env` key, or one `init --import-env-key`
+/// imported): a key typed into PowerShell to set that variable is in the PowerShell Operational
+/// event log (or a transcript), where every interactive account, every service and this account's
+/// Low-integrity workers may read it, and which this account cannot clear. `None` otherwise.
+pub fn powershell_logging_text(wallet: &WalletConfig, logging: &[&str]) -> Option<String> {
+    if logging.is_empty() {
+        return None;
+    }
+    let var = if wallet.key_source == "env" {
+        Some(wallet.key_env_var.as_str())
+    } else {
+        wallet.imported_key_env_var.as_deref()
+    }?;
+    Some(format!(
+        "this PC's policy turns on PowerShell {}: if the key was ever typed or pasted into \
+         PowerShell (`$env:{var} = ...`, setx), it is kept in the PowerShell Operational event log \
+         (or a transcript), which every account that signs in here, every service and this \
+         account's Low-integrity workers may read, and which this account cannot clear. Treat the \
+         key as exposed and rotate it into a key file made with `zkminer init --generate-key` (never \
+         type the key into PowerShell); then, as an administrator, clear the log: `wevtutil cl \
+         Microsoft-Windows-PowerShell/Operational` (and delete any transcript of that session)",
+        logging.join(", ")
+    ))
+}
+
 /// What `init` says about backing the key file up: offline or in a password manager, never a
 /// plain copy in a synced or shared folder.
 pub const KEY_BACKUP_ADVICE: &[&str] = &[
@@ -2231,6 +2257,40 @@ mod tests {
             "S-1-15-3-1024-1 (an AppContainer capability)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PowerShell logging is said only with a key given as a variable (an `env` key, or one
+    /// imported from one), with the rotation and the command that clears the log.
+    #[test]
+    fn powershell_logging_is_said_for_a_key_given_as_a_variable() {
+        let on = ["script block logging"];
+        let file = WalletConfig {
+            key_source: "file".into(),
+            ..Default::default()
+        };
+        assert_eq!(powershell_logging_text(&file, &on), None);
+        let env = WalletConfig {
+            key_source: "env".into(),
+            key_env_var: "MY_KEY".into(),
+            ..Default::default()
+        };
+        assert_eq!(powershell_logging_text(&env, &[]), None);
+        let text = powershell_logging_text(&env, &on).unwrap();
+        assert!(
+            text.contains("$env:MY_KEY")
+                && text.contains("wevtutil cl Microsoft-Windows-PowerShell/Operational")
+                && text.contains("rotate"),
+            "{text}"
+        );
+        let imported = WalletConfig {
+            imported_key_env_var: Some("OLD_KEY".into()),
+            ..file
+        };
+        assert!(powershell_logging_text(&imported, &on)
+            .unwrap()
+            .contains("$env:OLD_KEY"));
+        #[cfg(windows)]
+        let _ = crate::wallet_win::powershell_logging();
     }
 
     /// A temporary or a mandatory profile is refused (Windows deletes or resets it at sign-out),

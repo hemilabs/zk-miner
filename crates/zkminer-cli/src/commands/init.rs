@@ -551,10 +551,16 @@ pub fn run(
                 "       zkminer init --force --generate-key --network {network}   (a new key in a"
             );
             println!("       private file; this rewrites the config)");
-            println!("     or set {key_env_var} in the miner's environment. Type the key at a");
-            println!("     prompt rather than on a command line your shell saves to its history.");
+            println!("     or set {key_env_var} in the miner's environment.");
+            #[cfg(not(windows))]
+            println!(
+                "     Type the key at a prompt rather than on a command line your shell saves to its history."
+            );
             #[cfg(windows)]
             {
+                println!("     Never type or paste it into PowerShell: with script block logging");
+                println!("     on (a common policy) it is kept in an event log every account that");
+                println!("     signs in here can read. Prefer the key file.");
                 println!("     Not with setx or in a service's environment (NSSM's");
                 println!("     AppEnvironmentExtra): other users or processes read it there,");
                 println!("     and with a setx copy no prover worker starts. A service needs");

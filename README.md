@@ -1601,7 +1601,12 @@ Worth knowing:
   histories (which the miner labels too: a key typed at a prompt stays in them; a history on a
   network share, with AppData redirected to a server, keeps no label that holds, so the miner
   reads it instead: while it names the key's variable no Low worker starts, and the page gives
-  the commands that clear it; otherwise it is warned of), nor the witness
+  the commands that clear it; otherwise it is warned of; and where policy turns on PowerShell
+  script block logging or transcription, as DISA STIG and CIS L2 do, a key typed into PowerShell
+  is also kept in the PowerShell Operational event log, which no label closes and every account
+  that signs in here may read: for a key given as a variable the miner pages it, `PAGE:
+  KEY-IN-POWERSHELL-LOG`, with the rotation and the `wevtutil cl` that clears the log, and doctor
+  says it. Never type or paste the key into PowerShell; use a key file), nor the witness
   broker's config and key files (given a DACL that grants them to the miner and the broker's
   AppContainer only: the broker runs at Low too, and the DACL's grant to its capability is what
   lets it in and keeps the workers out); a copy of the
