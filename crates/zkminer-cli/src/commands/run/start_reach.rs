@@ -19,9 +19,10 @@
 //!
 //! Each try runs as a task of its own and counts as failed if it has not ended within
 //! [`ATTEMPT_DEADLINE`]: the client's set-up reads this host's network facts (the network guard)
-//! with no time-out of its own, and a read held up for good (a file another account holds open)
-//! must not keep the journal's locks from being driven once the endpoint answers. A try that hangs
-//! is waited on, never started twice.
+//! with no time-out of its own. A try that hangs is waited on, never started twice (a second would
+//! hang the same way and take a runtime thread more), so a read held up for good keeps the locks
+//! undriven for as long as it is held; what the start does meanwhile is say so (CHAIN-UNREACHABLE
+//! after a minute, LOCK-AT-RISK) and answer `zkminer stop`.
 //!
 //! The single-instance lock is held throughout: a second start is refused, and `zkminer stop`
 //! reaches this one. Ctrl+C, SIGTERM and a closed console window end the process by their default
@@ -242,8 +243,9 @@ fn stopped_report(record: &OnRecord) -> String {
 /// How long one try at the chain client may take before it counts as failed: above the RPC
 /// client's own 45 s request time-out, which bounds the chain-id read, with room for the network
 /// guard's read of this host's network facts before it, which has no time-out of its own. A try that
-/// hangs past it does not hold the journal's locks back: it counts as a failed read, and it is waited
-/// on (never started twice) while the start goes on as for an endpoint that does not answer.
+/// hangs past it counts as a failed read and is waited on (never started twice) while the start
+/// pages and answers `zkminer stop` as for an endpoint that does not answer; the locks are driven
+/// once it returns.
 pub(super) const ATTEMPT_DEADLINE: Duration = Duration::from_secs(60);
 
 /// A try at the chain client that did not end within [`ATTEMPT_DEADLINE`]: waited out like an
