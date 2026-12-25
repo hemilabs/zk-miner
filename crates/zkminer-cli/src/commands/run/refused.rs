@@ -270,7 +270,25 @@ pub(super) async fn hold_and_release(
         )
     })?;
     let ids: Vec<B256> = journal.iter().map(|e| e.job_id).collect();
-    let client = ChainClient::new(&config, load_signer(&config.wallet)?).await?;
+    // An endpoint that does not answer yet is waited for while a lock is at stake (`start_reach`).
+    let client = match super::start_reach::connect(
+        &config,
+        load_signer(&config.wallet)?,
+        &journal,
+        false,
+        None,
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(e) => {
+            if let Some(stopped) = e.downcast_ref::<super::start_reach::StoppedWaiting>() {
+                say_out(&stopped.report);
+                std::process::exit(stopped.code);
+            }
+            return Err(e);
+        }
+    };
     // Its releases are noted and the stake baseline kept, as in the main run (review 7 LD-1).
     slash_latch::init(client.chain_id, client.address, true);
     let state = new_shared_state();

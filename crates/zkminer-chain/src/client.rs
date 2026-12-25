@@ -541,6 +541,31 @@ pub fn foreign_pending_range(
     (top > mined).then_some((mined, top))
 }
 
+/// The endpoint did not answer the one chain-id read [`ChainClient::new`] makes (no route, a name
+/// that does not resolve yet, refused, timed out, a TLS, HTTP or JSON-RPC error): what waiting can
+/// fix, as after a boot or a logon before the network is up. Every other error of
+/// [`ChainClient::new`] is the configuration's (a URL or an address that does not parse, the network
+/// guard), or a chain id that differs from the configured one, which waiting cannot fix.
+#[derive(Debug)]
+pub struct ChainUnreachableAtStart(pub alloy::transports::TransportError);
+
+impl std::fmt::Display for ChainUnreachableAtStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Failed to query RPC chain_id at startup")
+    }
+}
+
+impl std::error::Error for ChainUnreachableAtStart {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Whether `e` (from [`ChainClient::new`]) is [`ChainUnreachableAtStart`].
+pub fn unreachable_at_start(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ChainUnreachableAtStart>().is_some()
+}
+
 impl ChainClient {
     /// Create a new ChainClient from config + signer.
     pub async fn new(config: &ZkMinerConfig, signer: PrivateKeySigner) -> Result<Self> {
@@ -730,10 +755,13 @@ impl ChainClient {
         // silent misconfiguration (e.g., testnet config pointed at mainnet RPC)
         // which would cause EIP-712 signatures to fail on-chain and wasted gas.
         // Only a check: what is signed is the configured id (above), not this answer.
+        // Its failure is typed: a start with locks on record waits for the endpoint to answer
+        // (`ChainUnreachableAtStart`), where every error above, and a chain id that differs, is
+        // the configuration's and ends the start.
         let rpc_chain_id = provider
             .get_chain_id()
             .await
-            .context("Failed to query RPC chain_id at startup")?;
+            .map_err(|e| anyhow::Error::new(ChainUnreachableAtStart(e)))?;
         if rpc_chain_id != config.chain.chain_id {
             anyhow::bail!(
                 "Chain ID mismatch: config says {}, RPC reports {}. \

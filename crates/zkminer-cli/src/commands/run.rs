@@ -67,6 +67,9 @@ pub(crate) mod supervise;
 mod recovery_scan;
 use recovery_scan::RecoveryScan;
 
+/// A start that cannot reach the chain waits for it while the journal holds locks (review r7 D4).
+mod start_reach;
+
 /// A miner run as root: a `PAGE:` on a bare host (review r4 LD2).
 #[cfg(target_os = "linux")]
 pub(crate) mod privilege;
@@ -5188,7 +5191,29 @@ pub async fn run(
             );
             ChainClient::new_watch_only(&config, address).await?
         }
-        None => ChainClient::new(&config, load_signer(&config.wallet)?).await?,
+        // With locks on record, an endpoint that does not answer yet (a start at boot or logon,
+        // before the network is up) is waited for instead of ending the run (`start_reach`).
+        None => match start_reach::connect(
+            &config,
+            load_signer(&config.wallet)?,
+            &loaded_journal,
+            held_locks_only(),
+            Some(&splash),
+        )
+        .await
+        {
+            Ok(client) => client,
+            Err(e) => {
+                if let Some(stopped) = e.downcast_ref::<start_reach::StoppedWaiting>() {
+                    let code = stopped.code;
+                    // The banner erased first, so the report prints on a clean line.
+                    drop(splash);
+                    say_out(&stopped.report);
+                    std::process::exit(code);
+                }
+                return Err(e);
+            }
+        },
     };
     // Review 7 WR-1: a journal whose locks belong to another address (the key changed: a new key
     // file, a config rewritten) is not taken over: recovery would drop each of those locks as

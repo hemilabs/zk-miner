@@ -750,6 +750,63 @@ async fn a_redirect_is_not_followed() {
     );
 }
 
+/// A start tells an endpoint that does not answer (what waiting can fix: the network not up yet
+/// after a boot or a logon) from a configuration that cannot work: nothing listening on the port is
+/// `ChainUnreachableAtStart`, which a start with locks on record waits out; an endpoint on another
+/// chain, and a URL that does not parse, are not, and end the start at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_tells_an_unreachable_endpoint_from_a_wrong_one() {
+    use zkminer_chain::client::unreachable_at_start;
+    // Nothing listens: the port of a listener just closed.
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", gone.local_addr().unwrap());
+    drop(gone);
+    let refused = ChainClient::new(&config(&url), signer())
+        .await
+        .err()
+        .expect("nothing listens there");
+    assert!(unreachable_at_start(&refused), "{refused:#}");
+    assert!(
+        format!("{refused:#}").starts_with("Failed to query RPC chain_id at startup: "),
+        "{refused:#}"
+    );
+    // An endpoint of another chain.
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", other.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = other.accept().await else {
+                return;
+            };
+            let mut request = [0u8; 4096];
+            let _ = sock.read(&mut request).await;
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":0,"result":"0x{:x}"}}"#,
+                CHAIN_ID + 1
+            );
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(answer.as_bytes()).await;
+        }
+    });
+    let wrong = ChainClient::new(&config(&url), signer())
+        .await
+        .err()
+        .expect("another chain's endpoint");
+    assert!(!unreachable_at_start(&wrong), "{wrong:#}");
+    assert!(
+        format!("{wrong:#}").contains("Chain ID mismatch"),
+        "{wrong:#}"
+    );
+    let unparsable = ChainClient::new(&config("not a url"), signer())
+        .await
+        .err()
+        .expect("no URL");
+    assert!(!unreachable_at_start(&unparsable), "{unparsable:#}");
+}
+
 // ── Transaction counts ──────────────────────────────────────────────────────────────────────────
 
 /// The nonce allocator only moves up, so one wrong `eth_getTransactionCount` answer far above the
