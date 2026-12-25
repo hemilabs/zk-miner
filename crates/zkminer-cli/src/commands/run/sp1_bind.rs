@@ -64,6 +64,16 @@ pub(crate) const FIRST_FAILURE_VERDICT: Duration = Duration::from_secs(3600);
 /// How long an ELF that SP1 refused, or whose derivations failed again after its first verdict, is
 /// not derived again; and how long failures are remembered (a day without one, and they start over).
 pub(crate) const FAILURE_TTL: Duration = Duration::from_secs(24 * 3600);
+/// A set-up that ran this long counts as a failure against its submitter, whatever it answered, and
+/// two such of one program hold the program for [`FIRST_FAILURE_VERDICT`]: an ELF can be made to set
+/// up just inside [`DERIVE_TIMEOUT`] (a padded one keeps its key), and the one set-up slot was then
+/// held for a quarter of an hour by every fresh address that asked, at no cost to it.
+const SLOW_SET_UP: Duration = Duration::from_secs(600);
+/// Slow set-ups ([`SLOW_SET_UP`]) of one program within [`FAILURE_TTL`] that hold it.
+const SLOW_SET_UPS_BEFORE_HOLD: u8 = 2;
+/// What is said of a job whose program's set-ups were slow.
+const PROGRAM_SLOW: &str =
+    "its SP1 program's set-ups kept running most of their time limit: not set up for now";
 /// Failed derivations of one submitter's ELFs, any of them, in [`WINDOW`] after which its new ELFs
 /// are not derived: one that posts a fresh slow ELF each time would otherwise hold the one slot
 /// for two full bounds per ELF.
@@ -224,6 +234,11 @@ impl ElfFailures {
 #[derive(Debug, Default)]
 pub(crate) struct Budget {
     in_flight: Option<B256>,
+    /// When the set-up in flight started.
+    in_flight_since: Option<Instant>,
+    /// Programs whose set-ups ran [`SLOW_SET_UP`] or longer: how many, the last when, and until
+    /// when the program is held.
+    slow: HashMap<B256, (u8, Instant, Option<Instant>)>,
     starts: HashMap<Address, Vec<Instant>>,
     failures: HashMap<B256, ElfFailures>,
     submitter_failures: HashMap<Address, Vec<Instant>>,
@@ -304,6 +319,7 @@ impl Budget {
                 !self.resting.get(&w.job).is_some_and(|until| now < *until)
                     && self.out_of_starts(w.submitter, now).is_none()
                     && self.submitter_held(w.submitter, now).is_none()
+                    && self.program_held(&w.program, now).is_none()
                     && !self
                         .elfs
                         .get(&w.program)
@@ -463,6 +479,7 @@ impl Budget {
         starts.retain(|t| now.saturating_duration_since(*t) < WINDOW);
         starts.push(now);
         self.in_flight = Some(elf);
+        self.in_flight_since = Some(now);
         if self.starts.len() > MAX_ENTRIES {
             self.starts.retain(|s, at| {
                 *s == submitter
@@ -477,8 +494,20 @@ impl Budget {
     /// The derivation [`Self::admit`] let `submitter` start for `elf` ended as `end`. The next in
     /// line is given the turn here; the brain's next pass asks for its measurement.
     pub(crate) fn finish(&mut self, submitter: Address, elf: B256, end: Derived, now: Instant) {
+        let mut ran = Duration::ZERO;
         if self.in_flight == Some(elf) {
             self.in_flight = None;
+            ran = self
+                .in_flight_since
+                .take()
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        }
+        // Most of the time limit, whatever it came to: the set-up slot was held that long.
+        if ran >= SLOW_SET_UP && !matches!(end, Derived::Failed | Derived::NotRun(_)) {
+            self.note_submitter_failure(submitter, now);
+            if let Derived::Vkey(program) = end {
+                self.note_slow(program, now);
+            }
         }
         match end {
             Derived::Vkey(_) => {
@@ -520,15 +549,7 @@ impl Budget {
                     e.verdicts = e.verdicts.saturating_add(1);
                 }
                 // And against the submitter, whichever of its ELFs it was.
-                if self.submitter_failures.len() >= MAX_ENTRIES {
-                    self.submitter_failures.retain(|s, f| {
-                        *s == submitter
-                            || f.iter().any(|t| now.saturating_duration_since(*t) < WINDOW)
-                    });
-                }
-                let failed = self.submitter_failures.entry(submitter).or_default();
-                failed.retain(|t| now.saturating_duration_since(*t) < WINDOW);
-                failed.push(now);
+                self.note_submitter_failure(submitter, now);
             }
             Derived::NotRun(why) => {
                 if let Some(starts) = self.starts.get_mut(&submitter) {
@@ -546,6 +567,46 @@ impl Budget {
             self.stall = None;
         }
         self.turn = self.next_in_line(now);
+    }
+
+    /// A failed (or slow) set-up of one of `submitter`'s ELFs, counted toward its hold.
+    fn note_submitter_failure(&mut self, submitter: Address, now: Instant) {
+        if self.submitter_failures.len() >= MAX_ENTRIES {
+            self.submitter_failures.retain(|s, f| {
+                *s == submitter || f.iter().any(|t| now.saturating_duration_since(*t) < WINDOW)
+            });
+        }
+        let failed = self.submitter_failures.entry(submitter).or_default();
+        failed.retain(|t| now.saturating_duration_since(*t) < WINDOW);
+        failed.push(now);
+    }
+
+    /// A set-up of an ELF of `program` ran [`SLOW_SET_UP`] or longer.
+    fn note_slow(&mut self, program: B256, now: Instant) {
+        if self.slow.len() >= MAX_ENTRIES && !self.slow.contains_key(&program) {
+            self.slow.retain(|_, (_, at, until)| {
+                now.saturating_duration_since(*at) < FAILURE_TTL || until.is_some_and(|u| now < u)
+            });
+            if self.slow.len() >= MAX_ENTRIES {
+                return;
+            }
+        }
+        let e = self.slow.entry(program).or_insert((0, now, None));
+        if now.saturating_duration_since(e.1) >= FAILURE_TTL {
+            *e = (0, now, None);
+        }
+        e.0 = e.0.saturating_add(1);
+        e.1 = now;
+        if e.0 >= SLOW_SET_UPS_BEFORE_HOLD {
+            e.0 = 0;
+            e.2 = Some(now + FIRST_FAILURE_VERDICT);
+        }
+    }
+
+    /// The hold on `program` after slow set-ups, while it lasts.
+    fn program_held(&self, program: &B256, now: Instant) -> Option<(Duration, &'static str)> {
+        let until = self.slow.get(program)?.2?;
+        (now < until).then(|| (until - now, PROGRAM_SLOW))
     }
 
     fn make_room_for_failure(&mut self, now: Instant) {
@@ -963,6 +1024,7 @@ impl Binder {
         }
         if let Some((wait, why)) = elf
             .and_then(|elf| self.budget.elf_verdict(&elf, now))
+            .or_else(|| self.budget.program_held(&program, now))
             .or_else(|| self.budget.submitter_held(submitter, now))
         {
             return Standing::Refused { wait, why };
@@ -1940,6 +2002,49 @@ mod tests {
             again.standing(B256::repeat_byte(0xE0), who(3), now),
             Standing::Refused { why, .. } if why == SUBMITTER_VERDICT
         ));
+    }
+
+    /// A set-up that runs most of its time limit costs its submitter as a failure does, whatever it
+    /// answers, and a second slow one of one program holds the program for an hour: an ELF padded
+    /// to set up just inside the limit held the one slot a quarter of an hour per fresh address,
+    /// and counted nothing.
+    #[test]
+    fn slow_set_ups_count_against_the_submitter_and_hold_the_program() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let program = B256::repeat_byte(0x9A);
+        let mut g = Budget::default();
+        // A quick one counts nothing.
+        g.admit(Asker::Aside, who(1), elf(1), at(0)).unwrap();
+        g.finish(who(1), elf(1), Derived::Vkey(program), at(60));
+        assert!(!g.submitter_failures.contains_key(&who(1)));
+        // A slow one: against its submitter, and once against the program.
+        g.admit(Asker::Aside, who(2), elf(2), at(100)).unwrap();
+        g.finish(who(2), elf(2), Derived::Vkey(program), at(990));
+        assert_eq!(g.submitter_failures[&who(2)].len(), 1);
+        assert!(
+            g.program_held(&program, at(1000)).is_none(),
+            "one is not enough"
+        );
+        // A second, from another address: the program is held for an hour.
+        g.admit(Asker::Aside, who(3), elf(3), at(1000)).unwrap();
+        g.finish(who(3), elf(3), Derived::Vkey(program), at(1700));
+        assert!(g.program_held(&program, at(1701)).is_some());
+        let held = Waiting {
+            job: B256::repeat_byte(0x31),
+            program,
+            submitter: who(4),
+        };
+        assert_eq!(
+            pass(&mut g, &[held, waiting(5)], at(1702)),
+            Some(waiting(5).job),
+            "its jobs are passed over"
+        );
+        assert!(g.program_held(&program, at(1700 + 3600)).is_none());
+        // Two slow ones of one submitter in the hour hold the submitter, as failures do.
+        g.admit(Asker::Aside, who(2), elf(6), at(2000)).unwrap();
+        g.finish(who(2), elf(6), Derived::Refused, at(2650));
+        assert!(g.submitter_held(who(2), at(2700)).is_some());
     }
 
     /// The witness path's set-ups take the same one slot: while one runs, no inline set-up starts
