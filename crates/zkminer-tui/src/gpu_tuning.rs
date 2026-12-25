@@ -3,18 +3,27 @@
 //! NVIDIA GPUs use the NVML API (via `nvml-wrapper`) for clock offset control,
 //! power limits, and fan control. No X11/Wayland or nvidia-settings required.
 //!
-//! AMD GPUs use sysfs writes (power_dpm_force_performance_level, pp_dpm_sclk, etc.).
+//! AMD GPUs use sysfs writes (power_dpm_force_performance_level, pp_dpm_sclk, etc.). Not on
+//! Windows, which has no sysfs: there a path rooted at `/` is relative to the current drive, whose
+//! root any local account may create folders in, so AMD and Intel cards are offered no tuning and
+//! nothing is read or written for them.
 //!
 //! All GPU writes require root/sudo. If the miner isn't running as root,
 //! writes will fail gracefully with a log message.
 
 use std::fmt;
+#[cfg(not(windows))]
 use std::fs;
+#[cfg(not(windows))]
 use std::path::Path;
 
-use anyhow::{anyhow, Context, Result};
+#[cfg(not(windows))]
+use anyhow::Context;
+use anyhow::{anyhow, Result};
 
-use crate::hardware::{find_amd_card, find_intel_card, GpuVendor, HardwareInfo};
+#[cfg(not(windows))]
+use crate::hardware::{find_amd_card, find_intel_card};
+use crate::hardware::{GpuVendor, HardwareInfo};
 use crate::nvml::nvml;
 
 // ---------------------------------------------------------------------------
@@ -248,6 +257,7 @@ pub fn probe_tuning_caps(hardware: &HardwareInfo) -> Vec<GpuTuningCaps> {
         .collect()
 }
 
+#[cfg(not(windows))]
 fn probe_amd_caps(device_id: &str, gpu_index: u32) -> GpuTuningCaps {
     let mut caps = GpuTuningCaps {
         device_id: device_id.to_string(),
@@ -312,7 +322,28 @@ fn probe_amd_caps(device_id: &str, gpu_index: u32) -> GpuTuningCaps {
     caps
 }
 
+/// Windows: no tuning for an AMD card, and nothing read (see the module doc).
+#[cfg(windows)]
+fn probe_amd_caps(device_id: &str, _gpu_index: u32) -> GpuTuningCaps {
+    untunable(device_id, GpuVendor::Amd)
+}
+
+/// A card offered no tuning control.
+#[cfg(windows)]
+fn untunable(device_id: &str, vendor: GpuVendor) -> GpuTuningCaps {
+    GpuTuningCaps {
+        device_id: device_id.to_string(),
+        vendor,
+        power: None,
+        perf_profile: None,
+        core_clock: None,
+        mem_clock: None,
+        fan: None,
+    }
+}
+
 /// Parse AMD DPM level files. Each line: `N: XXXMhz [*]`
+#[cfg(not(windows))]
 fn parse_dpm_levels(path: &str) -> Option<Vec<DpmLevel>> {
     let content = fs::read_to_string(path).ok()?;
     let mut levels = Vec::new();
@@ -443,6 +474,7 @@ pub fn apply_tuning(
     }
 }
 
+#[cfg(not(windows))]
 fn apply_amd_tuning(device_id: &str, gpu_index: u32, change: &TuningChange) -> Result<String> {
     let (base, hwmon) = find_amd_card(gpu_index)
         .ok_or_else(|| anyhow!("AMD GPU {device_id} sysfs path not found"))?;
@@ -510,6 +542,14 @@ fn apply_amd_tuning(device_id: &str, gpu_index: u32, change: &TuningChange) -> R
             Ok(format!("{device_id}: All tuning reset to defaults"))
         }
     }
+}
+
+/// Windows: nothing is written for an AMD card (see the module doc).
+#[cfg(windows)]
+fn apply_amd_tuning(device_id: &str, _gpu_index: u32, _change: &TuningChange) -> Result<String> {
+    Err(anyhow!(
+        "AMD GPU {device_id}: tuning is not available on Windows; nothing was changed"
+    ))
 }
 
 fn apply_nvidia_tuning(device_id: &str, nv_index: u32, change: &TuningChange) -> Result<String> {
@@ -612,6 +652,7 @@ fn apply_nvidia_tuning(device_id: &str, nv_index: u32, change: &TuningChange) ->
     }
 }
 
+#[cfg(not(windows))]
 fn probe_intel_caps(device_id: &str, gpu_index: u32) -> GpuTuningCaps {
     let mut caps = GpuTuningCaps {
         device_id: device_id.to_string(),
@@ -680,13 +721,21 @@ fn probe_intel_caps(device_id: &str, gpu_index: u32) -> GpuTuningCaps {
     caps
 }
 
+/// Windows: no tuning for an Intel card, and nothing read (see the module doc).
+#[cfg(windows)]
+fn probe_intel_caps(device_id: &str, _gpu_index: u32) -> GpuTuningCaps {
+    untunable(device_id, GpuVendor::Intel)
+}
+
 /// Read an Intel xe freq value (already in MHz, plain integer).
+#[cfg(not(windows))]
 fn read_intel_freq(path: &str) -> Option<u32> {
     fs::read_to_string(path)
         .ok()
         .and_then(|s| s.trim().parse().ok())
 }
 
+#[cfg(not(windows))]
 fn apply_intel_tuning(device_id: &str, gpu_index: u32, change: &TuningChange) -> Result<String> {
     let (base, hwmon) = find_intel_card(gpu_index)
         .ok_or_else(|| anyhow!("Intel GPU {device_id} sysfs path not found"))?;
@@ -812,6 +861,14 @@ fn apply_intel_tuning(device_id: &str, gpu_index: u32, change: &TuningChange) ->
     }
 }
 
+/// Windows: nothing is written for an Intel card (see the module doc).
+#[cfg(windows)]
+fn apply_intel_tuning(device_id: &str, _gpu_index: u32, _change: &TuningChange) -> Result<String> {
+    Err(anyhow!(
+        "Intel GPU {device_id}: tuning is not available on Windows; nothing was changed"
+    ))
+}
+
 /// Apply all non-default settings from a GpuTuningState.
 /// Returns a list of results (one per setting applied).
 pub fn apply_full_state(
@@ -868,7 +925,35 @@ pub fn apply_full_state(
 // Helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(not(windows))]
 fn write_sysfs(path: &Path, value: &str) -> Result<()> {
     fs::write(path, value)
         .with_context(|| format!("Failed to write '{}' to {}", value, path.display()))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// Windows offers an AMD or Intel card no tuning control, and Apply or Reset writes nothing.
+    #[test]
+    fn amd_and_intel_cards_get_no_tuning_on_windows() {
+        for caps in [
+            probe_amd_caps("0000:03:00.0", 0),
+            probe_intel_caps("0000:03:00.0", 0),
+        ] {
+            assert!(
+                caps.power.is_none() && caps.perf_profile.is_none(),
+                "{caps:?}"
+            );
+            assert!(caps.core_clock.is_none() && caps.mem_clock.is_none() && caps.fan.is_none());
+        }
+        for applied in [
+            apply_amd_tuning("0000:03:00.0", 0, &TuningChange::ResetAll),
+            apply_intel_tuning("0000:03:00.0", 0, &TuningChange::PowerLimit(100.0)),
+        ] {
+            let e = applied.unwrap_err().to_string();
+            assert!(e.contains("nothing was changed"), "{e}");
+        }
+    }
 }
