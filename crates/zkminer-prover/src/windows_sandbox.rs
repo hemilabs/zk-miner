@@ -185,13 +185,6 @@ extern "system" {
     fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> i32;
-    fn GetProcessTimes(
-        process: Handle,
-        creation: *mut u64,
-        exit: *mut u64,
-        kernel: *mut u64,
-        user: *mut u64,
-    ) -> i32;
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
     fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
     fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
@@ -1729,13 +1722,7 @@ impl WorkerChild {
     /// was created with: an `OpenProcess` by pid, which the process's own access list can refuse,
     /// is not needed.
     pub(crate) fn created(&self) -> Option<u64> {
-        let mut times = [0u64; 4];
-        let [creation, exit, kernel, user] = &mut times;
-        // SAFETY: a valid process handle; each FILETIME (two little-endian words, low first: the
-        // u64 it is) outlives the call.
-        let ok =
-            unsafe { GetProcessTimes(self.process.as_raw_handle(), creation, exit, kernel, user) };
-        (ok != 0).then_some(times[0])
+        crate::memory::handle_starttime(self.process.as_raw_handle())
     }
 
     /// Ends the worker and everything it started (its job), as Unix ends its process group. Ok if it

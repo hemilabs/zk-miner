@@ -1306,6 +1306,14 @@ pub fn pid_starttime(pid: u32) -> Option<u64> {
     win32::open(pid, win32::PROCESS_QUERY_LIMITED_INFORMATION)?.creation_time()
 }
 
+/// Windows: [`pid_starttime`] of the process `handle` is open on, for a caller that holds one
+/// already (a worker's, from its creation): no `OpenProcess` by pid, which the process's own access
+/// list can refuse.
+#[cfg(windows)]
+pub(crate) fn handle_starttime(handle: std::os::windows::io::RawHandle) -> Option<u64> {
+    win32::creation_time_of(handle)
+}
+
 /// Windows: terminate `pid` if it is still our worker, which Unix does with `kill(-pid, SIGKILL)`
 /// after `pid_is_our_worker`. One handle serves both the identity check and the kill, and an open
 /// handle keeps its process's pid from being reused, so no other process can be hit in between.
@@ -1770,12 +1778,17 @@ mod win32 {
         (!handle.is_null()).then_some(Process(handle))
     }
 
+    /// When the process `handle` is open on was created (a FILETIME).
+    pub fn creation_time_of(handle: *mut c_void) -> Option<u64> {
+        let mut times: [FileTime; 4] = Default::default();
+        let [creation, exit, kernel, user] = &mut times;
+        let ok = unsafe { GetProcessTimes(handle, creation, exit, kernel, user) };
+        (ok != 0).then(|| (u64::from(times[0].high) << 32) | u64::from(times[0].low))
+    }
+
     impl Process {
         pub fn creation_time(&self) -> Option<u64> {
-            let mut times: [FileTime; 4] = Default::default();
-            let [creation, exit, kernel, user] = &mut times;
-            let ok = unsafe { GetProcessTimes(self.0, creation, exit, kernel, user) };
-            (ok != 0).then(|| (u64::from(times[0].high) << 32) | u64::from(times[0].low))
+            creation_time_of(self.0)
         }
 
         pub fn terminate(&self) -> bool {

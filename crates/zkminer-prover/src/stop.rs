@@ -492,15 +492,17 @@ mod sys {
         event: RawHandle,
     }
 
+    // `CreateEventW`, `SetEvent` and `WriteFile` as `windows_crash` declares them (one signature
+    // per symbol in a crate).
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateEventW(
-            attributes: *const c_void,
-            manual_reset: i32,
-            initial_state: i32,
+            attributes: *mut c_void,
+            manual: i32,
+            initial: i32,
             name: *const u16,
-        ) -> RawHandle;
-        fn SetEvent(event: RawHandle) -> i32;
+        ) -> isize;
+        fn SetEvent(event: isize) -> i32;
         fn ResetEvent(event: RawHandle) -> i32;
         fn ReadFile(
             file: RawHandle,
@@ -510,11 +512,11 @@ mod sys {
             overlapped: *mut OverlappedIo,
         ) -> i32;
         fn WriteFile(
-            file: RawHandle,
+            file: isize,
             buffer: *const u8,
             length: u32,
             written: *mut u32,
-            overlapped: *mut OverlappedIo,
+            overlapped: *mut c_void,
         ) -> i32;
         fn WaitForMultipleObjects(
             count: u32,
@@ -536,17 +538,17 @@ mod sys {
     pub(super) fn event() -> io::Result<OwnedHandle> {
         // SAFETY: plain kernel32 call; the handle is owned at once.
         unsafe {
-            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-            if event.is_null() {
+            let event = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+            if event == 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(OwnedHandle::from_raw_handle(event))
+            Ok(OwnedHandle::from_raw_handle(event as RawHandle))
         }
     }
 
     pub(super) fn signal(event: &OwnedHandle) {
         // SAFETY: a valid event handle.
-        unsafe { SetEvent(event.as_raw_handle()) };
+        unsafe { SetEvent(event.as_raw_handle() as isize) };
     }
 
     /// Ends `process` through a handle that may terminate it. Nothing to report: one that has
@@ -610,7 +612,8 @@ mod sys {
                 let mut io: OverlappedIo = std::mem::zeroed();
                 io.event = done;
                 let started = if write {
-                    WriteFile(pipe, buffer, len, std::ptr::null_mut(), &mut io)
+                    let io: *mut OverlappedIo = &mut io;
+                    WriteFile(pipe as isize, buffer, len, std::ptr::null_mut(), io.cast())
                 } else {
                     ReadFile(pipe, buffer, len, std::ptr::null_mut(), &mut io)
                 };
