@@ -15553,14 +15553,19 @@ impl WorkerPool {
     /// CURRENT server residency — a job declined while a server is warm becomes claimable once that
     /// server goes idle/evicted, so this is a transient skip, NOT a permanent verdict.
     ///
-    /// `measured_peak_bytes == 0` means "unknown" (an older measure worker, off-Linux, or the portable
-    /// executor — none of which have the native-executor server-stacking) → do NOT gate. An unreadable
-    /// `mem_total` also fails open, matching `reserve_host_memory`.
+    /// `measured_peak_bytes == 0` means "unknown": not gated (an older measure worker, or a guest
+    /// that grew the worker by less than a page), except on Windows, where a measure worker that ran
+    /// a guest reports its private commit's rise and never 0, so a 0 is no reading and is weighed as
+    /// the most a measurement may grow by (`memory::sp1_execute_peak_to_gate`). The guest runs inside
+    /// `sp1-gpu-server` at prove time with the portable executor too, so the sum stands. An
+    /// unreadable `mem_total` fails open, matching `reserve_host_memory`.
     pub fn sp1_execute_provable_beside_server(&self, measured_peak_bytes: u64) -> bool {
-        if measured_peak_bytes == 0 {
-            return true;
-        }
         let Some(total) = crate::memory::mem_total_bytes() else {
+            return true;
+        };
+        let Some(measured_peak_bytes) =
+            crate::memory::sp1_execute_peak_to_gate(measured_peak_bytes, cfg!(windows), total)
+        else {
             return true;
         };
         // FLOOR the server term at its warm estimate, not just its CURRENT residency. The
@@ -15586,11 +15591,23 @@ impl WorkerPool {
         // execute and would refuse almost every SP1 job at claim — worse than the narrow release
         // window. The release (not an OOM) is the SAFE direction, and the window needs the server to
         // grow past its typical 17.6 GiB between claim and prove. Accepted trade-off.
+        //
+        // Windows: the figure is a whole SP1 proof's (40 GiB), which admission charges clamped to
+        // what the host can admit (`memory::admissible_unmeasured_peak_for`: below 40 GiB on a host
+        // under ~57 GiB of RAM, where a proof then runs alone). The same clamp here, or no SP1 job
+        // would be claimed at all on a host under ~43 GiB, where one runs alone today; a heavy
+        // guest still does not fit beside it.
+        let floor = if cfg!(windows) {
+            crate::memory::admissible_unmeasured_peak_for(
+                zkminer_prover_protocol::BACKEND_SP1,
+                total,
+            )
+        } else {
+            crate::memory::unmeasured_peak_for(zkminer_prover_protocol::BACKEND_SP1)
+        };
         let server = self
             .resident_host_bytes_sum_for_backend(zkminer_prover_protocol::BACKEND_SP1)
-            .max(crate::memory::unmeasured_peak_for(
-                zkminer_prover_protocol::BACKEND_SP1,
-            ));
+            .max(floor);
         measured_peak_bytes
             .saturating_add(server)
             .saturating_add(crate::memory::DEFAULT_HOST_RESERVE_BYTES)
@@ -23512,6 +23529,33 @@ mod tests {
             let mut env = HashMap::new();
             alchemist_level_zero_env(&mut env, backend, alchemist);
             assert!(env.is_empty(), "{backend} {alchemist}");
+        }
+    }
+
+    /// The SP1 execute gate on Windows: a measurement's real peak is weighed beside the SP1 proof as
+    /// admission charges it (clamped to what the host can admit), so an honest guest's small peak
+    /// never stops SP1 on a host that admission would run a proof on, while one that holds the whole
+    /// cap does not fit beside a proof on the hosts that cannot take both; and a 0, which a Windows
+    /// measure worker that ran a guest never reports, is weighed as the most a measurement may grow
+    /// by. Elsewhere a 0 is not gated, as before.
+    #[test]
+    fn the_sp1_execute_gate_weighs_a_windows_peak_and_a_zero() {
+        let pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+        let total = crate::memory::mem_total_bytes().unwrap();
+        let worst = crate::memory::sp1_measure_cap_bytes(total)
+            + crate::memory::WINDOWS_MEASURE_COMMIT_SLACK_BYTES;
+        if cfg!(windows) {
+            assert!(pool.sp1_execute_provable_beside_server(1 << 20));
+            assert_eq!(
+                pool.sp1_execute_provable_beside_server(0),
+                pool.sp1_execute_provable_beside_server(worst)
+            );
+            let floor = crate::memory::admissible_unmeasured_peak_for("sp1", total);
+            let room = total - floor - crate::memory::DEFAULT_HOST_RESERVE_BYTES;
+            assert!(pool.sp1_execute_provable_beside_server(room));
+            assert!(!pool.sp1_execute_provable_beside_server(room + 1));
+        } else {
+            assert!(pool.sp1_execute_provable_beside_server(0));
         }
     }
 

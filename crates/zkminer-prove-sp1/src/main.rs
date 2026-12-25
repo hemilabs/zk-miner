@@ -5383,8 +5383,8 @@ fn release_free_heap() {
 /// Run `f` while a background thread samples the peak resident footprint of the guest, and return
 /// `(f's result, peak_host_bytes)`. The host reserves this peak PLUS the warm `sp1-gpu-server`'s
 /// resident before claiming, so a guest whose execute is too heavy to prove beside the server is
-/// declined at claim time rather than OOM-ing the box at prove time (finding H1). Off-Linux: returns 0
-/// = "unknown, do not gate".
+/// declined at claim time rather than OOM-ing the box at prove time (finding H1). macOS and Windows
+/// have their own readings (below); elsewhere 0 = "unknown".
 ///
 /// Where the guest runs depends on SP1's executor: the portable one (what zk-miner builds:
 /// `executor_build`) runs it in this process, and the native one in a runner child
@@ -5453,7 +5453,72 @@ fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     macos_procs::with_peak_footprint_sampling(f)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Windows: how far this worker's private commit rose while `f` ran: its peak (`PeakPagefileUsage`,
+/// the system's own high-water mark, so nothing between two samples is missed) over what it held
+/// when `f` started, and never 0, which the miner reads as "not measured". A measure worker answers
+/// one guest, its CPU prover built before, so the rise is the guest's: its pages, the host buffers
+/// its `write`s built, its public values. Commit counts an allocation whole when it is made, touched
+/// or not, so a buffer the run had no time to fill counts too. The peak is the process's whole
+/// life's: a set-up that once peaked higher than the run adds that difference, never less than the
+/// run took. Not the pagefile-backed sections SP1's executor maps its gas trace chunks in, which are
+/// the measurement's own, not the guest's at prove time. 0 only when the figures cannot be read.
+#[cfg(windows)]
+fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    let before = private_commit();
+    let out = f();
+    let peak = before
+        .zip(private_commit())
+        .map_or(0, |((held, _), (_, peak))| windows_commit_rise(held, peak));
+    (out, peak)
+}
+
+/// What [`with_peak_rss_sampling`] reports on Windows: the rise of the peak over what was `held`
+/// when the run started, at least 1 byte.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_commit_rise(held: u64, peak: u64) -> u64 {
+    peak.saturating_sub(held).max(1)
+}
+
+/// Windows: this process's private commit now and at its peak (`PagefileUsage`,
+/// `PeakPagefileUsage`), in bytes.
+#[cfg(windows)]
+fn private_commit() -> Option<(u64, u64)> {
+    /// `PROCESS_MEMORY_COUNTERS`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut Counters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut c = Counters {
+        cb: std::mem::size_of::<Counters>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the pseudo-handle of this process needs no closing; `c` is sized by `cb`.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
+        return None;
+    }
+    Some((c.pagefile_usage as u64, c.peak_pagefile_usage as u64))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn with_peak_rss_sampling<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (f(), 0)
 }
@@ -6360,6 +6425,34 @@ fn benchmark_program(
         // the STARK, as the RISC Zero Metal worker reports it (SP1 Metal port ZS4); `None` off a Mac.
         power_state,
     })
+}
+
+#[cfg(test)]
+mod windows_peak_tests {
+    /// The rise a Windows measure worker reports: its private commit's peak over what it held when
+    /// the run started, and never 0 (which the miner reads as "not measured").
+    #[test]
+    fn the_rise_is_the_peak_over_the_start_and_never_zero() {
+        assert_eq!(super::windows_commit_rise(8 << 30, 9 << 30), 1 << 30);
+        assert_eq!(super::windows_commit_rise(8 << 30, 8 << 30), 1);
+        assert_eq!(super::windows_commit_rise(8 << 30, 7 << 30), 1);
+    }
+
+    /// On Windows a run that commits 256 MiB reports at least that, from the system's own peak:
+    /// an allocation counts when it is made, so this holds even for memory never touched.
+    #[cfg(windows)]
+    #[test]
+    fn a_run_that_commits_memory_reports_it() {
+        const SIZE: usize = 256 << 20;
+        let (len, peak) = super::with_peak_rss_sampling(|| {
+            let buffer: Vec<u8> = Vec::with_capacity(SIZE);
+            std::hint::black_box(buffer).capacity()
+        });
+        assert_eq!(len, SIZE);
+        assert!(peak >= SIZE as u64, "{peak}");
+        let (_, idle) = super::with_peak_rss_sampling(|| ());
+        assert!(idle >= 1);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

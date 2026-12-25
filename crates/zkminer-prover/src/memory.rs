@@ -256,6 +256,23 @@ pub fn measure_job_commit_limit(backend: &str, total: u64) -> u64 {
     guest.saturating_add(WINDOWS_MEASURE_COMMIT_SLACK_BYTES)
 }
 
+/// The SP1 execute peak the claim gate weighs (`WorkerPool::sp1_execute_provable_beside_server`)
+/// for a measurement that reported `measured` bytes, on a host with `total` bytes of RAM, on Windows
+/// or not (`windows`): the figure itself; for a 0 on Windows, what a measurement may grow by under
+/// its job's limit (the cap and [`WINDOWS_MEASURE_COMMIT_SLACK_BYTES`]), since a Windows measure
+/// worker that ran a guest reports at least a byte and a 0 there is no reading (an older worker, or
+/// one that said nothing true); `None` (not gated, as before) for a 0 elsewhere, where a guest that
+/// grew the worker by less than a page reads 0.
+pub fn sp1_execute_peak_to_gate(measured: u64, windows: bool, total: u64) -> Option<u64> {
+    match (measured, windows) {
+        (0, true) => {
+            Some(sp1_measure_cap_bytes(total).saturating_add(WINDOWS_MEASURE_COMMIT_SLACK_BYTES))
+        }
+        (0, false) => None,
+        (peak, _) => Some(peak),
+    }
+}
+
 /// Windows: the commit an SP1 measurement takes in pagefile-backed sections, which no job limit
 /// counts: SP1's portable executor maps each gas trace chunk with `memmap2`'s anonymous map
 /// (`CreateFileMappingW` on the page file), about 2.2 GiB each (2^27 entries of 16 bytes, and a
@@ -3520,6 +3537,25 @@ mod tests {
                 cap,
                 SP1_DEFAULT_MEMORY_LIMIT_BYTES.min(max_admissible_budget(total)),
                 "at {t} GiB"
+            );
+        }
+    }
+
+    /// A measured SP1 execute peak is weighed as reported; a 0 is no reading on Windows (a measure
+    /// worker there reports at least a byte for a guest it ran) and weighs the most a measurement may
+    /// grow by under its job's limit; elsewhere a 0 is not weighed, as before.
+    #[test]
+    fn a_zero_sp1_peak_weighs_the_most_a_measurement_may_take_on_windows() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let total = 64 * GIB;
+        let most = sp1_measure_cap_bytes(total) + WINDOWS_MEASURE_COMMIT_SLACK_BYTES;
+        assert_eq!(sp1_execute_peak_to_gate(0, true, total), Some(most));
+        assert_eq!(sp1_execute_peak_to_gate(0, false, total), None);
+        for windows in [true, false] {
+            assert_eq!(sp1_execute_peak_to_gate(7, windows, total), Some(7));
+            assert_eq!(
+                sp1_execute_peak_to_gate(30 * GIB, windows, total),
+                Some(30 * GIB)
             );
         }
     }
