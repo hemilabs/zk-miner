@@ -2095,25 +2095,34 @@ fn only_down_slots_fail_the_run() {
 
 // ---- Declines expire ----
 
-/// A worker that exits `WORKER_EXIT_DECLINED` on its first guest (its executor canary failed) has its
-/// slot declined, out of use for ten minutes. Once that wait is over the slot is tried with a fresh
-/// worker, which passes its handshake and is offered again; a worker that still cannot run a guest
-/// declines again, for twice as long; and one that can proves.
+/// A mock worker that exits `WORKER_EXIT_DECLINED` on `command` (after answering `after` of them).
+fn exits_declined_on(command: &str, after: u32) -> HashMap<String, String> {
+    let mut env = mock_env("", command);
+    env.insert(
+        "MOCK_CRASH_CODE".to_string(),
+        zkminer_prover_protocol::types::WORKER_EXIT_DECLINED.to_string(),
+    );
+    env.insert("MOCK_CRASH_AFTER".to_string(), after.to_string());
+    env
+}
+
+/// A worker that exits `WORKER_EXIT_DECLINED` on a command of the miner's own, before any guest
+/// was sent to it (its executor canary failed in a benchmark), has its slot declined, out of use
+/// for ten minutes. Once that wait is over the slot is tried with a fresh worker, which passes its
+/// handshake and is offered again; a worker that still cannot run its backend declines again, for
+/// twice as long; and one that can proves.
 #[test]
 fn a_declined_slot_is_retried_with_a_fresh_worker() {
-    use zkminer_prover_protocol::types::{WorkerDeclined, WORKER_EXIT_DECLINED};
+    use zkminer_prover_protocol::types::WorkerDeclined;
     let min = |m: u64| Duration::from_secs(m * 60);
-    let declining = || {
-        let mut env = mock_env("", "prove");
-        env.insert(
-            "MOCK_CRASH_CODE".to_string(),
-            WORKER_EXIT_DECLINED.to_string(),
-        );
-        env
-    };
-    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
-    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), declining())
-        .expect("failed to spawn mock worker");
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), Some(Duration::from_secs(30)));
+    pool.insert_test_worker(
+        "mock:generic",
+        "mock",
+        mock_worker_path(),
+        exits_declined_on("benchmark", 0),
+    )
+    .expect("failed to spawn mock worker");
     let prove = |pool: &WorkerPool| {
         pool.prove(
             "mock",
@@ -2125,13 +2134,14 @@ fn a_declined_slot_is_retried_with_a_fresh_worker() {
         )
     };
 
-    let err = prove(&pool).expect_err("a declining worker proves nothing");
-    assert!(err.downcast_ref::<WorkerDeclined>().is_some(), "{err:#}");
+    // (`benchmark` logs a slot's failure and returns the rows of those that answered.)
+    assert!(pool.benchmark("mock").unwrap().is_empty());
     let (_, wait) = pool.test_decline("mock:generic").expect("declined");
     assert_eq!(wait, min(10));
     assert!(!pool.is_backend_healthy("mock"));
     assert_eq!(pool.retry_due_declines(), 0, "not before its wait is over");
-    assert!(prove(&pool).is_err(), "a declined slot takes no proof");
+    let err = prove(&pool).expect_err("a declined slot takes no proof");
+    assert!(err.downcast_ref::<WorkerDeclined>().is_some(), "{err:#}");
 
     pool.test_expire_decline("mock:generic");
     assert_eq!(pool.retry_due_declines(), 1);
@@ -2139,8 +2149,7 @@ fn a_declined_slot_is_retried_with_a_fresh_worker() {
     assert_eq!(pool.test_has_handle("mock:generic"), Some(true));
     assert!(pool.is_backend_healthy("mock"));
 
-    let err = prove(&pool).expect_err("its worker still cannot run a guest");
-    assert!(err.downcast_ref::<WorkerDeclined>().is_some(), "{err:#}");
+    assert!(pool.benchmark("mock").unwrap().is_empty());
     let (_, wait) = pool.test_decline("mock:generic").expect("declined again");
     assert_eq!(wait, min(20));
 
@@ -2149,4 +2158,135 @@ fn a_declined_slot_is_retried_with_a_fresh_worker() {
     assert_eq!(pool.retry_due_declines(), 1);
     prove(&pool).expect("a worker that can run a guest proves");
     assert!(pool.test_decline("mock:generic").is_none());
+}
+
+/// A worker that was sent a guest and then exits `WORKER_EXIT_DECLINED` is a worker that died, not
+/// one that declined: a guest that took the process over exits with whatever status it likes, and a
+/// decline would take the slot out of use for ten minutes and blame no job. So on a `Prove`, the
+/// first one a fresh worker gets included, the slot is failed like any crash and respawns for the
+/// next job.
+#[test]
+fn an_exit_as_declined_under_a_proof_is_a_death_like_any_other() {
+    use zkminer_prover_protocol::types::WorkerDeclined;
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker(
+        "mock:generic",
+        "mock",
+        mock_worker_path(),
+        exits_declined_on("prove", 0),
+    )
+    .expect("failed to spawn mock worker");
+    let prove = |pool: &WorkerPool| {
+        pool.prove(
+            "mock",
+            b"elf",
+            b"input",
+            None,
+            Some(Duration::from_secs(30)),
+            None,
+        )
+    };
+
+    let err = prove(&pool).expect_err("its worker died");
+    assert!(err.downcast_ref::<WorkerDeclined>().is_none(), "{err:#}");
+    assert!(
+        pool.test_decline("mock:generic").is_none(),
+        "a guest's exit status declined the slot"
+    );
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(1));
+    assert!(pool.is_backend_healthy("mock"));
+
+    // The job queued behind it is not turned away by a declined slot: a fresh worker takes it.
+    pool.test_set_spawn_env("mock:generic", mock_env("", ""));
+    pool.test_reset_failures("mock:generic");
+    prove(&pool).expect("the next job proves on a fresh worker");
+
+    // Nor after it proved: the same exit under a later job's guest.
+    pool.test_set_spawn_env("mock:generic", exits_declined_on("prove", 1));
+    pool.recycle_slot("mock:generic");
+    prove(&pool).expect("its first proof");
+    let err = prove(&pool).expect_err("it died under its second");
+    assert!(err.downcast_ref::<WorkerDeclined>().is_none(), "{err:#}");
+    assert!(pool.test_decline("mock:generic").is_none());
+    // And a benchmark such a worker dies in is its failure too: it ran a guest before.
+    pool.test_set_spawn_env("mock:generic", exits_declined_on("benchmark", 0));
+    pool.test_reset_failures("mock:generic");
+    prove(&pool).expect("a proof before the benchmark");
+    assert!(pool.benchmark("mock").unwrap().is_empty());
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    assert!(
+        pool.test_decline("mock:generic").is_none(),
+        "a worker that ran a guest is not believed when it exits as declined"
+    );
+}
+
+/// The same on the measuring path, which costs a requester nothing: a measure worker that exits
+/// `WORKER_EXIT_DECLINED` under a guest, its first or a later one, died. Its slot is failed, not
+/// declined, and the request's error is not the `WorkerDeclined` that excuses the job.
+#[test]
+fn an_exit_as_declined_under_a_measurement_is_a_death_like_any_other() {
+    use zkminer_prover_protocol::types::WorkerDeclined;
+    for answered_first in [0, 1] {
+        let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+        pool.insert_test_measure_worker(
+            "mock",
+            0,
+            mock_worker_path(),
+            exits_declined_on("execute", answered_first),
+        )
+        .expect("failed to spawn mock worker");
+        let execute = |pool: &WorkerPool| {
+            pool.execute_cycles(
+                "mock",
+                b"elf",
+                b"input",
+                Some(Duration::from_secs(30)),
+                None,
+                None,
+            )
+        };
+        for _ in 0..answered_first {
+            execute(&pool).expect("measured before the exit");
+        }
+        let err = execute(&pool).expect_err("its worker died");
+        assert!(
+            err.downcast_ref::<WorkerDeclined>().is_none(),
+            "after {answered_first}: {err:#}"
+        );
+        assert!(
+            pool.test_measure_decline("mock", 0).is_none(),
+            "after {answered_first}: a guest's exit status declined the measure slot"
+        );
+        let (live, _, failures) = pool.test_measure_slot_state("mock", 0).unwrap();
+        assert!(!live);
+        assert_eq!(failures, 1, "scored against the slot as any crash is");
+    }
+}
+
+/// An SP1 measure worker runs its own check in its set-up, before any guest is sent to it: an exit
+/// as declined there is believed. The slot is declined and the request, whose guest never reached
+/// the worker, is told so (`WorkerDeclined`: nothing about its program).
+#[test]
+fn a_measure_worker_that_declines_in_its_set_up_is_declined() {
+    use zkminer_prover_protocol::types::WorkerDeclined;
+    let mut env = exits_declined_on("warmup", 0);
+    env.insert("MOCK_BACKEND".to_string(), "sp1".to_string());
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.measure_setup_bound(Some(Duration::from_secs(30)));
+    pool.insert_test_measure_worker("sp1", 0, mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+    let err = pool
+        .execute_cycles(
+            "sp1",
+            b"elf",
+            b"input",
+            Some(Duration::from_secs(30)),
+            None,
+            None,
+        )
+        .expect_err("its worker cannot run its backend");
+    assert!(err.downcast_ref::<WorkerDeclined>().is_some(), "{err:#}");
+    let (_, wait) = pool.test_measure_decline("sp1", 0).expect("declined");
+    assert_eq!(wait, Duration::from_secs(600));
+    assert!(!pool.has_idle_or_revivable_worker("sp1"));
 }

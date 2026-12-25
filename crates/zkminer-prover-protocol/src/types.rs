@@ -1116,14 +1116,17 @@ pub const WORKER_EXIT_SERVER_LOST: i32 = 75;
 /// host: an SP1 worker whose executor could not run its own small guest once confined (it cannot
 /// share memory with its runner process there, say). It answers nothing and exits; the dispatcher
 /// then declines the slot as it does a worker that declines its handshake (`WORKER_DECLINED`) and
-/// reports [`WorkerDeclined`]. An exit code, not a message, because no guest's text can produce it:
-/// the worker checks before it runs any requester's guest. 78 is `EX_CONFIG`.
+/// reports [`WorkerDeclined`]. An exit code, not a message, because no guest's text can produce it.
+/// A guest that took its worker over can produce the exit code, though, so the dispatcher believes
+/// it only from a worker it has sent no guest: the check runs on a command of the miner's own (an
+/// SP1 measure worker's set-up, a benchmark). 78 is `EX_CONFIG`.
 pub const WORKER_EXIT_DECLINED: i32 = 78;
 
-/// A worker exited [`WORKER_EXIT_DECLINED`] in the middle of a request: its backend cannot run on
-/// this host, its slot is declined (until a fresh worker is tried after a backoff), and nothing about
-/// the job or program it was given is known. Only the dispatcher constructs it, from the worker's exit
-/// code, or for a declined slot it will not respawn before then.
+/// A worker's slot is declined: it exited [`WORKER_EXIT_DECLINED`] before any guest was sent to it
+/// (its backend cannot run on this host), and the slot is out of use until a fresh worker is tried
+/// after a backoff. Nothing about the job or program that was waiting for it is known. Only the
+/// dispatcher constructs it, from the exit code of a worker it has sent no guest, or for a declined
+/// slot it will not respawn before then.
 #[derive(Debug, Clone)]
 pub struct WorkerDeclined {
     /// The declined slot, e.g. `sp1:cuda:0` or `sp1:measure:1`.

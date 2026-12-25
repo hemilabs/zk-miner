@@ -1348,8 +1348,9 @@ const DECLINE_RETRY_POLL: Duration = Duration::from_secs(30);
 /// the miner: a condition of the host that has since passed (a worker's executor that could not
 /// run its canary while the host was short of something, a server that could not be installed)
 /// must not take the backend off the slot for good. A worker that is still unable declines again
-/// at once, at its handshake (an old server) or before its first guest runs (the canary), so a
-/// retry never puts a claim on a slot that cannot prove it.
+/// at its handshake (an old server) or on a command of the miner's own (an SP1 measure worker's
+/// set-up, which runs its executor's canary; a benchmark). An exit on a request that carries a guest
+/// is never a decline (`WorkerHandle::exited_declined`).
 #[derive(Clone, Copy, Debug, Default)]
 struct DeclineRetry {
     /// When the slot may be tried again; `None` while it is not declined.
@@ -4913,16 +4914,22 @@ static ROUND_ROBIN: AtomicUsize = AtomicUsize::new(0);
 
 /// Why `WorkerPool::set_up_measure_slot` left a measure worker not set up. `gone`: the worker was
 /// already dead when asked, so nothing was attempted (a request maps that to `MeasureWorkerGone`,
-/// as a failed send of its own would be); otherwise `MeasureSetupFailed`.
+/// as a failed send of its own would be); `declined`: it exited saying it cannot run its backend on
+/// this host, and its slot is declined (`WorkerDeclined`); otherwise `MeasureSetupFailed`.
 struct MeasureSetupError {
     gone: bool,
+    declined: bool,
     message: String,
 }
 
 impl MeasureSetupError {
     /// The typed error a sizing request on `slot_key` returns for it.
     fn into_request_error(self, slot_key: &str) -> anyhow::Error {
-        if self.gone {
+        if self.declined {
+            anyhow::Error::new(zkminer_prover_protocol::types::WorkerDeclined {
+                slot_key: slot_key.to_string(),
+            })
+        } else if self.gone {
             anyhow::Error::new(zkminer_prover_protocol::types::MeasureWorkerGone {
                 slot_key: slot_key.to_string(),
                 message: self.message,
@@ -8200,6 +8207,7 @@ impl WorkerPool {
         let Some(pid) = slot.handle.as_ref().map(|h| h.pid()) else {
             return Err(MeasureSetupError {
                 gone: true,
+                declined: false,
                 message: "no live worker".to_string(),
             });
         };
@@ -8214,6 +8222,7 @@ impl WorkerPool {
         let Some(handle) = slot.handle.as_mut() else {
             return Err(MeasureSetupError {
                 gone: true,
+                declined: false,
                 message: "no live worker".to_string(),
             });
         };
@@ -8221,6 +8230,7 @@ impl WorkerPool {
             Self::mark_slot_dead(slot, entry);
             return Err(MeasureSetupError {
                 gone: true,
+                declined: false,
                 message: format!("{e:#}"),
             });
         }
@@ -8246,16 +8256,25 @@ impl WorkerPool {
                 tracing::warn!("{key}: its set-up answered {other:?}");
                 Err(MeasureSetupError {
                     gone: false,
+                    declined: false,
                     message: "the worker refused to set up".to_string(),
                 })
             }
             Err(e) => {
+                let mut declined = false;
                 let message = if preempted.is_some_and(|p| p.load(Ordering::Acquire)) {
                     Self::mark_slot_dead(slot, entry);
                     "killed to free its memory for a claimed proof".to_string()
                 } else if entry.intentional_kill.load(Ordering::Acquire) {
                     Self::mark_slot_dead(slot, entry);
                     format!("not set up within {} s", timeout.as_secs())
+                } else if Self::worker_exited_declined(slot) {
+                    // Its own check failed (an SP1 measure worker runs its executor's canary here,
+                    // before any requester's guest reaches it): it cannot run its backend on this
+                    // host, which is nothing about the program that was waiting to be measured.
+                    Self::decline_slot(slot, entry, key);
+                    declined = true;
+                    "it cannot run its backend here".to_string()
                 } else {
                     Self::mark_slot_failed(slot, entry);
                     format!("died setting up: {e:#}")
@@ -8263,6 +8282,7 @@ impl WorkerPool {
                 tracing::warn!("{key}: {message}");
                 Err(MeasureSetupError {
                     gone: false,
+                    declined,
                     message,
                 })
             }
@@ -9435,11 +9455,7 @@ impl WorkerPool {
             });
         slot.note_used(UseKind::Other);
         if requests.broken {
-            if entry.intentional_kill.load(Ordering::Acquire) {
-                Self::mark_slot_dead(&mut slot, entry);
-            } else {
-                Self::mark_slot_failed(&mut slot, entry);
-            }
+            Self::clear_after_own_command(&mut slot, entry, key);
         }
         // A rate measured while the card was paged would be saved and planned with: not kept.
         if let Some(evicted_mib) = spill_watch.stopped() {
@@ -9933,11 +9949,7 @@ impl WorkerPool {
             Self::run_benchmark_requests(handle, key, po2, &cb, &warmed, &|| clock.touch());
         slot.note_used(UseKind::Other);
         if requests.broken {
-            if entry.intentional_kill.load(Ordering::Acquire) {
-                Self::mark_slot_dead(&mut slot, entry);
-            } else {
-                Self::mark_slot_failed(&mut slot, entry);
-            }
+            Self::clear_after_own_command(&mut slot, entry, key);
         }
         // A rate measured while the card was paged would be saved and planned with: not kept.
         if let Some(evicted_mib) = spill_watch.stopped() {
@@ -10813,15 +10825,9 @@ impl WorkerPool {
             // `handle.is_none()`, so a dead-but-Some handle would be re-selected every dispatch and
             // never respawned — wedging the backend's measuring until process restart. Clear the slot
             // so the next dispatch revives it either way. (A bare `?` here previously leaked the dead
-            // handle.) Unless it exited declined: then nothing revives it.
-            if slot.handle.as_mut().is_some_and(|h| h.exited_declined()) {
-                Self::decline_slot(&mut slot, entry, key);
-                return Err(anyhow::Error::new(
-                    zkminer_prover_protocol::types::WorkerDeclined {
-                        slot_key: key.to_string(),
-                    },
-                ));
-            }
+            // handle.) Whatever status it exited with: a slot is declined only where a command of
+            // the miner's own ends (the set-up above, `ensure_alive`), never on a request that
+            // carries a guest (`WorkerHandle::exited_declined`).
             Self::mark_slot_dead(&mut slot, entry);
             // DISTINGUISH the cause, exactly as the recv-failure handler and the recv-Ok arm do: a
             // COMMITTED proof can preempt this measurement in the narrow window between registering it
@@ -10907,23 +10913,11 @@ impl WorkerPool {
                         },
                     ));
                 } else {
-                    // A worker that exited declined found, before it ran this guest, that it cannot
-                    // run here: its slot is declined, and the (program, input) is not at fault.
-                    if e.downcast_ref::<WorkerDied>().is_some() {
-                        if let Some(h) = slot.handle.as_mut() {
-                            h.await_exit_visible(Duration::from_secs(1));
-                        }
-                    }
-                    if slot.handle.as_mut().is_some_and(|h| h.exited_declined()) {
-                        Self::decline_slot(&mut slot, entry, key);
-                        return Err(anyhow::Error::new(
-                            zkminer_prover_protocol::types::WorkerDeclined {
-                                slot_key: key.to_string(),
-                            },
-                        ));
-                    }
                     // A raw EOF here is a non-intentional crash. Treated as a slot failure (counts
-                    // toward respawn backoff / retire), identical to HEAD.
+                    // toward respawn backoff / retire), identical to HEAD. Whatever status the
+                    // worker exited with, `WORKER_EXIT_DECLINED` included: it was sent this guest,
+                    // which may have chosen it (`WorkerHandle::exited_declined`), so the slot is not
+                    // declined and the (program, input) answers for the death like any other.
                     //
                     // NOTE (D-A / finding C, DEFERRED to D-B): a measure-worker death caused by a HOST
                     // OOM is environmental, not slot ill-health, and ideally would not count against
@@ -17751,17 +17745,8 @@ impl WorkerPool {
                     h.await_exit_visible(Duration::from_secs(1));
                 }
             }
-            // A worker that exited declined (`WORKER_EXIT_DECLINED`) found it cannot run its backend
-            // on this host, before it ran this job's guest: the slot is declined, and the job is not
-            // at fault.
-            if is_eof && slot.handle.as_mut().is_some_and(|h| h.exited_declined()) {
-                Self::decline_slot(&mut slot, entry, key);
-                return Err(anyhow::Error::new(
-                    zkminer_prover_protocol::types::WorkerDeclined {
-                        slot_key: key.to_string(),
-                    },
-                ));
-            }
+            // Not a decline, whatever status it exited with (`WorkerHandle::exited_declined`): it
+            // was sent this job's guest, which may have chosen that status. A death like any other.
             #[cfg(unix)]
             let host_oom = !entry.intentional_kill.load(Ordering::Acquire)
                 && slot
@@ -18297,6 +18282,32 @@ impl WorkerPool {
         slot.last_failure = Some(Instant::now());
     }
 
+    /// Whether the slot's worker, which just stopped answering a command of the miner's own,
+    /// exited declined (`WorkerHandle::exited_declined`: never one that was sent a guest). Waits a
+    /// moment for its exit to show, as the pipe closes first.
+    fn worker_exited_declined(slot: &mut WorkerSlot) -> bool {
+        slot.handle.as_mut().is_some_and(|h| {
+            if h.was_sent_a_guest() {
+                return false;
+            }
+            h.await_exit_visible(Duration::from_secs(1));
+            h.exited_declined()
+        })
+    }
+
+    /// Clears a slot whose worker stopped answering a command of the miner's own (a benchmark):
+    /// not counted when the miner ended it itself, declined when it exited saying it cannot run its
+    /// backend here (`worker_exited_declined`), else a failure of the slot.
+    fn clear_after_own_command(slot: &mut WorkerSlot, entry: &WorkerEntry, key: &str) {
+        if entry.intentional_kill.load(Ordering::Acquire) {
+            Self::mark_slot_dead(slot, entry);
+        } else if Self::worker_exited_declined(slot) {
+            Self::decline_slot(slot, entry, key);
+        } else {
+            Self::mark_slot_failed(slot, entry);
+        }
+    }
+
     /// Records that the slot's worker exited declined (`WorkerHandle::exited_declined`): it cannot
     /// run its backend on this host, as a worker that declines its handshake cannot, so the slot is
     /// not dispatched to or respawned until a fresh worker is tried after its wait
@@ -18358,9 +18369,9 @@ impl WorkerPool {
     /// Tries every declined slot whose wait is over (`DeclineRetry`) with a fresh worker. One that
     /// passes its handshake is offered again; one that declines again (an old server at its
     /// handshake), or cannot start, waits twice as long. A slot declined by its executor canary is
-    /// offered again after the handshake, and its worker runs the canary before its first guest,
-    /// declining again at once if it still fails, which neither the job nor its program is blamed
-    /// for. The number of slots tried.
+    /// offered again after the handshake; its worker runs the canary again in its set-up (an SP1
+    /// measure worker) or its next benchmark, declining again if it still fails, which no job is
+    /// blamed for. The number of slots tried.
     pub fn retry_due_declines(&self) -> usize {
         let now = Instant::now();
         let prove = self.workers.iter().map(|(k, e)| (k.clone(), e));
@@ -19241,6 +19252,19 @@ impl WorkerPool {
     /// The decline of prove slot `key`, if it is declined: its reason and the backoff it waits.
     pub fn test_decline(&self, key: &str) -> Option<(String, Duration)> {
         let slot = self.workers.get(key)?.slot.lock().ok()?;
+        Some((slot.declined.clone()?, slot.decline_retry.backoff))
+    }
+
+    /// The decline of measure slot `idx` of `backend`, as [`Self::test_decline`] gives a prove
+    /// slot's.
+    pub fn test_measure_decline(&self, backend: &str, idx: usize) -> Option<(String, Duration)> {
+        let slot = self
+            .measure_workers
+            .get(backend)?
+            .get(idx)?
+            .slot
+            .lock()
+            .ok()?;
         Some((slot.declined.clone()?, slot.decline_retry.backoff))
     }
 

@@ -1942,10 +1942,11 @@ fn run_executor_canary<P: sp1_sdk::blocking::Prover>(prover: &P) -> Result<(), S
     }
 }
 
-/// The executor canary's verdict, once per worker: [`run_executor_canary`] the first time a guest
-/// command reaches the point where its guest would run, once the worker is confined
-/// ([`confine_worker`]), with that command's prover. A worker that cannot run it cannot run any
-/// requester's guest either, and says so ([`decline_executor`]) before it runs one.
+/// The executor canary's verdict, once per worker: [`run_executor_canary`] at the end of a
+/// measure-only worker's set-up (`Warmup`), else the first time a guest command reaches the point
+/// where its guest would run, once the worker is confined ([`confine_worker`]), with that command's
+/// prover. A worker that cannot run it cannot run any requester's guest either, and says so
+/// ([`decline_executor`]) before it runs one.
 fn executor_canary<P: sp1_sdk::blocking::Prover>(prover: &P) -> Result<(), String> {
     static VERDICT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     VERDICT
@@ -2004,6 +2005,10 @@ fn environment_fault_or_decline<P: sp1_sdk::blocking::Prover>(prover: &P, failur
 /// and the exit code [`WORKER_EXIT_DECLINED`], on which the dispatcher declines this slot as it does
 /// a worker that declines its handshake. An environment fault (the executor cannot share memory with
 /// its runner under the confinement, say), so neither the job nor its program is blamed.
+///
+/// The dispatcher takes the code at its word only from a worker it has sent no guest (a measure
+/// worker's set-up, a benchmark): on a command that carries a requester's guest it reads this exit
+/// as a death like any other, since a guest that took the process over could exit the same way.
 ///
 /// [`WORKER_EXIT_DECLINED`]: zkminer_prover_protocol::types::WORKER_EXIT_DECLINED
 fn decline_executor(reason: &str) -> ! {
@@ -4496,8 +4501,19 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                 // three minutes with one), built here, outside any request's watchdog. The miner
                 // asks before the first sizing request of each spawn (`set_up_measure_slot`);
                 // `zkminer simulate` before READY and before a request whose worker was respawned.
+                //
+                // Then what its first sizing request would do before it ran a guest: the worker
+                // confines itself and runs its executor's canary. Done here, while nothing of a
+                // requester's has reached this process, because the miner believes an exit with
+                // `WORKER_EXIT_DECLINED` only from a worker it has sent no guest: one that ran a
+                // guest may have been taken over by it, and exits as that guest likes.
                 let started = Instant::now();
-                let resp = if cpu_prover(&mut cpu_executor).is_some() {
+                let resp = if let Some(cpu) = cpu_prover(&mut cpu_executor) {
+                    if let Err(refused) = guest_may_run(request_id, false) {
+                        write_message(&mut stdout, &refused)?;
+                        continue;
+                    }
+                    canary_or_decline(cpu);
                     WorkerResponse::WarmupDone {
                         request_id,
                         summary: format!(

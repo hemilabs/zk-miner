@@ -1,8 +1,9 @@
 //! A measuring worker whose executor cannot share memory with its runner once confined gives SP1 up
 //! before it runs any requester's guest. With `memfd_create` refused (as a strict seccomp profile
 //! refuses it) and no `/dev/shm` (the confinement gives none, which leaves the executor's fallback
-//! nowhere to go), the first `Execute` meets the executor canary, and the worker exits
-//! `WORKER_EXIT_DECLINED` without an answer. Unrefused, the same request is measured.
+//! nowhere to go), the worker's set-up (`Warmup`, which the miner sends before any guest) meets the
+//! executor canary, and the worker exits `WORKER_EXIT_DECLINED` without an answer; so does a first
+//! `Execute` sent without one. Unrefused, the set-up is answered and the same request is measured.
 //!
 //! No GPU, no server.
 //!
@@ -76,9 +77,13 @@ fn deny_memfd_create() -> std::io::Result<()> {
     Ok(())
 }
 
-/// What a measuring worker does with one `Execute` of fibonacci(300): its answer, or `None` and its
-/// exit status if it exited without one.
-fn measure(memfd_refused: bool) -> (Option<WorkerResponse>, Option<std::process::ExitStatus>) {
+/// What a measuring worker does with one `Execute` of fibonacci(300), or (`set_up`) with the
+/// `Warmup` the miner sends it before its first guest: its answer, or `None` and its exit status if
+/// it exited without one.
+fn measure(
+    memfd_refused: bool,
+    set_up: bool,
+) -> (Option<WorkerResponse>, Option<std::process::ExitStatus>) {
     let home = tempfile::tempdir().unwrap();
     let mut command = Command::new(WORKER);
     command
@@ -106,17 +111,18 @@ fn measure(memfd_refused: bool) -> (Option<WorkerResponse>, Option<std::process:
         WorkerResponse::HelloAck { .. } => {}
         other => panic!("the measuring worker did not take the handshake: {other:?}"),
     }
-    write_message(
-        &mut stdin,
-        &WorkerCommand::Execute {
+    let request = if set_up {
+        WorkerCommand::Warmup { request_id: 1 }
+    } else {
+        WorkerCommand::Execute {
             request_id: 1,
             elf: FIBONACCI.to_vec(),
             input_data: 300u32.to_le_bytes().to_vec(),
             program_id: None,
             po2: None,
-        },
-    )
-    .unwrap();
+        }
+    };
+    write_message(&mut stdin, &request).unwrap();
     let answer: Result<WorkerResponse, _> = read_message(&mut stdout);
     let answer = match answer {
         Ok(answer) => Some(answer),
@@ -144,21 +150,29 @@ fn a_worker_whose_executor_cannot_share_memory_declines_before_any_guest() {
         eprintln!("skipping: the guests are stubbed (SP1_SKIP_PROGRAM_BUILD)");
         return;
     }
-    let (answer, status) = measure(true);
-    assert!(
-        answer.is_none(),
-        "a worker whose canary failed answered: {answer:?}"
-    );
-    let status = status.expect("the worker exits");
-    assert_eq!(
-        status.code(),
-        Some(WORKER_EXIT_DECLINED),
-        "it exits declined ({status:?}, signal {:?})",
-        status.signal()
-    );
+    // In its set-up, which the miner sends before any requester's guest (and is the only place it
+    // takes the exit for a decline), and under a first `Execute` sent without one.
+    for set_up in [true, false] {
+        let (answer, status) = measure(true, set_up);
+        assert!(
+            answer.is_none(),
+            "set_up {set_up}: a worker whose canary failed answered: {answer:?}"
+        );
+        let status = status.expect("the worker exits");
+        assert_eq!(
+            status.code(),
+            Some(WORKER_EXIT_DECLINED),
+            "set_up {set_up}: it exits declined ({status:?}, signal {:?})",
+            status.signal()
+        );
+    }
 
-    // The control: the same worker and request with memfd_create allowed is measured.
-    match measure(false).0 {
+    // The control: the same worker with memfd_create allowed is set up, and measures the request.
+    match measure(false, true).0 {
+        Some(WorkerResponse::WarmupDone { .. }) => {}
+        other => panic!("an unrefused worker did not set up: {other:?}"),
+    }
+    match measure(false, false).0 {
         Some(WorkerResponse::ExecuteResult { cycles, .. }) => assert!(cycles > 0),
         other => panic!("an unrefused worker did not measure: {other:?}"),
     }

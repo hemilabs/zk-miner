@@ -22,7 +22,9 @@
 //!   program (1M cycles in 1 s), as a worker on which everything proved; unset = no rows (W10-BENCH).
 //!   `MOCK_BENCH_DROP`: comma-separated program names left out of those rows, as a real worker leaves
 //!   out a program that failed to prove and verify (`zkop-mix` drops the score).
-//! - `MOCK_CRASH_CODE`: the exit code for `MOCK_CRASH_ON` on `"prove"` and `"benchmark"`. Default: 1.
+//! - `MOCK_CRASH_CODE`: the exit code for `MOCK_CRASH_ON`. Default: 1.
+//! - `MOCK_CRASH_AFTER`: how many commands of the `MOCK_CRASH_ON` kind are answered before the
+//!   crash. Default: 0 (the first one crashes).
 //! - `MOCK_SERVER_OOM`: set to anything to have a child, standing in for a prover's server, allocate
 //!   until the kernel kills it, before `MOCK_CRASH_ON` applies on `"prove"`: a host OOM killing a
 //!   server and not the worker. First lowers this worker's own cgroup limit to 256 MiB, and exits 99
@@ -137,6 +139,16 @@ fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
+    let mut crash_after: u32 = std::env::var("MOCK_CRASH_AFTER")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    // Whether the crash is due at a command of the `MOCK_CRASH_ON` kind, counting it otherwise.
+    let mut crash_due = move || {
+        let due = crash_after == 0;
+        crash_after = crash_after.saturating_sub(1);
+        due
+    };
     let fail_on = std::env::var("MOCK_FAIL_ON").unwrap_or_default();
     let fail_message =
         std::env::var("MOCK_FAIL_MESSAGE").unwrap_or_else(|_| "mock: forced failure".to_string());
@@ -237,7 +249,7 @@ fn main() {
 
             WorkerCommand::Benchmark { programs, po2 } => {
                 record(format!("benchmark po2={po2:?}"));
-                if crash_on == "benchmark" || crash_on == "both" {
+                if (crash_on == "benchmark" || crash_on == "both") && crash_due() {
                     std::process::exit(crash_code);
                 }
                 if hang_on == "benchmark" || hang_on == "both" {
@@ -287,7 +299,7 @@ fn main() {
                         .stdout(std::process::Stdio::null())
                         .status();
                 }
-                if crash_on == "prove" || crash_on == "both" {
+                if (crash_on == "prove" || crash_on == "both") && crash_due() {
                     std::process::exit(crash_code);
                 }
                 if hang_on == "prove" || hang_on == "both" {
@@ -402,8 +414,8 @@ fn main() {
             WorkerCommand::Execute {
                 request_id, po2, ..
             } => {
-                if crash_on == "execute" || crash_on == "both" {
-                    std::process::exit(1);
+                if (crash_on == "execute" || crash_on == "both") && crash_due() {
+                    std::process::exit(crash_code);
                 }
                 set_up();
                 #[cfg(unix)]
@@ -485,7 +497,7 @@ fn main() {
                         "note: run with `RUST_BACKTRACE=1` environment variable to display a \
                          backtrace"
                     );
-                    std::process::exit(1);
+                    std::process::exit(crash_code);
                 }
                 if let Some(log) = std::env::var_os("MOCK_WARMUP_LOG") {
                     use std::io::Write;

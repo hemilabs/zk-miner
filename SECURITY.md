@@ -1110,7 +1110,13 @@ no second one):
   run a small guest once confined. A declined slot is tried again with a fresh worker after ten
   minutes, then after twice the last wait, up to an hour, so a passing condition of the host does
   not take SP1 off it for good; a worker that still cannot run declines again before any job reaches
-  it (an old server at its handshake), or before its first guest runs (the canary).
+  it: an old server at its handshake, a measure worker in its set-up (where it runs that small
+  guest, before anything of a requester's is sent to it), a proving worker in its next benchmark.
+  A worker says so by its exit status, and the miner believes that only from a worker it has sent
+  no requester's guest. One that exits the same way while it holds a guest has died like any
+  other worker (the guest may have taken it over and chosen the status): the job answers for it as
+  for a crash, and the slot starts a fresh worker, instead of being out of use for those ten
+  minutes with nothing held against anyone.
 - **Workers without a cgroup of their own.** With neither a delegated cgroup nor a systemd user
   manager (a container without systemd, another init), the miner logs that a worker is in no cgroup
   of its own, and the worker and what it starts end by process group, which a confined process

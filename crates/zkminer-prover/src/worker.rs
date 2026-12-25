@@ -1068,6 +1068,11 @@ pub struct WorkerHandle {
     /// the same filter). A worker confines itself before it runs a guest, for good, with no network
     /// (see `zkminer_witness_sandbox::confine`), so a setup that downloads must run on a fresh worker.
     may_lack_network: bool,
+    /// Whether this worker has been sent anything a requester or another worker made: a guest to
+    /// run (`Prove`, `Execute`), a program to derive an id from (`ProgramId`), a receipt to re-prove
+    /// (`Rewrap`). A guest may take over the process that runs it, so from then on its exit status
+    /// is whatever that guest chose (see [`WorkerHandle::exited_declined`]).
+    sent_guest: bool,
 }
 
 /// Request to the spawner thread: build a worker, hand back the handle.
@@ -1611,6 +1616,7 @@ impl WorkerHandle {
             reaped: false,
             oom_kills_at_spawn,
             may_lack_network: false,
+            sent_guest: false,
         };
 
         // Perform Hello handshake.
@@ -1846,7 +1852,23 @@ impl WorkerHandle {
         ) {
             self.may_lack_network = true;
         }
+        // Set before the write: a worker may act on a command it has only begun to receive.
+        if matches!(
+            cmd,
+            WorkerCommand::Prove { .. }
+                | WorkerCommand::Execute { .. }
+                | WorkerCommand::ProgramId { .. }
+                | WorkerCommand::Rewrap { .. }
+        ) {
+            self.sent_guest = true;
+        }
         write_message(&mut self.writer, cmd).map_err(|e| anyhow::anyhow!("Send error: {e}"))
+    }
+
+    /// Whether this worker has been sent anything a requester or another worker made (see the
+    /// field): its exit status then says nothing the miner can rely on.
+    pub fn was_sent_a_guest(&self) -> bool {
+        self.sent_guest
     }
 
     /// Whether this worker may have denied itself the network: it has been sent a command other
@@ -2087,12 +2109,22 @@ impl WorkerHandle {
         }
     }
 
-    /// Whether the worker exited [`WORKER_EXIT_DECLINED`]: it found, after its handshake, that its
-    /// backend cannot run on this host. Only meaningful once it is dead; read without reaping, as
-    /// `exit_reason` does. `false` once reaped, when the pid no longer identifies it.
+    /// Whether the worker exited [`WORKER_EXIT_DECLINED`] before it was sent anything of a
+    /// requester's: it found, after its handshake, that its backend cannot run on this host. Only
+    /// meaningful once it is dead; read without reaping, as `exit_reason` does. `false` once reaped,
+    /// when the pid no longer identifies it.
+    ///
+    /// Never for a worker that was sent a guest ([`Self::was_sent_a_guest`]), whatever its exit
+    /// status: a guest that took the process over exits with any status it likes, and a decline
+    /// keeps the slot out of use for ten minutes or more and blames no job. Such an exit is an
+    /// ordinary death. A worker's own check therefore has to run on a command of the miner's own
+    /// (the SP1 measure worker's set-up, a benchmark) for its exit to count.
     ///
     /// [`WORKER_EXIT_DECLINED`]: zkminer_prover_protocol::types::WORKER_EXIT_DECLINED
     pub fn exited_declined(&mut self) -> bool {
+        if self.sent_guest {
+            return false;
+        }
         #[cfg(unix)]
         {
             !self.reaped && exit_is_a_decline(&probe_exit_nowait(self.child.id()))
