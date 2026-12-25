@@ -275,10 +275,18 @@ pub(crate) struct Pages {
 /// How many of the pages shown at most.
 const PAGES_SHOWN: usize = 10;
 
-/// How far `zkminer status --ack` acknowledges `pages` at `now` (unix seconds): to the latest of
-/// them, but never past `now`.
-fn ack_upto(pages: &[(i64, String)], now: i64) -> i64 {
-    pages.iter().map(|(at, _)| *at).max().unwrap_or(0).min(now)
+/// How far `zkminer status --ack` acknowledges `pages` at `now` (unix seconds), with `acked` the
+/// acknowledgement on file: to the latest of them, but never past `now`, or past `acked + 1`
+/// when the acknowledgement is itself ahead of now (a clock that ran ahead when it was written,
+/// since corrected). Pages are stamped after the acknowledgement (`logging::page_time`), so
+/// those logged since are stamped `acked + 1` and can still be acknowledged.
+fn ack_upto(pages: &[(i64, String)], now: i64, acked: i64) -> i64 {
+    pages
+        .iter()
+        .map(|(at, _)| *at)
+        .max()
+        .unwrap_or(0)
+        .min(now.max(acked.saturating_add(1)))
 }
 
 /// [`Pages`] from the logs directory `dir`; `ack` acknowledges them first.
@@ -306,7 +314,14 @@ fn pages_report_at(dir: &Path, ack: bool, now: i64) -> Pages {
     // future (a clock set ahead when it was logged) would take the acknowledgement with it and
     // hide every real page logged before its time; it stays unacknowledged until then. Never
     // back: the dashboard may have acknowledged later ones.
-    let latest = ack_upto(&pages, now);
+    let latest = ack_upto(&pages, now, acked);
+    if acked > now.saturating_add(300) {
+        lines.push(format!(
+            "Pages:          the acknowledgement on file is {} min ahead of this clock (a clock that \
+             ran ahead): pages logged since are stamped just after it, and can be acknowledged",
+            (acked - now) / 60
+        ));
+    }
     if ack && latest > acked {
         match logging::write_ack(dir, latest) {
             Ok(()) => acked = latest,
@@ -1120,9 +1135,11 @@ mod tests {
         log.push_str("2026-11-21T10:31:00Z PAGE: SLASHED — job 2\n");
         std::fs::write(dir.join("pages.log"), &log).unwrap();
         assert_eq!(pages_report_at(&dir, false, now + 120).unacked, 2);
-        assert_eq!(ack_upto(&[(5, String::new()), (9, String::new())], 7), 7);
-        assert_eq!(ack_upto(&[(5, String::new())], 7), 5);
-        assert_eq!(ack_upto(&[], 7), 0);
+        assert_eq!(ack_upto(&[(5, String::new()), (9, String::new())], 7, 0), 7);
+        assert_eq!(ack_upto(&[(5, String::new())], 7, 0), 5);
+        assert_eq!(ack_upto(&[], 7, 0), 0);
+        // An acknowledgement ahead of now: a page stamped just after it can be acknowledged.
+        assert_eq!(ack_upto(&[(101, String::new())], 7, 100), 101);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1175,6 +1192,29 @@ mod tests {
         );
         // Once acknowledged, nothing older is shown again.
         assert_eq!(pages_report_at(&dir, true, now).shown.len(), PAGES_SHOWN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clock that ran ahead and was corrected: the acknowledgement on file is ahead of now, the
+    /// pages logged since are stamped just after it, and `--ack` still acknowledges them (it used
+    /// to write nothing, so `status` exited 2 until real time caught up).
+    #[test]
+    fn pages_after_a_corrected_clock_can_be_acknowledged() {
+        let dir = std::env::temp_dir().join(format!("zkminer-status-ahead-ack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_900_000_000i64;
+        let ahead = now + 30 * 86_400;
+        crate::logging::write_ack(&dir, ahead).unwrap();
+        let stamp = crate::logging::page_stamp(&dir, now);
+        crate::logging::append_page(&dir, &format!("{stamp} PAGE: LOCK-AT-RISK 0x1 — x"), 1 << 20)
+            .unwrap();
+        let before = pages_report_at(&dir, false, now);
+        assert_eq!(before.unacked, 1);
+        assert!(before.lines.iter().any(|l| l.contains("ahead of this clock")), "{:?}", before.lines);
+        let acked = pages_report_at(&dir, true, now);
+        assert_eq!(acked.unacked, 0, "{:?}", acked.lines);
+        assert_eq!(crate::logging::read_ack(&dir), ahead + 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

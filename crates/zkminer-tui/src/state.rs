@@ -1831,8 +1831,16 @@ impl MinerState {
         let Some(latest) = self.active_pages.values().map(|p| p.at).max() else {
             return;
         };
-        let latest = latest.min(now);
-        let ahead = self.active_pages.values().filter(|p| p.at > now).count();
+        // Or past `acked + 1` when the acknowledgement on file is itself ahead of now (a clock
+        // that ran ahead, since corrected): pages logged since are stamped just after it and must
+        // still be acknowledgeable.
+        let cap = now.max(
+            self.page_ack
+                .map_or(0, |ack| (ack.read)())
+                .saturating_add(1),
+        );
+        let latest = latest.min(cap);
+        let ahead = self.active_pages.values().filter(|p| p.at > cap).count();
         let mut n = self.active_pages.len() - ahead;
         if let Some(ack) = self.page_ack {
             let acked = (ack.read)();
@@ -2859,6 +2867,34 @@ mod mining_state_tests {
 
         assert_eq!(page_code("PAGE: CLOCK-SKEW — x"), "CLOCK-SKEW");
         assert_eq!(page_code("PAGE something"), "PAGE");
+    }
+
+    /// `[A]` after a clock that ran ahead was corrected: the acknowledgement on file is ahead of
+    /// now, a page logged since is stamped just after it, and `[A]` acknowledges it.
+    #[test]
+    fn a_page_after_a_corrected_clock_can_be_acknowledged() {
+        fn ack() -> &'static std::sync::Mutex<i64> {
+            static ACK: std::sync::Mutex<i64> = std::sync::Mutex::new(5_000);
+            &ACK
+        }
+        let mut s = MinerState {
+            page_ack: Some(PageAck {
+                read: || *ack().lock().unwrap(),
+                write: |at| {
+                    *ack().lock().unwrap() = at;
+                    Ok(())
+                },
+            }),
+            ..MinerState::default()
+        };
+        s.note_active_page(5_001, "PAGE: LOCK-AT-RISK — job 0x1");
+        s.acknowledge_pages_at(None, 1_000);
+        assert!(s.active_pages.is_empty(), "{:?}", s.active_pages.keys());
+        assert_eq!(*ack().lock().unwrap(), 5_001);
+        // A page stamped further ahead than that still waits for its time.
+        s.note_active_page(9_000, "PAGE: SLASHED — job 0x2");
+        s.acknowledge_pages_at(None, 1_000);
+        assert_eq!(s.active_pages.len(), 1);
     }
 
     /// Pages in `pages.log` from before the dashboard came up are on the banner from the start;
