@@ -4,8 +4,9 @@
 //! key, the chain and the deployment, gas and stake, and card by card what this host can prove (the
 //! same table `zkminer run` prints at startup). Signs and sends nothing, and starts no worker, so it
 //! is safe beside a running miner: what goes out is read-only RPC calls and, in public mode, the
-//! near-hop probes the miner sends before every requester connection, to Cloudflare's and
-//! Google's public resolvers (port 443; no data is written).
+//! near-hop probes the miner sends before every requester connection, to the `[chain] rpc_url`
+//! endpoint's public address and, only while `[egress] discover_public_addresses` is on,
+//! Cloudflare's and Google's public resolvers (port 443; no data is written).
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -1565,7 +1566,12 @@ fn host_checks(report: &mut Report, config: &ZkMinerConfig) {
     // `[egress]` the miner would refuse is the config's own finding).
     if can_probe && !config.dev.private_network {
         if let Ok(options) = config.egress_facts_options() {
-            near_hop_path_checks(report, options.near_hop_limit);
+            near_hop_path_checks(
+                report,
+                options.near_hop_limit,
+                &config.chain.rpc_url,
+                options.discover_public_addresses,
+            );
         }
     }
 }
@@ -1612,41 +1618,120 @@ fn near_hop_finding(
     }
 }
 
-/// The far addresses the near-hop path check asks about, per family: Cloudflare's and Google's
-/// public resolvers on port 443, which the miner reaches anyway (the public-address reflector and
-/// the DNS-over-HTTPS resolvers). The second is asked only when the first looks near, to tell one
-/// address that something on the network answers for from every destination looking near.
-const NEAR_HOP_TARGETS: [(&str, [&str; 2]); 2] = [
-    ("IPv4", ["1.1.1.1:443", "8.8.8.8:443"]),
-    (
-        "IPv6",
-        ["[2606:4700:4700::1111]:443", "[2001:4860:4860::8888]:443"],
-    ),
+/// One destination the near-hop path check asks about: its address, and whether it is one of the
+/// two best-known public resolvers (Cloudflare's, Google's), which filtered networks single out (a
+/// firewall that resets connections to them reads as near).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PathTarget {
+    addr: std::net::SocketAddr,
+    resolver: bool,
+}
+
+impl PathTarget {
+    /// How a finding names it.
+    fn name(&self) -> String {
+        if self.resolver {
+            self.addr.ip().to_string()
+        } else {
+            format!("{} (the [chain] rpc_url endpoint)", self.addr.ip())
+        }
+    }
+}
+
+/// The well-known resolvers on port 443 per family (IPv4, IPv6), asked only while `[egress]
+/// discover_public_addresses` is on: the miner then contacts Cloudflare anyway (the
+/// public-address reflector).
+const PUBLIC_RESOLVERS: [[&str; 2]; 2] = [
+    ["1.1.1.1:443", "8.8.8.8:443"],
+    ["[2606:4700:4700::1111]:443", "[2001:4860:4860::8888]:443"],
 ];
 
-/// The network guard's near-hop decision, as it runs before every requester connection, on this
-/// host's real path to a far address of each family it routes ([`NEAR_HOP_TARGETS`]), and what
-/// it means ([`near_hop_path_finding`]): that the platform can run the probes says nothing of
-/// what they find on the way out (a virtual machine's NAT adapter answers every one of them).
-/// Blocking: a few seconds, both families at once.
-fn near_hop_path_checks(report: &mut Report, hops: u8) {
-    use zkminer_netguard::nearhop::{decide, TtlProbe, Verdict};
-    let found: Vec<(String, (Level, String))> = std::thread::scope(|s| {
-        let runs: Vec<_> = NEAR_HOP_TARGETS
+/// The public addresses of `[chain] rpc_url`'s host, as the system resolver gives them (the RPC
+/// client's own lookup; a local or private node gives none). Blocking.
+fn rpc_targets(rpc_url: &str) -> Vec<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let Ok(url) = zkminer_netguard::Url::parse(rpc_url) else {
+        return Vec::new();
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return Vec::new();
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    (host, port)
+        .to_socket_addrs()
+        .map(|a| a.filter(|a| zkminer_netguard::is_global(a.ip())).collect())
+        .unwrap_or_default()
+}
+
+/// The destinations asked about, per family (IPv4, IPv6), in order: the RPC endpoint's first
+/// public address of the family (`rpc`), then the well-known resolvers when `third_parties`.
+fn path_targets(rpc: &[std::net::SocketAddr], third_parties: bool) -> [Vec<PathTarget>; 2] {
+    [false, true].map(|v6| {
+        let mut v: Vec<PathTarget> = rpc
             .iter()
-            .map(|(family, [first, second])| {
+            .find(|a| a.is_ipv6() == v6)
+            .map(|&addr| PathTarget {
+                addr,
+                resolver: false,
+            })
+            .into_iter()
+            .collect();
+        if third_parties {
+            v.extend(
+                PUBLIC_RESOLVERS[usize::from(v6)]
+                    .iter()
+                    .map(|a| PathTarget {
+                        addr: a.parse().expect("a fixed address"),
+                        resolver: true,
+                    }),
+            );
+        }
+        v
+    })
+}
+
+/// The network guard's near-hop decision, as it runs before every requester connection, on this
+/// host's real path, per family it routes ([`path_targets`]: the RPC endpoint first, the
+/// well-known resolvers only with `third_parties`), asking a second destination only when the
+/// first looks near, and what it means ([`near_hop_path_finding`]): that the platform can run the
+/// probes says nothing of what they find (a virtual machine's NAT adapter answers every one).
+/// Blocking: a few seconds, both families at once.
+fn near_hop_path_checks(report: &mut Report, hops: u8, rpc_url: &str, third_parties: bool) {
+    use zkminer_netguard::nearhop::{decide, TtlProbe, Verdict};
+    let targets = path_targets(&rpc_targets(rpc_url), third_parties);
+    let found: Vec<(String, (Level, String))> = std::thread::scope(|s| {
+        let runs: Vec<_> = targets
+            .iter()
+            .zip(["IPv4", "IPv6"])
+            .map(|(targets, family)| {
                 s.spawn(move || {
-                    let first: std::net::SocketAddr = first.parse().ok()?;
-                    let second: std::net::SocketAddr = second.parse().ok()?;
-                    if !routed(first) {
+                    let what = format!("near-hop path ({family})");
+                    let Some(&first) = targets.first() else {
+                        return Some((
+                            what,
+                            (
+                                Level::Info,
+                                format!(
+                                    "not asked: [egress] discover_public_addresses is off, so \
+                                     doctor sends no probe to a third party, and the [chain] \
+                                     rpc_url endpoint has no public {family} address to ask \
+                                     instead"
+                                ),
+                            ),
+                        ));
+                    };
+                    if !routed(first.addr) {
                         return None;
                     }
-                    let verdict = decide(&TtlProbe, first, hops);
-                    let then = matches!(verdict, Verdict::Near(_))
-                        .then(|| decide(&TtlProbe, second, hops));
+                    let verdict = decide(&TtlProbe, first.addr, hops);
+                    let second = targets.get(1).copied();
+                    let then = match (&verdict, second) {
+                        (Verdict::Near(_), Some(t)) => Some(decide(&TtlProbe, t.addr, hops)),
+                        _ => None,
+                    };
                     let finding =
                         near_hop_path_finding(hops, first, &verdict, second, then.as_ref());
-                    Some((format!("near-hop path ({family})"), finding))
+                    Some((what, finding))
                 })
             })
             .collect();
@@ -1673,21 +1758,29 @@ fn routed(addr: std::net::SocketAddr) -> bool {
 }
 
 /// What the near-hop decision found on the path to `first` (`verdict`), and to `second` (`then`,
-/// asked only when `first` looked near), for the operator. Every destination looks near behind a
-/// NAT that re-creates each connection from the host (a desktop hypervisor's NAT adapter, a proxy
-/// VPN): every requester connection is then refused, at any `near_hop_limit`. A path whose
-/// routers send no "time exceeded" refuses every destination too. Pure.
+/// asked only when `first` looked near), for the operator. Two unlike destinations both near (the
+/// RPC endpoint and a resolver) is what a NAT that re-creates each connection from the host gives
+/// (a desktop hypervisor's NAT adapter, a proxy VPN): every requester connection is then refused,
+/// at any `near_hop_limit`. Two well-known resolvers alone can also be a firewall singling them out,
+/// so that is said as a possibility. A path whose routers send no "time exceeded" refuses every
+/// destination too. Pure.
 fn near_hop_path_finding(
     hops: u8,
-    first: std::net::SocketAddr,
+    first: PathTarget,
     verdict: &zkminer_netguard::nearhop::Verdict,
-    second: std::net::SocketAddr,
+    second: Option<PathTarget>,
     then: Option<&zkminer_netguard::nearhop::Verdict>,
 ) -> (Level, String) {
     use zkminer_netguard::nearhop::{only_silence, Verdict};
-    let (a, b) = (first.ip(), second.ip());
-    match (verdict, then) {
-        (Verdict::Far(e), _) => (
+    let a = first.name();
+    const VM_NAT: &str = "a virtual machine whose network adapter is in NAT mode (VirtualBox, \
+                          VMware Workstation or Fusion, Parallels Desktop), a proxy VPN, a \
+                          transparent proxy";
+    const REMEDY: &str = "give the virtual machine a bridged network adapter, or run the miner on \
+                          the host itself; no setting helps (a higher [egress] near_hop_limit \
+                          refuses more, not less)";
+    match (verdict, second, then) {
+        (Verdict::Far(e), _, _) => (
             Level::Pass,
             format!(
                 "{a} is farther than {hops} hops (a router at hop {} said a probe ran out of \
@@ -1695,29 +1788,50 @@ fn near_hop_path_finding(
                 e.ttl
             ),
         ),
-        (Verdict::Near(how), Some(Verdict::Near(_))) => (
-            Level::Warn,
-            format!(
-                "every requester connection will be refused as near (ELF, IPFS and Arweave \
+        (Verdict::Near(how), Some(b), Some(Verdict::Near(_)))
+            if !(first.resolver && b.resolver) =>
+        {
+            (
+                Level::Warn,
+                format!(
+                    "every requester connection will be refused as near (ELF, IPFS and Arweave \
                  downloads, artifact publish), so the miner claims no job whose ELF it must \
-                 download: {a} and {b} both answered a probe limited to {hops} hops ({how}). \
-                 Every destination looks that near behind a NAT that re-creates each connection \
-                 from the host: a virtual machine whose network adapter is in NAT mode \
-                 (VirtualBox, VMware Workstation or Fusion, Parallels Desktop), a proxy VPN, a \
-                 transparent proxy. Give the virtual machine a bridged network adapter, or run \
-                 the miner on the host itself; no setting helps (a higher [egress] \
-                 near_hop_limit refuses more, not less)"
-            ),
-        ),
-        (Verdict::Near(how), _) => (
+                 download: {a} and {} both answered a probe limited to {hops} hops ({how}). Every \
+                 destination looks that near behind a NAT that re-creates each connection from \
+                 the host: {VM_NAT}. To fix it, {REMEDY}",
+                    b.name()
+                ),
+            )
+        }
+        (Verdict::Near(how), Some(b), Some(Verdict::Near(_))) => (
             Level::Warn,
             format!(
-                "{a} answered a probe limited to {hops} hops ({how}), and {b} did not: something \
-                 on this network answers for {a}, and requester connections to it are refused; \
-                 other destinations are judged one by one"
+                "{a} and {} both answered a probe limited to {hops} hops ({how}). That may be a \
+                 NAT that re-creates each connection from the host ({VM_NAT}), and then every \
+                 requester connection is refused; or a firewall that resets connections to these \
+                 two well-known resolvers alone, and then other destinations are judged one by \
+                 one. If it is the first, {REMEDY}",
+                b.name()
             ),
         ),
-        (Verdict::NoEvidence(why), _) if only_silence(why) => (
+        (Verdict::Near(how), Some(b), _) => (
+            Level::Warn,
+            format!(
+                "{a} answered a probe limited to {hops} hops ({how}), and {} did not: something \
+                 on this network answers for {a}, and requester connections to it are refused; \
+                 other destinations are judged one by one",
+                b.name()
+            ),
+        ),
+        (Verdict::Near(how), None, _) => (
+            Level::Warn,
+            format!(
+                "{a} answered a probe limited to {hops} hops ({how}). If every destination does \
+                 ({VM_NAT}), every requester connection is refused; with [egress] \
+                 discover_public_addresses off doctor asks no third party to tell. If so, {REMEDY}"
+            ),
+        ),
+        (Verdict::NoEvidence(why), _, _) if only_silence(why) => (
             Level::Warn,
             format!(
                 "no router past {hops} hops on the path to {a} said a probe ran out of hops (an \
@@ -1727,7 +1841,7 @@ fn near_hop_path_finding(
                  again to tell a rate-limited router from one that never answers"
             ),
         ),
-        (Verdict::NoEvidence(why) | Verdict::Failed(why), _) => (
+        (Verdict::NoEvidence(why) | Verdict::Failed(why), _, _) => (
             Level::Warn,
             format!(
                 "the near-hop check could not tell how near {a} is ({why}): requester \
@@ -2491,38 +2605,60 @@ mod tests {
         assert!(here.is_none(), "{here:?}");
     }
 
-    /// What doctor says of the near-hop decision on a real path. Far passes. Both far addresses
-    /// near (a virtual machine's NAT adapter, which answers every probe itself) says every
-    /// requester connection is refused, why, and what to change; one near address alone is that
-    /// address's; silence says what it means; a failure says it could not tell.
+    /// What doctor says of the near-hop decision on a real path. Far passes. The RPC endpoint and a
+    /// resolver both near (a virtual machine's NAT adapter answers every probe itself) says every
+    /// requester connection is refused and what to change; two well-known resolvers alone say it
+    /// may be that or a firewall singling them out; one near address alone is that address's;
+    /// the RPC endpoint alone (discovery off) says what could not be told; silence and a failure
+    /// say what they mean.
     #[test]
     fn doctor_says_what_the_near_hop_check_finds_on_a_real_path() {
         use zkminer_netguard::nearhop::{rule, FarEvidence, Obs, ProbeOutcome, Verdict};
-        let a: std::net::SocketAddr = "1.1.1.1:443".parse().unwrap();
-        let b: std::net::SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let t = |a: &str, resolver: bool| PathTarget {
+            addr: a.parse().unwrap(),
+            resolver,
+        };
+        let (rpc, cf, google) = (
+            t("203.0.113.7:443", false),
+            t("1.1.1.1:443", true),
+            t("8.8.8.8:443", true),
+        );
         let far = Verdict::Far(FarEvidence {
             ttl: 3,
             from: "100.64.0.1".parse().unwrap(),
             local: None,
         });
         let near = Verdict::Near("accepted a connection");
-        let (level, text) = near_hop_path_finding(2, a, &far, b, None);
+        let (level, text) = near_hop_path_finding(2, rpc, &far, Some(cf), None);
         assert_eq!(level, Level::Pass, "{text}");
-        let (level, text) = near_hop_path_finding(2, a, &near, b, Some(&near));
+        let (level, text) = near_hop_path_finding(2, rpc, &near, Some(cf), Some(&near));
         assert_eq!(level, Level::Warn);
         for part in [
             "every requester connection will be refused",
-            "1.1.1.1 and 8.8.8.8 both answered a probe limited to 2 hops",
+            "203.0.113.7 (the [chain] rpc_url endpoint) and 1.1.1.1 both answered",
             "VirtualBox",
             "bridged network adapter",
             "near_hop_limit refuses more",
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
-        let (level, text) = near_hop_path_finding(2, a, &near, b, Some(&far));
+        // Two well-known resolvers alone: a possibility, not a diagnosis.
+        let (level, text) = near_hop_path_finding(2, cf, &near, Some(google), Some(&near));
         assert_eq!(level, Level::Warn);
+        assert!(
+            text.contains("may be") && text.contains("firewall"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("every requester connection will be refused"),
+            "{text}"
+        );
+        let (_, text) = near_hop_path_finding(2, rpc, &near, Some(cf), Some(&far));
         assert!(!text.contains("every requester connection"), "{text}");
-        assert!(text.contains("answers for 1.1.1.1"), "{text}");
+        assert!(text.contains("answers for 203.0.113.7"), "{text}");
+        let (level, text) = near_hop_path_finding(2, rpc, &near, None, None);
+        assert_eq!(level, Level::Warn);
+        assert!(text.contains("discover_public_addresses off"), "{text}");
         // Silence, worded as the rule words it.
         let silent: Vec<Obs> = (2..=4)
             .map(|ttl| Obs {
@@ -2531,33 +2667,62 @@ mod tests {
                 local: None,
             })
             .collect();
-        let (level, text) = near_hop_path_finding(2, a, &rule(a.ip(), 2, &silent), b, None);
+        let v = rule(cf.addr.ip(), 2, &silent);
+        let (level, text) = near_hop_path_finding(2, cf, &v, Some(google), None);
         assert_eq!(level, Level::Warn);
         assert!(
             text.contains("time exceeded") && text.contains("EC2"),
             "{text}"
         );
         let failed = Verdict::Failed("a probe failed: no buffer".into());
-        let (level, text) = near_hop_path_finding(2, a, &failed, b, None);
-        assert_eq!(level, Level::Warn);
+        let (_, text) = near_hop_path_finding(2, cf, &failed, Some(google), None);
         assert!(text.contains("could not tell how near 1.1.1.1"), "{text}");
+    }
+
+    /// The RPC endpoint's public address comes first, per family; the well-known resolvers only
+    /// with public-address discovery on (the miner contacts no third party otherwise); a private
+    /// or local RPC endpoint is not asked.
+    #[test]
+    fn doctor_asks_the_rpc_endpoint_first_and_third_parties_only_with_discovery() {
+        let rpc: Vec<std::net::SocketAddr> = vec![
+            "203.0.113.7:8545".parse().unwrap(),
+            "[2001:db8::7]:8545".parse().unwrap(),
+        ];
+        let [v4, v6] = path_targets(&rpc, true);
+        assert_eq!(v4.len(), 3);
+        assert_eq!((v4[0].addr, v4[0].resolver), (rpc[0], false));
+        assert!(v4[1..].iter().all(|t| t.resolver && t.addr.is_ipv4()));
+        assert_eq!(v6[0].addr, rpc[1]);
+        let [v4, v6] = path_targets(&rpc, false);
+        assert_eq!((v4.len(), v6.len()), (1, 1));
+        let [v4, v6] = path_targets(&[], false);
+        assert!(v4.is_empty() && v6.is_empty());
+        assert!(rpc_targets("http://127.0.0.1:8545").is_empty());
+        assert!(rpc_targets("http://192.168.1.10:8545").is_empty());
+        assert_eq!(
+            rpc_targets("https://1.1.1.1/rpc"),
+            vec!["1.1.1.1:443".parse::<std::net::SocketAddr>().unwrap()]
+        );
+        // A documentation address is not public either.
+        assert!(rpc_targets("https://203.0.113.7/rpc").is_empty());
+        assert!(rpc_targets("not a url").is_empty());
     }
 
     /// This host's real paths (sends the near-hop probes to Cloudflare's and Google's resolvers,
     /// as the miner does before a requester connection; run by hand): one line per family it
     /// routes, whatever the path is like.
-    /// `cargo test -p zkminer-cli --lib -- --ignored doctor_asks_the_near_hop_check`
+    /// `cargo test -p zkminer-cli --bins -- --ignored doctor_asks_the_near_hop_check`
     #[test]
     #[ignore = "sends probes to public addresses"]
     fn doctor_asks_the_near_hop_check_about_this_hosts_paths() {
         let mut report = Report::default();
-        near_hop_path_checks(&mut report, 2);
+        near_hop_path_checks(&mut report, 2, "https://1.1.1.1/", true);
         for line in &report.lines {
             eprintln!("{line:?}");
         }
-        let routed_families = NEAR_HOP_TARGETS
+        let routed_families = PUBLIC_RESOLVERS
             .iter()
-            .filter(|(_, [first, _])| routed(first.parse().unwrap()))
+            .filter(|[first, _]| routed(first.parse().unwrap()))
             .count();
         assert_eq!(report.lines.len(), routed_families, "{:?}", report.lines);
         assert!(report

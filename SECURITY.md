@@ -251,8 +251,9 @@ Every connection a requester can cause goes through one guard
   VMware Workstation or Fusion and Parallels Desktop) answers every probe itself, at any hop
   limit: every destination is near, and every requester connection is refused, at any
   `near_hop_limit`; give such a virtual machine a bridged adapter. `zkminer doctor` runs the
-  decision on the real path (to `1.1.1.1:443`, and `8.8.8.8:443` when that looks near) and says
-  which case the host is in. Paths whose first hops send no "time exceeded" refuse every
+  decision on the real path (to the `[chain] rpc_url` endpoint's public address, then, only with
+  public-address discovery on, to `1.1.1.1:443` and `8.8.8.8:443`) and says which case the host
+  is in (two well-known resolvers alone, both near, could also be a firewall that resets them). Paths whose first hops send no "time exceeded" refuse every
   destination. **On Windows**
   TCP does not end a connect on a router's Time Exceeded (measured on Windows 11 with
   `TCP_FAIL_CONNECT_ON_ICMP_ERROR` / `TCP_ICMP_ERROR_INFO`: every hop-limited SYN to a public

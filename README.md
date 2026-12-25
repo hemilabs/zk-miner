@@ -1024,9 +1024,12 @@ itself and looks near, whatever `[egress] near_hop_limit` is (a higher one only 
 Give the virtual machine a bridged network adapter (Hyper-V's virtual switches and Proxmox or KVM
 bridges route the guest's packets, and are fine), or run the miner on the host. No setting turns
 the check off outside developer mode, which is for a local test chain only. `zkminer doctor` runs
-the near-hop decision on this host's real path (to `1.1.1.1:443`, and `8.8.8.8:443` when that
-looks near; the IPv6 resolvers too where IPv6 is routed) and says whether every destination looks
-near, the path is silent, or requester connections pass.
+the near-hop decision on this host's real path, per family: to your `[chain] rpc_url` endpoint's
+public address first, and, while `[egress] discover_public_addresses` is on (the miner contacts
+Cloudflare then anyway), to `1.1.1.1:443` and `8.8.8.8:443` (or their IPv6 twins) when that looks
+near. It says whether requester connections pass, every destination looks near, the path is
+silent, or one address is answered for; when only the two resolvers were asked and both look
+near, it says that may also be a firewall that blocks those two alone.
 
 **Witness jobs.** The witness broker, which talks to your `[[evm_rpc]]`, mirror and artifact
 endpoints for builders, has no network of its own: its sandbox denies every socket call. The
