@@ -314,6 +314,17 @@ pub fn rpc_on_loopback(url: &str) -> bool {
     }
 }
 
+/// The host of `url` when it is plain `http://` to a host other than this machine
+/// ([`rpc_on_loopback`]): anyone on the network path can read what is sent there (the URL's own
+/// key included) and answer in the endpoint's place. `None` for `https://`, for a loopback host,
+/// and for what is not an http URL at all. The host only: the rest of the URL may be a secret.
+pub fn rpc_plain_http_host(url: &str) -> Option<String> {
+    let parsed = zkminer_netguard::Url::parse(url).ok()?;
+    (parsed.scheme() == "http" && !rpc_on_loopback(url))
+        .then(|| url_host(url))
+        .flatten()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChainConfig {
     #[serde(default = "default_rpc_url")]
@@ -1715,6 +1726,30 @@ impl ZkMinerConfig {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
+
+    /// A plain-http chain endpoint on another host is named, by its host alone (the URL may carry
+    /// a key); https, this machine and what is no http URL are not.
+    #[test]
+    fn a_plain_http_rpc_url_to_another_host_is_named() {
+        assert_eq!(
+            rpc_plain_http_host("http://rpc.example.com/v1/SECRETKEY").as_deref(),
+            Some("rpc.example.com")
+        );
+        assert_eq!(
+            rpc_plain_http_host("HTTP://10.0.0.5:8545").as_deref(),
+            Some("10.0.0.5")
+        );
+        for fine in [
+            "https://rpc.example.com/v1/KEY",
+            "http://127.0.0.1:8545",
+            "http://localhost:8545",
+            "http://[::1]:8545",
+            "ws://rpc.example.com",
+            "not a url",
+        ] {
+            assert_eq!(rpc_plain_http_host(fine), None, "{fine}");
+        }
+    }
 
     /// The fee ceiling is a hard limit on every tip, so it must leave room above the 0.01-gwei
     /// tip every transaction carries.

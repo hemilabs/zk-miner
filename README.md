@@ -579,6 +579,9 @@ Copy or write `~/.zkminer/config.toml`:
 
 ```toml
 [chain]
+# The endpoint's own https:// URL, or a node on this machine. The miner follows no redirect, and it
+# warns at start when the URL is plain http to another host (anyone on the path can read it, key
+# included, and answer in the endpoint's place) or when a proxy variable carries the requests.
 rpc_url  = "https://testnet.rpc.hemi.network/rpc"
 chain_id = 743111                   # Hemi testnet (43111 is mainnet)
 

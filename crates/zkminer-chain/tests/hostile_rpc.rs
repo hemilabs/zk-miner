@@ -671,3 +671,59 @@ async fn an_answer_wider_than_its_field_is_a_failed_read() {
     let floor = client.get_min_collateral_amount().await;
     assert!(floor.is_err(), "a collateral floor of 2^256 - 1: {floor:?}");
 }
+
+// ── Redirects ───────────────────────────────────────────────────────────────────────────────────
+
+/// The chain client follows no redirect. An endpoint (or anyone on the path of a plain-http one)
+/// that answers 307 would otherwise have the miner send its request again, a signed transaction
+/// included, to whatever host the answer names, one inside the operator's own network included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_is_not_followed() {
+    // Where the redirect points. It answers as an endpoint would, so following it "works".
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let location = format!("http://{}/", target.local_addr().unwrap());
+    let reached = Arc::new(AtomicU32::new(0));
+    let seen = reached.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = target.accept().await else {
+                return;
+            };
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut request = [0u8; 4096];
+            let _ = sock.read(&mut request).await;
+            let body = format!(r#"{{"jsonrpc":"2.0","id":0,"result":"0x{CHAIN_ID:x}"}}"#);
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(answer.as_bytes()).await;
+        }
+    });
+    // The configured endpoint: every request is answered with a redirect there.
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", front.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = front.accept().await else {
+                return;
+            };
+            let mut request = [0u8; 4096];
+            let _ = sock.read(&mut request).await;
+            let answer = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(answer.as_bytes()).await;
+        }
+    });
+    let connected = ChainClient::new(&config(&url), signer()).await;
+    assert!(
+        connected.is_err(),
+        "a redirect is a failed request, not an answer from somewhere else"
+    );
+    assert_eq!(
+        reached.load(Ordering::SeqCst),
+        0,
+        "the request was sent again to the redirect's target"
+    );
+}

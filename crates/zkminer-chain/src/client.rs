@@ -325,6 +325,49 @@ pub fn fee_ceiling_wei(fee_ceiling_gwei: Option<f64>, gas_price: Option<u128>) -
         .max(MIN_FEE_CEILING_WEI)
 }
 
+/// Say, once per process, what about the configured endpoint lets someone other than its operator
+/// read or answer the miner's chain requests: a plain-http URL to another host, and a proxy
+/// setting that carries the requests. Neither is refused (a node on the LAN over http and a proxy
+/// are ordinary setups), but neither should be news.
+fn warn_of_rpc_exposure(rpc_url: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if let Some(host) = zkminer_config::rpc_plain_http_host(rpc_url) {
+            tracing::warn!(
+                "[chain] rpc_url is plain http to another host ({host}): anyone on the network \
+                 path can read every request (the URL's key included) and answer in the \
+                 endpoint's place, and the miner acts on those answers. Use an https:// endpoint, \
+                 or a node on this machine."
+            );
+        }
+        let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        if let Some(variable) = proxy_variable_for(rpc_url, set) {
+            tracing::warn!(
+                "chain RPC requests go through the proxy set in {variable} (unless NO_PROXY \
+                 exempts the endpoint's host): the proxy sees them, and for an http:// endpoint \
+                 can read and answer them. Unset it for the miner if that is not intended."
+            );
+        }
+    });
+}
+
+/// The environment variable whose proxy the HTTP client uses for `rpc_url`, if one is set
+/// (`set(name)`): `HTTP_PROXY` for an http URL, `HTTPS_PROXY` for an https one (either also in
+/// lower case), else `ALL_PROXY`. The name only: a proxy URL may carry a password. `NO_PROXY` may
+/// still exempt the host; on Windows and macOS the client also follows the system's own proxy
+/// setting, which this does not read.
+fn proxy_variable_for(rpc_url: &str, set: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let url = rpc_url.trim_start().to_ascii_lowercase();
+    let names: [&'static str; 4] = if url.starts_with("https://") {
+        ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else if url.starts_with("http://") {
+        ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        return None;
+    };
+    names.into_iter().find(|name| set(name))
+}
+
 /// A 0-value self-transfer's gas.
 const SELF_TRANSFER_GAS: u64 = 21_000;
 /// The gap healer's lowest opening tip (see [`heal_bid`]).
@@ -443,6 +486,7 @@ impl ChainClient {
         // First: a config that would let requesters reach this host's private network on a
         // production chain is refused before anything connects anywhere.
         config.validate_network()?;
+        warn_of_rpc_exposure(&config.chain.rpc_url);
         let elf_fetcher = crate::programs::ElfFetcher::from_config(config)?;
         // The chain every signature of this key is for is the CONFIGURED one, which the endpoint
         // confirms once below. Left unset, alloy asks the endpoint for the id when the first
@@ -474,6 +518,11 @@ impl ChainClient {
             .user_agent(concat!("zkminer/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(45))
             .connect_timeout(std::time::Duration::from_secs(10))
+            // No redirect is followed: one would send the request again, a signed transaction
+            // included, to whatever host the answer names (the operator's own network included),
+            // and over http for an https endpoint. An endpoint behind a redirect is configured by
+            // its final URL.
+            .redirect(alloy::transports::http::reqwest::redirect::Policy::none())
             .build()
             .context("Failed to build HTTP client with timeouts")?;
         let http = alloy::transports::http::Http::with_client(http_client, rpc_url);
@@ -1991,6 +2040,41 @@ mod fee_ceiling_tests {
         );
         // The dearest heal: a 21,000-gas transfer at the ceiling is 0.000084 ETH of tip.
         assert!(last_tip * 21_000 <= 84_000 * GWEI);
+    }
+}
+
+#[cfg(test)]
+mod rpc_exposure_tests {
+    use super::proxy_variable_for;
+
+    /// The proxy variable in force is named as the HTTP client picks it: by the URL's scheme, the
+    /// scheme's own variable before `ALL_PROXY`, and none when none is set.
+    #[test]
+    fn the_proxy_variable_that_carries_the_rpc_traffic_is_named() {
+        let with = |vars: &'static [&'static str]| move |name: &str| vars.contains(&name);
+        let (http, https) = ("http://10.0.0.5:8545", "HTTPS://rpc.example.com/v1/KEY");
+        assert_eq!(proxy_variable_for(http, with(&[])), None);
+        assert_eq!(
+            proxy_variable_for(http, with(&["HTTP_PROXY", "ALL_PROXY"])),
+            Some("HTTP_PROXY")
+        );
+        assert_eq!(proxy_variable_for(http, with(&["HTTPS_PROXY"])), None);
+        assert_eq!(
+            proxy_variable_for(http, with(&["all_proxy"])),
+            Some("all_proxy")
+        );
+        assert_eq!(
+            proxy_variable_for(https, with(&["HTTP_PROXY", "https_proxy"])),
+            Some("https_proxy")
+        );
+        assert_eq!(
+            proxy_variable_for(https, with(&["ALL_PROXY"])),
+            Some("ALL_PROXY")
+        );
+        assert_eq!(
+            proxy_variable_for("ws://node:8546", with(&["ALL_PROXY"])),
+            None
+        );
     }
 }
 
