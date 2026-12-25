@@ -1952,6 +1952,16 @@ no second one):
 
   It cannot reach another user's objects (their permission bits hold), and none of this opens a
   file, a socket, another process's memory or the key.
+- **Commit a Windows worker leaves behind, or puts where it is not counted.** The Windows twin of
+  the item above. A guest that escaped its executor in a Low worker can make a pagefile-backed
+  section and hand it to another Low process it can open (another worker's `sp1-gpu-server`, which
+  keeps its token's default access list): the section's commit then outlives the worker's job and
+  counts against its holder, and no job limit sees it. It can also hold kernel pool (unread pipe
+  writes, handles), which no job limit counts either; the miner counts each process's pool quotas
+  in what it reads of a worker, but bounds neither. Such commit fails other proofs on the PC, each as
+  an attempt of its own job (it is never taken as a reason to excuse one), and a holder's learned
+  figure can rise by an eighth per proof while it holds what another made; it goes when its holder
+  ends, or at a reboot.
 - **SP1's shared memory.** SP1's executor shares the guest's memory and trace ring with its runner
   process through memfds, which have no name. That hides them from confined processes only: an
   unconfined process of the same uid (the miner, a worker before it confines itself, `rocm-smi`, or
