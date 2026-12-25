@@ -746,7 +746,7 @@ impl UploaderPool {
             out.fact_block = before;
             return Ok(());
         }
-        let mut lock = self.lock_running(s.job_id).await?;
+        let mut lock = self.lock_running(s.job_id, None).await?;
         let bound = !s.withheld_last;
         let mut lease = self
             .lease(
@@ -786,14 +786,19 @@ impl UploaderPool {
         let mut retakes = 0u32;
         let mut band_logged: Option<usize> = None;
         loop {
-            let (blob, done) = self
+            let (blob, done, read_at) = self
                 .retry_read("Facts.session", || async {
                     let at = self.head_at_least(pinned).await?;
-                    session_state(&self.client, s.facts, sid, Some(at)).await
+                    let (blob, done) = session_state(&self.client, s.facts, sid, Some(at)).await?;
+                    Ok((blob, done, at))
                 })
                 .await?;
             let open = blob != Address::ZERO && !force_open;
             if open && done == ALL_QUERIES {
+                // The fact is written with the query that completed the session: read at or after
+                // the block that showed it complete, or a replica behind it reads no fact yet and
+                // that one `0` would be taken for the verifier's disagreement.
+                pinned = pinned.max(read_at);
                 break;
             }
             let backlog = self.backlog().await;
@@ -806,7 +811,15 @@ impl UploaderPool {
                 plan.remaining,
                 self.policy.fulfil_floor_secs,
             ) {
-                lock = self.lock_running(job).await?;
+                lock = self
+                    .lock_running(
+                        job,
+                        Some(rules::exit_point(
+                            lock.cutoff,
+                            self.policy.release_margin_secs,
+                        )),
+                    )
+                    .await?;
                 let exit = rules::exit_point(lock.cutoff, self.policy.release_margin_secs);
                 if !rules::send_fits(
                     chain_now(),
@@ -825,7 +838,15 @@ impl UploaderPool {
             }
             let Some(step) = plan.next else {
                 let since = *held_since.get_or_insert_with(Instant::now);
-                lock = self.lock_running(job).await?;
+                lock = self
+                    .lock_running(
+                        job,
+                        Some(rules::exit_point(
+                            lock.cutoff,
+                            self.policy.release_margin_secs,
+                        )),
+                    )
+                    .await?;
                 if !paged && since.elapsed() >= self.policy.filtered_page_after {
                     paged = true;
                     tracing::error!(
@@ -858,7 +879,15 @@ impl UploaderPool {
             }
             // No key sends while the job's clock is stopped; the lock is re-read before every
             // transaction (and the withheld chunk never goes after losing it).
-            lock = self.lock_running(job).await?;
+            lock = self
+                .lock_running(
+                    job,
+                    Some(rules::exit_point(
+                        lock.cutoff,
+                        self.policy.release_margin_secs,
+                    )),
+                )
+                .await?;
             let exit = rules::exit_point(lock.cutoff, self.policy.release_margin_secs);
             if !rules::send_fits(
                 chain_now(),
@@ -930,7 +959,7 @@ impl UploaderPool {
             } else {
                 // Never for the withheld chunk: an `eth_call` would publish its opening.
                 match self
-                    .simulate(key, s.facts, &payload.input, payload.gas)
+                    .simulate(key, s.facts, &payload.input, payload.gas, read_at)
                     .await
                 {
                     Ok(()) => {}
@@ -1327,7 +1356,15 @@ impl UploaderPool {
         loop {
             let exit = rules::exit_point(lock.cutoff, self.policy.release_margin_secs);
             if !rules::send_fits(chain_now(), exit, txs, self.policy.fulfil_floor_secs) {
-                *lock = self.lock_running(job).await?;
+                *lock = self
+                    .lock_running(
+                        job,
+                        Some(rules::exit_point(
+                            lock.cutoff,
+                            self.policy.release_margin_secs,
+                        )),
+                    )
+                    .await?;
                 let exit = rules::exit_point(lock.cutoff, self.policy.release_margin_secs);
                 if !rules::send_fits(chain_now(), exit, txs, self.policy.fulfil_floor_secs) {
                     return Err(UploadStop::DeadlineExit(format!(
@@ -1505,11 +1542,18 @@ impl UploaderPool {
                 )
             }
             // A session the lock no longer needs is not paid for again: a self-transfer frees
-            // its nonce (an unreadable lock counts as ours: the bytes go again).
+            // its nonce (an unreadable lock counts as ours: the bytes go again). Nor one of a lock
+            // past its exit point (a start long after its cutoff, before anyone slashed it): no
+            // fulfil can use the session any more, and a chunk is about 1.5M gas.
             TxKind::Open | TxKind::Chunk => {
-                let ours = (self.probe)(r.job_id).await.map_or(true, |v| v.ours);
+                let usable = (self.probe)(r.job_id).await.map_or(true, |v| {
+                    v.ours
+                        && (v.cutoff == 0
+                            || chain_now()
+                                < rules::exit_point(v.cutoff, self.policy.release_margin_secs))
+                });
                 (
-                    ours && !matches!(self.backlog().await.would_filter(est), Some(true)),
+                    usable && !matches!(self.backlog().await.would_filter(est), Some(true)),
                     None,
                 )
             }
@@ -2874,23 +2918,46 @@ impl UploaderPool {
     }
 
     /// The lock, which must be ours, with its clock running (waited out in place for a while).
-    async fn lock_running(&self, job: B256) -> Result<LockView> {
+    /// `until`: the exit point of the lock as last read (chain time), `None` before the first read.
+    async fn lock_running(&self, job: B256, until: Option<u64>) -> Result<LockView> {
+        /// How long an unreadable lock is read again, once the session is under way, before the
+        /// upload hands it back: an RPC that fails for a while (429s, a lagging replica's "header
+        /// not found") is waited out in place, where a hand-back leaves the session to a recovery
+        /// pass and the time it takes to come back to it.
+        const PROBE_PATIENCE: Duration = Duration::from_secs(120);
         let started = Instant::now();
         loop {
             let mut last = String::new();
             let mut view = None;
-            for i in 0..3 {
+            let mut pause = Duration::from_secs(2);
+            let mut reads = 0u32;
+            loop {
+                reads += 1;
                 match (self.probe)(job).await {
                     Ok(v) => {
                         view = Some(v);
                         break;
                     }
-                    Err(e) => {
-                        last = format!("{e:#}");
-                        if i < 2 {
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                        }
+                    Err(e) => last = format!("{e:#}"),
+                }
+                let again = match until {
+                    // The first read, nothing sent yet and no exit point known: a hand-back costs
+                    // nothing, and the time left may be short. Three reads 2 s apart.
+                    None => reads < 3,
+                    // Never past the exit point less a block or two: there the session stops and
+                    // the lock goes to its release whatever this says.
+                    Some(u) => {
+                        started.elapsed() + pause < PROBE_PATIENCE
+                            && chain_now().saturating_add(pause.as_secs() + 2 * rules::BLOCK_SECS)
+                                < u
                     }
+                };
+                if !again {
+                    break;
+                }
+                tokio::time::sleep(pause).await;
+                if until.is_some() {
+                    pause = (pause * 2).min(Duration::from_secs(30));
                 }
             }
             let Some(v) = view else {
@@ -2950,23 +3017,39 @@ impl UploaderPool {
         facts: Address,
         data: &[u8],
         gas: u64,
+        at: u64,
     ) -> std::result::Result<(), Vec<u8>> {
         let tx = TransactionRequest::default()
             .from(from)
             .to(facts)
             .input(Bytes::from(data.to_vec()).into())
             .gas_limit(gas);
-        match self.client.provider.call(tx).await {
-            Ok(_) => Ok(()),
-            Err(e) => match e.as_error_resp().and_then(|r| r.as_revert_data()) {
-                Some(rd) => Err(rd.to_vec()),
-                None => {
-                    tracing::warn!(
-                        "simulating a session transaction failed without a revert ({e})"
-                    );
-                    Ok(())
-                }
-            },
+        // At the block the session was just read at: a replica behind our last receipt then
+        // answers an error (it has no such block yet), not an `UnknownSession` revert that counts
+        // as the verifier's. That error is asked again a block or so later before the
+        // transaction goes unsimulated.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self
+                .client
+                .provider
+                .call(tx.clone())
+                .block(alloy::eips::BlockId::number(at))
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) => match e.as_error_resp().and_then(|r| r.as_revert_data()) {
+                    Some(rd) => return Err(rd.to_vec()),
+                    None if attempt < 3 => tokio::time::sleep(Duration::from_secs(2)).await,
+                    None => {
+                        tracing::warn!(
+                            "simulating a session transaction failed without a revert ({e})"
+                        );
+                        return Ok(());
+                    }
+                },
+            }
         }
     }
 
@@ -3144,6 +3227,8 @@ mod stub_chain_tests {
         /// Nonces whose transaction is taken and mined, and answered with an error all the same
         /// (a replica that forwarded it and then timed out on the sequencer).
         taken_then_refused: BTreeSet<(Address, u64)>,
+        /// The block parameter of every simulated session call (`null` when none was given).
+        simulated_at: Vec<serde_json::Value>,
     }
 
     impl Chain {
@@ -3299,6 +3384,10 @@ mod stub_chain_tests {
                     return reply(id, json!(format!("0x{}", alloy::hex::encode(out))));
                 }
                 // A simulated session call succeeds.
+                drop(c);
+                stub.chain()
+                    .simulated_at
+                    .push(params.get(1).cloned().unwrap_or(serde_json::Value::Null));
                 reply(id, json!("0x"))
             }
             "eth_sendRawTransaction" => {
@@ -3449,6 +3538,16 @@ mod stub_chain_tests {
         edit: impl FnOnce(&mut UploadPolicy),
         setup: impl FnOnce(&mut Chain, Address),
     ) -> World {
+        world_probed(root, edit, None, setup).await
+    }
+
+    /// [`world_with`] with the router's view of the lock given by `probe` (else [`always_ours`]).
+    async fn world_probed(
+        root: Option<PathBuf>,
+        edit: impl FnOnce(&mut UploadPolicy),
+        probe: Option<LockProbe>,
+        setup: impl FnOnce(&mut Chain, Address),
+    ) -> World {
         let stub = Arc::new(Stub {
             started: Instant::now(),
             chain: Mutex::new(Chain::default()),
@@ -3486,16 +3585,7 @@ mod stub_chain_tests {
             clock_wait: Duration::from_secs(5),
             filtered_page_after: Duration::from_secs(10),
         };
-        let probe: LockProbe = Arc::new(|_| {
-            Box::pin(async {
-                Ok(LockView {
-                    ours: true,
-                    clock_stopped: false,
-                    cutoff: chain_now() + 3_600,
-                    block: 0,
-                })
-            })
-        });
+        let probe = probe.unwrap_or_else(always_ours);
         edit(&mut policy);
         let pool = UploaderPool::new(&client, policy.clone(), root, probe).unwrap();
         let key = pool.addresses()[0];
@@ -4065,5 +4155,169 @@ mod stub_chain_tests {
         assert_eq!(kept, vec![5], "only this chain's record is pending");
         assert_eq!(record::scan(&root).len(), 4, "the others stay on disk");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every session call is simulated at the block its session was read at, never at a replica's
+    /// latest: one behind our last receipt would otherwise answer `UnknownSession` for an open
+    /// session, which is taken for the verifier's answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_call_is_simulated_at_the_block_the_session_was_read_at() {
+        let w = world(|c, key| {
+            c.counts.insert(key, 0);
+        })
+        .await;
+        let s = session("pinned-simulation");
+        w.pool.upload(&s).await.unwrap();
+        let c = w.stub.chain();
+        // The opening and the two chunks before the withheld one, which is never simulated.
+        assert_eq!(c.simulated_at.len(), 3, "{:?}", c.simulated_at);
+        for at in &c.simulated_at {
+            let n = at
+                .as_str()
+                .and_then(|h| u64::from_str_radix(h.strip_prefix("0x")?, 16).ok());
+            assert!(n.is_some(), "simulated at {at}, not at a block number");
+        }
+    }
+
+    /// A lock read that fails a few times in a row once the session is under way (429s, a
+    /// replica's "header not found") is read again with a growing pause, not taken at the third
+    /// failure for an unreadable lock that hands the stage back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lock_read_that_fails_for_a_while_is_waited_out() {
+        let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let r = reads.clone();
+        let probe: LockProbe = Arc::new(move |_| -> BoxFuture<'static, Result<LockView>> {
+            let n = r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                // The first read answers; the three after it (the read before the first send) fail,
+                // as many as the lock used to be read before it was given up.
+                if (1..=3).contains(&n) {
+                    anyhow::bail!("HTTP 429 Too Many Requests");
+                }
+                Ok(LockView {
+                    ours: true,
+                    clock_stopped: false,
+                    cutoff: chain_now() + 3_600,
+                    block: 0,
+                })
+            })
+        });
+        let w = world_probed(
+            None,
+            |_| {},
+            Some(probe),
+            |c, key| {
+                c.counts.insert(key, 0);
+            },
+        )
+        .await;
+        let s = session("probe-waits");
+        let started = Instant::now();
+        let up = w
+            .pool
+            .upload(&s)
+            .await
+            .expect("waited out, not handed back");
+        assert!(
+            started.elapsed() >= Duration::from_secs(14),
+            "2, 4 and 8 s between the reads"
+        );
+        assert!(reads.load(std::sync::atomic::Ordering::SeqCst) > 3);
+        assert_eq!(
+            w.stub.chain().facts.get(&s.claim).copied(),
+            Some(up.fact_block)
+        );
+    }
+
+    /// A recorded session transaction of a lock already past its exit point (a start long after
+    /// its cutoff, before anyone slashed it) is not paid for again, as no fulfil can use the
+    /// session: its nonce is filled with a self-transfer. The same record of a lock with time left
+    /// goes again as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recorded_chunk_of_a_lock_past_its_exit_is_not_sent_again() {
+        for past in [true, false] {
+            let root =
+                std::env::temp_dir().join(format!("pq-past-exit-{past}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let operator = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x22)).unwrap();
+            let uploader = derive_uploader(&operator, 0).unwrap();
+            let input = Bytes::from(vec![0x5A; 64]);
+            let mut tx = TxEip1559 {
+                chain_id: CHAIN_ID,
+                nonce: 0,
+                gas_limit: 1_500_000,
+                max_fee_per_gas: 20_000_000,
+                max_priority_fee_per_gas: 10_000_000,
+                to: To::Call(FACTS),
+                value: U256::ZERO,
+                access_list: Default::default(),
+                input: input.clone(),
+            };
+            let sig = uploader.sign_transaction_sync(&mut tx).unwrap();
+            record::write(
+                &root,
+                &TxRecord {
+                    job_id: B256::repeat_byte(0x0e),
+                    key: uploader.address(),
+                    nonce: 0,
+                    kind: TxKind::Chunk,
+                    what: "chunk".into(),
+                    mask: 0b11,
+                    session_id: B256::repeat_byte(0x5E),
+                    raw: TxEnvelope::from(tx.into_signed(sig)).encoded_2718().into(),
+                },
+            )
+            .unwrap();
+            let cutoff = if past {
+                chain_now().saturating_sub(60)
+            } else {
+                chain_now() + 3_600
+            };
+            let probe: LockProbe = Arc::new(move |_| -> BoxFuture<'static, Result<LockView>> {
+                Box::pin(async move {
+                    Ok(LockView {
+                        ours: true,
+                        clock_stopped: false,
+                        cutoff,
+                        block: 0,
+                    })
+                })
+            });
+            let w = world_probed(
+                Some(root.clone()),
+                |_| {},
+                Some(probe),
+                |c, key| {
+                    c.counts.insert(key, 0);
+                },
+            )
+            .await;
+            w.pool.recover().await;
+            let c = w.stub.chain();
+            assert_eq!(
+                c.counts.get(&w.key).copied(),
+                Some(1),
+                "past {past}: settled"
+            );
+            let at0: Vec<&Bytes> = c
+                .sent
+                .iter()
+                .filter(|(from, n, ..)| *from == w.key && *n == 0)
+                .map(|(.., i)| i)
+                .collect();
+            if past {
+                assert!(
+                    !at0.is_empty() && at0.iter().all(|i| i.is_empty()),
+                    "the chunk of a lock past its exit went again: {at0:?}"
+                );
+            } else {
+                assert!(
+                    at0.iter().any(|i| **i == input),
+                    "the chunk of a live lock was not sent again: {at0:?}"
+                );
+            }
+            drop(c);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
