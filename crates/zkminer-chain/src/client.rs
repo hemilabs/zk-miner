@@ -1855,7 +1855,10 @@ impl ChainClient {
         // Degrade per field: a reverting sub-call only drops its own value (guaranteed by the
         // allowFailure=true above), so the rest of the snapshot still applies (block/balances
         // survive a stake read failure, etc.). Only a total RPC failure (the `?`) skips the tick.
-        let head = blk.ok().map(|b| b.to::<u64>());
+        // The endpoint's words are 256 bits wide: one that does not fit the field it is kept in
+        // is a failed read of that field (`Uint::to` panics on it, which ended the refresh task
+        // for the rest of the run).
+        let head = blk.ok().and_then(|b| u64::try_from(b).ok());
         if let Some(h) = head {
             self.set_head_block(h);
         }
@@ -1882,13 +1885,16 @@ impl ChainClient {
             first_fulfillment_at: st.firstFulfillmentAt.to::<u64>(),
             last_fulfillment_at: st.lastFulfillmentAt.to::<u64>(),
         });
-        if let Ok(wei) = &eth {
-            self.note_eth_balance(*wei);
+        // Both balances are kept as u128 by every caller.
+        let fits_u128 = |v: &alloy::primitives::U256| u128::try_from(*v).is_ok();
+        let (eth, hemi) = (eth.ok().filter(fits_u128), hemi.ok().filter(fits_u128));
+        if let Some(wei) = eth {
+            self.note_eth_balance(wei);
         }
         Ok(RefreshData {
             head,
-            eth_balance: eth.ok(),
-            hemi_balance: hemi.ok(),
+            eth_balance: eth,
+            hemi_balance: hemi,
             stake,
             stats,
         })

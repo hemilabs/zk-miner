@@ -15,7 +15,7 @@ use alloy::eips::eip2718::Decodable2718;
 use alloy::network::TransactionBuilder as _;
 use alloy::primitives::{address, keccak256, Address, Bytes, B256, U256};
 use alloy::providers::Provider as _;
-use alloy::sol_types::SolCall;
+use alloy::sol_types::{SolCall, SolValue};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -54,6 +54,8 @@ struct Behaviour {
     suggested_tip: u64,
     /// Whether `jobs()` shows every job Locked by this key.
     locked: bool,
+    /// Whether 256-bit answers come back wider than the fields the miner keeps them in.
+    oversized: bool,
 }
 
 impl Default for Behaviour {
@@ -65,6 +67,7 @@ impl Default for Behaviour {
             base_fee_rises: false,
             suggested_tip: 1_000,
             locked: false,
+            oversized: false,
         }
     }
 }
@@ -112,6 +115,17 @@ impl Stub {
             .iter()
             .map(|raw| TxEnvelope::decode_2718(&mut raw.as_ref()).expect("a signed transaction"))
             .collect()
+    }
+}
+
+/// Multicall3's `aggregate3((address,bool,bytes)[])`.
+const AGGREGATE3: [u8; 4] = [0x82, 0xad, 0x56, 0xcb];
+
+alloy::sol! {
+    /// One entry of `aggregate3`'s answer.
+    struct McResult {
+        bool success;
+        bytes returnData;
     }
 }
 
@@ -234,6 +248,26 @@ fn handle(req: &Value, stub: &Stub) -> Value {
             } else if selector == IERC20::allowanceCall::SELECTOR {
                 // No allowance: a stake is preceded by its approve.
                 reply(id, word(U256::ZERO))
+            } else if selector == AGGREGATE3 && stub.behaviour.oversized {
+                // The refresh multicall: a block number of 2^64 and an ETH balance of 2^200 (both
+                // uint256 on the wire); the four contract reads fail, which the caller allows.
+                let wide = |v: U256| McResult {
+                    success: true,
+                    returnData: v.abi_encode().into(),
+                };
+                let mut results = vec![wide(U256::from(1u8) << 64), wide(U256::from(1u8) << 200)];
+                results.resize_with(6, || McResult {
+                    success: false,
+                    returnData: Bytes::new(),
+                });
+                reply(
+                    id,
+                    json!(format!("0x{}", alloy::hex::encode(results.abi_encode()))),
+                )
+            } else if selector == IHemiProveAux::MIN_COLLATERAL_AMOUNTCall::SELECTOR
+                && stub.behaviour.oversized
+            {
+                reply(id, word(U256::MAX))
             } else if selector == IHemiProveAux::jobsCall::SELECTOR && stub.behaviour.locked {
                 // The 27-word `jobs()` record: status in word 1, the prover in word 8.
                 let mut out = vec![0u8; 27 * 32];
@@ -614,4 +648,26 @@ async fn a_reported_base_fee_cannot_take_a_claim_or_a_heal_past_what_the_balance
         );
     }
     assert_tips_within(&stub, client.fee_ceiling);
+}
+
+// ── Answers wider than their fields ─────────────────────────────────────────────────────────────
+
+/// A 256-bit answer that does not fit the field the miner keeps it in is a failed read of that
+/// field, not a panic: the refresh (head block, balances, stake) runs in a task of its own, and a
+/// panic there ended it for the rest of the run while claiming went on with the figures it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_wider_than_its_field_is_a_failed_read() {
+    let stub = Stub::new(Behaviour {
+        oversized: true,
+        ..Default::default()
+    });
+    let client = client_for(&stub).await;
+    let refresh = client
+        .get_refresh_batch()
+        .await
+        .expect("the multicall itself was answered");
+    assert_eq!(refresh.head, None, "a block number of 2^64");
+    assert_eq!(refresh.eth_balance, None, "a balance of 2^200 wei");
+    let floor = client.get_min_collateral_amount().await;
+    assert!(floor.is_err(), "a collateral floor of 2^256 - 1: {floor:?}");
 }

@@ -491,9 +491,13 @@ fn receipt_job_claimed(
         {
             return None;
         }
-        let data = log.data().data.as_ref();
-        (data.len() >= 32).then(|| U256::from_be_slice(&data[..32]).to::<u128>())
+        claimed_price_word(log.data().data.as_ref())
     })
+}
+
+/// `JobClaimed`'s first data word, the settled price (a uint96), from a receipt's log data.
+fn claimed_price_word(data: &[u8]) -> Option<u128> {
+    u128::try_from(U256::from_be_slice(data.get(..32)?)).ok()
 }
 
 /// topic0 of the `JobFulfilled` event (see `bindings.rs`), computed like monitor.rs's other
@@ -1043,7 +1047,10 @@ impl ChainClient {
             .call()
             .await
             .context("Failed to get MIN_COLLATERAL_AMOUNT")?;
-        Ok(v.to::<u128>())
+        // A uint256 view: a value past u128 is no collateral floor (collateral is a uint96), and
+        // `Uint::to` panics on one.
+        u128::try_from(v)
+            .map_err(|_| anyhow::anyhow!("MIN_COLLATERAL_AMOUNT is out of range ({v})"))
     }
 
     /// Get current job index (total jobs submitted).
@@ -3683,6 +3690,24 @@ impl ChainClient {
 mod h4_tests {
     use super::{job_fulfilled_topic0, log_is_authentic_fulfilled};
     use alloy::primitives::{Address, B256};
+
+    /// A receipt is the endpoint's: a price word that is no uint96 (here all ones) reads as no
+    /// price, and the lock is then confirmed by the `jobs()` re-read alone. It used to panic the
+    /// job's task right after its claim mined.
+    #[test]
+    fn a_claim_receipt_price_wider_than_its_type_is_no_price() {
+        use super::claimed_price_word;
+        let mut data = [0u8; 96];
+        data[20..32].copy_from_slice(&[0x11; 12]);
+        assert_eq!(
+            claimed_price_word(&data),
+            Some(u128::from_be_bytes([
+                0, 0, 0, 0, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11
+            ]))
+        );
+        assert_eq!(claimed_price_word(&[0xff; 96]), None);
+        assert_eq!(claimed_price_word(&[0u8; 31]), None, "a short log");
+    }
 
     #[test]
     fn job_fulfilled_topic0_matches_binding_signature() {
