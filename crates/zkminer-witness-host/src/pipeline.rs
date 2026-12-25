@@ -2688,6 +2688,19 @@ mod tests {
             check_execution_sp1(&short, 1 << 30).unwrap_err().0,
             SkipReason::HostInternal
         );
+        // 4 GiB or more of public values, which the worker reports at `u32::MAX`: the guest's
+        // journal over its limit, or its failed run, never this host's.
+        let mut huge = sp1_resp(b"", 1);
+        huge.public_values_len = u32::MAX;
+        assert_eq!(
+            check_execution_sp1(&huge, 1 << 30).unwrap_err().0,
+            SkipReason::JournalTooLarge
+        );
+        huge.exit_code = 1;
+        assert_eq!(
+            check_execution_sp1(&huge, 1 << 30).unwrap_err().0,
+            SkipReason::GuestFailed
+        );
     }
 
     #[test]
