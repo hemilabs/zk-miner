@@ -2508,6 +2508,19 @@ fn label_env_dirs(env: &[(OsString, OsString)], home: Option<&Path>) -> Result<(
     Ok(())
 }
 
+/// Why a directory the operator named for the Low workers to write (`what` at `dir`: `[retention]
+/// segment_dir`, `SP1_GROTH16_QUEUE_DIR`) is refused for being in a cloud-synced folder, or `None`:
+/// it, or a directory above it, is kept by a sync client (OneDrive's placeholders, and any other on
+/// the Cloud Files API, carry a reparse tag of their own). Such a folder is no link to remove, and
+/// what workers write there would be uploaded. For `zkminer run`'s start, before any worker; the
+/// same is refused before every Low worker ([`label_env_dirs`]).
+pub fn cloud_synced_dir_refusal(dir: &Path, what: &str) -> Option<String> {
+    dir.ancestors()
+        .filter(|at| std::fs::symlink_metadata(at).is_ok())
+        .any(lowdir::cloud_synced)
+        .then(|| lowdir::cloud_refusal(what, dir))
+}
+
 /// Why an operator's `SP1_GROTH16_QUEUE_DIR` (`dir`) is refused for who else can reach it, or
 /// `None`: another account that can write in it, or make an entry there, can lock a slot file and
 /// keep every SP1 server waiting at its final wrap, for as long as it likes; one whose access list
@@ -2516,6 +2529,9 @@ fn label_env_dirs(env: &[(OsString, OsString)], home: Option<&Path>) -> Result<(
 pub fn queue_dir_exposure(dir: &Path) -> Option<String> {
     use crate::windows_account::{principal_name, tree_access};
     match std::fs::symlink_metadata(dir) {
+        Ok(m) if is_reparse_point(&m) && lowdir::cloud_synced(dir) => {
+            return Some(lowdir::cloud_refusal("SP1_GROTH16_QUEUE_DIR", dir))
+        }
         Ok(m) if is_reparse_point(&m) || !m.is_dir() => {
             return Some(format!(
                 "SP1_GROTH16_QUEUE_DIR {} is not a plain directory (a link or a file): name a \

@@ -6174,9 +6174,18 @@ pub async fn run(
         let queue = std::env::var_os("SP1_GROTH16_QUEUE_DIR")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from);
-        let segments = config.retention.as_ref().map(|r| r.segment_dir.clone());
-        for dir in segments.into_iter().chain(queue.clone()) {
-            if let Some(why) = zkminer_prover::windows_sandbox::low_writable_dir_refusal(&dir) {
+        let segments = config.retention.as_ref().map(|r| {
+            (
+                r.segment_dir.clone(),
+                "the segment directory ([retention] segment_dir)",
+            )
+        });
+        let named = queue.clone().map(|dir| (dir, "SP1_GROTH16_QUEUE_DIR"));
+        for (dir, what) in segments.into_iter().chain(named) {
+            // One in a OneDrive (or other cloud-synced) folder first: it is no link to remove.
+            let why = zkminer_prover::windows_sandbox::cloud_synced_dir_refusal(&dir, what)
+                .or_else(|| zkminer_prover::windows_sandbox::low_writable_dir_refusal(&dir));
+            if let Some(why) = why {
                 // An earlier build labelled what this setting names Low-writable before any
                 // refusal existed; that label is taken off here (`take_back_own_low_label`).
                 let why = match zkminer_prover::windows_sandbox::take_back_own_low_label(&dir) {

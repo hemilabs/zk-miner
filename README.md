@@ -364,6 +364,9 @@ reports it too). A new directory of its own inside `~/.zkminer` is fine. On Wind
 `C:\ProgramData` lets other users add to it), or that is a link, stops `zkminer run` at start
 with the `icacls` line that makes it yours alone: whoever can hold a slot file there stops every
 SP1 final wrap. Leave it unset unless you need it; the miner's own `~/.zkminer\locks` is used then.
+Neither it nor `[retention] segment_dir` may be inside a OneDrive (or other cloud-synced) folder:
+what workers write there would be uploaded, so `zkminer run` refuses it at start; choose a local
+folder.
 The same holds for the witness broker's `spool_dir`: one other accounts can add to switches
 witness serving off with that line; `%LOCALAPPDATA%\zkminer-broker\spool`, which the miner makes
 yours alone, is a good place. A cache directory you

@@ -407,6 +407,61 @@ fn delete_natively(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The reparse tag of `path` itself (never followed), or `None` where it is no reparse point.
+fn reparse_tag(path: &Path) -> io::Result<Option<u32>> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: Handle,
+            class: i32,
+            information: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+    const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let file = open_itself(path, FILE_READ_ATTRIBUTES)?;
+    // FILE_ATTRIBUTE_TAG_INFO: the attributes, then the reparse tag.
+    let mut info = [0u32; 2];
+    // SAFETY: an open handle and an 8-byte buffer that outlives the call.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ATTRIBUTE_TAG_INFO,
+            info.as_mut_ptr().cast(),
+            8,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info[0] & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(info[1]))
+}
+
+/// Whether `tag` is a cloud files reparse tag (`IO_REPARSE_TAG_CLOUD`, and `_1` to `_F`): the mark
+/// of a file or folder a sync client keeps (OneDrive's, and any other on the Cloud Files API), not of
+/// a link.
+fn is_cloud_tag(tag: u32) -> bool {
+    tag & !0x0000_F000 == 0x9000_001A
+}
+
+/// Whether `path` itself is kept by a sync client ([`is_cloud_tag`]).
+pub(super) fn cloud_synced(path: &Path) -> bool {
+    reparse_tag(path).is_ok_and(|tag| tag.is_some_and(is_cloud_tag))
+}
+
+/// Why `what` at `dir`, a folder a sync client keeps, is not used: not a link to remove, but a
+/// place a worker's directory cannot be (what is written there is uploaded, and the client may
+/// turn it back into a placeholder at any time).
+pub(super) fn cloud_refusal(what: &str, dir: &Path) -> String {
+    format!(
+        "{what} {} is in a cloud-synced folder (OneDrive, or another sync client): the miner does \
+         not use it, and does not remove it. Choose a local folder outside every synced one and \
+         start the miner again",
+        dir.display()
+    )
+}
+
 /// What was at `dir` that is not a plain directory.
 fn what_is(m: &std::fs::Metadata) -> &'static str {
     if is_reparse_point(m) {
@@ -442,6 +497,12 @@ pub(super) fn prepare(dir: &Path, dacl: &Descriptor) -> Result<Option<String>, S
             Ok(()) => return Ok(None),
             Err(e) => format!("{shown} could not be used ({e})"),
         },
+        Ok(m) if is_reparse_point(&m) && cloud_synced(dir) => {
+            return Err(cloud_refusal(
+                "a directory the Low-integrity workers write,",
+                dir,
+            ))
+        }
         Ok(m) => {
             let what = what_is(&m);
             if remove_itself(dir, &m).is_ok() {
@@ -535,6 +596,12 @@ fn prepare_medium(dir: &Path, label: &str) -> Result<Option<String>, String> {
             Ok(()) => return Ok(None),
             Err(e) => format!("{shown} could not be used ({e})"),
         },
+        Ok(m) if is_reparse_point(&m) && cloud_synced(dir) => {
+            return Err(cloud_refusal(
+                "the folder of the Low-integrity workers' directories,",
+                dir,
+            ))
+        }
         Ok(m) => {
             let what = what_is(&m);
             if remove_itself(dir, &m).is_ok() {
@@ -671,6 +738,7 @@ fn named_plain_dir(dir: &Path, what: &str) -> Result<(), String> {
     let shown = dir.display();
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.is_dir() && !is_reparse_point(&m) => Ok(()),
+        Ok(m) if is_reparse_point(&m) && cloud_synced(dir) => Err(cloud_refusal(what, dir)),
         Ok(m) => Err(format!(
             "{what} {shown} is {}, not a directory: the miner does not follow it or remove it. \
              Remove it (`rmdir \"{shown}\"` removes a link, not what it points at) or name a \
@@ -849,6 +917,52 @@ fn sweep_dead_progress_dirs(parent: &Path) {
         if entry.file_name().to_str().is_some_and(progress_owner_gone) {
             remove_tree(&entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cloud files tags (OneDrive's placeholders, and any sync client's) are told from links:
+    /// `IO_REPARSE_TAG_CLOUD` and `_1` to `_F` are a sync client's; a junction, a symbolic link, a
+    /// deduplicated file or an app-execution alias is not.
+    #[test]
+    fn cloud_files_tags_are_told_from_links() {
+        for cloud in [0x9000_001A, 0x9000_101A, 0x9000_701A, 0x9000_F01A] {
+            assert!(is_cloud_tag(cloud), "{cloud:#x}");
+        }
+        for other in [
+            0xA000_0003u32, // mount point (junction)
+            0xA000_000C,    // symbolic link
+            0x8000_0013,    // deduplication
+            0x8000_001B,    // app-execution alias
+            0x9000_001B,
+            0x0000_001A,
+        ] {
+            assert!(!is_cloud_tag(other), "{other:#x}");
+        }
+        // A plain directory has no tag, so is not cloud-synced; a junction is not either.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(reparse_tag(dir.path()).unwrap(), None);
+        assert!(!cloud_synced(dir.path()));
+        let link = dir.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(reparse_tag(&link).unwrap(), Some(0xA000_0003));
+        assert!(!cloud_synced(&link));
+        let refused = named_plain_dir(&link, "the segment directory").unwrap_err();
+        assert!(refused.contains("rmdir"), "{refused}");
+        let cloud = cloud_refusal("the segment directory", dir.path());
+        assert!(
+            cloud.contains("cloud-synced") && !cloud.contains("rmdir"),
+            "{cloud}"
+        );
     }
 }
 
