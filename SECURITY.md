@@ -445,7 +445,7 @@ job there could then reach this host's private network.
 |---|---|---|
 | Program ELF downloads (measure, claim, prove, recovery; `simulate`) and their redirects | **the requester** (ProgramRegistry storage URIs) | the network guard, as above |
 | IPFS / Arweave gateways for those downloads | fixed in the build; path from the requester | content ids syntax-checked; then the network guard |
-| Chain JSON-RPC (`[chain] rpc_url`) | the operator | none needed: requesters cannot change it. It may be a local node. |
+| Chain JSON-RPC (`[chain] rpc_url`) | the operator | none needed: requesters cannot change it. It may be a local node: `localhost` is connected to as `127.0.0.1`, and on Windows the process listening there is checked before each request ("Known limits", "A node on this host") |
 | risc0 Groth16 component download (worker warm-up) | fixed in the build (RISC Zero's artifact store), SHA-256 pinned | none needed |
 | SP1 Groth16 circuit artifacts download and size probe (SP1 worker warm-up) | fixed in the build (the SP1 SDK's artifact URL) | none needed |
 | `sp1-gpu-server` | local IPC between the SP1 worker and its server | not a network destination; both ends confined (below) |
@@ -973,7 +973,10 @@ escape its executor:
   the program, the libraries beside it and every directory above it, and starts none that a Low
   label (one an earlier build put on a directory named for workers to write in survives a changed
   setting), a link others could re-point or a network drive leaves open (README: Install the
-  workers). With the network it can also cut the miner off its RPC
+  workers). It can listen on a loopback port, and end a chain node the user runs as an ordinary
+  program to take its port: for an `rpc_url` on this machine the miner sends nothing to a listener
+  that is a worker or below Medium integrity ("Known limits", "A node on this host"). With the
+  network it can also cut the miner off its RPC
   without ending it (the host's ephemeral ports held open, or the uplink flooded), so nothing
   crashes and every held lock runs to a slash. The miner pages that (`PAGE: CHAIN-UNREACHABLE`),
   and once no chain read has succeeded for 10 minutes with locks held and workers running it counts
@@ -1262,8 +1265,28 @@ no second one):
   It can also have the miner pay gas for transactions that cannot succeed. What that can cost is the
   whole stake and the key's ETH, not the `max_locked_stake_fraction` share of one round. The key
   itself never leaves the host. Use an endpoint you run yourself, or a provider you trust, over
-  `https://` (a node on this host may be plain `http://`), and keep on the key only what you accept
-  losing to it.
+  `https://` (a node on this host may be plain `http://`, as far as the next limit allows), and
+  keep on the key only what you accept losing to it.
+- **A node on this host is whoever listens at its port.** An `rpc_url` on loopback is answered by
+  the process listening at that address and port, and any process may listen at a loopback port
+  the node does not hold: while it is stopped, restarting or not yet started, and at an address it
+  does not listen on (a running node's own address and port are safe: Windows refuses a second bind
+  of a held address, with or without `SO_REUSEADDR`). Such a process holds the position of the
+  endpoint above. `localhost` is connected to as `127.0.0.1`, never resolved: the resolver names
+  `::1` first, which a node bound to IPv4 leaves free for any account. On Windows a Low-integrity
+  worker keeps the network and can end a node run as an ordinary program of the user's, so before
+  each request to such an endpoint the miner reads who listens there (`GetExtendedTcpTable`) and
+  sends nothing to one of its own workers, to a process below Medium integrity, or to one of an
+  account other than its own, SYSTEM, LOCAL SERVICE, NETWORK SERVICE and those named in `[chain]
+  rpc_listener_accounts` (`PAGE: RPC-LISTENER-UNTRUSTED`; the endpoint then counts as
+  unreachable). Windows does not let a standard account read another account's processes, a
+  service's usually included: naming any account there also trusts a listener the miner cannot
+  read, which while the node is down may be any account's. A look is made a moment before the
+  connection, so a process that ended the node and took its port in that moment would get the one
+  connection. On Linux and macOS nothing checks who listens (Linux workers have no sockets): there
+  another account of the host can take the port while the node is not on it. The safest set-up is
+  a node run as the miner's own account, started before the miner, on a PC no other account logs
+  on to.
 - **A Mac has no worker confinement.** On macOS the inline workers and the SP1 server are not
   confined at all ("Inline workers: confined", its macOS paragraph): a guest that escapes its
   executor there runs as the miner's user, reads the key file or the key in the miner's starting
@@ -1403,7 +1426,7 @@ no second one):
   443), which stays public in developer mode; nothing calls it today.
 - **Your own endpoints are trusted.** The chain RPC and the fixed download URLs are not
   checked by the guard: requesters cannot change them, and a local chain node is a normal
-  setup.
+  setup (who may listen at its port: "A node on this host" above).
 - **What an escaped guest in an inline worker can still do.** It cannot open a socket or connect
   anywhere, make a namespace, mount anything or change a file's metadata, but it keeps what the GPU
   stack needs: the GPU device nodes and their ioctls (a kernel driver bug is outside this model),

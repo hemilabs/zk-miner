@@ -176,7 +176,7 @@ pub(crate) use sys::{
     filetime_now, job_pids_of, register_job, sockets_of_worker, terminate_job_of,
 };
 #[cfg(windows)]
-pub use sys::{job_pids, socket_table};
+pub use sys::{job_pids, socket_table, worker_job_pids};
 
 #[cfg(windows)]
 mod sys {
@@ -325,6 +325,25 @@ mod sys {
         jobs.iter()
             .find(|(p, _)| *p == pid)
             .and_then(|(_, j)| j.upgrade())
+    }
+
+    /// The pids of every live worker and of every process in its job now: what the chain client
+    /// never takes for the node it reads the chain from
+    /// (`zkminer_chain::rpc_path::listener::set_worker_pids`). Read through the jobs the miner
+    /// holds, so a worker that keeps others from opening its process is listed too.
+    pub fn worker_job_pids() -> Vec<u32> {
+        let jobs: Vec<(u32, Arc<OwnedHandle>)> = {
+            let jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner());
+            jobs.iter()
+                .filter_map(|(pid, j)| j.upgrade().map(|j| (*pid, j)))
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (pid, job) in jobs {
+            out.push(pid);
+            out.extend(job_pids(&job).unwrap_or_default());
+        }
+        out
     }
 
     /// The pids of every process in worker `pid`'s job now (empty if it has none, or it cannot be
@@ -505,6 +524,10 @@ mod tests {
                 return Err(format!(
                     "the job's pids {pids:?} miss the child {worker_pid}"
                 ));
+            }
+            // What the chain client's listener check refuses lists it too.
+            if !worker_job_pids().contains(&worker_pid) {
+                return Err(format!("worker_job_pids misses the child {worker_pid}"));
             }
             let s = SlotSockets {
                 slot: "test:0".into(),

@@ -326,6 +326,9 @@ fn defect(d: ManifestDefect) -> &'static str {
 /// Reads `hemi-code` ELFs from the operator's artifact endpoint (see the module doc).
 pub struct HemiCodeReader {
     http: reqwest::Client,
+    /// For an endpoint on this machine (Windows): who may be listening there, checked before each
+    /// request (`crate::rpc_path::listener`).
+    listener_guard: Option<std::sync::Arc<crate::rpc_path::listener::ListenerGuard>>,
     /// Never logged: it may carry a provider key.
     url: String,
     host: String,
@@ -365,11 +368,12 @@ impl HemiCodeReader {
             return Ok(None);
         };
         config.validate_artifacts()?;
-        Self::new(
+        Self::with_listener_accounts(
             url,
             config.chain.chain_id,
             config.artifacts.requests_per_sec(),
             config.artifacts.elf_bytes(),
+            &config.chain.rpc_listener_accounts,
         )
         .map(Some)
     }
@@ -381,6 +385,18 @@ impl HemiCodeReader {
         chain_id: u64,
         max_requests_per_sec: u32,
         max_bytes: u64,
+    ) -> Result<Self> {
+        Self::with_listener_accounts(url, chain_id, max_requests_per_sec, max_bytes, &[])
+    }
+
+    /// [`Self::new`], trusting the listener accounts `[chain] rpc_listener_accounts` names when the
+    /// endpoint is on this machine.
+    fn with_listener_accounts(
+        url: &str,
+        chain_id: u64,
+        max_requests_per_sec: u32,
+        max_bytes: u64,
+        listener_accounts: &[String],
     ) -> Result<Self> {
         let parsed = zkminer_netguard::Url::parse(url)
             .map_err(|_| anyhow::anyhow!("[artifacts] rpc_url is not a URL"))?;
@@ -397,9 +413,15 @@ impl HemiCodeReader {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("building the artifact endpoint's HTTP client")?;
+        let listener_guard = crate::rpc_path::listener::ListenerGuard::for_url(
+            "[artifacts] rpc_url",
+            url,
+            listener_accounts,
+        )?;
         let interval = Duration::from_secs(1) / max_requests_per_sec.max(1);
         Ok(Self {
             http,
+            listener_guard,
             url: url.to_string(),
             host,
             chain_id,
@@ -753,6 +775,10 @@ impl HemiCodeReader {
     /// POSTs `body` and reads at most `cap` bytes of the answer.
     async fn post(&self, body: Vec<u8>, cap: u64) -> Result<Vec<u8>, RpcError> {
         self.pace().await;
+        // Nothing goes to an endpoint on this machine whose listener is not trusted.
+        if let Some(why) = self.listener_guard.as_ref().and_then(|g| g.check().err()) {
+            return Err(RpcError::Endpoint(why));
+        }
         // Errors name the host only: reqwest's would carry the URL.
         let mut resp = self
             .http
@@ -784,6 +810,14 @@ impl HemiCodeReader {
             out.extend_from_slice(&chunk);
         }
         Ok(out)
+    }
+
+    /// `eth_chainId` through this reader's request path, for other modules' tests.
+    #[cfg(test)]
+    pub(crate) async fn chain_id_for_tests(&self) -> Result<Option<String>, String> {
+        self.call_str("eth_chainId", json!([]), 4096)
+            .await
+            .map_err(|e| describe(&e))
     }
 
     async fn call_str(
@@ -1002,7 +1036,7 @@ mod tests {
         chain_id_stub(v6, 1);
         let r =
             HemiCodeReader::new(&format!("http://localhost:{port}"), 743111, 100, 1 << 20).unwrap();
-        let id = r.call_str("eth_chainId", json!([]), 4096).await.unwrap();
+        let id = r.chain_id_for_tests().await.unwrap();
         assert_eq!(id.as_deref(), Some("0xb56c7"));
     }
 }

@@ -9,6 +9,11 @@
 //! got every request while the node ran normally. So the name is never resolved: both clients
 //! connect to `127.0.0.1` at the URL's port, as for `http://127.0.0.1:<port>`. A node that listens
 //! on `::1` alone is written `http://[::1]:<port>`.
+//!
+//! **Who listens there** ([`listener`], Windows): before each request to an endpoint on this
+//! machine, the process listening at its address must be one the miner trusts.
+
+pub mod listener;
 
 use std::net::{Ipv4Addr, SocketAddr};
 

@@ -430,6 +430,17 @@ pub struct ChainConfig {
     /// Share of the chain limiter that pre-claim reads may use (witness plan §17.6). None = 0.25.
     #[serde(default)]
     pub preclaim_read_share: Option<f64>,
+    /// Windows, for an `rpc_url` (or `[artifacts] rpc_url`) on this machine: the accounts, besides
+    /// the miner's own and SYSTEM, LOCAL SERVICE and NETWORK SERVICE, whose process may be the one
+    /// listening there. Before each request the miner looks up the process listening at the
+    /// endpoint and sends nothing to one of another account, at Low integrity, or of its own
+    /// workers (`PAGE: RPC-LISTENER-UNTRUSTED`). Account names (`NT SERVICE\\geth`, `MYPC\\node`)
+    /// or SIDs; `"*"` for any account. Windows does not show a standard account another account's
+    /// processes, a service's usually included: naming any account here also trusts a listener
+    /// whose account the miner cannot read, which may then be any account's. Empty (the default):
+    /// only the four above, and a listener the miner cannot read is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rpc_listener_accounts: Vec<String>,
     /// Keys of `[chain]` no field reads: see [`ZkMinerConfig::key_issues`].
     #[serde(flatten, skip_serializing)]
     pub unknown: BTreeMap<String, toml::Value>,
@@ -460,6 +471,7 @@ impl Default for ChainConfig {
             assigned_job_callers: Vec::new(),
             max_requests_per_sec: None,
             preclaim_read_share: None,
+            rpc_listener_accounts: Vec::new(),
             unknown: BTreeMap::new(),
         }
     }
@@ -927,6 +939,7 @@ const CHAIN_KEYS: &[&str] = &[
     "assigned_job_callers",
     "max_requests_per_sec",
     "preclaim_read_share",
+    "rpc_listener_accounts",
 ];
 
 /// `[contracts]`'s keys.
@@ -1358,7 +1371,8 @@ impl ZkMinerConfig {
 
     /// `zkminer init --force`: carry the tuning `old` had onto this config, freshly written for a
     /// network. Kept: `[prover]`, `[chain]`'s tuning keys, the witness, retention, broker, egress
-    /// and artifacts tables, and — when the chain id is unchanged — `[chain]` rpc_url and ws_url.
+    /// and artifacts tables, and — when the chain id is unchanged — `[chain]` rpc_url, ws_url and
+    /// rpc_listener_accounts (who may answer at that url).
     /// Not kept: `[contracts]` and `scan_from_block` (the network's), `[dev]`, and an old release's
     /// default that `init` used to write (the 600 s timeouts). Returns the keys kept that differ
     /// from this config's, as `[table] key`, for the operator.
@@ -1377,6 +1391,7 @@ impl ZkMinerConfig {
         if c.chain_id == o.chain_id {
             c.rpc_url = o.rpc_url.clone();
             c.ws_url = o.ws_url.clone();
+            c.rpc_listener_accounts = o.rpc_listener_accounts.clone();
         }
         c.gas_price_gwei = o.gas_price_gwei;
         c.recovery_lookback_blocks = o.recovery_lookback_blocks;
@@ -3111,6 +3126,7 @@ mod validation_tests {
     fn force_carries_the_old_tuning_over() {
         let mut old = testnet(|c| {
             c.chain.rpc_url = "https://my-node.example/rpc".into();
+            c.chain.rpc_listener_accounts = vec![r"NT SERVICE\geth".into()];
             c.chain.fee_ceiling_gwei = Some(7.0);
             c.chain.scan_from_block = Some(1);
             c.prover.max_concurrent_proofs = 2;
@@ -3124,6 +3140,7 @@ mod validation_tests {
         let mut fresh = testnet(|_| {});
         let kept = fresh.carry_tuning_from(&old);
         assert_eq!(fresh.chain.rpc_url, "https://my-node.example/rpc");
+        assert_eq!(fresh.chain.rpc_listener_accounts, [r"NT SERVICE\geth"]);
         assert_eq!(fresh.chain.fee_ceiling_gwei, Some(7.0));
         assert_eq!(fresh.chain.scan_from_block, None);
         assert_eq!(fresh.prover.max_concurrent_proofs, 2);
@@ -3148,6 +3165,24 @@ mod validation_tests {
         let mut mainnet = ZkMinerConfig::default();
         mainnet.carry_tuning_from(&old);
         assert_eq!(mainnet.chain.rpc_url, "https://rpc.hemi.network");
+        assert!(mainnet.chain.rpc_listener_accounts.is_empty());
         assert_eq!(mainnet.prover.max_concurrent_proofs, 2);
+    }
+
+    /// `[chain] rpc_listener_accounts`: a list of strings, empty unless set and written only then.
+    #[test]
+    fn rpc_listener_accounts_are_a_list_written_only_when_set() {
+        let c = parse("[chain]\n").unwrap();
+        assert!(c.chain.rpc_listener_accounts.is_empty());
+        assert!(!c.to_template().unwrap().contains("rpc_listener_accounts"));
+        let c =
+            parse("[chain]\nrpc_listener_accounts = ['NT SERVICE\\geth', 'S-1-5-18']\n").unwrap();
+        assert_eq!(
+            c.chain.rpc_listener_accounts,
+            [r"NT SERVICE\geth", "S-1-5-18"]
+        );
+        assert!(c.key_issues().is_empty());
+        assert!(c.to_template().unwrap().contains("rpc_listener_accounts"));
+        assert!(parse("[chain]\nrpc_listener_accounts = 'S-1-5-18'\n").is_err());
     }
 }

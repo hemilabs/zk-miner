@@ -5758,6 +5758,10 @@ pub async fn run(
     };
     let splash = zkminer_tui::splash::Splash::start(!headless);
     splash.status("Connecting to the chain");
+    // A worker is never taken for the node at a loopback rpc_url (the chain client's listener
+    // check), whatever its process shows of itself.
+    #[cfg(windows)]
+    zkminer_chain::rpc_path::listener::set_worker_pids(zkminer_prover::netwatch::worker_job_pids);
     let queue_horizon_secs = config.prover.queue_horizon_secs;
     collateral::set_stake_fraction(config.prover.max_locked_stake_fraction);
     let client = match watch {

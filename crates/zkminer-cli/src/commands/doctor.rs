@@ -401,6 +401,21 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
             report.say(Level::Warn, "key", warning);
         }
     }
+    // An endpoint on this machine: who listens there, as the RPC clients check it before each
+    // request (Windows).
+    for (what, url) in [
+        ("[chain] rpc_url", Some(config.chain.rpc_url.as_str())),
+        ("[artifacts] rpc_url", config.artifacts.rpc_url.as_deref()),
+    ] {
+        use zkminer_chain::rpc_path::listener::{doctor_line, DoctorLine};
+        let Some(url) = url else { continue };
+        match doctor_line(what, url, &config.chain.rpc_listener_accounts) {
+            Some(DoctorLine::Pass(t)) => report.say(Level::Pass, "RPC listener", t),
+            Some(DoctorLine::Info(t)) => report.say(Level::Info, "RPC listener", t),
+            Some(DoctorLine::Fail(t)) => report.say(Level::Fail, "RPC listener", t),
+            None => {}
+        }
+    }
     let host = rpc_host(&config.chain.rpc_url);
     let client = match tokio::time::timeout(
         Duration::from_secs(60),

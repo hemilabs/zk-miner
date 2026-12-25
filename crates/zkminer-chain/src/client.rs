@@ -705,7 +705,15 @@ impl ChainClient {
         //    heartbeat). The interval still governs any future/one-off get_receipt()
         //    caller (e.g. the sp1_demo command). Do NOT reintroduce get_receipt() in the
         //    miner paths believing this interval makes it cheap — use await_receipt.
-        // The send guard goes OUTERMOST, so a refused send is neither paced nor counted.
+        // The send guard goes OUTERMOST, so a refused send is neither paced nor counted. For an
+        // endpoint on this machine (Windows), who listens there is checked before each request
+        // (`crate::rpc_path::listener`), under the pacer and over the meter: a request refused
+        // there is paced like any other and never counted as sent.
+        let listener_guard = crate::rpc_path::listener::ListenerGuard::for_url(
+            "[chain] rpc_url",
+            &config.chain.rpc_url,
+            &config.chain.rpc_listener_accounts,
+        )?;
         let throttle = crate::rpc_meter::ThrottleLayer::with_lanes(
             config
                 .chain
@@ -722,6 +730,9 @@ impl ChainClient {
         let rpc_client = alloy::rpc::client::ClientBuilder::default()
             .layer(crate::send_guard::SendGuardLayer::new(watch_only))
             .layer(throttle.clone())
+            .layer(crate::rpc_path::listener::ListenerGuardLayer::new(
+                listener_guard,
+            ))
             .layer(crate::rpc_meter::MeterLayer::new(rpc_meter.clone()))
             .transport(http, false)
             .with_poll_interval(std::time::Duration::from_secs(12));

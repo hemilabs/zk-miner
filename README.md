@@ -736,8 +736,8 @@ Copy or write `~/.zkminer/config.toml`:
 # The endpoint's own https:// URL, or a node on this machine. The miner follows no redirect, and it
 # warns at start when the URL is plain http to another host (anyone on the path can read it, key
 # included, and answer in the endpoint's place) or when a proxy variable carries the requests.
-# `localhost` is 127.0.0.1 to the miner, never ::1: a node that listens on ::1 alone is written
-# http://[::1]:<port>.
+# `localhost` is 127.0.0.1 to the miner, never ::1; for a node on this machine see "A node on this
+# machine" below.
 rpc_url  = "https://testnet.rpc.hemi.network/rpc"
 chain_id = 743111                   # Hemi testnet (43111 is mainnet)
 
@@ -817,6 +817,32 @@ delete its `[contracts]` (it is then filled from the built-in deployment).
 The code pins (`crates/zkminer-chain/src/deployment.rs`) are the contracts repo's
 `script/lib/ReleaseCorePins.sol` and `VerifierPins.sol` at 3bc441d (8e1808b); `ZKMINER_CONTRACTS_REPO=<checkout>
 cargo test -p zkminer-chain --lib the_pins_match_the_contracts_repo` checks them against those files.
+
+### A node on this machine
+
+`[chain] rpc_url` (and `[artifacts] rpc_url`) may be a node on this PC over plain http, such as
+`http://127.0.0.1:8545`. Whatever process listens at that address and port answers the miner, and
+the miner acts on what it says (SECURITY.md, "Known limits"). Any process may listen at a loopback
+port your node does not hold: while the node is stopped, restarting or not yet started, and at an
+address it does not listen on.
+
+- `localhost` is `127.0.0.1` to the miner, never `::1`: the system names `::1` first, and a node
+  listening on IPv4 alone leaves it to anyone. A node that listens on `::1` alone is written
+  `http://[::1]:<port>`.
+- On Windows the miner looks up the process listening there before each request. It sends nothing
+  to one of its own workers, to one below Medium integrity (a worker whose guest broke out of its
+  executor keeps the network, and can end a node you run as an ordinary program), or to one of an
+  account other than its own, SYSTEM, LOCAL SERVICE and NETWORK SERVICE. The chain then counts as
+  unreachable, and `PAGE: RPC-LISTENER-UNTRUSTED` says who listens. `zkminer doctor` shows it on
+  its `RPC listener` line.
+- A node run as another account (a user of its own, or a service with an account of its own such
+  as `NT SERVICE\geth`) is named in `[chain] rpc_listener_accounts = ['NT SERVICE\geth']` (account
+  names as Windows writes them, or SIDs; `'*'` for any account). Windows does not show a standard
+  account another account's processes, a service's usually included, so the miner cannot see who
+  such a listener is: with any name in that list it trusts a listener it cannot read, which while
+  your node is down may be any account's.
+- The safest set-up: the node runs as the miner's own account, starts before the miner, and no
+  other account logs on to the mining PC. On Linux and macOS nothing checks who listens.
 
 ### ELFs stored on Hemi: `[artifacts]`
 
