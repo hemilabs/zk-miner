@@ -767,6 +767,32 @@ impl JobJournal {
         out
     }
 
+    /// When the live entries at `now` were claimed through more than one deployment (a home pointed
+    /// at another one since): how many through each, for a report. A miner drives only those of
+    /// its config's deployment (see [`Self::set_aside_other_deployments`]).
+    pub fn deployments_note(&self, now: u64) -> Option<String> {
+        let mut by: BTreeMap<Option<(u64, Address)>, usize> = BTreeMap::new();
+        for e in self.iter().filter(|e| e.live_at(now)) {
+            *by.entry(e.deployment()).or_default() += 1;
+        }
+        if by.len() < 2 {
+            return None;
+        }
+        let parts: Vec<String> = by
+            .iter()
+            .map(|(d, n)| match d {
+                Some((c, r)) => format!("{n} on chain {c} through router {r}"),
+                None => format!("{n} that record no deployment"),
+            })
+            .collect();
+        Some(format!(
+            "These locks were claimed through more than one deployment ({}): a miner drives only \
+             those of its config's deployment, and each of the others needs a miner with that \
+             deployment's config before its cutoff",
+            parts.join("; ")
+        ))
+    }
+
     /// Take the entries recorded for another deployment than `chain_id` and `router` out of
     /// `entries` (into [`Self::other_deployment`]): this run cannot drive them, and must neither
     /// release nor drop them (its router does not know them), nor count them as locks it lost; a

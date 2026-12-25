@@ -111,9 +111,14 @@ fn held_report_of(report: &crate::journal::HeldReport, mode: StopMode) -> String
         0 => String::new(),
         n => format!(" ({n} of them entries this build cannot read, kept as written)"),
     };
+    let others = report
+        .journal
+        .deployments_note(now)
+        .map(|n| format!(" {n}."))
+        .unwrap_or_default();
     format!(
         "{caveat}{} lock(s) {what}{unread}. Start the miner again{by}: it re-proves each one there \
-         is still time for and releases the rest; a lock left past its deadline is slashed.",
+         is still time for and releases the rest; a lock left past its deadline is slashed.{others}",
         live.len()
     )
 }
@@ -349,6 +354,28 @@ mod tests {
         assert_eq!(
             held_report_of(&HeldReport::default(), StopMode::Drain),
             "No locks are recorded as held."
+        );
+        // Locks of two deployments (a home pointed elsewhere since) are told apart.
+        let mut two = JobJournal::default();
+        for (byte, chain) in [(2u8, 743111u64), (3, 43111)] {
+            let id = alloy::primitives::B256::repeat_byte(byte);
+            two.record_claim_intent(id, soon, None);
+            let e = two.entries.get_mut(&id).unwrap();
+            e.chain_id = Some(chain);
+            e.router = Some(alloy::primitives::Address::repeat_byte(byte));
+        }
+        let text = held_report_of(
+            &HeldReport {
+                journal: two,
+                ..HeldReport::default()
+            },
+            StopMode::KeepLocks,
+        );
+        assert!(
+            text.contains("more than one deployment")
+                && text.contains("1 on chain 43111")
+                && text.contains("1 on chain 743111"),
+            "{text}"
         );
     }
 }

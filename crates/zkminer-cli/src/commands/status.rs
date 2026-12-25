@@ -236,6 +236,9 @@ pub(crate) fn local() -> Local {
 /// [`Local`] for `report` (see [`held_locks`]), saying when it comes from a side file.
 fn local_of(report: &crate::journal::HeldReport, now: u64, running: Option<bool>) -> Local {
     let mut local = held_locks(&journal_of(report), now, running);
+    if let Some(note) = report.journal.deployments_note(now) {
+        local.lines.push(format!("                {note}"));
+    }
     if let (Some(why), Some(side)) = (&report.unusable, &report.side_file) {
         local.lines.insert(
             1.min(local.lines.len()),
