@@ -4,8 +4,6 @@
 //! `UndecodableDescriptor` verdict (on a lock the miner holds, that verdict is a release). Calldata
 //! that parsed but carries an unknown entry point stays permanent.
 
-use std::sync::{Arc, Mutex};
-
 use alloy::primitives::{address, keccak256, Address, B256};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

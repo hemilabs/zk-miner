@@ -2554,9 +2554,11 @@ mod batch5_tests {
     /// the process's life); one that finished leaves the rest to its task.
     #[tokio::test]
     async fn a_startup_benchmark_that_panicked_lifts_its_claim_hold() {
-        let mut s = MinerState::default();
-        s.startup_benchmark_pending = true;
-        s.benchmark_running = true;
+        let mut s = MinerState {
+            startup_benchmark_pending: true,
+            benchmark_running: true,
+            ..MinerState::default()
+        };
         assert!(s.benchmark_hold().is_some());
         let ran = tokio::spawn(async {
             if std::hint::black_box(true) {
@@ -2568,8 +2570,10 @@ mod batch5_tests {
         assert!(why.contains("no longer held"), "{why}");
         assert!(!s.startup_benchmark_pending && !s.benchmark_running);
         assert!(s.benchmark_hold().is_none());
-        let mut s = MinerState::default();
-        s.startup_benchmark_pending = true;
+        let mut s = MinerState {
+            startup_benchmark_pending: true,
+            ..MinerState::default()
+        };
         assert!(startup_benchmark_failed(&mut s, Ok(())).is_none());
         assert!(s.startup_benchmark_pending);
     }
