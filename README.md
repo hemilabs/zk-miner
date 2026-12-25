@@ -434,9 +434,10 @@ publishes (`.github/workflows/release.yml`).
   downloading again. On Windows the unpack uses the system's own `tar.exe` (Windows 10 version
   1803 or later), and the install works in `~/.sp1/circuits/groth16/.zkminer-install/`, which no
   Low-integrity process can open. A setup that fails (SP1's or RISC Zero's) is tried again a minute
-  later, then twice as long each time up to four hours apart, and the second failure in a row of the
-  same kind is paged with what to do (`PAGE: SETUP-FAILING`: a download, a download that does not
-  match its pin, the unpack, disk space, a file held open, another install's lock, a path). Final
+  later, then twice as long each time: up to four hours apart for a cause that comes back until it is
+  fixed (a download that does not match its pin, the unpack, disk space, a file held open, a path),
+  at most 15 minutes for one that passes (the network, memory, a lock); a restart tries at once. The
+  second failure in a row of the same kind is paged with what to do (`PAGE: SETUP-FAILING`). Final
   Groth16 proofs on one host take turns through lock files in `~/.zkminer/locks/` (hemilabs/sp1
   v6.8.1 and later).
 

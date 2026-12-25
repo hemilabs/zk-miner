@@ -11500,7 +11500,8 @@ fn spawn_sp1_warmup() {
                                 tracing::error!(
                                     "PAGE: SETUP-FAILING ({name}, {kind}) — {name}'s one-time \
                                      setup failed twice in a row the same way, so {name} jobs \
-                                     are not claimed: {why}. {}. Retrying in {}",
+                                     are not claimed: {why}. {}. Retrying in {} (a restart of \
+                                     the miner tries again at once)",
                                     kind.remedy(),
                                     retry_wait_text(delay)
                                 );
@@ -11526,15 +11527,30 @@ fn spawn_sp1_warmup() {
 
 /// The first wait before a backend's one-time setup is tried again.
 const SETUP_RETRY_FIRST: Duration = Duration::from_secs(60);
-/// The longest: a setup that keeps failing the same way (a disk too small for the unpack, a server
-/// that sends the wrong file) is not repeated every few minutes, each time an unpack of up to 8.4 GB
-/// (a verified download is kept, so never the download itself).
+/// The longest, for a cause that repeats until someone changes something ([`repeats_until_fixed`]: a
+/// disk too small for the unpack, a server that sends the wrong file): not repeated every few
+/// minutes, each time an unpack of up to 8.4 GB (a verified download is kept, so never the download
+/// itself).
 const SETUP_RETRY_CAP: Duration = Duration::from_secs(4 * 60 * 60);
+/// The longest for a cause that passes by itself (a network outage, the host or the card short of
+/// memory for a while, another install's lock, a GPU fault): retried as soon as before.
+const SETUP_RETRY_PASSING_CAP: Duration = Duration::from_secs(15 * 60);
+
+/// Whether a setup failure of `kind` comes back on every retry until something is changed by hand:
+/// a download that does not match its pin, an unpack that fails, too little disk, a file held
+/// open, a path the runtime cannot read.
+fn repeats_until_fixed(kind: zkminer_prover_protocol::setup_failure::Kind) -> bool {
+    use zkminer_prover_protocol::setup_failure::Kind;
+    matches!(
+        kind,
+        Kind::Verify | Kind::Unpack | Kind::Disk | Kind::Move | Kind::Path
+    )
+}
 
 /// When a backend's one-time setup is tried again after a failure (`spawn_sp1_warmup`): the wait
-/// doubles from [`SETUP_RETRY_FIRST`] to [`SETUP_RETRY_CAP`]; and the second failure in a row of the
-/// same kind (`zkminer_prover_protocol::setup_failure::Kind`) is paged, once until another kind
-/// comes.
+/// doubles from [`SETUP_RETRY_FIRST`], up to [`SETUP_RETRY_CAP`] for a cause that repeats until fixed
+/// and [`SETUP_RETRY_PASSING_CAP`] for any other; and the second failure in a row of the same kind
+/// (`zkminer_prover_protocol::setup_failure::Kind`) is paged, once until another kind comes.
 #[derive(Debug, Default)]
 struct SetupRetry {
     next: Option<Duration>,
@@ -11549,7 +11565,12 @@ impl SetupRetry {
         message: &str,
     ) -> (Duration, zkminer_prover_protocol::setup_failure::Kind, bool) {
         let kind = zkminer_prover_protocol::setup_failure::Kind::of(message);
-        let delay = self.next.unwrap_or(SETUP_RETRY_FIRST);
+        let cap = if repeats_until_fixed(kind) {
+            SETUP_RETRY_CAP
+        } else {
+            SETUP_RETRY_PASSING_CAP
+        };
+        let delay = self.next.unwrap_or(SETUP_RETRY_FIRST).min(cap);
         self.next = Some((delay * 2).min(SETUP_RETRY_CAP));
         let repeated = self.last == Some(kind);
         if !repeated {
@@ -11574,7 +11595,7 @@ fn retry_wait_text(delay: Duration) -> String {
 
 #[cfg(test)]
 mod setup_retry_tests {
-    use super::{retry_wait_text, SetupRetry, SETUP_RETRY_CAP};
+    use super::{retry_wait_text, SetupRetry, SETUP_RETRY_CAP, SETUP_RETRY_PASSING_CAP};
     use std::time::Duration;
     use zkminer_prover_protocol::setup_failure::{self, Kind};
 
@@ -11602,6 +11623,14 @@ mod setup_retry_tests {
             retry.after_failure(&unpack);
         }
         assert_eq!(retry.after_failure(&unpack).0, SETUP_RETRY_CAP);
+        // A cause that passes by itself is retried on the short schedule, however long the waits
+        // before it grew.
+        let outage = format!("z {}", setup_failure::DOWNLOAD);
+        assert_eq!(retry.after_failure(&outage).0, SETUP_RETRY_PASSING_CAP);
+        assert_eq!(retry.after_failure("CUDA error 700").0, SETUP_RETRY_PASSING_CAP);
+        assert!(super::repeats_until_fixed(Kind::Disk));
+        assert!(!super::repeats_until_fixed(Kind::Download));
+        assert!(!super::repeats_until_fixed(Kind::Other));
         assert_eq!(retry_wait_text(SETUP_RETRY_CAP), "4.0 hours");
         assert_eq!(retry_wait_text(Duration::from_secs(60)), "1 min");
     }
