@@ -884,6 +884,20 @@ pub(crate) fn caller_tally_key(caller: Address) -> B256 {
     )
 }
 
+/// The store key marking that `job_id`'s witness lock was counted in the post-lock tallies: a lock
+/// counts once, however often it is driven again (its post-lock verdict lasts until the job is
+/// terminal, and no new lock of the job is taken, so one marker per job is one per lock).
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn post_lock_counted_key(job_id: B256) -> B256 {
+    keccak256(
+        [
+            b"zkminer/witness/post-lock/counted/v1".as_slice(),
+            job_id.as_slice(),
+        ]
+        .concat(),
+    )
+}
+
 /// The store key of one device's tally for one failure class. `device` is this host's own name for
 /// the card (its PCI bus id, or the slot), never anything a job supplies.
 #[cfg(any(target_os = "linux", windows, test))]

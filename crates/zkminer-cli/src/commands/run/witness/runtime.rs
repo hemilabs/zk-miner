@@ -149,12 +149,12 @@ use super::policy::{
     eligible_cards, estimate_prove_secs, fixed_allowance_secs, fulfils_besides, funds_cover,
     gate_refusal_reason, held_lock_prove_sizes, host_max_guest_cycles, host_max_guest_cycles_over,
     is_witness_input, lasts_until_terminal, not_claimable_reason, parse_session_cap, pin_lock_gone,
-    pin_read_needs_time, proving_cutoff, rate_secs_left, reservation_wei, segment_need,
-    session_cap_admits, short, tally_count, verdict_expires_at, verdict_plan, verdict_set_aside,
-    watchdog_admits, ArtifactBudget, Blame, CardPlan, PinFacts, PinRead, ProgramIdCache, ProvePlan,
-    ReservationInputs, Sp1VkeyBudget, Sp1VkeyEnd, POST_LOCK_CALLER_LIMIT, POST_LOCK_CLASSES,
-    POST_LOCK_DEVICE_LIMIT, POST_LOCK_TALLY_TTL_SECS, RISC0_CPU_CONSERVATIVE_CPS,
-    SERVING_OFF_SET_ASIDE, UNSERVED_SET_ASIDE, VERDICT_UNTIL_TERMINAL,
+    pin_read_needs_time, post_lock_counted_key, proving_cutoff, rate_secs_left, reservation_wei,
+    segment_need, session_cap_admits, short, tally_count, verdict_expires_at, verdict_plan,
+    verdict_set_aside, watchdog_admits, ArtifactBudget, Blame, CardPlan, PinFacts, PinRead,
+    ProgramIdCache, ProvePlan, ReservationInputs, Sp1VkeyBudget, Sp1VkeyEnd,
+    POST_LOCK_CALLER_LIMIT, POST_LOCK_CLASSES, POST_LOCK_DEVICE_LIMIT, POST_LOCK_TALLY_TTL_SECS,
+    RISC0_CPU_CONSERVATIVE_CPS, SERVING_OFF_SET_ASIDE, UNSERVED_SET_ASIDE, VERDICT_UNTIL_TERMINAL,
 };
 use super::{known_class, note_class, Class, Route};
 use crate::journal::WitnessBundleRef;
@@ -5431,7 +5431,9 @@ impl WitnessRuntime {
     /// is never locked again, across restarts, until the job is terminal on chain), the caller's tally
     /// when the failure counts against it, and the device's: the distinct callers with a failure of
     /// its class there (a device reaching [`POST_LOCK_DEVICE_LIMIT`] takes no new witness lock). All
-    /// kept in the store. Never fed to the host-wide program marks.
+    /// kept in the store. Never fed to the host-wide program marks. A lock is counted once: one kept
+    /// through a pause or an unreadable lock state after its failure is driven again by later
+    /// passes, and each failure counted again took its caller to the limit by itself.
     async fn record_post_lock_failure(&self, jid: B256, caller: Address, f: &LockFailure) {
         let class = f.class;
         let device = f.slot.as_deref().map(device_of_slot);
@@ -5443,6 +5445,15 @@ impl WitnessRuntime {
         )
         .await;
         let _updating = self.tally_updates.lock().await;
+        let counted_once = post_lock_counted_key(jid);
+        if self.tally(counted_once).await.0 > 0 {
+            tracing::error!(
+                "witness lock {}: post-lock failure ({class:?}) again — this lock was counted already",
+                short(jid)
+            );
+            return;
+        }
+        self.bump_tally(counted_once, true).await;
         let counted = if f.caller {
             let (n, until) = self.bump_tally(caller_tally_key(caller), true).await;
             lock(&self.post_lock_callers).insert(caller, (n, until));
@@ -7472,6 +7483,7 @@ impl WitnessRuntime {
                 {
                     if rec.prover == us
                         && rec.status == JOB_STATUS_LOCKED
+                        && !kept_through_pause(pin.job_id)
                         && self.drive_recovered(pin.job_id)
                     {
                         tracing::info!(
@@ -7530,7 +7542,13 @@ impl WitnessRuntime {
                 continue;
             };
             if rec.prover == us && rec.status == JOB_STATUS_LOCKED && pin.prover == us {
-                if self.drive_recovered(pin.job_id) {
+                if kept_through_pause(pin.job_id) {
+                    tracing::debug!(
+                        "witness lock {}: kept through the pause after its failure; driven again \
+                         after the lift",
+                        short(pin.job_id)
+                    );
+                } else if self.drive_recovered(pin.job_id) {
                     tracing::info!(
                         "witness lock {}: held, found by the store pass; re-driving",
                         short(pin.job_id)
@@ -8251,6 +8269,13 @@ fn refused_before_start(e: &anyhow::Error) -> bool {
     refused_for_memory_before_start(e)
         || e.downcast_ref::<zkminer_prover_protocol::types::ProofDeadlineReached>()
             .is_some_and(|d| d.before_start)
+}
+
+/// A lock kept through a pause after its lifecycle failed (`run::is_pause_kept`): the brain drives
+/// it again after the lift. Driven by the store pass meanwhile, it ran the proof that had failed
+/// again every five minutes, while the fulfil could not land until the lift anyway.
+fn kept_through_pause(job_id: B256) -> bool {
+    run::is_pause_kept(job_id)
 }
 
 /// A dispatch that ended before it chose any card (`used`: none), with none of the typed refusals
@@ -9578,6 +9603,30 @@ mod tests {
         rt.shutdown();
         assert!(!rt.drive_recovered(B256::repeat_byte(0x61)));
         assert!(rt.owned_jobs().is_empty());
+    }
+
+    /// A lock counts once against its caller however often it is driven again after its failure
+    /// (kept through a pause or an unreadable lock state, re-driven every store pass): one lock alone
+    /// took its caller to the limit. And the store pass leaves a lock kept through a pause to the
+    /// brain, which drives it after the lift.
+    #[tokio::test]
+    async fn a_lock_driven_again_after_its_failure_counts_once() {
+        let (rt, _s) = test_runtime(true).await;
+        let c = Address::repeat_byte(0xc7);
+        for _ in 0..3 {
+            rt.record_post_lock_failure(B256::repeat_byte(0x71), c, &gpu_failure("gpu0"))
+                .await;
+        }
+        assert_eq!(rt.caller_post_lock_failures_now(c).await, 1);
+        rt.record_post_lock_failure(B256::repeat_byte(0x72), c, &gpu_failure("gpu0"))
+            .await;
+        assert_eq!(rt.caller_post_lock_failures_now(c).await, 2, "another lock");
+        let src = include_str!("runtime.rs");
+        let pass = &src[src
+            .find("    async fn store_pass(self: &Arc<Self>) {")
+            .unwrap()..];
+        let pass = &pass[..pass.find("\n    }\n").unwrap()];
+        assert_eq!(pass.matches("kept_through_pause(pin.job_id)").count(), 2);
     }
 
     /// An expired rate is paged once, then at most hourly, however many jobs ask on however many
