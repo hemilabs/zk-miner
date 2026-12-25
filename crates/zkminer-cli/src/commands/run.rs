@@ -33,6 +33,8 @@ mod pq;
 mod pq_share;
 // The Keccak STARK ids' claim gate, pricing and time reserve.
 mod pq_gate;
+// The inline fulfil: what the miner checks itself before it publishes a proof.
+mod fulfil;
 
 /// The collateral cap: what one job, the unsettled jobs of one program or submitter, and every lock
 /// held here together, may lock.
@@ -17529,9 +17531,11 @@ async fn process_job_lifecycle(
             Err(e) => e,
         };
         use zkminer_chain::revert::{FulfilClass, FulfilFailure};
+        // A fulfil of ours may still be pending (broadcast, not seen mined). Not so after a mined
+        // revert: nothing is out then, and the next round is a new transaction that pays again.
         let published_unconfirmed = e
             .downcast_ref::<FulfilFailure>()
-            .is_some_and(|f| f.published && f.class == FulfilClass::Unknown);
+            .is_some_and(FulfilFailure::pending_unconfirmed);
         let (class, name, reason) = match e.downcast_ref::<FulfilFailure>() {
             // A typed reason can quote an RPC's error too (a DA-held fulfil whose replacement
             // failed), and it goes to the log and the job's note.
@@ -17616,6 +17620,16 @@ async fn process_job_lifecycle(
                         short_id(job_id)
                     ),
                 }
+            }
+            // The chain client's own hold after this lock's fulfil was mined and reverted (it has
+            // paged): no protocol state stops the clock, so the release point is where it ends
+            // unless the reason is read first.
+            FulfilClass::Keep if name == zkminer_chain::jobs::MINED_REVERT_HOLD_NAME => {
+                tracing::warn!(
+                    "HOLD: {} fulfil not sent again ({reason}) — keeping the lock until its \
+                     release point",
+                    short_id(job_id)
+                )
             }
             FulfilClass::Keep => tracing::warn!(
                 "KEEP: {} fulfil held ({reason}) — keeping the lock; the clock is credited while the \

@@ -1374,6 +1374,14 @@ Worth knowing:
   cutoff (a release penalty each) after its learned rate had refused them: the card is proving
   slower than benchmarked (a VRAM spill, heat, a smaller shard size). For the next 6 hours claims
   for it are sized on the learned rate; re-run `zkminer benchmark` once the cause is fixed.
+  `PAGE: FULFIL-REVERTED` names a lock whose fulfil was mined and reverted, and so were the two
+  sent after it, with nothing the miner could act on: the RPC returned no reason for the revert, or
+  the reason was the verifier's refusal while the Registry's state could not be read. A mined
+  revert leaves nothing pending, so each further send is a new transaction that pays its gas;
+  the miner sends no fourth. It keeps the lock, reads the reason again every 30 seconds and acts
+  on one it can read, and otherwise releases the lock at its release point (the release
+  penalty, 5% by default). Check that the endpoint answers `eth_call` at a recent block and
+  returns revert data. The count is kept in memory: a restart allows the lock three more.
 - **After a slash the miner stops claiming until you say so.** `PAGE: SLASHED` says a lock of
   this prover was slashed (the on-chain `jobsSlashed` rose, the staking contract's `StakeReduced`
   event marked a reduction as a slash, a lock ended past its deadline with no release of ours on

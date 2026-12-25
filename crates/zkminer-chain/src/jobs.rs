@@ -52,6 +52,75 @@ pub const RELEASE_LADDER_SECS: u64 =
 /// `FulfilFailure::error_name` of a fulfil held by a governance state (nothing was sent).
 pub const GOVERNANCE_HOLD_NAME: &str = "GovernanceHold";
 
+/// `FulfilFailure::error_name` of a fulfil held UNSENT because this lock's fulfil was mined and
+/// reverted and the sends allowed on no evidence are spent (see [`MAX_BLIND_FULFIL_RESENDS`]): keep
+/// the lock and call the fulfil again later.
+pub const MINED_REVERT_HOLD_NAME: &str = "MinedRevertHold";
+
+/// How many more fulfil transactions one lock may send on no evidence after one of its fulfils was
+/// MINED and reverted: after a revert whose reason could not be read (the replay gave no revert
+/// data, or a reason this miner does not know), after the verifier's refusal (`VerifierCallFailed`,
+/// which a second send does not cure by itself) and after a gas shortfall the bumps did not cure.
+///
+/// A mined revert has spent its nonce and its gas and leaves nothing pending, so each such send is
+/// a NEW transaction that pays again. Unbounded, a fulfil that reverted every time was paid for
+/// about once a block for as long as the lock's window stayed open (up to 7 days). Two covers a
+/// revert whose cause has passed (a pause that raced the send, a fact staged again) and one more.
+/// Past them the fulfil is held unsent: every call reads the reason and the lock again, and the
+/// lifecycle releases the lock at its release point.
+pub const MAX_BLIND_FULFIL_RESENDS: u32 = 2;
+
+/// How long a lock's [`FulfilReverts`] are kept after they were last touched: past the longest
+/// fulfilment window (7 days), so an entry never outlives its lock by much and never ends early.
+const FULFIL_REVERTS_KEPT: Duration = Duration::from_secs(8 * 24 * 3600);
+
+/// What the client remembers of a lock whose fulfil was mined without settling it, for as long as
+/// this process drives the lock (in memory: a restart starts the count again).
+#[derive(Debug, Clone)]
+pub(crate) struct FulfilReverts {
+    /// The lock these belong to (the claim receipt's block): a later lock of the same job has its
+    /// own.
+    lock_block: Option<u64>,
+    /// Sends made on no evidence after a mined revert, over the lock's life.
+    blind_sends: u32,
+    /// Whether the hold was paged (once per lock).
+    paged: bool,
+    /// The last mined revert, while sending again would be a guess. `None` once a revert said by
+    /// itself what to do (a temporary protocol state: keep the lock, send after the lift).
+    last: Option<LastRevert>,
+    touched: std::time::Instant,
+}
+
+/// A fulfil transaction that was mined without settling its job.
+#[derive(Debug, Clone)]
+struct LastRevert {
+    /// keccak256 of the calldata that was mined: another proof's fulfil is not judged by it.
+    calldata: B256,
+    tx: B256,
+    /// The gas limit it carried.
+    gas: u64,
+    /// The block to replay it at while its reason is still to be read; `None` once one was read
+    /// (`class` is its class), or when there is none to read.
+    replay_at: Option<u64>,
+    class: FulfilClass,
+    name: String,
+    reason: String,
+}
+
+/// What a mined revert of the lock's fulfil means for the next send (see
+/// [`ChainClient::reverted_fulfil_gate`]).
+enum RevertGate {
+    /// Nothing stands in the way.
+    Clear,
+    /// Sending again is a guess, and the lock has a turn left for one. With a gas limit when the
+    /// last one fell short: the least worth sending.
+    Blind(Option<u64>),
+    /// The job is Fulfilled by this key.
+    Settled,
+    /// Nothing is sent: the reason read now, the lock found gone, or the hold.
+    Fail(FulfilFailure),
+}
+
 /// A governance state that KEEPS a lock (see [`ChainClient::governance_hold`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GovernanceHold {
@@ -2355,6 +2424,46 @@ impl ChainClient {
         lock_block: Option<u64>,
         da: Option<&FulfilDa>,
     ) -> Result<()> {
+        let out = self
+            .fulfill_send(
+                job_id,
+                call,
+                public_values,
+                proof_bytes,
+                budget,
+                lock_block,
+                da,
+            )
+            .await;
+        // A settled job, or a lock that is gone, has no further fulfil to bound.
+        let ended = match &out {
+            Ok(()) => true,
+            Err(e) => e
+                .downcast_ref::<FulfilFailure>()
+                .is_some_and(|f| f.class == FulfilClass::Stale),
+        };
+        if ended {
+            self.fulfil_reverts().remove(&job_id);
+        }
+        out
+    }
+
+    /// [`Self::fulfill_inner`]'s send loop.
+    ///
+    /// A fulfil that is MINED and reverts leaves nothing pending, so the next call is a new
+    /// transaction. Before one is sent after such a revert, [`Self::reverted_fulfil_gate`] reads
+    /// its reason again and bounds the sends made without one ([`MAX_BLIND_FULFIL_RESENDS`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn fulfill_send(
+        &self,
+        job_id: B256,
+        call: FulfilCall,
+        public_values: Bytes,
+        proof_bytes: Bytes,
+        budget: Option<Duration>,
+        lock_block: Option<u64>,
+        da: Option<&FulfilDa>,
+    ) -> Result<()> {
         const MAX_ATTEMPTS: u32 = MAX_TX_ATTEMPTS;
         const MAX_GAS_BUMPS: u64 = 3;
         let what = call.name();
@@ -2372,6 +2481,7 @@ impl ChainClient {
                 error_name,
                 reason,
                 published,
+                mined_revert: false,
             }
             .into()
         };
@@ -2412,6 +2522,32 @@ impl ChainClient {
                 was_published,
             ));
         }
+        // The exact calldata of the entry point used: what is sent, replayed, and sized for gas
+        // (the hashed form leaves `inputData` out, so its gas formula input is smaller).
+        let calldata = call.calldata(job_id, &public_values, &proof_bytes);
+        let calldata_len = calldata.len();
+        let mut extra_gas: u64 = 0;
+        let mut gas_bumps: u64 = 0;
+        // After a mined revert of this lock's fulfil: read its reason again, and send on a guess
+        // only while the lock has a turn left for one. A stashed nonce means a transaction of ours
+        // is still out: resuming it re-publishes that one, it is not another send. A hold touches
+        // no nonce.
+        let mut gas_floor: u64 = 0;
+        let mut blind_send = false;
+        if !self.has_abandoned_nonce(job_id) {
+            match self
+                .reverted_fulfil_gate(job_id, lock_block, &calldata, what)
+                .await
+            {
+                RevertGate::Clear => {}
+                RevertGate::Blind(gas) => {
+                    blind_send = true;
+                    gas_floor = gas.unwrap_or(0);
+                }
+                RevertGate::Settled => return Ok(()),
+                RevertGate::Fail(f) => return Err(f.into()),
+            }
+        }
         // The DA throttle rules (witness-construction-jobs §5.5), for a hashed fulfil sent with them:
         // estimate the exact transaction, then gate a re-send after a replacement, or a large
         // fulfil's first send, on a backlog reading. A hold touches no nonce.
@@ -2431,7 +2567,7 @@ impl ChainClient {
                         let tx = crate::da::conservative_fulfil_tx(
                             self.chain_id,
                             self.hemi_prove,
-                            call.calldata(job_id, &public_values, &proof_bytes),
+                            calldata.clone(),
                         );
                         let bound = crate::da::da_bytes_upper_bound(tx.len());
                         tracing::warn!(
@@ -2510,12 +2646,6 @@ impl ChainClient {
             .await
             .ok()
             .map(|b| b.min(U256::from(u128::MAX)).to::<u128>());
-        // The exact calldata of the entry point used: what is sent, replayed, and sized for gas
-        // (the hashed form leaves `inputData` out, so its gas formula input is smaller).
-        let calldata = call.calldata(job_id, &public_values, &proof_bytes);
-        let calldata_len = calldata.len();
-        let mut extra_gas: u64 = 0;
-        let mut gas_bumps: u64 = 0;
 
         let mut attempt: u32 = 0;
         while attempt < MAX_ATTEMPTS {
@@ -2632,6 +2762,7 @@ impl ChainClient {
                     calldata_len,
                     public_values.len(),
                 ))
+                .max(gas_floor)
                 .saturating_add(extra_gas);
 
             let mut bid: Option<(u128, u128, u128)> = None;
@@ -2725,6 +2856,11 @@ impl ChainClient {
                     published = true;
                     if let Some((t, m, seed)) = bid {
                         self.note_broadcast_fee(nonce, t, m, seed);
+                    }
+                    // A send on a guess after a mined revert is one of the lock's few: counted
+                    // when the node takes it (a round that sends nothing spends none).
+                    if std::mem::take(&mut blind_send) {
+                        self.note_blind_fulfil_send(job_id);
                     }
                     // The DA rules track each accepted hashed fulfil from its first acceptance's
                     // head (re-publishes at the same nonce keep it).
@@ -2944,43 +3080,38 @@ impl ChainClient {
                                 return Ok(());
                             }
                         }
-                        return Err(fail(
-                            FulfilClass::Unknown,
-                            String::new(),
-                            format!(
-                                "{what} {tx_hash:?} mined but emitted no JobFulfilled for {job_id}"
-                            ),
-                            true,
-                        ));
+                        // Mined, and the job is not settled: nothing is pending and there is no
+                        // revert to read. Sending again is a guess, like after an unread revert.
+                        let reason = format!(
+                            "{what} {tx_hash:?} mined but emitted no JobFulfilled for {job_id}"
+                        );
+                        self.note_fulfil_revert(
+                            job_id,
+                            lock_block,
+                            LastRevert {
+                                calldata: alloy::primitives::keccak256(&calldata),
+                                tx: tx_hash,
+                                gas,
+                                replay_at: None,
+                                class: FulfilClass::Unknown,
+                                name: String::new(),
+                                reason: reason.clone(),
+                            },
+                        );
+                        return Err(FulfilFailure {
+                            class: FulfilClass::Unknown,
+                            error_name: String::new(),
+                            reason,
+                            published: true,
+                            mined_revert: true,
+                        }
+                        .into());
                     }
                     // A mined revert: replay the identical call (same gas) at its block for the
                     // reason — the calldata is already public, so the replay exposes nothing new.
-                    let sim =
-                        alloy::contract::CallBuilder::new_raw(&*self.provider, calldata.clone())
-                            .to(self.hemi_prove)
-                            .from(self.address)
-                            .gas(gas)
-                            .block(BlockId::number(receipt_block))
-                            .call()
-                            .await;
-                    let (class, name, reason) = match &sim {
-                        Err(e) => match crate::revert::revert_data_of(e) {
-                            Some(data) => {
-                                let d = crate::revert::decode(&data);
-                                (crate::revert::classify_fulfil(&d), d.name(), d.name())
-                            }
-                            None => (
-                                FulfilClass::Unknown,
-                                String::new(),
-                                "mined revert; replay gave no revert data".to_string(),
-                            ),
-                        },
-                        Ok(_) => (
-                            FulfilClass::Unknown,
-                            String::new(),
-                            format!("{what} {tx_hash:?} reverted but replays cleanly at block {receipt_block}"),
-                        ),
-                    };
+                    let (class, name, reason) = self
+                        .replay_reverted_fulfil(&calldata, gas, receipt_block, what, tx_hash)
+                        .await;
                     if class == FulfilClass::Gas && gas_bumps < MAX_GAS_BUMPS {
                         gas_bumps += 1;
                         extra_gas += FULFIL_GAS_BUMP;
@@ -2992,7 +3123,30 @@ impl ChainClient {
                         published = false;
                         continue;
                     }
-                    return Err(fail(class, name, format!("mined revert: {reason}"), true));
+                    // Remembered for the next call, which would be a NEW transaction: a temporary
+                    // protocol state says by itself what to do (keep the lock, send after the
+                    // lift); after anything else a further send is a guess.
+                    self.note_fulfil_revert(
+                        job_id,
+                        lock_block,
+                        LastRevert {
+                            calldata: alloy::primitives::keccak256(&calldata),
+                            tx: tx_hash,
+                            gas,
+                            replay_at: (class == FulfilClass::Unknown).then_some(receipt_block),
+                            class,
+                            name: name.clone(),
+                            reason: reason.clone(),
+                        },
+                    );
+                    return Err(FulfilFailure {
+                        class,
+                        error_name: name,
+                        reason: format!("mined revert: {reason}"),
+                        published: true,
+                        mined_revert: true,
+                    }
+                    .into());
                 }
                 None => {
                     tracing::warn!(
@@ -3120,6 +3274,229 @@ impl ChainClient {
             .await;
         }
         None
+    }
+
+    /// Replay a fulfil that was mined and reverted — the identical call with its gas limit, at its
+    /// block — for the reason. `Unknown` when it gives nothing to act on: no revert data (a
+    /// transport error, a replica without the block, a provider that strips it), a clean replay, or
+    /// a reason this miner does not know.
+    async fn replay_reverted_fulfil(
+        &self,
+        calldata: &Bytes,
+        gas: u64,
+        block: u64,
+        what: &str,
+        tx_hash: B256,
+    ) -> (FulfilClass, String, String) {
+        let sim = alloy::contract::CallBuilder::new_raw(&*self.provider, calldata.clone())
+            .to(self.hemi_prove)
+            .from(self.address)
+            .gas(gas)
+            .block(BlockId::number(block))
+            .call()
+            .await;
+        match &sim {
+            Err(e) => match crate::revert::revert_data_of(e) {
+                Some(data) => {
+                    let d = crate::revert::decode(&data);
+                    (crate::revert::classify_fulfil(&d), d.name(), d.name())
+                }
+                None => (
+                    FulfilClass::Unknown,
+                    String::new(),
+                    "mined revert; replay gave no revert data".to_string(),
+                ),
+            },
+            Ok(_) => (
+                FulfilClass::Unknown,
+                String::new(),
+                format!("{what} {tx_hash:?} reverted but replays cleanly at block {block}"),
+            ),
+        }
+    }
+
+    /// Remember that a fulfil of `job_id`'s lock was mined without settling it. A temporary
+    /// protocol state (`Keep`) says by itself what to do, so nothing is held against the next
+    /// send; after anything else it is a guess (see [`Self::reverted_fulfil_gate`]).
+    fn note_fulfil_revert(&self, job_id: B256, lock_block: Option<u64>, last: LastRevert) {
+        let now = std::time::Instant::now();
+        let mut all = self.fulfil_reverts();
+        all.retain(|_, r| now.saturating_duration_since(r.touched) < FULFIL_REVERTS_KEPT);
+        let entry = all.entry(job_id).or_insert(FulfilReverts {
+            lock_block,
+            blind_sends: 0,
+            paged: false,
+            last: None,
+            touched: now,
+        });
+        if entry.lock_block != lock_block {
+            *entry = FulfilReverts {
+                lock_block,
+                blind_sends: 0,
+                paged: false,
+                last: None,
+                touched: now,
+            };
+        }
+        entry.touched = now;
+        entry.last = (last.class != FulfilClass::Keep).then_some(last);
+    }
+
+    /// Count one send made on a guess after a mined revert of `job_id`'s fulfil.
+    fn note_blind_fulfil_send(&self, job_id: B256) {
+        if let Some(r) = self.fulfil_reverts().get_mut(&job_id) {
+            r.blind_sends = r.blind_sends.saturating_add(1);
+            r.touched = std::time::Instant::now();
+        }
+    }
+
+    /// Before a fulfil of `job_id` is sent with nothing of ours pending: whether an earlier one of
+    /// this lock was mined and reverted, and what that means for this send.
+    ///
+    /// - The reason of a revert that gave none is read again first (the same replay, at the
+    ///   revert's block). One that reads now is returned as that revert's typed failure, unsent,
+    ///   for the lifecycle to act on as if the first replay had given it.
+    /// - While none can be read, or it is one a second send does not cure by itself (the
+    ///   verifier's refusal, a gas shortfall the bumps did not cure), sending again is a guess: the
+    ///   lock has [`MAX_BLIND_FULFIL_RESENDS`] of those.
+    /// - Past them nothing is sent. The lock is read, so a job settled meanwhile or a lock that is
+    ///   gone ends the loop; otherwise the failure is the verifier's refusal again (the lifecycle
+    ///   releases as soon as it can read that no governance state explains it), or a `Keep` named
+    ///   [`MINED_REVERT_HOLD_NAME`]. Paged once per lock.
+    async fn reverted_fulfil_gate(
+        &self,
+        job_id: B256,
+        lock_block: Option<u64>,
+        calldata: &Bytes,
+        what: &str,
+    ) -> RevertGate {
+        let calldata_hash = alloy::primitives::keccak256(calldata);
+        let mut last = {
+            let mut all = self.fulfil_reverts();
+            let Some(r) = all.get_mut(&job_id) else {
+                return RevertGate::Clear;
+            };
+            if r.lock_block != lock_block {
+                // A later lock of the same job: the last one's reverts are not its own.
+                all.remove(&job_id);
+                return RevertGate::Clear;
+            }
+            if r.last.as_ref().is_some_and(|l| l.calldata != calldata_hash) {
+                // Another proof's fulfil: what the old one reverted on says nothing of it. (The
+                // sends already counted stay counted.)
+                r.last = None;
+            }
+            match r.last.clone() {
+                Some(l) => l,
+                None => return RevertGate::Clear,
+            }
+        };
+        if let Some(block) = last.replay_at {
+            let (class, name, reason) = self
+                .replay_reverted_fulfil(calldata, last.gas, block, what, last.tx)
+                .await;
+            last.reason = reason.clone();
+            if class != FulfilClass::Unknown {
+                last.replay_at = None;
+                last.class = class;
+                last.name = name.clone();
+            }
+            if let Some(r) = self.fulfil_reverts().get_mut(&job_id) {
+                // (A `Keep` says what to do by itself: nothing is held against the next send.)
+                r.last = (class != FulfilClass::Keep).then(|| last.clone());
+            }
+            // A gas shortfall is answered by a send with more gas, below; every other reason
+            // read now goes to the lifecycle, unsent.
+            if !matches!(class, FulfilClass::Unknown | FulfilClass::Gas) {
+                tracing::info!(
+                    "{what} for {job_id}: the reason of the mined revert {:?} reads {reason} now — \
+                     not sending again on it",
+                    last.tx
+                );
+                return RevertGate::Fail(FulfilFailure {
+                    class,
+                    error_name: name,
+                    reason: format!("mined revert: {reason}"),
+                    published: true,
+                    mined_revert: true,
+                });
+            }
+        }
+        let blind_sends = self
+            .fulfil_reverts()
+            .get(&job_id)
+            .map_or(0, |r| r.blind_sends);
+        if blind_sends < MAX_BLIND_FULFIL_RESENDS {
+            tracing::warn!(
+                "{what} for {job_id}: an earlier fulfil of this lock was mined and reverted ({}); \
+                 sending again ({} of {MAX_BLIND_FULFIL_RESENDS} sends allowed without a reason \
+                 to)",
+                last.reason,
+                blind_sends + 1
+            );
+            // After a gas shortfall the next send is only worth making with more than fell short.
+            return RevertGate::Blind(
+                (last.class == FulfilClass::Gas).then(|| last.gas.saturating_add(FULFIL_GAS_BUMP)),
+            );
+        }
+        // Held from here on. The lock is still read, so a job settled meanwhile or a lock that is
+        // gone ends the loop instead of holding to the release point for nothing.
+        if let Ok((rec, _)) = self.read_job_record(job_id, lock_block).await {
+            if rec.status == JOB_STATUS_FULFILLED && rec.prover == self.address {
+                return RevertGate::Settled;
+            }
+            if rec.status != JOB_STATUS_LOCKED || rec.prover != self.address {
+                return RevertGate::Fail(FulfilFailure {
+                    class: FulfilClass::Stale,
+                    error_name: String::new(),
+                    reason: format!(
+                        "job is no longer Locked by us (status {}, prover {}) while its fulfil \
+                         was held after a mined revert",
+                        rec.status, rec.prover
+                    ),
+                    published: true,
+                    mined_revert: true,
+                });
+            }
+        }
+        let page = self
+            .fulfil_reverts()
+            .get_mut(&job_id)
+            .is_some_and(|r| !std::mem::replace(&mut r.paged, true));
+        if page {
+            tracing::error!(
+                "PAGE: FULFIL-REVERTED — the fulfil of {job_id} was mined and reverted, and so \
+                 were the {blind_sends} sent after it (last: {:?}, {}). It is NOT sent again: \
+                 each one is a new transaction that pays its gas. The lock is kept and is \
+                 released at its release point; the reason is read again every round, and one \
+                 that can be read is acted on. Check the RPC endpoint: it must answer eth_call at \
+                 a recent block (the replay of the revert, the Registry's state) and return \
+                 revert data",
+                last.tx,
+                last.reason
+            );
+        }
+        let held = format!(
+            "mined revert: {} — not sent again after {blind_sends} more send(s) reverted too",
+            last.reason
+        );
+        RevertGate::Fail(if last.class == FulfilClass::VerifierFailed {
+            FulfilFailure {
+                class: FulfilClass::VerifierFailed,
+                error_name: last.name,
+                reason: held,
+                published: true,
+                mined_revert: true,
+            }
+        } else {
+            FulfilFailure {
+                class: FulfilClass::Keep,
+                error_name: MINED_REVERT_HOLD_NAME.to_string(),
+                reason: held,
+                published: true,
+                mined_revert: true,
+            }
+        })
     }
 
     /// After a fulfil gives up: if anything was broadcast at `nonce`, STASH it for this job (it may
@@ -3596,6 +3973,7 @@ impl ChainClient {
                         ),
                         error_name,
                         published: true,
+                        mined_revert: true,
                     }
                     .into());
                 }

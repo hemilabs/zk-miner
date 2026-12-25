@@ -104,6 +104,14 @@ pub struct ChainClient {
     /// §5.5): each accepted fulfil's estimated DA bytes and first-acceptance head, and the large
     /// fulfils replaced by a self-transfer awaiting a re-send. Shared across clones.
     da_book: Arc<std::sync::Mutex<crate::da::DaSendBook>>,
+    /// Locks whose fulfil was mined without settling them (keyed by jobId): what bounds the sends
+    /// made after such a revert (see [`crate::jobs::MAX_BLIND_FULFIL_RESENDS`]). Shared across
+    /// clones.
+    fulfil_reverts: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<alloy::primitives::B256, crate::jobs::FulfilReverts>,
+        >,
+    >,
     /// Short-TTL cache of ProgramRegistry metadata keyed by programId. Shared across clones.
     pub(crate) program_info_cache: Arc<std::sync::Mutex<ProgramInfoCache>>,
     /// Counts every JSON-RPC request sent to the endpoint (total + rolling minute).
@@ -737,6 +745,7 @@ impl ChainClient {
             nonce_mgr: Arc::new(crate::nonce::NonceManager::new()),
             abandoned_fulfill_nonces: Arc::new(std::sync::Mutex::new(Default::default())),
             da_book: Arc::new(std::sync::Mutex::new(Default::default())),
+            fulfil_reverts: Arc::new(std::sync::Mutex::new(Default::default())),
             rpc_meter,
             spend: Arc::new(std::sync::Mutex::new(Default::default())),
         })
@@ -1697,6 +1706,19 @@ impl ChainClient {
     /// `.await`.
     pub fn da_book(&self) -> std::sync::MutexGuard<'_, crate::da::DaSendBook> {
         self.da_book.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// This key's mined fulfil reverts by job (see [`crate::jobs::FulfilReverts`]). Never hold
+    /// the guard across an `.await`.
+    pub(crate) fn fulfil_reverts(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<alloy::primitives::B256, crate::jobs::FulfilReverts>,
+    > {
+        self.fulfil_reverts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// Whether `nonce` is the highest nonce this process has handed out: no transaction of ours can

@@ -253,6 +253,24 @@ pub struct FulfilFailure {
     /// mempool or a tx mined. A release after a published, unbound seal reopens the job for anyone to
     /// settle with our proof, so the lifecycle weighs this before releasing.
     pub published: bool,
+    /// True when what stands behind this failure is a transaction of the lock (its fulfil, or its
+    /// release) that was MINED without doing its work (a revert), not a send that is only
+    /// unconfirmed. Such a transaction has spent its nonce and its gas and nothing of ours is
+    /// pending: calling the fulfil again does not re-publish a pooled transaction at a higher fee,
+    /// it sends a NEW one, which pays again. So the caller waits its ordinary retry interval, and
+    /// never resumes at once as it does for a published, unconfirmed send (see
+    /// [`Self::pending_unconfirmed`]).
+    pub mined_revert: bool,
+}
+
+impl FulfilFailure {
+    /// Whether a fulfil transaction of ours may still be PENDING: it was broadcast, nothing shows
+    /// it mined, and no revert was decoded. The next call resumes its nonce (a same-nonce
+    /// re-publish with both fees raised), so the caller may call again at once. False after a mined
+    /// revert, where the next call would be a new transaction.
+    pub fn pending_unconfirmed(&self) -> bool {
+        self.published && !self.mined_revert && self.class == FulfilClass::Unknown
+    }
 }
 
 impl std::fmt::Display for FulfilFailure {
@@ -414,6 +432,7 @@ mod tests {
             error_name: "EnforcedPause".into(),
             reason: "EnforcedPause".into(),
             published: true,
+            mined_revert: false,
         }
         .into();
         assert_eq!(
@@ -423,6 +442,33 @@ mod tests {
         // A context-wrapped typed failure still downcasts (anyhow keeps the source chain).
         let wrapped = e.context("fulfil step");
         assert!(wrapped.downcast_ref::<FulfilFailure>().is_some());
+    }
+
+    /// Only a fulfil that was broadcast and is not known mined may be resumed at once: after a
+    /// mined revert nothing is pending, and the next call is a new transaction.
+    #[test]
+    fn a_mined_revert_is_not_a_pending_send() {
+        let f = |class, published, mined_revert| FulfilFailure {
+            class,
+            error_name: String::new(),
+            reason: String::new(),
+            published,
+            mined_revert,
+        };
+        assert!(f(FulfilClass::Unknown, true, false).pending_unconfirmed());
+        assert!(!f(FulfilClass::Unknown, true, true).pending_unconfirmed());
+        assert!(!f(FulfilClass::Unknown, false, false).pending_unconfirmed());
+        // A typed reason is acted on by its class, whatever is pending.
+        for class in [
+            FulfilClass::ProofDefect,
+            FulfilClass::VerifierFailed,
+            FulfilClass::Keep,
+            FulfilClass::Gas,
+            FulfilClass::Stale,
+            FulfilClass::Late,
+        ] {
+            assert!(!f(class, true, false).pending_unconfirmed(), "{class:?}");
+        }
     }
 
     #[test]
