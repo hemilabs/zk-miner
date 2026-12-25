@@ -2486,11 +2486,16 @@ fn prove_reporting_segments(
     });
     report_stage(zkminer_prover_protocol::ProveStage::Execute, 0, 0);
     // The guest's memory goes to this worker's segment directory masked (`segments`), never in the
-    // plain files risc0 writes; risc0's default only where there is no directory.
-    let mut session = match segments::dir() {
-        Some(dir) => segments::execute_masked(env, elf, dir)?,
-        None => risc0_zkvm::ExecutorImpl::from_elf(env, elf)?.run()?,
+    // plain files risc0 writes; where there is no directory, to one of its own in the temp
+    // directory, kept until the session is proven.
+    let fallback = match segments::dir() {
+        Some(_) => None,
+        None => Some(segments::TempSegmentDir::new()?),
     };
+    let dir = segments::dir()
+        .or(fallback.as_ref().map(segments::TempSegmentDir::path))
+        .expect("a segment directory or its fallback");
+    let mut session = segments::execute_masked(env, elf, dir)?;
     let total = u32::try_from(session.segments.len()).unwrap_or(u32::MAX);
     report_stage(zkminer_prover_protocol::ProveStage::Prove, 0, total);
     session.add_hook(SegmentProgress { total });

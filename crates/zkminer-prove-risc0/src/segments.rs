@@ -348,6 +348,43 @@ pub fn execute_masked(
         .run_with_callback(|segment| store_masked(segment, dir))
 }
 
+/// Where this worker has no segment directory ([`dir`] is `None`: it could not be made): a fresh
+/// one under the temp directory, removed when dropped, so the segments are still written masked
+/// ([`execute_masked`]) and never in risc0's plain files. Kept until the session is proven: its
+/// segments are read from it.
+pub struct TempSegmentDir(PathBuf);
+
+impl TempSegmentDir {
+    pub fn new() -> std::io::Result<Self> {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    fn new_in(base: &Path) -> std::io::Result<Self> {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let dir = base.join(format!(
+            "zkminer-segments-{}-{nanos}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // Made, never taken over: a name already there is refused.
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempSegmentDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Refuses to start a proof while this worker's segment filesystem has less than
 /// [`MIN_FREE_BYTES`] free: the proof would fill it part-way through its execution. The error is an
 /// `ENOSPC` [`std::io::Error`], which the prove path reports as this host's failure, not the job's.
@@ -682,6 +719,33 @@ fn start_time(_pid: u32) -> Option<u64> {
 #[cfg(test)]
 mod masked_tests {
     use super::*;
+
+    /// With no segment directory the segments still go masked, to a directory of their own that
+    /// is removed after; the inline prove path never takes risc0's plain `run()`.
+    #[test]
+    fn without_a_segment_directory_the_segments_are_still_masked() {
+        let _serial = crate::serial_guest_execution();
+        let base = tempfile::tempdir().unwrap();
+        let temp = TempSegmentDir::new_in(base.path()).unwrap();
+        let mut env = risc0_zkvm::ExecutorEnv::builder();
+        env.write_slice(&2000u32.to_le_bytes())
+            .segment_limit_po2(16);
+        let session =
+            execute_masked(env.build().unwrap(), crate::FIBONACCI_ELF, temp.path()).unwrap();
+        assert!(!session.segments.is_empty());
+        for e in std::fs::read_dir(temp.path()).unwrap() {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            assert!(name.ends_with(&format!(".{MASKED_EXT}")), "{name}");
+        }
+        let path = temp.path().to_path_buf();
+        drop(temp);
+        assert!(!path.exists());
+        let main = include_str!("main.rs");
+        let prove = &main[main.find("let fallback = match segments::dir() {").unwrap()..];
+        let prove = &prove[..prove.find("prove_session_to(&session, output)").unwrap()];
+        assert!(!prove.contains(".run()?"), "{prove}");
+        assert!(prove.contains("TempSegmentDir::new()"), "{prove}");
+    }
 
     fn find(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
