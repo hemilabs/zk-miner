@@ -1890,6 +1890,8 @@ impl ChainClient {
         self.nonce_mgr
             .note_broadcast(hole, tip, max_fee, seed_max_fee);
         self.note_signed_send(hole, &signed);
+        // A self-transfer climbs its own ladder should it stay unmined (`rebid_stuck_transfers`).
+        self.nonce_mgr.note_transfer(hole);
         let tx_hash = signed.hash;
         // A fill ABOVE the mined frontier CANNOT mine until every nonce below it does,
         // so waiting for its receipt is a guaranteed 30s burn for an answer we already know.
@@ -1967,6 +1969,15 @@ impl ChainClient {
     /// Stash the abandoned fulfill nonce for `job_id` so `release_job` can displace the
     /// stuck fulfill at the SAME nonce. Called by `fulfill_job` on give-up.
     pub fn stash_abandoned_nonce(&self, job_id: alloy::primitives::B256, nonce: u64) {
+        // A more urgent lock's release took the nonce: it is that release's now, neither this job's
+        // to resume nor a gap to recycle.
+        if self
+            .nonce_mgr
+            .taken_by(nonce)
+            .is_some_and(|by| by != job_id)
+        {
+            return;
+        }
         let displaced = self
             .abandoned_fulfill_nonces
             .lock()
@@ -2002,6 +2013,146 @@ impl ChainClient {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(&job_id)
+    }
+
+    /// Record that `nonce` carries a HELD fulfil of `job` (at its tip limit, or under a base fee its
+    /// max fee cannot reach), whose own release is due at `release_point` (chain unix seconds).
+    pub fn note_nonce_held(
+        &self,
+        nonce: u64,
+        job: alloy::primitives::B256,
+        release_point: Option<u64>,
+    ) {
+        self.nonce_mgr
+            .note_held(nonce, crate::nonce::Held { job, release_point });
+    }
+
+    /// The fulfil at `nonce` is no longer held.
+    pub fn clear_nonce_held(&self, nonce: u64) {
+        self.nonce_mgr.clear_held(nonce);
+    }
+
+    /// The job whose release took `nonce` from a held fulfil, if one did.
+    pub fn nonce_taken_by(&self, nonce: u64) -> Option<alloy::primitives::B256> {
+        self.nonce_mgr.taken_by(nonce)
+    }
+
+    /// The nonce the release of `job`, out at `nonce` and unconfirmed, takes instead: the mined
+    /// frontier, when it is below `nonce` and carries another lock's HELD fulfil whose own release
+    /// point is later than this lock's (`release_point`, chain unix seconds). A sender's transactions
+    /// mine in nonce order, so whatever this release bids it waits behind that fulfil, which (held)
+    /// is not climbing and would be displaced only by its own release, at its own, later, release
+    /// point: this lock would be slashed first. The lock nearest its cutoff goes first: release points
+    /// sit the same margin before the cutoffs. The release out-bids the held fulfil there (a fulfil
+    /// stops two 12.5% rungs under the fee ceiling, a release may use it all), and the fulfil's own
+    /// loop sees its nonce taken and goes on at a fresh one (its stash, where it waits between
+    /// rounds, is dropped: its next round starts at a fresh nonce too).
+    pub async fn take_held_frontier(
+        &self,
+        job: alloy::primitives::B256,
+        nonce: u64,
+        release_point: u64,
+    ) -> Option<u64> {
+        let mined = self
+            .provider
+            .get_transaction_count(self.address)
+            .await
+            .ok()?;
+        if mined >= nonce {
+            return None;
+        }
+        let held = self.nonce_mgr.held_at(mined)?;
+        if held.job == job || held.release_point.is_some_and(|p| p <= release_point) {
+            return None;
+        }
+        if !self.nonce_mgr.take_held(mined, job) {
+            return None;
+        }
+        {
+            let mut stash = self
+                .abandoned_fulfill_nonces
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if stash.get(&held.job) == Some(&mined) {
+                stash.remove(&held.job);
+            }
+        }
+        tracing::warn!(
+            "the release of {job} at nonce {nonce} waits behind the held fulfil of {} at nonce \
+             {mined}, whose lock's release is due later: the release takes that nonce (the nearest \
+             cutoff goes first), and that fulfil goes on at a fresh nonce",
+            held.job
+        );
+        Some(mined)
+    }
+
+    /// The base fee of the last header read for fees (wei, 0 before the first).
+    pub(crate) fn last_base_fee(&self) -> u128 {
+        self.last_base_fee.load(Ordering::Relaxed) as u128
+    }
+
+    /// Raise every self-transfer of ours (a DA filler, a gap fill) still unmined at a nonce below
+    /// `below` a block after it was last sent: it carries nothing, but every later transaction of
+    /// the key waits behind it, and sent once at the going fee it stayed there for as long as blocks
+    /// were full at a higher tip. Each raise is 12.5% over what is out at the going quote, inside the
+    /// fee ceiling (at the ceiling it stays as it is). Returns how many were sent again.
+    pub async fn rebid_stuck_transfers(&self, below: u64) -> usize {
+        /// About a block: a transfer is given one before it is raised.
+        const UNMINED_FOR: std::time::Duration = std::time::Duration::from_secs(14);
+        let Ok(mined) = self.provider.get_transaction_count(self.address).await else {
+            return 0;
+        };
+        let mut raised = 0;
+        for (nonce, at) in self.nonce_mgr.transfers_in(mined, below) {
+            if at.elapsed() < UNMINED_FOR {
+                continue;
+            }
+            match self.rebid_transfer(nonce).await {
+                Ok(true) => raised += 1,
+                Ok(false) => {}
+                Err(e) => tracing::debug!("raising our self-transfer at nonce {nonce}: {e:#}"),
+            }
+        }
+        raised
+    }
+
+    /// One step of a stuck self-transfer's own ladder (see [`Self::rebid_stuck_transfers`]).
+    /// `Ok(false)`: no higher bid fits inside the ceiling.
+    async fn rebid_transfer(&self, nonce: u64) -> Result<bool> {
+        let (base_tip, base_max_fee) = self.base_fees().await;
+        let affordable =
+            crate::jobs::affordable_max_fee(self.eth_balance_for_fees().await, SELF_TRANSFER_GAS);
+        let Some((tip, max_fee, seed_max_fee)) = fill_bid(
+            self.nonce_mgr.fee_floor_state(nonce),
+            base_tip,
+            base_max_fee,
+            self.fee_ceiling,
+            affordable,
+        ) else {
+            return Ok(false);
+        };
+        let tx = alloy::rpc::types::TransactionRequest::default()
+            .to(self.address)
+            .value(alloy::primitives::U256::ZERO)
+            .nonce(nonce)
+            .gas_limit(SELF_TRANSFER_GAS)
+            .max_priority_fee_per_gas(tip)
+            .max_fee_per_gas(max_fee);
+        let sent = {
+            let _guard = self.tx_lock.lock().await;
+            self.sign_and_send(tx).await
+        };
+        let s = sent?.unless_refused()?;
+        tracing::info!(
+            "our self-transfer at nonce {nonce} was still unmined after a block — raised it to \
+             tip={tip} max_fee={max_fee} ({:?})",
+            s.hash
+        );
+        self.nonce_mgr
+            .note_broadcast(nonce, tip, max_fee, seed_max_fee);
+        self.note_signed_send(nonce, &s);
+        self.nonce_mgr.note_transfer(nonce);
+        Ok(true)
     }
 
     // ── The DA nonce rule (witness-construction-jobs §5.5) ──────────────────────────────────
@@ -2248,6 +2399,9 @@ impl ChainClient {
                 self.nonce_mgr
                     .note_broadcast(nonce, tip, max_fee, base_max_fee);
                 self.note_signed_send(nonce, &s);
+                // Sent once at the going fee, it must still climb should blocks fill up at a
+                // higher tip: every later nonce of the key waits behind it.
+                self.nonce_mgr.note_transfer(nonce);
                 tracing::info!(
                     "DA nonce rule: nonce {nonce} sits below other reserved nonces — spent it on a \
                      self-transfer ({:?}) so the large fulfil goes out as the highest pending nonce",

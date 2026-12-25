@@ -842,3 +842,84 @@ async fn a_refused_fill_of_an_unresolved_nonce_keeps_it_out_of_the_reissue_set()
         "an unresolved nonce went into the reissue set after a refused fill"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Held transactions must not block a more urgent one behind them.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Another lock's fulfil is HELD at the mined frontier (at its tip limit, re-published as it is),
+/// and its lock's release point is later than this release's: the release takes that nonce, the
+/// fulfil's stash goes (its next round starts at a fresh nonce) and the nonce reads as taken (its
+/// running loop moves on). Not so for a lock due sooner, for this lock's own fulfil, or when the
+/// frontier is not below the release.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_release_takes_the_nonce_of_a_held_fulfil_whose_lock_is_due_later() {
+    let other = alloy::primitives::B256::repeat_byte(0x0a);
+    let ours = alloy::primitives::B256::repeat_byte(0x0b);
+    let now = zkminer_chain::client::chain_now();
+    // The other lock's fulfil out at 100 (the frontier), our release at 101.
+    let c = client_with(100, 102, 102).await;
+    c.note_broadcast_fee(100, 3_000_000_000, 9_000_000_000, 9_000_000_000);
+    c.stash_abandoned_nonce(other, 100);
+
+    // Its lock is due sooner than ours: it goes first, nothing is taken.
+    c.note_nonce_held(100, other, Some(now - 10));
+    assert_eq!(c.take_held_frontier(ours, 101, now).await, None);
+    // Our own fulfil is our release's to displace through its stash, not this way.
+    c.note_nonce_held(100, ours, Some(now + 3_600));
+    assert_eq!(c.take_held_frontier(ours, 101, now).await, None);
+    // The frontier is not below the release.
+    c.note_nonce_held(100, other, Some(now + 3_600));
+    assert_eq!(c.take_held_frontier(ours, 100, now).await, None);
+
+    assert_eq!(c.take_held_frontier(ours, 101, now).await, Some(100));
+    assert_eq!(c.nonce_taken_by(100), Some(ours));
+    assert!(
+        !c.has_abandoned_nonce(other),
+        "the held fulfil's stash still names the nonce the release took"
+    );
+    // Its lifecycle cannot stash it again: the nonce is the release's now.
+    c.stash_abandoned_nonce(other, 100);
+    assert!(!c.has_abandoned_nonce(other));
+    // Taken once: a second release finds nothing held there.
+    assert_eq!(
+        c.take_held_frontier(alloy::primitives::B256::repeat_byte(0x0c), 101, now)
+            .await,
+        None
+    );
+}
+
+/// A self-transfer of ours (a DA filler) still unmined a block after it was sent is raised over
+/// itself (12.5% at the going quote, inside the ceiling); one that mined is left alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_filler_climbs_its_own_fee_ladder() {
+    let (c, stub) = client_and_stub(100, 100, 100, 100).await;
+    let filler = c.reserve_nonce().await.unwrap();
+    let _fulfil = c.reserve_nonce().await.unwrap();
+    c.fill_reserved_nonce(filler).await.unwrap();
+    assert_eq!(
+        c.rebid_stuck_transfers(102).await,
+        0,
+        "raised before it had a block"
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    assert_eq!(c.rebid_stuck_transfers(102).await, 1);
+    let (first, second) = {
+        use alloy::consensus::Transaction as _;
+        use alloy::eips::eip2718::Decodable2718 as _;
+        let s = stub.lock().unwrap();
+        assert_eq!(s.sent.len(), 2);
+        let tx = |raw: &Vec<u8>| alloy::consensus::TxEnvelope::decode_2718(&mut &raw[..]).unwrap();
+        let (a, b) = (tx(&s.sent[0]), tx(&s.sent[1]));
+        assert_eq!((a.nonce(), b.nonce()), (filler, filler));
+        (
+            a.max_priority_fee_per_gas().unwrap(),
+            b.max_priority_fee_per_gas().unwrap(),
+        )
+    };
+    assert!(second >= first + first / 8, "{first} -> {second}");
+    // Mined: nothing to raise.
+    stub.lock().unwrap().mined = 101;
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    assert_eq!(c.rebid_stuck_transfers(102).await, 0);
+}

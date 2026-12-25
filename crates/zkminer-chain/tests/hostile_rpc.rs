@@ -538,6 +538,52 @@ async fn a_fulfil_never_bids_a_tip_over_the_ceiling() {
     assert_tips_within(&stub, client.fee_ceiling / 9 * 8 / 9 * 8);
 }
 
+/// A fulfil that reaches its tip limit is from then on only re-published as it is (its tip cannot
+/// rise, so no replacement can raise its max fee either): it goes out there with the max fee raised
+/// to half of what the balance admits, so a base fee still rising does not strand it, and keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fulfil_held_at_its_tip_limit_keeps_room_for_a_rising_base_fee() {
+    // A suggested tip that puts the first bid at the limit; the base fee rises 1.5 x a read.
+    let stub = Stub::new(never_mines(3 * GWEI));
+    let client = client_for(&stub).await;
+    let _ = client
+        .fulfill_job(
+            job(),
+            JobDescriptor {
+                programId: B256::ZERO,
+                proofSystemId: B256::ZERO,
+                callbackContract: Address::ZERO,
+                assignedProver: Address::ZERO,
+                tag: B256::ZERO,
+                inputData: Bytes::new(),
+                callbackExtraData: Bytes::new(),
+                extraVerifierData: Bytes::new(),
+                expectedJournalHash: B256::ZERO,
+                journalFields: B256::ZERO,
+            },
+            Bytes::from_static(&[1, 2, 3]),
+            Bytes::from_static(&[4, 5, 6]),
+            Some(std::time::Duration::from_secs(25)),
+            None,
+        )
+        .await;
+    let sent = stub.sent();
+    assert!(!sent.is_empty(), "the fulfil was sent");
+    // What the node admits for the fulfil: nine tenths of the balance over its gas limit.
+    let affordable = BALANCE / 10 * 9 / u128::from(sent[0].gas_limit());
+    for tx in &sent {
+        assert!(
+            tx.max_fee_per_gas() >= affordable / 2,
+            "a fulfil held at its tip limit carries a max fee of {} wei, under half of the {} \
+             the balance admits: a rising base fee strands it",
+            tx.max_fee_per_gas(),
+            affordable
+        );
+        assert!(fee_cap(tx) <= BALANCE, "past what the balance admits");
+    }
+    assert_tips_within(&stub, client.fee_ceiling / 9 * 8 / 9 * 8);
+}
+
 /// The release that replaces a stuck fulfil out-bids it twice inside the ceiling, then holds the
 /// bid it has (re-publishing it) instead of raising past the ceiling or opening a second nonce.
 #[tokio::test(flavor = "multi_thread")]

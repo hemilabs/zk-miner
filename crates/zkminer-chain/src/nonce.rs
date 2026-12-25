@@ -137,6 +137,23 @@ struct Inner {
     /// The first anchor's pending count, while the nonces a previous run left pending below it are
     /// still to be marked (the mined count could not be read then).
     inherited_unmarked: Option<u64>,
+    /// Nonces carrying a fulfil that is HELD: at its tip limit (re-published as it is, never raised)
+    /// or under a base fee its max fee cannot reach. See [`NonceManager::take_held`].
+    held: BTreeMap<u64, Held>,
+    /// Nonces a more urgent lock's release took from a held fulfil, with that release's job.
+    taken: BTreeMap<u64, B256>,
+    /// Nonces carrying a self-transfer of ours (a DA filler, a gap fill), and when it was last sent:
+    /// worthless itself, it must still climb its own fee ladder, or every later transaction of the
+    /// key waits behind it (see `ChainClient::rebid_stuck_transfers`).
+    transfers: BTreeMap<u64, Instant>,
+}
+
+/// A held fulfil at a nonce: the lock it is for, and that lock's release point (chain unix
+/// seconds, `None` when its deadline is unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub job: B256,
+    pub release_point: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,6 +252,9 @@ impl NonceManager {
             g.fee_floor.retain(|&n, _| n >= chain_nonce);
             g.undisplaceable.retain(|&n, _| n >= chain_nonce);
             g.sent.retain(|&n, _| n >= chain_nonce);
+            g.held.retain(|&n, _| n >= chain_nonce);
+            g.taken.retain(|&n, _| n >= chain_nonce);
+            g.transfers.retain(|&n, _| n >= chain_nonce);
             g.consumed_below = g.consumed_below.max(chain_nonce);
         }
     }
@@ -296,6 +316,9 @@ impl NonceManager {
         g.aborted_at.retain(|&n, _| n > used);
         g.unresolved.retain(|&n| n > used);
         g.sent.retain(|&n, _| n > used);
+        g.held.retain(|&n, _| n > used);
+        g.taken.retain(|&n, _| n > used);
+        g.transfers.retain(|&n, _| n > used);
         g.next = g.next.max(used.saturating_add(1));
         g.consumed_below = g.consumed_below.max(used.saturating_add(1));
     }
@@ -624,6 +647,9 @@ impl NonceManager {
         g.aborted_at.clear();
         g.unresolved.clear();
         g.sent.clear();
+        g.held.clear();
+        g.taken.clear();
+        g.transfers.clear();
         // Drop the jam verdict along with the evidence it was derived from; keeping it
         // would gate claiming off state that no longer exists.
         g.undisplaceable.clear();
@@ -640,6 +666,7 @@ impl NonceManager {
             return;
         }
         g.sent.insert(nonce, SentTx { hash, raw });
+        g.transfers.remove(&nonce);
         while g.sent.len() > SENT_TXS_KEPT {
             let Some(&lowest) = g.sent.keys().next() else {
                 break;
@@ -678,6 +705,62 @@ impl NonceManager {
     /// be marked ([`Self::sync_if_unsynced`]), once.
     pub fn take_deferred_inherited(&self) -> Option<u64> {
         self.lock().inherited_unmarked.take()
+    }
+
+    /// Record that `nonce` carries the held fulfil of `job` (see [`Held`]).
+    pub fn note_held(&self, nonce: u64, held: Held) {
+        let mut g = self.lock();
+        if nonce >= g.consumed_below {
+            g.held.insert(nonce, held);
+        }
+    }
+
+    /// The fulfil at `nonce` is no longer held (it climbs again).
+    pub fn clear_held(&self, nonce: u64) {
+        self.lock().held.remove(&nonce);
+    }
+
+    /// The held fulfil recorded at `nonce`.
+    pub fn held_at(&self, nonce: u64) -> Option<Held> {
+        self.lock().held.get(&nonce).copied()
+    }
+
+    /// Hand `nonce`, which carries a held fulfil, to the release of `by`: the held record goes, and the
+    /// fulfil's own loop sees the nonce taken ([`Self::taken_by`]) and goes on at a fresh one. `false`
+    /// when nothing held is recorded there any more.
+    pub fn take_held(&self, nonce: u64, by: B256) -> bool {
+        let mut g = self.lock();
+        if g.held.remove(&nonce).is_none() {
+            return false;
+        }
+        g.taken.insert(nonce, by);
+        true
+    }
+
+    /// The job whose release took `nonce` from a held fulfil, if one did.
+    pub fn taken_by(&self, nonce: u64) -> Option<B256> {
+        self.lock().taken.get(&nonce).copied()
+    }
+
+    /// Record that the transaction just sent at `nonce` is a self-transfer of ours (call it after
+    /// [`Self::note_signed`], which drops the mark of what was there before).
+    pub fn note_transfer(&self, nonce: u64) {
+        let mut g = self.lock();
+        if nonce >= g.consumed_below {
+            g.transfers.insert(nonce, Instant::now());
+        }
+    }
+
+    /// The self-transfers of ours at nonces in `[from, below)`, with when each was last sent.
+    pub fn transfers_in(&self, from: u64, below: u64) -> Vec<(u64, Instant)> {
+        if from >= below {
+            return Vec::new();
+        }
+        self.lock()
+            .transfers
+            .range(from..below)
+            .map(|(&n, &at)| (n, at))
+            .collect()
     }
 }
 

@@ -12621,6 +12621,9 @@ async fn miner_brain(
                 Err(e) => tracing::warn!("nonce resync probe failed: {e:#}"),
             }
 
+            // A self-transfer of ours (a DA filler, a gap fill) still unmined a block after it was
+            // sent climbs its own ladder: every later nonce of the key waits behind it.
+            client.rebid_stuck_transfers(u64::MAX).await;
             match client.nonce_gap_frontier().await {
                 Ok(Some(gap)) => match last_gap {
                     Some((g, first_seen))
@@ -20564,6 +20567,9 @@ async fn process_job_lifecycle(
     // Retried BY CLASS until the job settles or its window closes (handoff §9). Each round re-reads
     // the EFFECTIVE cutoff (D_eff + PROVER_GRACE): a pause or a downtime extension moves it out, so a
     // lock kept through a pause is fulfilled after the lift instead of released for nothing.
+    // Whether the one fulfil send a finished proof gets inside the release margin was made
+    // (`last_chance_fulfil`).
+    let mut last_chance_given = false;
     loop {
         let before = lock_deadline;
         if refresh_lock_deadline(client, state, journal, job_id, &mut lock_deadline).await {
@@ -20590,13 +20596,35 @@ async fn process_job_lifecycle(
                 }
             }
             Some(b) if b < Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS) => {
-                clear_submitting("fulfil window closing — releasing").await;
-                return Err(anyhow::anyhow!(
-                    "fulfil window for {} closing ({}s before the release cutoff) — releasing to \
-                     recover collateral",
-                    short_id(job_id),
-                    b.as_secs()
-                ));
+                // A proof that reaches its fulfil only now (an RPC outage that ended inside the
+                // margin, a proof that finished there) is sent once before the release: if it mines
+                // the lock is paid; if not, the release takes its nonce and out-bids it.
+                match last_chance_fulfil(
+                    lock_deadline,
+                    zkminer_chain::client::chain_now(),
+                    client.has_abandoned_nonce(job_id),
+                    last_chance_given,
+                ) {
+                    Some(budget) => {
+                        last_chance_given = true;
+                        tracing::info!(
+                            "{}: the fulfil window is closing ({}s before the release cutoff) — \
+                             sending the proof once before releasing",
+                            short_id(job_id),
+                            b.as_secs()
+                        );
+                        Some(budget)
+                    }
+                    None => {
+                        clear_submitting("fulfil window closing — releasing").await;
+                        return Err(anyhow::anyhow!(
+                            "fulfil window for {} closing ({}s before the release cutoff) — \
+                             releasing to recover collateral",
+                            short_id(job_id),
+                            b.as_secs()
+                        ));
+                    }
+                }
             }
             Some(b) => Some(b),
         };
@@ -20838,6 +20866,17 @@ async fn process_job_lifecycle(
                 }
                 if clock_stopped_or_unknown(client, fulfill_proof_system, b).await {
                     tokio::time::sleep(FULFIL_RETRY_WAIT).await;
+                    continue;
+                }
+                // Nothing of the fulfil was sent (the endpoint failed this round) and a whole
+                // round still fits before the release point: run it now rather than release a
+                // finished proof unsent. (A round never runs past the release point.)
+                if matches!(class, FulfilClass::Unknown | FulfilClass::Gas)
+                    && !published_unconfirmed
+                    && !client.has_abandoned_nonce(job_id)
+                    && b >= Duration::from_secs(MIN_ATTEMPT_BUDGET_SECS + 2)
+                {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
                 clear_submitting("fulfil window closing — releasing").await;
@@ -21202,6 +21241,66 @@ const PAUSE_POLL_EVERY: Duration = Duration::from_secs(30);
 /// Wait between fulfil rounds while a lock is KEPT through a temporary protocol state (pause, disabled
 /// adapter, pending settlement) or an unclassifiable failure.
 const FULFIL_RETRY_WAIT: Duration = Duration::from_secs(30);
+
+/// One fulfil rung (a send, its ~1-block receipt wait and a state poll), spent from the slack the
+/// release margin keeps beyond the release ladder (`DEADLINE_RELEASE_MARGIN_SECS` =
+/// `RELEASE_LADDER_SECS` + 60 s) by [`last_chance_fulfil`].
+const LAST_CHANCE_FULFIL_SECS: u64 = 18;
+
+/// The budget of the one fulfil send a lock whose fulfil window has run out (less than
+/// `MIN_ATTEMPT_BUDGET_SECS` left before its release point) gets before its release, or `None`.
+/// Only for a finished proof none of whose fulfils was ever sent (`published`: a published one has
+/// had its chance, and the release displaces it at its nonce), once (`given`), and only while the
+/// whole release margin is still ahead of the cutoff: the send's time then comes out of the margin's
+/// slack, never out of the release ladder's. A fulfil that mines is paid instead of a release
+/// penalty; one that does not is displaced by the release at its nonce.
+fn last_chance_fulfil(cutoff: u64, now: u64, published: bool, given: bool) -> Option<Duration> {
+    if published || given || cutoff == 0 {
+        return None;
+    }
+    (cutoff.saturating_sub(now) >= DEADLINE_RELEASE_MARGIN_SECS)
+        .then(|| Duration::from_secs(LAST_CHANCE_FULFIL_SECS))
+}
+
+#[cfg(test)]
+mod last_chance_tests {
+    use super::*;
+
+    /// A finished proof that reaches its fulfil only inside the release margin is sent once, and
+    /// that send fits in the margin's slack beyond the release ladder; a published one, a second
+    /// time, or a margin already cut into is released at once, as before.
+    #[test]
+    fn a_proof_reaching_its_fulfil_inside_the_margin_is_sent_once_within_the_slack() {
+        let now = 1_000_000;
+        // 25 s before the release point: 355 s before the cutoff.
+        let cutoff = now + DEADLINE_RELEASE_MARGIN_SECS + 25;
+        let budget = last_chance_fulfil(cutoff, now, false, false).expect("sent once");
+        assert!(
+            budget.as_secs() + zkminer_chain::jobs::RELEASE_LADDER_SECS
+                < DEADLINE_RELEASE_MARGIN_SECS,
+            "the send would cut into the release ladder's time"
+        );
+        assert_eq!(last_chance_fulfil(cutoff, now, false, true), None, "once");
+        assert_eq!(
+            last_chance_fulfil(cutoff, now, true, false),
+            None,
+            "a published fulfil is displaced by the release, not sent again"
+        );
+        // Exactly at the release point the whole margin is still ahead; a second past it, not.
+        assert!(
+            last_chance_fulfil(now + DEADLINE_RELEASE_MARGIN_SECS, now, false, false).is_some()
+        );
+        assert_eq!(
+            last_chance_fulfil(now + DEADLINE_RELEASE_MARGIN_SECS - 1, now, false, false),
+            None
+        );
+        assert_eq!(
+            last_chance_fulfil(0, now, false, false),
+            None,
+            "no cutoff known"
+        );
+    }
+}
 
 /// Remaining time we may spend proving a job before we must stop and release it,
 /// keeping [`DEADLINE_RELEASE_MARGIN_SECS`] of room before `lock_deadline` so a

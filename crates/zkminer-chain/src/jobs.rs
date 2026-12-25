@@ -253,6 +253,41 @@ pub(crate) fn job_path_bid(
     JobBid::Send(want_tip.min(want_max), want_max)
 }
 
+/// The fulfil's tip limit: the key-wide `ceiling` less the [`RELEASE_DISPLACE_RUNGS`] 12.5% rungs
+/// kept for its release (as in [`job_path_bid`]).
+fn fulfil_tip_limit(ceiling: u128) -> u128 {
+    let mut limit = ceiling;
+    for _ in 0..RELEASE_DISPLACE_RUNGS {
+        limit = limit / 9 * 8;
+    }
+    limit
+}
+
+/// The max fee of a fulfil bid `(tip, max_fee)` that `job_path_bid` returned. On the last rung its
+/// tip can reach — the next 12.5% lift would pass the fulfil's tip limit, so from here it is only
+/// re-published as it is, and a replacement needs both fields 10% higher — its max fee is raised to
+/// half of what the balance admits for it (`affordable`, read from the balance; `None` when the
+/// balance could not be read, and then nothing is raised): a held fulfil whose max fee stayed at
+/// 2 x the base fee of its last rung was stranded by a base fee still rising (2% a block in full
+/// blocks), unminable for as long as the base fee took to come back. The fee paid is the base fee
+/// plus the tip either way; only the node's admission check counts the max fee, and half of the
+/// balance's room is left for the key's other sends (another lock's release among them). Never
+/// lowered.
+pub(crate) fn held_max_fee(
+    tip: u128,
+    max_fee: u128,
+    ceiling: u128,
+    affordable: Option<u128>,
+) -> u128 {
+    let next_tip = tip.saturating_add((tip / 8).max(1));
+    match affordable {
+        Some(affordable) if next_tip > fulfil_tip_limit(ceiling) => {
+            max_fee.max(affordable / 2).max(tip)
+        }
+        _ => max_fee,
+    }
+}
+
 /// The fee of release rung `attempt` (1-based): from the normal start price up to the key-wide ceiling
 /// by the last rung. A release not mined before D+G turns a flat 5% penalty into a 100% slash, its
 /// ~225k gas makes even the top rung cheap (~0.001 ETH at 4 gwei), and a ladder that only climbs 15%
@@ -2708,15 +2743,22 @@ impl ChainClient {
                 nonce = self.reserve_nonce().await?;
             }
         }
-        let (base_tip, base_max_fee) = self.base_fees().await;
-        // Read once per invocation: bounds the fee ladder to what the node will admit (see
-        // `job_path_bid`). Unknown → unbounded (the node's refusal is then the bound).
-        let balance: Option<u128> = self
-            .provider
-            .get_balance(self.address)
-            .await
-            .ok()
-            .map(|b| b.min(U256::from(u128::MAX)).to::<u128>());
+        let (mut base_tip, mut base_max_fee) = self.base_fees().await;
+        // Bounds the fee ladder to what the node will admit (see `job_path_bid`). Unknown →
+        // unbounded (the node's refusal is then the bound). Read again with the quote before every
+        // later send: a re-bid prices its max fee from the base fee of now, not of the round's start
+        // (a base fee rising 2% a block outgrew a round-old max fee), and ETH sent meanwhile counts.
+        let read_balance = || async {
+            self.provider
+                .get_balance(self.address)
+                .await
+                .ok()
+                .map(|b| b.min(U256::from(u128::MAX)).to::<u128>())
+        };
+        let mut balance: Option<u128> = read_balance().await;
+        // This lock's release point (chain time): the budget ends there. A held fulfil records it, so
+        // that a release due sooner may take its nonce (`ChainClient::take_held_frontier`).
+        let release_point = budget.map(|b| crate::client::chain_now().saturating_add(b.as_secs()));
 
         let mut attempt: u32 = 0;
         while attempt < MAX_ATTEMPTS {
@@ -2727,6 +2769,16 @@ impl ChainClient {
                     attempt - 1
                 );
                 break;
+            }
+            // The release of a lock nearer its cutoff took this nonce from our held fulfil: it is that
+            // release's now. Go on at a fresh one, where nothing of ours is out yet.
+            if let Some(by) = self.nonce_taken_by(nonce).filter(|by| *by != job_id) {
+                tracing::warn!(
+                    "{what} for {job_id}: nonce {nonce} was taken by the release of {by}, whose lock \
+                     is nearer its cutoff — going on at a fresh nonce"
+                );
+                nonce = self.reserve_nonce().await?;
+                published = false;
             }
             // DA nonce rule: a published large fulfil that stays unmined while the head advances (or
             // the safe-head lag passes its limit) is replaced at its nonce by a self-transfer.
@@ -2836,6 +2888,10 @@ impl ChainClient {
                 ))
                 .max(gas_floor)
                 .saturating_add(extra_gas);
+            if attempt > 1 {
+                (base_tip, base_max_fee) = self.base_fees().await;
+                balance = read_balance().await.or(balance);
+            }
 
             let mut bid: Option<(u128, u128, u128)> = None;
             // The bid is at its ceiling: a re-publish is byte-identical, so the node answers "already
@@ -2858,7 +2914,8 @@ impl ChainClient {
                             // InsufficientGasForFullSettlement if under-provisioned).
                             .gas(gas);
                     if base_max_fee > 0 {
-                        let (tip, seed_max_fee) = escalated_fees(base_tip, base_max_fee, attempt);
+                        let (tip, mut seed_max_fee) =
+                            escalated_fees(base_tip, base_max_fee, attempt);
                         // The fulfil climbs (>= 12.5% per re-publish) toward the key-wide ceiling but
                         // stops RELEASE_DISPLACE_RUNGS rungs below the cap, then keeps re-publishing at
                         // that level: the same-nonce release must always be able to out-bid it.
@@ -2873,7 +2930,23 @@ impl ChainClient {
                             RELEASE_DISPLACE_RUNGS,
                             affordable,
                         ) {
-                            JobBid::Send(t, m) => (t, m),
+                            // The last rung the tip can climb to: from here the fulfil is only
+                            // re-published as it is, so its max fee must carry the base fee's
+                            // rise for as long as it is held.
+                            JobBid::Send(t, m) => {
+                                let m_held = held_max_fee(
+                                    t,
+                                    m,
+                                    self.fee_ceiling,
+                                    balance.is_some().then_some(affordable),
+                                );
+                                // A raise is priced from the balance, not lifted over a record:
+                                // it may anchor the nonce's ratchet cap.
+                                if m_held > m {
+                                    seed_max_fee = seed_max_fee.max(m_held);
+                                }
+                                (t, m_held)
+                            }
                             // Only our own fulfil can be re-published as it is. On a recycled nonce
                             // what is out there is another transaction: the same fees would be an
                             // underpriced replacement, refused on every round with nothing sent.
@@ -2928,6 +3001,15 @@ impl ChainClient {
                     published = true;
                     if let Some((t, m, seed)) = bid {
                         self.note_broadcast_fee(nonce, t, m, seed);
+                        // HELD: re-published at its tip limit, or out with a max fee (capped by
+                        // what the balance admits) under the base fee, so it cannot be mined now.
+                        // Every later transaction of the key waits behind it: a release due before
+                        // this lock's may take the nonce (`ChainClient::take_held_frontier`).
+                        if held || m < self.last_base_fee() {
+                            self.note_nonce_held(nonce, job_id, release_point);
+                        } else {
+                            self.clear_nonce_held(nonce);
+                        }
                     }
                     // A send on a guess after a mined revert is one of the lock's few: counted
                     // when the node takes it (a round that sends nothing spends none).
@@ -2962,6 +3044,8 @@ impl ChainClient {
                     let msg = crate::programs::sanitize_log(&raw);
                     if is_same_nonce_pending(&raw) {
                         if held && published {
+                            // Held where it is (see the accepted arm above).
+                            self.note_nonce_held(nonce, job_id, release_point);
                             // Our fulfil is pending at the ceiling bid: wait for it, as an unconfirmed
                             // receipt does, rather than burn the remaining attempts (and the shared RPC
                             // budget) in seconds re-sending the same bytes.
@@ -3007,6 +3091,13 @@ impl ChainClient {
                             Ok(n) => {
                                 progressed = n != rejected;
                                 nonce = n;
+                                // Nothing of ours is out at a fresh nonce: a give-up recycles it
+                                // rather than stashing it, a held bid is not re-published at
+                                // another transaction's fees, and a large fulfil's first send
+                                // there keeps the DA rule (as after a gas bump below).
+                                if progressed {
+                                    published = false;
+                                }
                             }
                             Err(e) => tracing::warn!("{what} nonce re-sync failed (attempt {attempt}/{MAX_ATTEMPTS}): {e:#} — retrying"),
                         }
@@ -3248,6 +3339,9 @@ impl ChainClient {
                         tracing::info!("Job {} Fulfilled (confirmed via state poll)", job_id);
                         return Ok(());
                     }
+                    // Our fulfil waits behind every lower nonce of the key: a self-transfer of ours
+                    // there (the DA rule's filler among them) climbs its own ladder.
+                    self.rebid_stuck_transfers(nonce).await;
                 }
             }
         }
@@ -3764,7 +3858,12 @@ impl ChainClient {
         // only after we actually observe a stuck same-nonce tx — applying it
         // unconditionally ~doubles the fee on every release and can trip the wallet
         // "insufficient funds" precheck during a base-fee spike → release never lands.
-        let (mut nonce, mut displacing) = match self.take_abandoned_nonce(job_id) {
+        // (A stash never names a nonce another lock's release took: `stash_abandoned_nonce` refuses
+        // it, and the taking release drops the stash.)
+        let stash = self
+            .take_abandoned_nonce(job_id)
+            .filter(|n| self.nonce_taken_by(*n).is_none_or(|by| by == job_id));
+        let (mut nonce, mut displacing) = match stash {
             Some(n) => {
                 // The stash WINS (it must displace the stuck fulfill at that exact nonce);
                 // recycle the caller's unused pre-reservation so it can't become a gap.
@@ -3807,12 +3906,24 @@ impl ChainClient {
         // The nonce our release last went out at (see `lock_gone_on_evidence`); `None` while none
         // went out.
         let mut sent: Option<u64> = None;
+        // This lock's release point (chain time), from its cutoff as the view reads it: a held
+        // fulfil of a lock whose release point is later yields its nonce to this release. Before the
+        // view is read, now (a release runs at or after its lock's release point).
+        let mut release_point = crate::client::chain_now();
+        // The nonce this release took from such a held fulfil (`take_held_frontier`), if it did.
+        let mut took: Option<u64> = None;
 
         for attempt in 1..=MAX_ATTEMPTS {
             // Already released? (a prior attempt landed on a node whose receipt we
             // never saw, or the job was reopened/slashed out from under us). Our lock
             // being gone means our collateral is free — treat as success.
             if let Ok(view) = self.get_job_status_view(job_id).await {
+                let cutoff = view.lockDeadline.to::<u64>();
+                if cutoff != 0 {
+                    release_point = cutoff
+                        .saturating_add(crate::auction::PROVER_GRACE_SECS)
+                        .saturating_sub(RELEASE_LADDER_SECS + 60);
+                }
                 // The fulfil we were displacing (or an earlier one) mined first: the lock ended paid.
                 if self.ended_fulfilled_by_us(job_id, &view, nonce).await {
                     return Ok(ReleaseEnd::FulfilledByUs);
@@ -4183,6 +4294,17 @@ impl ChainClient {
                     // Only a blocker NO live task owns is displaced (one we abandoned, or a tx a
                     // previous run left pending): a sibling's live fulfil or release — possibly the
                     // most urgent lock's — climbs its own ladder and must never be evicted by ours.
+                    // A self-transfer of ours below it (a DA filler, a gap fill) climbs its own
+                    // ladder. A sibling's fulfil that is HELD (at its tip limit, or under the base
+                    // fee) does not climb: when its lock's release point comes after this lock's,
+                    // this release takes its nonce and the fulfil goes on at a fresh one.
+                    self.rebid_stuck_transfers(nonce).await;
+                    if let Some(n) = self.take_held_frontier(job_id, nonce, release_point).await {
+                        took = Some(n);
+                        nonce = n;
+                        displacing = true;
+                        continue;
+                    }
                     if attempt >= 2 {
                         if let Ok(Some(hole)) = self.nonce_gap_safe_to_fill().await {
                             if hole < nonce {
@@ -4222,7 +4344,9 @@ impl ChainClient {
         // would out-bid and evict the very tx that can still save this lock. Only the nonce our
         // release last went out at: one taken fresh after it (cap exhausted, nonce error) and never
         // sent carries nothing, and held back it would wait for the healer to fill it.
-        if sent == Some(nonce) {
+        // A nonce taken from a held fulfil is not offered to reservers either: the fulfil it took it
+        // from may still be there.
+        if sent == Some(nonce) || took == Some(nonce) {
             self.note_nonce_unresolved(nonce);
         } else {
             self.abort_nonce(nonce);
@@ -5208,6 +5332,37 @@ mod job_path_bid_tests {
             ),
             JobBid::Hold(10, 1_000)
         );
+    }
+
+    /// The fulfil's last tip rung carries half of what the balance admits as its max fee (the base
+    /// fee may keep rising while it is held); lower rungs, and an unread balance, keep the quote's.
+    #[test]
+    fn the_last_fulfil_rung_keeps_room_for_the_base_fee() {
+        let ceiling = 4_000_000_000u128;
+        let limit = ceiling / 9 * 8 / 9 * 8;
+        // At the limit: raised, never past what the balance admits, never lowered.
+        assert_eq!(
+            held_max_fee(limit, 9_000_000_000, ceiling, Some(90_000_000_000)),
+            45_000_000_000
+        );
+        assert_eq!(
+            held_max_fee(limit, 60_000_000_000, ceiling, Some(90_000_000_000)),
+            60_000_000_000
+        );
+        // A rung with room to climb: as quoted.
+        assert_eq!(
+            held_max_fee(limit / 2, 9_000_000_000, ceiling, Some(90_000_000_000)),
+            9_000_000_000
+        );
+        // No balance read: nothing to size it from.
+        assert_eq!(
+            held_max_fee(limit, 9_000_000_000, ceiling, None),
+            9_000_000_000
+        );
+        // The release still out-bids it inside its own room: 1.125 x on both fields.
+        let held = held_max_fee(limit, 9_000_000_000, ceiling, Some(90_000_000_000));
+        let release_room = 90_000_000_000u128 * 10_000_000 / RELEASE_GAS_BOUND;
+        assert!(held + held / 8 <= release_room);
     }
 }
 
