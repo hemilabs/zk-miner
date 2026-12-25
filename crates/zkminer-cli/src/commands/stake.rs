@@ -309,13 +309,16 @@ pub async fn run(
             client.chain_id,
             client.address,
             (b.total_staked, b.unstake_amount),
-            (after.total_staked, after.unstake_amount),
+            // The total this stake makes, not the latest answer: a fall the latest answer hides
+            // (a slash meanwhile) is then still seen as one by the latch.
+            (b.total_staked.saturating_add(wei), after.unstake_amount),
             block,
         );
     }
     println!();
     for line in stake_report(
         before.as_ref().map(|b| b.total_staked),
+        wei,
         pinned,
         latest
             .as_ref()
@@ -382,6 +385,7 @@ async fn staked_at_receipt(
 /// pinned read the new total is unknown, and is said to be.
 fn stake_report(
     before: Option<u128>,
+    amount: u128,
     pinned: Option<u128>,
     latest: Option<(u128, u128)>,
 ) -> Vec<String> {
@@ -413,28 +417,28 @@ fn stake_report(
         lines.push(format!("Available:      {} HEMI", fmt_hemi(available)));
     }
     if let Some(before) = before {
-        // The total before was read before the prompt; the stake can fall meanwhile (a lock kept
-        // across the stop slashed at its deadline). Then the change is not this stake's alone, and
-        // "moved nothing" would invite staking a second time.
-        if total < before {
+        // Judged against the amount staked: the total before was read before the prompt, and the
+        // stake can move meanwhile (a lock kept across the stop slashed at its deadline). A total
+        // that is not `before + amount` is said as such, never as a stake that "moved nothing",
+        // which invites staking a second time.
+        let expected = before.saturating_add(amount);
+        if total == expected {
+            lines.push(format!("Change:         +{} HEMI staked", fmt_hemi(amount)));
+        } else {
+            let (more, by) = if total > expected {
+                ("more", total - expected)
+            } else {
+                ("less", expected - total)
+            };
             lines.push(format!(
-                "Change:         unknown: the total fell by {} HEMI since it was read before the \
-                 prompt (a lock slashed, or another stake change): check `zkminer status`, and do \
-                 NOT stake again on the strength of this line",
-                fmt_hemi(before - total)
+                "Change:         the total is {} HEMI {more} than the {} HEMI before plus the {} \
+                 HEMI staked: something else moved the stake meanwhile (a lock slashed, another \
+                 stake change). Check `zkminer status`, and do NOT stake again on the strength of \
+                 this line",
+                fmt_hemi(by),
+                fmt_hemi(before),
+                fmt_hemi(amount)
             ));
-            return lines;
-        }
-        let delta = total - before;
-        lines.push(format!("Change:         +{} HEMI staked", fmt_hemi(delta)));
-        // Catch the units mistake this command exists to prevent: a stake that lands but moves
-        // nothing measurable means the amount was mis-scaled somewhere.
-        if delta == 0 {
-            lines.push(
-                "WARNING: staked total did not change. The transaction succeeded but moved \
-                 nothing — check the amount."
-                    .to_string(),
-            );
         }
     }
     lines
@@ -444,15 +448,22 @@ fn stake_report(
 mod tests {
     use super::*;
 
-    /// A total that fell between the read before the prompt and the stake's own block (a kept lock
-    /// slashed meanwhile) is not "moved nothing": the change is said to be unknown.
+    /// A total that is not the one before plus the stake (a kept lock slashed meanwhile, by as
+    /// much as the stake or by anything else) is said as such: never "moved nothing", never a
+    /// reason to stake again.
     #[test]
-    fn a_total_that_fell_before_the_stake_is_not_moved_nothing() {
+    fn a_total_that_moved_otherwise_is_not_moved_nothing() {
         let hemi = |n: u128| n * WEI_PER_HEMI;
-        let lines = stake_report(Some(hemi(500)), Some(hemi(450)), None).join("\n");
-        assert!(!lines.contains("moved nothing"), "{lines}");
+        for total in [450, 500, 590] {
+            let lines =
+                stake_report(Some(hemi(500)), hemi(100), Some(hemi(total)), None).join("\n");
+            assert!(!lines.contains("moved nothing"), "{lines}");
+            assert!(lines.contains("do NOT stake again"), "{lines}");
+            assert!(!lines.contains("HEMI staked\n") || total == 600, "{lines}");
+        }
+        let lines = stake_report(Some(hemi(500)), hemi(100), Some(hemi(500)), None).join("\n");
         assert!(
-            lines.contains("fell by 50") && lines.contains("do NOT stake again"),
+            lines.contains(&format!("{} HEMI less", fmt_hemi(hemi(100)))),
             "{lines}"
         );
     }
@@ -466,6 +477,7 @@ mod tests {
         // The total at the stake's block is read; the latest answer still shows the old state.
         let pinned = text(stake_report(
             Some(hemi(300)),
+            hemi(100),
             Some(hemi(400)),
             Some((hemi(300), hemi(5))),
         ));
@@ -479,6 +491,7 @@ mod tests {
         // It could not be read there: unknown, said as unknown, with no change and no verdict.
         let unknown = text(stake_report(
             Some(hemi(300)),
+            hemi(100),
             None,
             Some((hemi(300), hemi(5))),
         ));
@@ -489,22 +502,24 @@ mod tests {
             unknown.contains("may be from before the stake"),
             "{unknown}"
         );
-        let unread = text(stake_report(Some(hemi(300)), None, None));
+        let unread = text(stake_report(Some(hemi(300)), hemi(100), None, None));
         assert!(unread.contains("Do NOT stake again") && !unread.contains("Staked:"));
         // The endpoint has caught up: its other figures are shown with the total.
         let fresh = text(stake_report(
             Some(hemi(300)),
+            hemi(100),
             Some(hemi(400)),
             Some((hemi(400), hemi(105))),
         ));
         assert!(fresh.contains(&format!("Available:      {} HEMI", fmt_hemi(hemi(105)))));
-        // A stake that really moved nothing, by the read at its own block, is still said.
+        // A total that did not rise by the stake, by the read at its own block, is said.
         let nothing = text(stake_report(
             Some(hemi(300)),
+            hemi(100),
             Some(hemi(300)),
             Some((hemi(300), hemi(5))),
         ));
-        assert!(nothing.contains("moved nothing"), "{nothing}");
+        assert!(nothing.contains("HEMI less than"), "{nothing}");
     }
 
     #[test]
