@@ -350,14 +350,22 @@ pub struct ChainConfig {
     /// (10,000,000, above every valid job's formula).
     #[serde(default)]
     pub fulfill_gas_limit: Option<u64>,
-    /// Key-wide ceiling (gwei) for the fulfil and release fee ladders (handoff §10): an unmined
-    /// fulfil is re-published at the same nonce with both fees raised >= 12.5%, its tip up to this
-    /// ceiling or to 8 x the nonce's first max fee where that is higher (its max fee only to what
-    /// the node admits).
+    /// Key-wide fee ceiling (gwei, handoff §10): the most priority fee (tip) per gas any
+    /// transaction this key signs carries: claims, fulfils, releases, the nonce-recovery
+    /// self-transfers, staking and exits. Nothing the RPC endpoint reports (a base fee, a suggested
+    /// tip, a balance) raises it. An unmined transaction is re-sent at the same nonce with both
+    /// fees raised >= 12.5%, its tip up to this ceiling and no further; a fulfil stops two such
+    /// steps below it (about 79% of it), so the release that replaces a stuck fulfil can always
+    /// out-bid it. The max fee still follows the chain's base fee (`2 x base fee + tip`), up to
+    /// what the node admits for the key's balance.
     /// Size it from what the cheapest lock this key takes is worth: `(price + lockedCollateral) x
     /// ETH-per-HEMI / ~643k gas` (about 3.6-4.7 gwei for 15-50 HEMI jobs at 50,000 HEMI/ETH). A low
-    /// ceiling makes holding our fulfil out of blocks cheap; fund the key for `fulfil gas limit x
-    /// ceiling` per pending fulfil. None = built-in default (4 gwei).
+    /// ceiling makes holding our fulfil out of blocks cheap, and while the going tip is above it (a
+    /// fee spike) this key's transactions wait: a lock whose fulfil and release both wait past its
+    /// deadline is slashed. To have the miner bid higher in a spike, raise it, and fund the key
+    /// for `fulfil gas limit x ceiling` per pending fulfil. At least 0.02 (twice the 0.01-gwei tip
+    /// every transaction carries). None = built-in default (4 gwei). A fixed `gas_price_gwei`
+    /// above it raises it to that price.
     #[serde(default)]
     pub fee_ceiling_gwei: Option<f64>,
     /// First block of every HemiProve log scan (job discovery, lock recovery, descriptor
@@ -1653,10 +1661,13 @@ impl ZkMinerConfig {
             }
         }
         if let Some(c) = self.chain.fee_ceiling_gwei {
-            if !c.is_finite() || !(0.01..=10_000.0).contains(&c) {
+            // A hard limit on every tip: it needs room above the 0.01-gwei tip every transaction
+            // carries, for a fulfil's release to out-bid it inside the ceiling.
+            if !c.is_finite() || !(0.02..=10_000.0).contains(&c) {
                 anyhow::bail!(
-                    "chain.fee_ceiling_gwei must be between 0.01 and 10000 gwei (got {c}); omit it \
-                     for the built-in default"
+                    "chain.fee_ceiling_gwei must be between 0.02 and 10000 gwei (got {c}): it is \
+                     the most tip any transaction of the key carries, and each carries at least \
+                     0.01 gwei; omit it for the built-in default (4)"
                 );
             }
         }
@@ -1704,6 +1715,26 @@ impl ZkMinerConfig {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
+
+    /// The fee ceiling is a hard limit on every tip, so it must leave room above the 0.01-gwei
+    /// tip every transaction carries.
+    #[test]
+    fn a_fee_ceiling_under_twice_the_minimum_tip_is_refused() {
+        let refusal = |c: f64| {
+            let mut cfg = ZkMinerConfig::default();
+            cfg.chain.fee_ceiling_gwei = Some(c);
+            cfg.validate_for_chain()
+                .err()
+                .map(|e| e.to_string())
+                .filter(|e| e.contains("fee_ceiling_gwei"))
+        };
+        for bad in [0.0, 0.01, 0.019, -1.0, f64::NAN, 10_001.0] {
+            assert!(refusal(bad).is_some(), "{bad}");
+        }
+        for good in [0.02, 4.0, 10_000.0] {
+            assert_eq!(refusal(good), None, "{good}");
+        }
+    }
 
     /// A positive, finite gwei value can still round to ZERO wei.
     ///

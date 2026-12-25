@@ -918,6 +918,15 @@ and `zkminer doctor` print the need at today's fees; `zkminer stake` refuses bef
 when the ETH cannot pay the approve and the stake, and warns after a stake when the balance is below
 one claim's need.
 
+`[chain] fee_ceiling_gwei` (default 4) is a hard limit: no transaction of the key carries a priority
+fee (tip) above it, whatever the RPC endpoint reports. A transaction that stays unmined is re-sent
+with a higher tip, up to the ceiling and no further (a fulfil stops at about 79% of it, so that the
+release replacing a stuck fulfil can still out-bid it); the max fee follows the chain's base fee, up
+to what the node admits for the balance. While the going tip is above the ceiling (a fee spike) the
+miner's transactions wait, and a lock whose fulfil and release both wait past its deadline is
+slashed: raise `fee_ceiling_gwei` if you want the miner to bid higher in a spike, and fund the key
+for it (`fulfill_gas_limit` x the ceiling per lock held).
+
 `run --watch-only` runs every check up to the claim against the live market and logs each
 job's verdict instead of claiming it: `WATCH <job>: WOULD CLAIM at …` for a job this miner
 would take, and for every open job, what its descriptor, measurement, journal binding and

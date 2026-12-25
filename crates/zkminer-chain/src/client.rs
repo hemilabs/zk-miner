@@ -59,9 +59,9 @@ pub struct ChainClient {
     /// First block of every HemiProve log scan — the deployment's `fromBlock` (no HemiProve log
     /// exists below it). 0 = no floor.
     pub scan_from_block: u64,
-    /// Key-wide fee ceiling (wei) for the fulfil and release ladders (handoff §10; config
-    /// `chain.fee_ceiling_gwei`). The per-nonce ratchet cap for those two paths is the larger of
-    /// this and `8 x` the nonce's seed.
+    /// Key-wide fee ceiling (wei; config `chain.fee_ceiling_gwei`, handoff §10): the most
+    /// `maxPriorityFeePerGas` any transaction this key signs carries, whatever the endpoint
+    /// reports. A fixed `gas_price_gwei` above it raises it to itself ([`fee_ceiling_wei`]).
     pub fee_ceiling: u128,
     /// A watch-only client (see [`Self::new_watch_only`]): its transport refuses every send.
     watch_only: bool,
@@ -74,6 +74,9 @@ pub struct ChainClient {
     /// The base fee of the last header read for fees (wei, saturated; 0 = none yet): the fallback when
     /// a header read fails, instead of a fixed figure ~1e6 x the live base fee.
     last_base_fee: Arc<AtomicU64>,
+    /// The key's ETH balance as this client last read it, and when (see
+    /// [`Self::eth_balance_for_fees`]). Shared across clones.
+    eth_balance_seen: Arc<std::sync::Mutex<Option<(u128, std::time::Instant)>>>,
     /// Serializes nonce assignment across concurrent tx submissions from this
     /// account, so two in-flight jobs never grab the same nonce. Held only around
     /// nonce-fetch + send (not the receipt wait), so proofs still run in parallel.
@@ -295,8 +298,8 @@ pub fn chain_clock_skew_secs() -> Option<i64> {
     g.map(|(ts, at)| ts.saturating_add(at.elapsed().as_secs()) as i64 - wall_now() as i64)
 }
 
-/// Default key-wide fee ceiling for the fulfil and release ladders (handoff §10 example: 15-50
-/// HEMI jobs with 100 HEMI collateral at 50,000 HEMI/ETH -> ~3.6-4.7 gwei).
+/// Default key-wide fee ceiling, the most tip per gas any transaction of the key carries (handoff
+/// §10 example: 15-50 HEMI jobs with 100 HEMI collateral at 50,000 HEMI/ETH -> ~3.6-4.7 gwei).
 pub const DEFAULT_FEE_CEILING_GWEI: f64 = 4.0;
 
 /// How long one "insufficient funds" send refusal keeps the claim gate shut (re-armed by every
@@ -306,6 +309,60 @@ pub const FUNDS_SHORT_HOLD_SECS: u64 = 600;
 /// Hemi orders transactions by tip, and a 1-wei tip is accepted by the RPC but never mined (handoff
 /// §1, §10). Every send states BOTH fee fields with at least this tip.
 pub const MIN_PRIORITY_FEE_WEI: u128 = 10_000_000; // 0.01 gwei
+
+/// The lowest fee ceiling in force: twice the minimum tip. Below it a fulfil at the minimum tip
+/// would leave the release that replaces it no 12.5% step inside the ceiling. Config validation
+/// refuses a lower `fee_ceiling_gwei`; this covers a config that was not validated.
+pub const MIN_FEE_CEILING_WEI: u128 = 2 * MIN_PRIORITY_FEE_WEI;
+
+/// The key-wide fee ceiling in wei: `[chain] fee_ceiling_gwei` (unset: the default), raised to a
+/// fixed `gas_price_gwei` (here in wei) above it: an operator who fixed a price asked for it.
+pub fn fee_ceiling_wei(fee_ceiling_gwei: Option<f64>, gas_price: Option<u128>) -> u128 {
+    ((fee_ceiling_gwei.unwrap_or(DEFAULT_FEE_CEILING_GWEI) * 1e9)
+        .round()
+        .max(1.0) as u128)
+        .max(gas_price.unwrap_or(0))
+        .max(MIN_FEE_CEILING_WEI)
+}
+
+/// A 0-value self-transfer's gas.
+const SELF_TRANSFER_GAS: u64 = 21_000;
+/// The gap healer's lowest opening tip (see [`heal_bid`]).
+const HEAL_MIN_TIP_WEI: u128 = 2_000_000_000;
+
+/// The gap healer's bid at a nonce with recorded `state`, from a fresh quote: `(tip, max_fee,
+/// seed_max_fee)`, or `None` when no bid inside the limits can displace what this process last
+/// broadcast there.
+///
+/// It bids HIGH: the hole may be blocked by our own stuck low-fee transaction (an aborted send
+/// during a base-fee spike), or by one a previous run left, which only a strictly higher fee
+/// displaces: four times the quote, at least 2 gwei, and 12.5% over anything recorded at the nonce
+/// (the uncapped figures: a bid over a capped floor was +8% over the resident, under the node's
+/// +10% rule, and lost every time). Overpaying on a rare 21,000-gas recovery transaction is worth
+/// unwedging the key.
+///
+/// But never past the limits of every other send ([`crate::jobs::job_path_bid`]): the tip stays
+/// under the key's fee ceiling, the max fee under what the node admits. Each heal records its own
+/// bid and the next one must lift over it, so without a fixed limit this is a ratchet compounding
+/// 12.5% a minute for as long as the nonce stays unmined: over hours it put the key's whole
+/// balance into the tip of one self-transfer.
+pub(crate) fn heal_bid(
+    state: Option<crate::nonce::FeeFloorState>,
+    base_tip: u128,
+    base_max_fee: u128,
+    ceiling: u128,
+    affordable: u128,
+) -> Option<(u128, u128, u128)> {
+    use crate::jobs::JobBid;
+    let tip = base_tip.saturating_mul(4).max(HEAL_MIN_TIP_WEI);
+    // The externally-priced bid, BEFORE the lift over the nonce's record: it anchors the nonce's
+    // ratchet cap, and a floor-derived value there would let a bid raise its own cap.
+    let seed_max_fee = base_max_fee.saturating_mul(4).max(tip);
+    match crate::jobs::job_path_bid(state, tip, seed_max_fee, ceiling, 0, affordable) {
+        JobBid::Send(tip, max_fee) => Some((tip, max_fee, seed_max_fee)),
+        JobBid::Hold(..) | JobBid::Exhausted => None,
+    }
+}
 
 /// The fee rule every zkminer send starts from (the reference daemons'): tip =
 /// `max(2 x eth_maxPriorityFeePerGas, 0.01 gwei)` and maxFee = `2 x baseFee + tip`. Per-attempt
@@ -539,14 +596,7 @@ impl ChainClient {
                 .unwrap_or(0)
         });
         // Never below a fixed gas price the operator configured.
-        let fee_ceiling = ((config
-            .chain
-            .fee_ceiling_gwei
-            .unwrap_or(DEFAULT_FEE_CEILING_GWEI)
-            * 1e9)
-            .round()
-            .max(1.0) as u128)
-            .max(gas_price.unwrap_or(0));
+        let fee_ceiling = fee_ceiling_wei(config.chain.fee_ceiling_gwei, gas_price);
 
         Ok(Self {
             provider: Arc::new(provider),
@@ -566,6 +616,7 @@ impl ChainClient {
             funds_short_at: Arc::new(AtomicU64::new(0)),
             last_max_fee: Arc::new(AtomicU64::new(0)),
             last_base_fee: Arc::new(AtomicU64::new(0)),
+            eth_balance_seen: Arc::new(std::sync::Mutex::new(None)),
             tx_lock: Arc::new(tokio::sync::Mutex::new(())),
             head_block: Arc::new(AtomicU64::new(0)),
             program_info_cache: Arc::new(std::sync::Mutex::new(ProgramInfoCache::default())),
@@ -1254,75 +1305,26 @@ impl ChainClient {
             "nonce {hole} wedging the signer (next={next}) — filling/displacing with a self-transfer"
         );
         let (base_tip, base_max_fee) = self.base_fees().await;
-        // Use a HIGH fee: the hole may be blocked by our own stuck LOW-fee tx (an aborted
-        // batch tx during a base-fee spike), which can only be displaced by a strictly
-        // higher fee. Overpaying on a rare recovery tx is well worth unwedging the signer.
-        let tip = base_tip.saturating_mul(4).max(2_000_000_000); // >= 2 gwei
-        let max_fee = base_max_fee.saturating_mul(4).max(tip);
-        // The externally-priced bid, BEFORE the floor lift below. This anchors the ratchet
-        // cap; using the lifted value would let a floor-derived bid raise its own ceiling.
-        let seed_max_fee = max_fee;
-        // The blocker may be OUR OWN tx broadcast at this nonce above 4x base (the retry
-        // ladder can reach that). A flat 4x would then be rejected "replacement
-        // underpriced" and heal would fail silently every tick.
-        //
-        // Lift over the UNCAPPED high-water. Reading the CAPPED floor here is what made
-        // this heal a guaranteed loser: the job paths' exhausted steady state settles at
-        // ~1.0415x cap, so a bid of over(cap) = 1.125x cap is only +8.0% over the
-        // resident -- under geth's +10% replacement threshold, so every attempt is
-        // rejected "replacement transaction underpriced" and the nonce stays wedged
-        // indefinitely.
-        //
-        // BOUNDED. This heal writes its OWN lifted bid back as the new high-water
-        // (`note_broadcast` below) while `seed_max_fee` stays frozen at 4x base, so the
-        // cap stops moving and each heal would otherwise lift over the previous heal:
-        // a self-referential ratchet compounding x9/8 every 60s. Firing every 60s over
-        // hours, it would reach ~1 ETH of priority fee on a single
-        // 21k self-transfer and then freeze the high-water above what the signer can
-        // afford -- leaving the nonce unreservable, undetectable and unhealable, i.e. the
-        // permanent signer wedge the cap exists to prevent.
-        //
-        // So: lift over the UNCAPPED high-water (reading the CAPPED floor is what made
-        // this heal a guaranteed loser), but clamp to a hard ceiling.
-        // Clamp BOTH members so `tip <= max_fee` is preserved.
-        let over = |v: u128| v.saturating_add((v / 8).max(1));
-        let mut ceiling_reached = false;
-        let (tip, max_fee) = match self.nonce_mgr.fee_floor_state(hole) {
-            Some(st) => {
-                // The fulfil and release ladders climb to the key-wide fee ceiling, so a heal must be
-                // able to out-bid a resident up there too.
-                let ceiling = over(over(st.cap.max(self.fee_ceiling)));
-                let (bt, bm) = st.broadcast;
-                let want_max = max_fee.max(over(bm)).min(ceiling).max(max_fee);
-                let want_tip = tip.max(over(bt)).min(ceiling).max(tip).min(want_max);
-                // A merely-larger bid is NOT enough: nodes require a MARGIN over the
-                // resident (geth 10%, some 12.5%). Once the clamp binds, the bid keeps
-                // creeping toward the ceiling while the resident creeps with it, and the
-                // ratio decays below the threshold -- at which point every send is
-                // rejected "replacement underpriced" again. That is the same under-margin
-                // failure in a bounded disguise, and `want_max <= bm` does not catch it: with a
-                // 64 gwei cap the third heal bids 81.000 against a 74.193 resident, which
-                // is larger but only +9.18%.
-                //
-                // `over()` IS the 12.5% margin used everywhere else here, so require it.
-                if want_max < over(bm) {
-                    ceiling_reached = true;
-                }
-                (want_tip, want_max)
-            }
-            None => (tip, max_fee),
-        };
-        if ceiling_reached {
+        // What the node will admit for the transfer: bounds its max fee, which follows the base fee
+        // the endpoint reports.
+        let affordable =
+            crate::jobs::affordable_max_fee(self.eth_balance_for_fees().await, SELF_TRANSFER_GAS);
+        let Some((tip, max_fee, seed_max_fee)) = heal_bid(
+            self.nonce_mgr.fee_floor_state(hole),
+            base_tip,
+            base_max_fee,
+            self.fee_ceiling,
+            affordable,
+        ) else {
             // Before refusing, ASK THE CHAIN whether a resident still exists here.
             //
-            // `ceiling_reached` is derived from local memory only. On a fixed-gas config
-            // every input to it is frozen, so once it is true it can never become false
-            // on its own -- and if our own heal transactions were accepted and then LOST
-            // from the mempool (eviction over a multi-hour wedge, an RPC node restart, a
-            // load-balanced replica), the nonce is EMPTY and a plain 4x-base bid would be
-            // accepted instantly. Refusing there is terminal until a process restart, and
-            // the operator message would say the exact opposite of the truth: eviction is
-            // what makes it permanent, not what resolves it.
+            // The refusal is derived from local memory only (the fees this process recorded at the
+            // nonce), so once it is true it stays true. If our own transactions there were accepted
+            // and then LOST from the mempool (eviction over a multi-hour wedge, an RPC node
+            // restart, a load-balanced replica), the nonce is EMPTY and a plain bid would be
+            // accepted instantly. Refusing there is terminal until a process restart, and the
+            // operator message would say the exact opposite of the truth: eviction is what makes
+            // it permanent, not what resolves it.
             let pending = self
                 .provider
                 .get_transaction_count(self.address)
@@ -1330,8 +1332,8 @@ impl ChainClient {
                 .await
                 .unwrap_or(u64::MAX);
             if pending <= hole {
-                // No executable tx at `hole`: the ladder is stale. Reset it so the next
-                // heal starts cheap, and fall through to send at the un-lifted 4x base.
+                // No executable tx at `hole`: the ladder is stale. Reset it so this heal starts
+                // from the quote again.
                 tracing::warn!(
                     "heal at nonce {hole}: ceiling reached but the chain shows NO resident \
                      (pending={pending}) — our earlier heal was evicted. Resetting the fee \
@@ -1343,16 +1345,17 @@ impl ChainClient {
             let st = self.nonce_fee_floor_state(hole);
             tracing::error!(
                 "HEAL_CEILING_REACHED at nonce {hole}: cannot out-bid the resident within \
-                 the heal ceiling (broadcast={:?} cap={:?}, pending={pending}) — refusing \
-                 to send rather than spending on a transaction the node will reject. \
+                 the fee ceiling (broadcast={:?}, ceiling={} wei of tip, pending={pending}) — \
+                 refusing to send rather than spending on a transaction the node will reject. \
                  Re-arming the claim gate; the resident must mine, or be replaced by an \
-                 operator-sent transaction at this nonce with a higher fee.",
-                st.map(|s| s.broadcast.1),
-                st.map(|s| s.cap),
+                 operator-sent transaction at this nonce with a higher fee ([chain] \
+                 fee_ceiling_gwei sets how high this key bids).",
+                st.map(|s| s.broadcast),
+                self.fee_ceiling,
             );
             self.nonce_mgr.note_undisplaceable(hole);
             return Err(anyhow::anyhow!("heal: ceiling reached at nonce {hole}"));
-        }
+        };
         tracing::warn!(
             "heal bid at nonce {hole}: tip={tip} max_fee={max_fee} \
              (21k self-transfer costs ~{} wei)",
@@ -1536,15 +1539,26 @@ impl ChainClient {
     /// The nonce is spent on success; on a refused send it is recycled.
     pub async fn fill_reserved_nonce(&self, nonce: u64) -> Result<alloy::primitives::B256> {
         let (base_tip, base_max_fee) = self.base_fees().await;
-        let over = |v: u128| v.saturating_add((v / 8).max(1));
-        let (tip, max_fee) = match self.nonce_mgr.fee_floor_state(nonce) {
-            Some(st) => (
-                base_tip.max(over(st.broadcast.0)),
-                base_max_fee.max(over(st.broadcast.1)),
-            ),
-            None => (base_tip, base_max_fee),
+        let (tip, max_fee) = match crate::jobs::job_path_bid(
+            self.nonce_mgr.fee_floor_state(nonce),
+            base_tip,
+            base_max_fee,
+            self.fee_ceiling,
+            0,
+            u128::MAX,
+        ) {
+            crate::jobs::JobBid::Send(tip, max_fee) => (tip, max_fee),
+            // What this key last sent at the nonce (a recycled one) is within one step of the fee
+            // ceiling: nothing can replace it, and it spends the nonce itself when it mines.
+            crate::jobs::JobBid::Hold(..) | crate::jobs::JobBid::Exhausted => {
+                self.nonce_mgr.note_undisplaceable(nonce);
+                self.nonce_mgr.note_unresolved(nonce);
+                anyhow::bail!(
+                    "DA nonce rule: nonce {nonce} holds a transaction of this key at the fee \
+                     ceiling; a filler cannot replace it"
+                )
+            }
         };
-        let max_fee = max_fee.max(tip);
         let tx = alloy::rpc::types::TransactionRequest::default()
             .to(self.address)
             .value(alloy::primitives::U256::ZERO)
@@ -1761,7 +1775,38 @@ impl ChainClient {
             .get_balance(self.address)
             .await
             .context("Failed to get ETH balance")?;
+        self.note_eth_balance(balance);
         Ok(balance)
+    }
+
+    fn note_eth_balance(&self, wei: alloy::primitives::U256) {
+        *self
+            .eth_balance_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((
+            u128::try_from(wei).unwrap_or(u128::MAX),
+            std::time::Instant::now(),
+        ));
+    }
+
+    /// The key's ETH balance for sizing what the node will admit for a send
+    /// ([`crate::jobs::affordable_max_fee`]): the last read when it is under a minute old (the
+    /// miner's refresh reads it every 15 s, so a claim adds no request), else read now. `None`:
+    /// unreadable.
+    pub(crate) async fn eth_balance_for_fees(&self) -> Option<u128> {
+        const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+        let seen = *self
+            .eth_balance_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match seen {
+            Some((wei, at)) if at.elapsed() < MAX_AGE => Some(wei),
+            _ => self
+                .get_eth_balance()
+                .await
+                .ok()
+                .map(|b| u128::try_from(b).unwrap_or(u128::MAX)),
+        }
     }
 
     /// Get current block number.
@@ -1837,6 +1882,9 @@ impl ChainClient {
             first_fulfillment_at: st.firstFulfillmentAt.to::<u64>(),
             last_fulfillment_at: st.lastFulfillmentAt.to::<u64>(),
         });
+        if let Ok(wei) = &eth {
+            self.note_eth_balance(*wei);
+        }
         Ok(RefreshData {
             head,
             eth_balance: eth.ok(),
@@ -1844,6 +1892,99 @@ impl ChainClient {
             stake,
             stats,
         })
+    }
+}
+
+#[cfg(test)]
+mod fee_ceiling_tests {
+    use super::*;
+
+    const GWEI: u128 = 1_000_000_000;
+
+    /// The ceiling is the configured one, a fixed gas price above it, and never under twice the
+    /// minimum tip; the quoted tip every send starts from never passes it.
+    #[test]
+    fn the_fee_ceiling_follows_the_config_and_bounds_the_quoted_tip() {
+        assert_eq!(fee_ceiling_wei(None, None), 4 * GWEI);
+        assert_eq!(fee_ceiling_wei(Some(6.5), None), 6_500_000_000);
+        assert_eq!(fee_ceiling_wei(Some(1.0), Some(5 * GWEI)), 5 * GWEI);
+        assert_eq!(fee_ceiling_wei(Some(6.0), Some(GWEI)), 6 * GWEI);
+        assert_eq!(fee_ceiling_wei(Some(0.001), None), MIN_FEE_CEILING_WEI);
+        for ceiling in [MIN_FEE_CEILING_WEI, 4 * GWEI] {
+            for suggested in [0, 1, ceiling / 2, ceiling, u128::MAX] {
+                // `base_fees`' clamp of the endpoint's suggestion.
+                let (tip, max_fee) = hemi_fees(254, suggested.min(ceiling / 2));
+                assert!(
+                    tip <= ceiling && tip <= max_fee,
+                    "{suggested} under {ceiling}"
+                );
+            }
+        }
+    }
+
+    /// A heal opens at four times the quote and at least 2 gwei, inside the ceiling whatever the
+    /// quote, with a max fee the node admits.
+    #[test]
+    fn a_heal_opens_high_but_inside_the_ceiling() {
+        // A quiet chain: the 2-gwei opening.
+        assert_eq!(
+            heal_bid(None, 10_000_000, 10_000_500, 4 * GWEI, u128::MAX),
+            Some((2 * GWEI, 2 * GWEI, 2 * GWEI))
+        );
+        // A high quote: the ceiling, and four times the quoted max fee.
+        let (tip, max_fee, _) = heal_bid(None, 3 * GWEI, 50 * GWEI, 4 * GWEI, u128::MAX).unwrap();
+        assert_eq!((tip, max_fee), (4 * GWEI, 200 * GWEI));
+        // A ceiling under the 2-gwei opening is still the ceiling.
+        let (tip, _, _) = heal_bid(None, 10_000_000, 10_000_500, GWEI, u128::MAX).unwrap();
+        assert_eq!(tip, GWEI);
+        // A reported base fee far above what the balance admits.
+        let bid = heal_bid(None, 3 * GWEI, 50_000 * GWEI, 4 * GWEI, 40_000 * GWEI).unwrap();
+        assert_eq!((bid.0, bid.1), (4 * GWEI, 40_000 * GWEI));
+    }
+
+    /// Each heal records its bid and the next one lifts over it. This feeds each bid back, as
+    /// `heal_claimed_gap_at` does, under a base fee that rises 1.5 x a heal: every tip is inside
+    /// the ceiling, every lift clears the node's replacement margin, and the series ends by
+    /// refusing, not by bidding on. (It used to compound 12.5% a minute up to twice 8 x a seed
+    /// the endpoint's base fee set.)
+    #[test]
+    fn repeated_heals_stop_at_the_ceiling() {
+        let m = crate::nonce::NonceManager::new();
+        m.anchor_if_unsynced(11_589);
+        let ceiling = 4 * GWEI;
+        let quote = |base_fee: u128| (MIN_PRIORITY_FEE_WEI, 2 * base_fee + MIN_PRIORITY_FEE_WEI);
+        let (mut base_fee, mut sent, mut last_tip) = (1_000u128, 0u32, 0u128);
+        for _ in 0..200 {
+            let (base_tip, base_max_fee) = quote(base_fee);
+            let Some((tip, max_fee, seed)) = heal_bid(
+                m.fee_floor_state(11_589),
+                base_tip,
+                base_max_fee,
+                ceiling,
+                u128::MAX,
+            ) else {
+                break;
+            };
+            assert!(tip <= ceiling && max_fee >= tip, "{tip} against {ceiling}");
+            assert!(tip >= last_tip + last_tip / 8, "{last_tip} -> {tip}");
+            m.note_broadcast(11_589, tip, max_fee, seed);
+            (last_tip, sent, base_fee) = (tip, sent + 1, base_fee * 3 / 2);
+        }
+        // 2 gwei, then 12.5% steps while they fit under 4 gwei.
+        assert_eq!(sent, 6, "the series ends by refusing");
+        let (base_tip, base_max_fee) = quote(base_fee);
+        assert_eq!(
+            heal_bid(
+                m.fee_floor_state(11_589),
+                base_tip,
+                base_max_fee,
+                ceiling,
+                u128::MAX
+            ),
+            None
+        );
+        // The dearest heal: a 21,000-gas transfer at the ceiling is 0.000084 ETH of tip.
+        assert!(last_tip * 21_000 <= 84_000 * GWEI);
     }
 }
 

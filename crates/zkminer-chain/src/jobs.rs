@@ -84,14 +84,22 @@ const TX_FEE_CAP_WEI: u128 = 1_000_000_000_000_000_000;
 /// Upper bound on a releaseJob's gas limit, for sizing what the balance can fund.
 const RELEASE_GAS_BOUND: u128 = 500_000;
 
+/// The highest `maxFeePerGas` the node admits for a send of `gas_limit` from a key holding
+/// `balance` wei: nine tenths of the balance, and never more than the RPC's fee cap, over the gas
+/// limit. An unread balance leaves the fee cap alone.
+pub(crate) fn affordable_max_fee(balance: Option<u128>, gas_limit: u64) -> u128 {
+    balance.map_or(TX_FEE_CAP_WEI, |b| (b / 10 * 9).min(TX_FEE_CAP_WEI))
+        / u128::from(gas_limit.max(1))
+}
+
 /// How many 12.5% replacement rungs the fulfil ladder leaves free below the per-nonce cap, so a
 /// same-nonce `releaseJob` can ALWAYS displace our own pooled fulfil (a release needs a strictly
 /// higher bid, and is the only thing that frees the collateral once the fulfil window closes).
 const RELEASE_DISPLACE_RUNGS: u32 = 2;
 
-/// A fee decision for the fulfil / release ladders (see [`job_path_bid`]).
+/// A fee decision for one send of the staked key (see [`job_path_bid`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JobBid {
+pub(crate) enum JobBid {
     /// Send at this `(tip, max_fee)`.
     Send(u128, u128),
     /// The ladder reached its ceiling: re-publish at the fees ALREADY broadcast at this nonce (the
@@ -101,15 +109,22 @@ enum JobBid {
     Exhausted,
 }
 
-/// The bid for a fulfil (`reserve_rungs = RELEASE_DISPLACE_RUNGS`) or a release displacing our own
-/// pooled fulfil (`reserve_rungs = 0`) at a nonce with recorded `state`. The cap is the larger of
-/// the nonce's `8 x seed` ratchet cap and the key-wide `ceiling` (handoff §10): an `8 x` cap seeded
-/// from a 0.01-gwei tip tops out near 0.14 gwei, which makes holding our fulfil out of blocks cheap.
+/// The bid for one send of the staked key at a nonce with recorded `state`: a fulfil
+/// (`reserve_rungs = RELEASE_DISPLACE_RUNGS`), or a send that may use the whole ceiling
+/// (`reserve_rungs = 0`: a release, a claim, a grace release, a self-slash, a self-transfer).
+///
+/// `ceiling` is the operator's fee ceiling (`[chain] fee_ceiling_gwei`, handoff §10) and bounds the
+/// TIP of every send, whatever the endpoint reports: no base fee, quote or per-nonce figure raises
+/// it. (The limit used to be the larger of the ceiling and the nonce's `8 x seed` ratchet cap, and
+/// the seed is the endpoint's number: an endpoint that reported a rising base fee, or just never
+/// showed a receipt, had the tip of every re-send climb past the ceiling with no bound.) A fulfil
+/// stops `reserve_rungs` 12.5% steps below it, so the release that replaces a stuck fulfil at the
+/// same nonce can always out-bid it inside the ceiling.
 ///
 /// `affordable` is the highest `maxFeePerGas` the node will even admit for this send — `min(balance,
 /// the RPC's 1-ETH txfeecap) / gasLimit` (handoff §10's effective ceiling). A rung above it is refused,
 /// not pooled, so the ladder holds below it instead of sending bids that can only bounce.
-fn job_path_bid(
+pub(crate) fn job_path_bid(
     state: Option<crate::nonce::FeeFloorState>,
     tip: u128,
     max_fee: u128,
@@ -122,8 +137,7 @@ fn job_path_bid(
     // only a cap on what we pay, ~2 x baseFee + tip — is bounded by what the node will admit
     // (`affordable`). Bounding maxFee by the ceiling instead would freeze the tip far below it whenever
     // one quote came in with a high maxFee (e.g. a fallback after a failed header read).
-    let cap = state.map_or(ceiling, |s| s.cap.max(ceiling));
-    let mut tip_limit = cap;
+    let mut tip_limit = ceiling;
     for _ in 0..reserve_rungs {
         tip_limit = tip_limit / 9 * 8;
     }
@@ -602,12 +616,19 @@ pub const FEE_CAP_EXHAUSTED: &str = "fee cap exhausted";
 /// arithmetic from the cap: without the actual fee values on the wire, an operator sees
 /// only a stream of rejected sends and has no number to reason from. Never make an
 /// operator infer the number that was actually on the wire.
-fn log_fee_cap_exhausted(what: &str, nonce: u64, state: &crate::nonce::FeeFloorState) {
+fn log_fee_cap_exhausted(
+    what: &str,
+    nonce: u64,
+    state: &crate::nonce::FeeFloorState,
+    ceiling: u128,
+) {
     tracing::error!(
         "{what} at nonce {nonce}: fee cap EXHAUSTED — already broadcast \
-         max_fee={} tip={} against cap={}; no strictly-higher replacement is possible, \
+         max_fee={} tip={} against the fee ceiling {ceiling} (tip) and this nonce's cap={} (max \
+         fee); no strictly-higher replacement is possible within them, \
          so giving up instead of re-bidding a fee the node will reject forever. \
-         The resident tx must mine or be evicted before this nonce frees.",
+         The resident tx must mine or be evicted before this nonce frees ([chain] \
+         fee_ceiling_gwei sets how high this key bids).",
         state.broadcast.1,
         state.broadcast.0,
         state.cap,
@@ -634,13 +655,24 @@ fn log_fee_cap_exhausted(what: &str, nonce: u64, state: &crate::nonce::FeeFloorS
 /// possible, so any send would be rejected `replacement transaction underpriced`
 /// every time. Callers must stop rather than spin: re-bidding a losing fee is rejected
 /// forever, and the spin can strand locked collateral at the lock deadline.
+///
+/// The bid is held inside the limits of every send of the key ([`job_path_bid`]): its tip under
+/// the fee ceiling, its max fee under what the node admits (`affordable`). `None` as well when
+/// the lift over what is already out does not fit inside them.
 fn fees_over_floor(
     client: &ChainClient,
     nonce: u64,
     tip: u128,
     max_fee: u128,
+    affordable: u128,
 ) -> Option<(u128, u128)> {
-    fees_over_floor_state(client.nonce_fee_floor_state(nonce), tip, max_fee)
+    fees_over_floor_state(
+        client.nonce_fee_floor_state(nonce),
+        tip,
+        max_fee,
+        client.fee_ceiling,
+        affordable,
+    )
 }
 
 /// The pure core of [`fees_over_floor`], split out so it can be unit-tested without a
@@ -650,22 +682,20 @@ fn fees_over_floor_state(
     state: Option<crate::nonce::FeeFloorState>,
     tip: u128,
     max_fee: u128,
+    ceiling: u128,
+    affordable: u128,
 ) -> Option<(u128, u128)> {
-    let Some(state) = state else {
-        return Some((tip, max_fee));
-    };
-    if state.exhausted {
+    // The nonce's own ratchet (8 x its largest seed) still ends a climb early: a claim is not
+    // worth its tip at the ceiling, and a nonce it gives up on is the gap healer's to clear.
+    if state.is_some_and(|s| s.exhausted) {
         return None;
     }
-    let (floor_tip, floor_max) = state.floor;
-    let over = |v: u128| v.saturating_add((v / 8).max(1));
-    let bid = (tip.max(over(floor_tip)), max_fee.max(over(floor_max)));
-    // A bid at or below what we already broadcast cannot displace it. Treat that as
-    // exhaustion too -- a send at such a bid is rejected "replacement underpriced".
-    if bid.1 <= state.broadcast.1 && state.broadcast.1 > 0 {
-        return None;
+    // Inside it, the limits of every send: the tip under the fee ceiling, the max fee under what
+    // the node admits, and a re-send at least 12.5% over what is already out on both.
+    match job_path_bid(state, tip, max_fee, ceiling, 0, affordable) {
+        JobBid::Send(tip, max_fee) => Some((tip, max_fee)),
+        JobBid::Hold(..) | JobBid::Exhausted => None,
     }
-    Some(bid)
 }
 
 /// Escalating EIP-1559 fees for re-broadcast `attempt` (1-based) given base fees.
@@ -1686,6 +1716,9 @@ impl ChainClient {
             .await
             .map_err(|e| claim_not_sent(format!("claim: nonce reservation: {e:#}")))?;
         let (base_tip, base_max_fee) = self.base_fees().await;
+        // What the node will admit for a claim: bounds its max fee, which follows the base fee the
+        // endpoint reports (see `job_path_bid`).
+        let affordable = affordable_max_fee(self.eth_balance_for_fees().await, CLAIM_JOB_GAS_LIMIT);
         // The highest nonce at which a claimJob of OURS reached the mempool. Once set, a later
         // attempt's refusal (`JobNotOpen`) can be caused by that earlier tx having LOCKED the job,
         // so it is never taken as "nothing locked" without a read at a block that includes it.
@@ -1703,14 +1736,15 @@ impl ChainClient {
                     let (tip, seed_max_fee) = escalated_fees(base_tip, base_max_fee, attempt);
                     // Must exceed anything WE already put at this nonce, even if that came
                     // from an earlier invocation with its own fresh ladder.
-                    let Some((tip, max_fee)) = fees_over_floor(self, nonce, tip, seed_max_fee)
+                    let Some((tip, max_fee)) =
+                        fees_over_floor(self, nonce, tip, seed_max_fee, affordable)
                     else {
                         // Cap exhausted: no strictly-higher bid exists, so every send from here is
                         // rejected "replacement underpriced". Leave abort EVIDENCE without handing the
                         // poisoned nonce back to reservers (see `note_nonce_unresolved`); the live
                         // watchdog's gap branch will heal it.
                         if let Some(st) = self.nonce_fee_floor_state(nonce) {
-                            log_fee_cap_exhausted("claimJob", nonce, &st);
+                            log_fee_cap_exhausted("claimJob", nonce, &st, self.fee_ceiling);
                         }
                         self.note_nonce_undisplaceable(nonce);
                         self.note_nonce_unresolved(nonce);
@@ -2630,13 +2664,16 @@ impl ChainClient {
                             affordable,
                         ) {
                             JobBid::Send(t, m) => (t, m),
-                            JobBid::Hold(t, m) => {
+                            // Only our own fulfil can be re-published as it is. On a recycled nonce
+                            // what is out there is another transaction: the same fees would be an
+                            // underpriced replacement, refused on every round with nothing sent.
+                            JobBid::Hold(t, m) if published => {
                                 held = true;
                                 (t, m)
                             }
-                            JobBid::Exhausted => {
+                            JobBid::Hold(..) | JobBid::Exhausted => {
                                 if let Some(st) = self.nonce_fee_floor_state(nonce) {
-                                    log_fee_cap_exhausted(what, nonce, &st);
+                                    log_fee_cap_exhausted(what, nonce, &st, self.fee_ceiling);
                                 }
                                 // Do NOT hand this nonce to the gap healer: its self-transfer would evict
                                 // OUR OWN pending fulfil (seal already public, lock unsettled). Keep it
@@ -3262,6 +3299,8 @@ impl ChainClient {
 
             // Recorded on an ACCEPTED send only (see below).
             let mut bid: Option<(u128, u128, u128)> = None;
+            // Our release is out at the highest bid the fee ceiling allows: this rung re-publishes it.
+            let mut held = false;
             let send_result = {
                 let _guard = self.tx_lock.lock().await;
                 let mut tx = fulfill.releaseJob(job_id).nonce(nonce);
@@ -3283,8 +3322,9 @@ impl ChainClient {
                     // Bid against the key-wide ceiling with NO reserved rungs, displacing or not: the
                     // fulfil ladder stopped RELEASE_DISPLACE_RUNGS rungs below it precisely so this bid
                     // always exists, and a release held out past D+G is a slash.
+                    let resident = self.nonce_fee_floor_state(nonce);
                     let bid_pair = match job_path_bid(
-                        self.nonce_fee_floor_state(nonce),
+                        resident,
                         tip,
                         seed_max_fee,
                         self.fee_ceiling,
@@ -3292,6 +3332,14 @@ impl ChainClient {
                         affordable,
                     ) {
                         JobBid::Send(t, m) => Some((t, m)),
+                        // Our own release already carries the highest bid the fee ceiling allows at
+                        // this nonce: nothing can be raised, and a second release at a fresh nonce
+                        // could only mine after this one (and revert). Re-publish it as it is (the
+                        // node answers that it has it, or pools it again if it was dropped) and wait.
+                        JobBid::Hold(..) | JobBid::Exhausted if sent == Some(nonce) => {
+                            held = true;
+                            resident.map(|s| (s.broadcast.0.min(s.broadcast.1), s.broadcast.1))
+                        }
                         JobBid::Hold(..) | JobBid::Exhausted => None,
                     };
                     let Some((tip, max_fee)) = bid_pair else {
@@ -3299,7 +3347,7 @@ impl ChainClient {
                         // here is rejected "replacement underpriced". Stop now rather than
                         // burning the attempt ladder against a wall.
                         if let Some(st) = self.nonce_fee_floor_state(nonce) {
-                            log_fee_cap_exhausted("releaseJob", nonce, &st);
+                            log_fee_cap_exhausted("releaseJob", nonce, &st, self.fee_ceiling);
                         }
                         self.note_nonce_undisplaceable(nonce);
                         // Leave abort EVIDENCE but do NOT offer the nonce back to
@@ -3376,6 +3424,17 @@ impl ChainClient {
                     // so it could never mine before the deadline — the exact stranding we
                     // are trying to avoid.
                     if is_same_nonce_pending(&msg) {
+                        if held {
+                            // Pending, at the highest bid the ceiling allows: wait for it as an
+                            // unconfirmed rung does (the next round's state check sees it land)
+                            // rather than burn the ladder re-sending it within seconds.
+                            tracing::info!(
+                                "releaseJob at nonce {nonce} is pending at the fee ceiling (attempt \
+                                 {attempt}/{MAX_ATTEMPTS}) — waiting for it"
+                            );
+                            tokio::time::sleep(RELEASE_RECEIPT_WAIT).await;
+                            continue;
+                        }
                         displacing = true; // now escalate above fulfill's ceiling
                         tracing::warn!(
                             "releaseJob replacement at nonce {nonce} (attempt {attempt}/{MAX_ATTEMPTS}): {msg} \
@@ -4126,17 +4185,57 @@ mod fees_over_floor_tests {
         })
     }
 
+    /// The lift with no fee ceiling or balance in its way: the nonce's own ratchet alone.
+    fn lift(state: Option<FeeFloorState>, tip: u128, max_fee: u128) -> Option<(u128, u128)> {
+        fees_over_floor_state(state, tip, max_fee, u128::MAX, u128::MAX)
+    }
+
+    /// A claim's tip never passes the fee ceiling, on a first send or a lift, and its max fee
+    /// never passes what the node admits; a lift that fits in neither is no bid at all.
+    #[test]
+    fn a_claim_bid_stays_under_the_ceiling_and_what_the_node_admits() {
+        let (ceiling, affordable) = (4_000u128, 50_000u128);
+        let out = |tip: u128, max_fee: u128| {
+            Some(FeeFloorState {
+                floor: (tip, max_fee),
+                broadcast: (tip, max_fee),
+                // A nonce cap far above the ceiling (a high reported base fee) changes nothing.
+                cap: u128::MAX,
+                exhausted: false,
+            })
+        };
+        // A first send whose quote is above both.
+        assert_eq!(
+            fees_over_floor_state(None, 9_000, 90_000, ceiling, affordable),
+            Some((4_000, 50_000))
+        );
+        // A lift that fits: 12.5% over the max fee out, the tip at the ceiling.
+        assert_eq!(
+            fees_over_floor_state(out(3_000, 10_000), 9_000, 0, ceiling, affordable),
+            Some((4_000, 11_250))
+        );
+        // What is out is within one step of the ceiling, or of what the node admits.
+        assert_eq!(
+            fees_over_floor_state(out(3_600, 10_000), 9_000, 0, ceiling, affordable),
+            None
+        );
+        assert_eq!(
+            fees_over_floor_state(out(1_000, 45_000), 0, 0, ceiling, affordable),
+            None
+        );
+    }
+
     /// No floor recorded: the caller's own escalated bid passes through untouched.
     #[test]
     fn no_floor_passes_the_bid_through() {
-        assert_eq!(fees_over_floor_state(None, 5, 100), Some((5, 100)));
+        assert_eq!(lift(None, 5, 100), Some((5, 100)));
     }
 
     /// Below the cap: lift over the recorded high-water so the replacement can win.
     #[test]
     fn below_the_cap_lifts_over_the_high_water() {
         // broadcast 1000, cap 8000 -> floor 1000 -> over() = 1125.
-        let got = fees_over_floor_state(st(1_000, 8_000), 0, 500).unwrap();
+        let got = lift(st(1_000, 8_000), 0, 500).unwrap();
         assert!(
             got.1 > 1_000,
             "must strictly exceed what we already broadcast, got {}",
@@ -4148,20 +4247,20 @@ mod fees_over_floor_tests {
     /// A caller bid already above the floor wins over the lift.
     #[test]
     fn a_higher_caller_bid_is_preserved() {
-        let got = fees_over_floor_state(st(1_000, 8_000), 0, 9_999).unwrap();
+        let got = lift(st(1_000, 8_000), 0, 9_999).unwrap();
         assert_eq!(got.1, 9_999);
     }
 
     /// AT the cap: exhausted. This is the boundary where re-bidding would otherwise livelock.
     #[test]
     fn exactly_at_the_cap_is_exhausted() {
-        assert_eq!(fees_over_floor_state(st(8_000, 8_000), 0, 100), None);
+        assert_eq!(lift(st(8_000, 8_000), 0, 100), None);
     }
 
     /// Past the cap — the real steady state (~1.04x cap) — is exhausted.
     #[test]
     fn past_the_cap_is_exhausted() {
-        assert_eq!(fees_over_floor_state(st(8_332, 8_000), 0, 100), None);
+        assert_eq!(lift(st(8_332, 8_000), 0, 100), None);
     }
 
     /// THE LIVELOCK, stated as a property: whatever this returns must be strictly
@@ -4171,7 +4270,7 @@ mod fees_over_floor_tests {
     fn a_returned_bid_always_strictly_exceeds_the_resident() {
         for broadcast in [1u128, 999, 1_000, 4_000, 7_999, 8_000, 8_332, 100_000] {
             for caller in [0u128, 1, 500, 9_999] {
-                if let Some((_, bid)) = fees_over_floor_state(st(broadcast, 8_000), 0, caller) {
+                if let Some((_, bid)) = lift(st(broadcast, 8_000), 0, caller) {
                     assert!(
                         bid > broadcast,
                         "bid {bid} does not exceed resident {broadcast} — that is the \
@@ -4195,6 +4294,108 @@ mod job_path_bid_tests {
             cap,
             exhausted: broadcast.1 >= cap,
         })
+    }
+
+    /// The fee ceiling is a hard limit on the tip: a nonce whose own ratchet cap (8 x its largest
+    /// seed, a figure the endpoint's base fee sets) is far above it does not raise it, on a first
+    /// send or a re-send, for a fulfil or for a send that may use the whole ceiling.
+    #[test]
+    fn a_nonce_cap_above_the_ceiling_does_not_raise_the_tip() {
+        let ceiling = 4_000_000_000u128;
+        let huge = 1_000 * ceiling;
+        for reserve in [0, RELEASE_DISPLACE_RUNGS] {
+            let mut limit = ceiling;
+            for _ in 0..reserve {
+                limit = limit / 9 * 8;
+            }
+            for state in [
+                None,
+                st((10_000_000, 2_000_000_000), huge),
+                st((limit / 2, 50 * ceiling), huge),
+            ] {
+                match job_path_bid(state, huge, huge, ceiling, reserve, u128::MAX) {
+                    JobBid::Send(tip, max_fee) => {
+                        assert_eq!(tip, limit, "a quote above the limit is clamped to it");
+                        assert!(max_fee >= tip);
+                    }
+                    other => panic!("room below the limit, yet {other:?}"),
+                }
+            }
+        }
+        // What is out is within one step of the ceiling: there is no bid, not one above it.
+        assert_eq!(
+            job_path_bid(
+                st((3_900_000_000, 5_000_000_000), huge),
+                huge,
+                huge,
+                ceiling,
+                0,
+                u128::MAX
+            ),
+            JobBid::Exhausted
+        );
+    }
+
+    /// The rungs under the hard ceiling. Whatever the endpoint quotes (a base fee 1.5 x higher
+    /// every round, a suggested tip at any level), a fulfil re-sent round after round raises its
+    /// tip >= 12.5% a round and then holds, never over two steps below the ceiling; and from
+    /// wherever it holds, its release has two raises inside the ceiling.
+    #[test]
+    fn under_any_quotes_the_fulfil_holds_below_the_ceiling_and_its_release_fits_inside_it() {
+        let ceiling = 4_000_000_000u128;
+        let fulfil_limit = ceiling / 9 * 8 / 9 * 8;
+        for quoted_tip in [
+            10_000_000u128,
+            1_000_000_000,
+            3_000_000_000,
+            ceiling,
+            10 * ceiling,
+        ] {
+            let (mut base_fee, mut origin) = (1_000_000_000u128, 0u128);
+            let mut out: Option<(u128, u128)> = None;
+            let mut held = None;
+            for _ in 0..200 {
+                let quoted_max = base_fee.saturating_mul(2).saturating_add(quoted_tip);
+                let state = out.and_then(|o| st(o, origin.saturating_mul(8)));
+                match job_path_bid(
+                    state,
+                    quoted_tip,
+                    quoted_max,
+                    ceiling,
+                    RELEASE_DISPLACE_RUNGS,
+                    u128::MAX,
+                ) {
+                    JobBid::Send(tip, max_fee) => {
+                        assert!(tip <= fulfil_limit, "{tip} over the fulfil's limit");
+                        assert!(max_fee >= tip);
+                        if let Some((t, m)) = out {
+                            assert!(tip >= t + t / 8 && max_fee >= m + m / 8);
+                        }
+                        out = Some((tip, max_fee));
+                        origin = origin.max(quoted_max);
+                    }
+                    JobBid::Hold(tip, max_fee) => {
+                        assert_eq!(Some((tip, max_fee)), out);
+                        held = out;
+                        break;
+                    }
+                    JobBid::Exhausted => panic!("a fulfil with its own bid out holds"),
+                }
+                base_fee = base_fee.saturating_mul(3) / 2;
+            }
+            let held = held.expect("the fulfil reaches its hold");
+            let huge = u128::MAX / 16;
+            let JobBid::Send(t1, m1) = job_path_bid(st(held, huge), 0, 0, ceiling, 0, u128::MAX)
+            else {
+                panic!("the release out-bids the held fulfil");
+            };
+            assert!(t1 >= held.0 + held.0 / 8 && m1 >= held.1 + held.1 / 8 && t1 <= ceiling);
+            let JobBid::Send(t2, _) = job_path_bid(st((t1, m1), huge), 0, 0, ceiling, 0, u128::MAX)
+            else {
+                panic!("and has a second raise");
+            };
+            assert!(t2 >= t1 + t1 / 8 && t2 <= ceiling, "{t2} against {ceiling}");
+        }
     }
 
     /// The key-wide ceiling lifts the 8x-seed ratchet cap (handoff §10): a fulfil whose nonce cap is

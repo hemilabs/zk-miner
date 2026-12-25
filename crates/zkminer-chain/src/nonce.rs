@@ -63,7 +63,9 @@ pub struct FeeFloorState {
     pub floor: (u128, u128),
     /// The highest `(tip, max_fee)` actually broadcast at this nonce, UNCAPPED.
     pub broadcast: (u128, u128),
-    /// Ceiling on `max_fee` for this nonce.
+    /// This nonce's own ratchet cap on `max_fee`: 8 x the largest seed recorded at it. It ends a
+    /// claim's climb early; it never raises the limit of a tip, which is the key's fee ceiling
+    /// (`jobs::job_path_bid`).
     pub cap: u128,
     /// True when no strictly-higher bid is possible within the cap. A caller that
     /// sends anyway will be rejected `replacement transaction underpriced` every
@@ -1253,81 +1255,6 @@ mod healer_bid_tests {
             new_bid <= over(over(st.cap)),
             "the heal bid must stay within one floor-lift of the cap: {new_bid} vs {}",
             over(over(st.cap))
-        );
-    }
-
-    /// The heal writes its own lifted bid back as the new high-water while its seed stays
-    /// frozen at 4x base, so the cap stops moving and each heal lifts over the PREVIOUS
-    /// heal. Left unchecked that compounds by x9/8 every 60s and can run hundreds of times.
-    ///
-    /// This test feeds each heal's bid back in, the way the real healer does, so a runaway
-    /// ratchet is caught — modelling a single bid without feeding it back would cover only
-    /// one heal and stay green while the ratchet ran away.
-    #[test]
-    fn repeated_heals_never_escalate_past_the_ceiling() {
-        let over = |v: u128| v.saturating_add((v / 8).max(1));
-        let base = 2_000_000_000u128;
-        let seed = 4 * base; // the healer's frozen external anchor
-        let m = NonceManager::new();
-        m.anchor_if_unsynced(11_589);
-
-        // Seed from the old RELEASE ladder (attempt 10), which is
-        // the shape that actually wedged 11589 -- not the shorter claim ladder.
-        let mut v = base;
-        for _ in 0..9 {
-            v = v.saturating_add(
-                (v.saturating_mul(15) / 100)
-                    .max(v.saturating_add(7) / 8)
-                    .max(1),
-            );
-        }
-        m.note_broadcast(11_589, 0, v, v);
-
-        let mut worst = 0u128;
-        let mut ceiling_refusals = 0;
-        for i in 0..80 {
-            let st = m.fee_floor_state(11_589).expect("floor");
-            let ceiling = over(over(st.cap));
-            let bid = (4 * base)
-                .max(over(st.broadcast.1))
-                .min(ceiling)
-                .max(4 * base);
-            assert!(
-                bid <= ceiling,
-                "heal #{i} bid {bid} escaped the ceiling {ceiling} — this is the \
-                 unbounded ratchet that drains the gas balance and wedges the signer"
-            );
-            // The healer REFUSES when the clamped bid cannot clear the node's
-            // replacement margin. Merely-larger is not enough: once the clamp binds, the
-            // ratio decays and settles back at exactly the +8.02% that made the original
-            // healer a guaranteed loser -- the same fixed point, relocated to the ceiling.
-            // Refusing there is the whole point; sending would reproduce the original
-            // guaranteed-loser bid.
-            if bid < over(st.broadcast.1) {
-                ceiling_refusals += 1;
-                break;
-            }
-            worst = worst.max(bid);
-            // Feed the bid BACK, exactly as `heal_claimed_gap_at` does.
-            m.note_broadcast(11_589, 0, bid, seed);
-        }
-
-        let st = m.fee_floor_state(11_589).unwrap();
-        assert!(
-            worst <= over(over(st.cap)),
-            "worst bid {worst} over 80 heals must stay bounded"
-        );
-        // Sanity: a 21k self-transfer at the worst bid is cents, not the wallet.
-        assert!(
-            worst.saturating_mul(21_000) < 10_000_000_000_000_000,
-            "worst-case heal cost {} wei exceeds 0.01 ETH",
-            worst.saturating_mul(21_000)
-        );
-        // And the loop must TERMINATE by refusing, not by running out of iterations --
-        // otherwise the healer is still spending on sends that cannot be accepted.
-        assert_eq!(
-            ceiling_refusals, 1,
-            "the healer must stop at the ceiling by refusing, not keep bidding"
         );
     }
 

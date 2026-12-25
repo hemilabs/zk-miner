@@ -13,7 +13,7 @@ use std::sync::{
 use alloy::consensus::{Transaction as _, TxEnvelope};
 use alloy::eips::eip2718::Decodable2718;
 use alloy::network::TransactionBuilder as _;
-use alloy::primitives::{address, keccak256, Address, Bytes, U256};
+use alloy::primitives::{address, keccak256, Address, Bytes, B256, U256};
 use alloy::providers::Provider as _;
 use alloy::sol_types::SolCall;
 use serde_json::{json, Value};
@@ -21,7 +21,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use zkminer_chain::client::ChainClient;
-use zkminer_contracts::bindings::IERC20;
+use zkminer_chain::jobs::{ClaimQuote, JOB_STATUS_LOCKED};
+use zkminer_contracts::bindings::{IHemiProveAux, JobDescriptor, IERC20};
 
 const TOKEN: Address = address!("00000000000000000000000000000000000000AA");
 const STAKING: Address = address!("00000000000000000000000000000000000000BB");
@@ -33,28 +34,61 @@ const KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2f
 /// The account's transaction count, mined and pending, before anything is sent.
 const N: u64 = 100;
 const HEAD: u64 = 0x100;
+const GWEI: u128 = 1_000_000_000;
+/// The key's ETH, as the stub reports it.
+const BALANCE: u128 = 1_000_000_000_000_000_000;
 
 /// How the stub answers.
 #[derive(Clone, Copy)]
 struct Behaviour {
     /// What `eth_chainId` answers after its first answer (the configured id).
     later_chain_id: u64,
-    /// Whether a sent transaction ever shows a receipt.
-    receipts: bool,
+    /// A sent transaction shows a (successful) receipt once this many were sent; `usize::MAX`:
+    /// never.
+    receipts_after: usize,
+    /// `baseFeePerGas` of the first block read.
+    base_fee: u64,
+    /// Whether every later block read reports 1.5 x the base fee of the one before.
+    base_fee_rises: bool,
+    /// What `eth_maxPriorityFeePerGas` answers.
+    suggested_tip: u64,
+    /// Whether `jobs()` shows every job Locked by this key.
+    locked: bool,
 }
 
 impl Default for Behaviour {
     fn default() -> Self {
         Self {
             later_chain_id: CHAIN_ID,
-            receipts: true,
+            receipts_after: 0,
+            base_fee: 1_000,
+            base_fee_rises: false,
+            suggested_tip: 1_000,
+            locked: false,
         }
+    }
+}
+
+/// An endpoint that takes every transaction, never shows one mined, reports a base fee 1.5 x
+/// higher with every block, and suggests `suggested_tip`.
+fn never_mines(suggested_tip: u128) -> Behaviour {
+    Behaviour {
+        receipts_after: usize::MAX,
+        base_fee: GWEI as u64,
+        base_fee_rises: true,
+        suggested_tip: suggested_tip as u64,
+        locked: true,
+        ..Default::default()
     }
 }
 
 struct Stub {
     behaviour: Behaviour,
+    /// The key the client signs with.
+    us: Address,
     chain_id_calls: AtomicU32,
+    /// The base fee the next block read reports.
+    base_fee: Mutex<u64>,
     /// Every raw transaction handed to `eth_sendRawTransaction`, in order.
     raw_txs: Mutex<Vec<Bytes>>,
 }
@@ -63,7 +97,9 @@ impl Stub {
     fn new(behaviour: Behaviour) -> Arc<Self> {
         Arc::new(Self {
             behaviour,
+            us: signer().address(),
             chain_id_calls: AtomicU32::new(0),
+            base_fee: Mutex::new(behaviour.base_fee),
             raw_txs: Mutex::new(Vec::new()),
         })
     }
@@ -151,18 +187,34 @@ fn handle(req: &Value, stub: &Stub) -> Value {
             )
         }
         "eth_blockNumber" => reply(id, hex_u64(HEAD)),
-        "eth_getBlockByNumber" => reply(id, block(HEAD, 1_000)),
-        "eth_gasPrice" | "eth_maxPriorityFeePerGas" => reply(id, json!("0x3e8")),
+        "eth_getBlockByNumber" => {
+            let mut next = stub.base_fee.lock().unwrap();
+            let now = *next;
+            if stub.behaviour.base_fee_rises {
+                *next = (now / 2 * 3).min(1_000_000 * GWEI as u64);
+            }
+            reply(id, block(HEAD, now))
+        }
+        "eth_gasPrice" | "eth_maxPriorityFeePerGas" => {
+            reply(id, hex_u64(stub.behaviour.suggested_tip))
+        }
         "eth_estimateGas" => reply(id, json!("0x186a0")),
-        "eth_getBalance" => reply(id, json!("0xde0b6b3a7640000")),
-        "eth_getTransactionCount" => reply(id, hex_u64(N)),
+        "eth_getBalance" => reply(id, word(U256::from(BALANCE))),
+        // Nothing is ever mined past N; what was taken is pending.
+        "eth_getTransactionCount" => {
+            let top = stub.sent().iter().map(|tx| tx.nonce() + 1).max();
+            let pending = params[1].as_str() == Some("pending");
+            reply(id, hex_u64(top.filter(|_| pending).unwrap_or(N).max(N)))
+        }
         "eth_sendRawTransaction" => {
             let raw: Bytes = params[0].as_str().unwrap_or("0x").parse().expect("raw tx");
             let hash = keccak256(&raw);
             stub.raw_txs.lock().unwrap().push(raw);
             reply(id, json!(format!("{hash:#x}")))
         }
-        "eth_getTransactionReceipt" if stub.behaviour.receipts => {
+        "eth_getTransactionReceipt"
+            if stub.raw_txs.lock().unwrap().len() >= stub.behaviour.receipts_after =>
+        {
             reply(id, receipt(params[0].as_str().unwrap_or_default()))
         }
         "eth_getTransactionReceipt" => reply(id, Value::Null),
@@ -182,6 +234,12 @@ fn handle(req: &Value, stub: &Stub) -> Value {
             } else if selector == IERC20::allowanceCall::SELECTOR {
                 // No allowance: a stake is preceded by its approve.
                 reply(id, word(U256::ZERO))
+            } else if selector == IHemiProveAux::jobsCall::SELECTOR && stub.behaviour.locked {
+                // The 27-word `jobs()` record: status in word 1, the prover in word 8.
+                let mut out = vec![0u8; 27 * 32];
+                out[32 + 31] = JOB_STATUS_LOCKED;
+                out[8 * 32 + 12..9 * 32].copy_from_slice(stub.us.as_slice());
+                reply(id, json!(format!("0x{}", alloy::hex::encode(out))))
             } else {
                 // Every other read (stake figures, governance state) is unreadable here.
                 rpc_error(id, "execution reverted")
@@ -260,10 +318,41 @@ fn config(rpc_url: &str) -> zkminer_config::ZkMinerConfig {
     c
 }
 
+fn signer() -> alloy::signers::local::PrivateKeySigner {
+    KEY.parse().unwrap()
+}
+
 async fn client_for(stub: &Arc<Stub>) -> ChainClient {
     let url = start(stub.clone()).await;
-    let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
-    ChainClient::new(&config(&url), signer).await.unwrap()
+    ChainClient::new(&config(&url), signer()).await.unwrap()
+}
+
+fn tip(tx: &TxEnvelope) -> u128 {
+    tx.max_priority_fee_per_gas()
+        .expect("an EIP-1559 transaction")
+}
+
+/// What the node checks the balance against: the gas limit at the max fee.
+fn fee_cap(tx: &TxEnvelope) -> u128 {
+    u128::from(tx.gas_limit()) * tx.max_fee_per_gas()
+}
+
+/// No transaction the endpoint was handed carries a tip above `ceiling`.
+fn assert_tips_within(stub: &Stub, ceiling: u128) {
+    for tx in stub.sent() {
+        assert!(
+            tip(&tx) <= ceiling,
+            "a transaction to {:?} at nonce {} carries a tip of {} wei, above the fee ceiling \
+             {ceiling}",
+            tx.to(),
+            tx.nonce(),
+            tip(&tx)
+        );
+    }
+}
+
+fn job() -> B256 {
+    B256::repeat_byte(0x22)
 }
 
 /// The chain id inside a signature is the configured one, which the endpoint confirmed once at
@@ -346,4 +435,183 @@ async fn a_transaction_naming_another_chain_is_not_signed() {
         stub.sent().is_empty(),
         "nothing for another chain may be broadcast"
     );
+}
+
+// ── The fee ceiling ─────────────────────────────────────────────────────────────────────────────
+//
+// `[chain] fee_ceiling_gwei` is the most tip any transaction of the key carries. The endpoint here
+// takes every transaction, never shows one mined, and reports a base fee 1.5 x higher with every
+// block: each send path re-sends for as long as its ladder runs, and no payload may pass the
+// ceiling (4 gwei, the default). Real waits: the ladders pace themselves by the chain's blocks.
+
+/// A fulfil re-sent at the same nonce stops two 12.5% steps below the ceiling, where its release
+/// can still out-bid it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fulfil_never_bids_a_tip_over_the_ceiling() {
+    // A suggested tip that alone puts the first bid at the limit.
+    let stub = Stub::new(never_mines(3 * GWEI));
+    let client = client_for(&stub).await;
+    let fulfil = client
+        .fulfill_job(
+            job(),
+            JobDescriptor {
+                programId: B256::ZERO,
+                proofSystemId: B256::ZERO,
+                callbackContract: Address::ZERO,
+                assignedProver: Address::ZERO,
+                tag: B256::ZERO,
+                inputData: Bytes::new(),
+                callbackExtraData: Bytes::new(),
+                extraVerifierData: Bytes::new(),
+                expectedJournalHash: B256::ZERO,
+                journalFields: B256::ZERO,
+            },
+            Bytes::from_static(&[1, 2, 3]),
+            Bytes::from_static(&[4, 5, 6]),
+            // Two sends, about a block apart.
+            Some(std::time::Duration::from_secs(25)),
+            None,
+        )
+        .await;
+    assert!(fulfil.is_err(), "nothing was mined");
+    let sent = stub.sent();
+    assert!(
+        sent.len() >= 2 && sent.iter().all(|tx| tx.to() == Some(ROUTER)),
+        "the fulfil is sent, and sent again: {} transaction(s)",
+        sent.len()
+    );
+    assert_tips_within(&stub, client.fee_ceiling / 9 * 8 / 9 * 8);
+}
+
+/// The release that replaces a stuck fulfil out-bids it twice inside the ceiling, then holds the
+/// bid it has (re-publishing it) instead of raising past the ceiling or opening a second nonce.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_out_bids_its_stuck_fulfil_and_stops_at_the_ceiling() {
+    // A quiet suggested tip: every step the release takes is a lift over what is out. The third
+    // send is shown mined, which ends the ladder.
+    let stub = Stub::new(Behaviour {
+        receipts_after: 3,
+        ..never_mines(1_000)
+    });
+    let client = client_for(&stub).await;
+    let ceiling = client.fee_ceiling;
+    // A fulfil of this job is out at its nonce, as high as a fulfil goes.
+    let held = ceiling / 9 * 8 / 9 * 8;
+    let nonce = client.reserve_nonce().await.unwrap();
+    client.note_broadcast_fee(nonce, held, held + 2 * GWEI, held + 2 * GWEI);
+    client.stash_abandoned_nonce(job(), nonce);
+
+    client
+        .release_job(job())
+        .await
+        .expect("the release is shown mined");
+    let sent = stub.sent();
+    assert_eq!(sent.len(), 3, "two raises and one re-publish");
+    assert!(
+        sent.iter().all(|tx| tx.nonce() == nonce),
+        "every release replaces the fulfil at its own nonce"
+    );
+    let tips: Vec<u128> = sent.iter().map(tip).collect();
+    assert!(
+        tips[0] >= held + held / 10 && tips[1] >= tips[0] + tips[0] / 10,
+        "each raise clears the node's replacement margin: {held} -> {tips:?}"
+    );
+    assert_eq!(tips[2], tips[1], "at the ceiling the release holds its bid");
+    assert_tips_within(&stub, ceiling);
+}
+
+/// A claim's ladder ends at the ceiling, on a fresh nonce and on a recycled one whose earlier
+/// transaction is already near it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_never_bids_a_tip_over_the_ceiling() {
+    // The job's record is unreadable here: a claim is confirmed by its receipt or not at all.
+    let stub = Stub::new(Behaviour {
+        locked: false,
+        ..never_mines(3 * GWEI)
+    });
+    let client = client_for(&stub).await;
+    let ceiling = client.fee_ceiling;
+    let quote = ClaimQuote {
+        block: 0,
+        price_floor: 0,
+        premium_floor: 0,
+    };
+    // A nonce an earlier claim gave up, its transaction still out within one step of the ceiling:
+    // nothing inside the ceiling replaces it, so nothing is sent.
+    let recycled = client.reserve_nonce().await.unwrap();
+    let out = ceiling / 100 * 95;
+    client.note_broadcast_fee(recycled, out, out + 2 * GWEI, 100 * GWEI);
+    client.abort_nonce(recycled);
+    assert!(client.claim_job(job(), &quote).await.is_err());
+    assert!(
+        stub.sent().is_empty(),
+        "a claim was sent over a transaction it cannot out-bid inside the ceiling"
+    );
+    // A fresh nonce: the first bid is at the ceiling already, and the second round sends nothing.
+    assert!(client.claim_job(job(), &quote).await.is_err());
+    let sent = stub.sent();
+    assert_eq!(sent.len(), 1, "one claim, not re-sent above the ceiling");
+    assert_eq!(sent[0].to(), Some(ROUTER));
+    assert_tips_within(&stub, ceiling);
+}
+
+/// The nonce-recovery self-transfer bids high, and each one over the last, but inside the ceiling.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heal_never_bids_a_tip_over_the_ceiling() {
+    let stub = Stub::new(never_mines(3 * GWEI));
+    let client = client_for(&stub).await;
+    // A hole above the mined frontier: its fill is confirmed off the pending count, at once.
+    let _frontier = client.reserve_nonce().await.unwrap();
+    let hole = client.reserve_nonce().await.unwrap();
+    for _ in 0..3 {
+        let _ = client.heal_nonce_gap_at(hole).await;
+    }
+    let sent = stub.sent();
+    assert!(
+        !sent.is_empty() && sent.iter().all(|tx| tx.to() == Some(client.address)),
+        "the hole is filled with a self-transfer"
+    );
+    assert_tips_within(&stub, client.fee_ceiling);
+}
+
+/// The max fee follows the base fee the endpoint reports, but only as far as the node would admit
+/// the transaction for the key's balance: a claim and a nonce-recovery transfer under a base fee
+/// reported at 50,000 gwei.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reported_base_fee_cannot_take_a_claim_or_a_heal_past_what_the_balance_admits() {
+    let stub = Stub::new(Behaviour {
+        base_fee: 50_000 * GWEI as u64,
+        base_fee_rises: false,
+        ..never_mines(1_000)
+    });
+    let client = client_for(&stub).await;
+    let _frontier = client.reserve_nonce().await.unwrap();
+    let hole = client.reserve_nonce().await.unwrap();
+    let _ = client.heal_nonce_gap_at(hole).await;
+    // The claim's first send is what is looked at: its ladder is not waited out.
+    let quote = ClaimQuote {
+        block: 0,
+        price_floor: 0,
+        premium_floor: 0,
+    };
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.claim_job(job(), &quote),
+    )
+    .await;
+    let sent = stub.sent();
+    assert_eq!(
+        sent.iter().map(|tx| tx.to()).collect::<Vec<_>>(),
+        vec![Some(client.address), Some(ROUTER)],
+        "a self-transfer and a claim"
+    );
+    for tx in &sent {
+        assert!(
+            fee_cap(tx) <= BALANCE,
+            "the transaction to {:?} asks for up to {} wei of fees from a key holding {BALANCE}",
+            tx.to(),
+            fee_cap(tx)
+        );
+    }
+    assert_tips_within(&stub, client.fee_ceiling);
 }
