@@ -156,8 +156,8 @@ pub enum Role {
     BuilderRunner,
     /// The CPU-only risc0 execute worker: likewise.
     ExecuteWorker,
-    /// The broker: no network of its own (it fetches on sockets the miner's connector hands it)
-    /// and only the paths [`grant`]ed to its SID (its spool).
+    /// The broker: no network of its own (it fetches over connections the miner's connector makes
+    /// and relays to it over pipes) and only the paths [`grant`]ed to its SID (its spool).
     Broker,
 }
 
