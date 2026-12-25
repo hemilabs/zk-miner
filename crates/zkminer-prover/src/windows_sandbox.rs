@@ -1096,7 +1096,9 @@ pub(crate) fn make_no_read_up_dir(dir: &Path) -> io::Result<()> {
 const NO_READ_UP_DIR: &str = "S:(ML;OICI;NWNRNX;;;ME)";
 
 /// Make `dir` (created if missing) and everything made in it writable by Low processes. `dir` must
-/// be a directory, not a link to one ([`set_dir_label`]).
+/// be a directory, not a link to one ([`set_dir_label`]). For tests: the directories the miner
+/// itself makes for Low workers are made by `lowdir`, closed to changes of the directory itself.
+#[cfg(any(test, feature = "testing"))]
 fn label_low_writable(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     set_dir_label(dir, LOW_WRITABLE_DIR).map(drop)
