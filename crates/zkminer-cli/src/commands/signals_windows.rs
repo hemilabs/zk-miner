@@ -1,20 +1,22 @@
 //! The shutdown ladder's signals on Windows: the console's control events in place of SIGINT and
 //! SIGTERM (see the unix task in `run.rs`, which this mirrors).
 //!
-//! - Ctrl+C / Ctrl+Break: a person at the console, who can escalate. 1st DRAIN (stop claiming,
-//!   let in-flight proofs finish), 2nd ABANDON (release what can be released), 3rd force exit. In
-//!   the dashboard, Ctrl+C is a key (raw mode) that asks how to stop, like `q`; Ctrl+Break is still
-//!   a signal, and starts DRAIN. During a keep-locks stop, stage 2 keeps the locks. That ladder is
-//!   for what sends the miner its interrupts on purpose: a script. Under a service logon every
-//!   interrupt is a drain request that never escalates (`interrupt_is_drain_request`: a service
-//!   manager sends one Ctrl+C at every stop of the service).
+//! - Ctrl+C / Ctrl+Break from a script or a launcher (stdin not a console, and not a service): it
+//!   sends them on purpose, so each one escalates. 1st DRAIN (stop claiming, let in-flight proofs
+//!   finish), 2nd ABANDON (release what can be released), 3rd force exit. During a keep-locks stop,
+//!   stage 2 keeps the locks.
+//! - Under a service logon (`crate::console::service_logon`; a check that fails counts as one)
+//!   every interrupt is a drain request that never escalates (`interrupt_is_drain_request`: a
+//!   service manager sends one Ctrl+C at every stop of the service).
 //! - At a console a person is at (stdin a console, not a service), Ctrl+C is also the copy key: in
 //!   Windows Terminal it interrupts whenever nothing is selected, and a habit of pressing it twice
 //!   used to drain the miner and then release every held lock at its penalty. There the ladder goes
 //!   only as fast as the operator deliberately takes it ([`console_press`]): the first interrupt
 //!   keeps the locks when any are held (a drain when none are), and says that the next step
 //!   (abandon, then force exit) needs another press between [`AGAIN_AFTER`] and [`AGAIN_WITHIN`]
-//!   after that message was shown; presses closer together than [`SAME_PRESS`] are one.
+//!   after that message was shown; presses closer together than [`SAME_PRESS`] are one. In the
+//!   dashboard Ctrl+C is a key (raw mode) that asks how to stop, like `q`; Ctrl+Break is still a
+//!   signal, and takes this ladder.
 //! - Closing the console window: nobody is there to press anything, and Windows ends the process
 //!   seconds later (tokio's handler holds it until then), enough for one release at most. A
 //!   keep-locks stop: the locks stay for the next start (as when a close killed the miner
