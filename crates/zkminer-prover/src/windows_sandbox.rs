@@ -1182,6 +1182,94 @@ pub(crate) fn low_il_setup_failed(key: &str, program: &Path, why: &str) {
 /// What `CreateProcess` fails with when the worker cannot be created in its job (`spawn`).
 const ERROR_NOT_SUPPORTED: i32 = 50;
 
+/// Who refused a program for good, by the `CreateProcess` error `code` (or, negative, the NTSTATUS
+/// its loader ended a worker with): Windows' application control as
+/// `zkminer_prover_protocol::windows_program` tells it (one classification, shared with the SP1
+/// server's start), or Microsoft Defender (225 `ERROR_VIRUS_INFECTED`, 226 `ERROR_VIRUS_DELETED`;
+/// `STATUS_VIRUS_INFECTED`/`_DELETED` 0xC0000906-07 for a DLL). Every later start of the same file
+/// is refused the same way until someone allows it.
+fn refused_by(code: i32) -> Option<&'static str> {
+    use zkminer_prover_protocol::windows_program::{
+        application_control_error, application_control_status,
+    };
+    if code < 0 {
+        application_control_status(code as u32).or_else(|| {
+            matches!(code as u32, 0xC000_0906 | 0xC000_0907).then_some("Microsoft Defender")
+        })
+    } else {
+        application_control_error(code)
+            .or_else(|| matches!(code, 225 | 226).then_some("Microsoft Defender"))
+    }
+}
+
+fn is_app_control_code(code: i32) -> bool {
+    code >= 0 && refused_by(code).is_some()
+}
+
+/// The same refusals met by the loader, for a DLL the worker loads: the worker exits with the
+/// NTSTATUS ([`refused_by`]).
+pub(crate) fn is_app_control_status(code: i32) -> bool {
+    code < 0 && refused_by(code).is_some()
+}
+
+/// Whether `e`, from starting a worker found on disk, refuses this binary for the rest of the run:
+/// application control or Defender ([`is_app_control_code`]); the file gone since it was found (2,
+/// 3: Defender quarantines a file it refused); or the job Windows will not nest (50). Tagged as a
+/// decline ([`decline`]): the backend is then not offered and nothing is claimed for it (a cached
+/// measurement made such jobs claimable before), rather than a slot that respawns into the same
+/// refusal after its cooldown.
+fn refuses_this_binary(code: i32) -> bool {
+    is_app_control_code(code) || matches!(code, 2 | 3 | ERROR_NOT_SUPPORTED)
+}
+
+/// `e` as a decline (`WORKER_DECLINED`), its words kept.
+fn decline(e: io::Error) -> io::Error {
+    io::Error::other(format!(
+        "{} {e}",
+        zkminer_prover_protocol::types::WORKER_DECLINED
+    ))
+}
+
+/// Windows refused `program` (a worker of `backend`) by application control or Defender (`code`:
+/// a `CreateProcess` error, or the NTSTATUS a worker's loader exited with). Paged once per program
+/// a run, with what to do; never the Medium opt-out, which Windows refuses alike.
+pub(crate) fn app_control_blocked(backend: &str, program: &Path, code: i32) {
+    static PAGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    {
+        let mut paged = PAGED.lock().unwrap_or_else(|p| p.into_inner());
+        if paged.iter().any(|p| p == program) {
+            return;
+        }
+        paged.push(program.to_path_buf());
+    }
+    let name = worker_name(program);
+    let who = refused_by(code).unwrap_or(
+        "Windows (the file is gone since it was found: Microsoft Defender may have quarantined it)",
+    );
+    tracing::error!(
+        "PAGE: APP-CONTROL-BLOCKED ({backend}, {name}) — {who} refused to run {} ({}), an \
+         unsigned zk-miner program. This {backend} backend is not offered and claims nothing \
+         until it starts again; held locks are driven without it. Application control: {} (Smart \
+         App Control cannot be turned back on without a reinstall); the event log \
+         Microsoft-Windows-CodeIntegrity/Operational (event 3077) names the rule. Defender: \
+         Windows Security > Protection history, restore and allow it (and report the false \
+         positive to Microsoft). Running the workers at Medium does not help: Windows refuses \
+         them alike",
+        program.display(),
+        describe_code(code),
+        zkminer_prover_protocol::windows_program::APPLICATION_CONTROL_REMEDY
+    );
+}
+
+/// A refusal's code as the page gives it: a Windows error by number, an NTSTATUS in hex.
+fn describe_code(code: i32) -> String {
+    if code < 0 {
+        format!("status 0x{:08X}", code as u32)
+    } else {
+        format!("error {code}: {}", io::Error::from_raw_os_error(code))
+    }
+}
+
 /// This Windows' build number (`RtlGetVersion`, which no compatibility shim changes); 0 if unread.
 pub(crate) fn windows_build() -> u32 {
     #[repr(C)]
@@ -3834,28 +3922,30 @@ pub(crate) fn spawn_worker(
                     lowdir::remove_when_gone(dir.clone(), child.process());
                 }
             })
-            .inspect_err(|e| {
+            .map_err(|e| {
                 if let Some(dir) = progress {
                     lowdir::remove_later(dir);
                 }
-                spawn_refused(backend, program, true, e);
+                spawn_refused(backend, program, true, e)
             });
     }
     #[cfg(test)]
     TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
-    spawn(program, &[], &env, low).inspect_err(|e| {
-        spawn_refused(backend, program, low, e);
+    spawn(program, &[], &env, low).map_err(|e| {
+        spawn_refused(backend, program, low, e)
     })
 }
 
 /// Pages why a worker of `backend` (`program`, at Low integrity if `low`) was not started, from
-/// the error `e` its start failed with.
-fn spawn_refused(backend: &str, program: &Path, low: bool, e: &io::Error) {
+/// the error `e` its start failed with; `e` back, as a decline where Windows refuses this binary
+/// for good ([`refuses_this_binary`]).
+fn spawn_refused(backend: &str, program: &Path, low: bool, e: io::Error) -> io::Error {
+    let code = e.raw_os_error().unwrap_or(0);
     // Refused at any integrity: not one for the Medium-integrity advice.
-    if let Some(feature) = application_control_in(e) {
-        application_control_refused(backend, program, feature, e);
-    } else if e.raw_os_error() == Some(ERROR_NOT_SUPPORTED) {
+    if code == ERROR_NOT_SUPPORTED {
         worker_job_refused(backend, program);
+    } else if is_app_control_code(code) || matches!(code, 2 | 3) {
+        app_control_blocked(backend, program, code);
     } else if low {
         low_il_worker_failed(
             backend,
@@ -3863,13 +3953,11 @@ fn spawn_refused(backend: &str, program: &Path, low: bool, e: &io::Error) {
             &format!("it could not be started at Low: {e}"),
         );
     }
-}
-
-/// The application-control feature of Windows that refused a start with the error `e`, if that
-/// is what refused it ([`zkminer_prover_protocol::windows_program::application_control_error`]).
-fn application_control_in(e: &io::Error) -> Option<&'static str> {
-    e.raw_os_error()
-        .and_then(zkminer_prover_protocol::windows_program::application_control_error)
+    if refuses_this_binary(code) {
+        decline(e)
+    } else {
+        e
+    }
 }
 
 /// Where an SP1 worker's server writes its progress (the fork's `PROGRESS_FILE_ENV`): the worker
@@ -3888,19 +3976,6 @@ pub(crate) fn low_dir_failed(backend: &str, program: &Path, why: &str) {
          started: {why}. This {backend} slot proves nothing until it can be, which is tried again \
          with back-off. Do not run the workers at Medium integrity ({LOW_IL_WORKERS_ENV}=0) for \
          this: a guest that broke out of one could read the key"
-    );
-}
-
-/// A worker of `backend` (`program`) was refused its start by Windows' application control
-/// (`feature`, with the error `e`), which refuses it at any integrity: paged with what to do.
-fn application_control_refused(backend: &str, program: &Path, feature: &str, e: &io::Error) {
-    tracing::error!(
-        "PAGE: LOW-IL-WORKER-FAILED ({backend}, {}) — {feature} refused to start {} ({e}). Its \
-         integrity has nothing to do with it: this {backend} slot proves nothing until it is \
-         allowed: {}",
-        worker_name(program),
-        program.display(),
-        zkminer_prover_protocol::windows_program::APPLICATION_CONTROL_REMEDY,
     );
 }
 
@@ -6993,9 +7068,33 @@ mod tests {
         assert_eq!(cap[1], crate::windows_job::workers_cpu_rate(cpus));
     }
 
-    /// A miner started inside another program's job that limits the user interface (where
-    /// Windows nests no job of a worker's) starts no worker at all, rather than one outside its
-    /// job; under a job that sets no such limit, every worker is in its own.
+    /// Windows' refusals of a program for good (application control, Defender, the file gone,
+    /// the job it will not nest) are declines; a passing failure is not.
+    #[test]
+    fn an_app_control_refusal_declines_the_backend() {
+        for code in [225, 226, 577, 1260, 4551, 4556, 4559, 4580, 4582, 2, 3, 50] {
+            let e = decline(io::Error::from_raw_os_error(code));
+            assert!(refuses_this_binary(code), "{code}");
+            assert!(
+                e.to_string()
+                    .starts_with(zkminer_prover_protocol::types::WORKER_DECLINED),
+                "{e}"
+            );
+        }
+        for code in [5, 8, 1450, 1455, 87, 193] {
+            assert!(!refuses_this_binary(code), "{code}");
+        }
+        for status in [0xC0E9_0002u32, 0xC0E9_000B, 0xC000_0361, 0xC000_0906] {
+            assert!(is_app_control_status(status as i32), "{status:#x}");
+        }
+        // As the shared classification has it (windows_program): not application control.
+        for status in [0xC000_0135u32, 0xC000_0005, 0xC000_0142, 0xC000_0428] {
+            assert!(!is_app_control_status(status as i32), "{status:#x}");
+        }
+        assert!(describe_code(225).starts_with("error 225"));
+        assert_eq!(describe_code(0xC0E9_0002u32 as i32), "status 0xC0E90002");
+    }
+
     /// The job refusal's page tells the three cases apart: a starter's job that limits the user
     /// interface (start outside it), one that does not, and none (this Windows nests no such job:
     /// nothing the operator does helps), naming the build.
@@ -7011,6 +7110,9 @@ mod tests {
         assert!(windows_build() >= 10240, "{}", windows_build());
     }
 
+    /// A miner started inside another program's job that limits the user interface (where
+    /// Windows nests no job of a worker's) starts no worker at all, rather than one outside its
+    /// job; under a job that sets no such limit, every worker is in its own.
     #[test]
     fn a_worker_is_never_started_outside_its_job() {
         let run = |limits: u32| -> String {

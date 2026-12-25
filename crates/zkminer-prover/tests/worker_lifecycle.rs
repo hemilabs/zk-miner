@@ -3195,3 +3195,24 @@ fn a_worker_that_refuses_to_be_opened_is_still_ended() {
     assert_eq!(pool.test_intentional_kill("mock:generic"), Some(true));
     assert!(!process_exists(pid), "the worker outlived its request");
 }
+
+/// Windows: a worker whose file is gone since it was found (Defender quarantines a file it refused:
+/// error 2 after 225) is a decline, as Windows' other refusals of a program for good are: its
+/// backend is not offered, rather than a slot that respawns into the refusal (W11-e-defender-2).
+#[cfg(windows)]
+#[test]
+fn a_worker_whose_file_is_gone_declines() {
+    let gone = std::env::temp_dir().join(format!(
+        "zkminer-gone-{}-{}.exe",
+        std::process::id(),
+        line!()
+    ));
+    let err = match zkminer_prover::worker::WorkerHandle::spawn("risc0", &gone, &HashMap::new()) {
+        Ok(_) => panic!("a worker that does not exist was started"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains(zkminer_prover_protocol::types::WORKER_DECLINED),
+        "not a decline: {err}"
+    );
+}

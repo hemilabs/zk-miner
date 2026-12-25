@@ -1316,6 +1316,16 @@ operator's own Radeon Developer Service, a process of this account, is refused t
 miner cannot tell it from a Low worker's: close it while the miner runs. The miner does not take the
 names itself, which would keep AMD's own developer tools from starting.
 
+A program of the release that Windows refuses for good (Smart App Control, App Control for
+Business or AppLocker, an image hash code integrity rejects, or Microsoft Defender blocking or
+quarantining it: `CreateProcess` errors 577, 1260, 4551, 4556-4559, 4580-4582 for application
+control, 225 and 226 for Defender, the file gone since it was found, or a worker whose loader exits
+with 0xC0E90002, 0xC0E90007-0D, 0xC0000361-64 or Defender's 0xC0000906-07) is paged once a run
+(`PAGE: APP-CONTROL-BLOCKED`, with the file and what allows it) and its backend declines: it is
+not offered and nothing is claimed for it until a later try starts it. Running the workers at
+Medium does not help and is not offered. The releases are not signed, so such a PC refuses them
+until someone allows them by hash; `zkminer.exe` itself refused is beyond the miner's reach.
+
 ## Witness jobs: the broker
 
 A witness job's builder asks the miner's broker (`zkminer-witness-broker`, sandboxed) for data.

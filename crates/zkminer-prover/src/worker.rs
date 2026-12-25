@@ -2459,6 +2459,9 @@ impl WorkerHandle {
             // would be any Low process's to trigger. It fails like any spawn, paged, and the
             // dispatcher starts the next one at Low after its back-off. See `windows_sandbox`.
             if let Err(e) = handle.handshake() {
+                if let Some(refused) = handle.refused_by_app_control(backend, path) {
+                    return Err(refused);
+                }
                 // Its last words name what failed (a GPU runtime's call, a DLL that did not load).
                 let error = format!("{e:#}");
                 let note = handle.death_note_after(&error, Duration::from_millis(500));
@@ -2478,6 +2481,10 @@ impl WorkerHandle {
         // usually said why on stderr: carry its last line in the error, or the operator sees only
         // "process died (EOF)" (W10-BFIX).
         if let Err(e) = handle.handshake() {
+            #[cfg(windows)]
+            if let Some(refused) = handle.refused_by_app_control(backend, path) {
+                return Err(refused);
+            }
             let quoted = format!("{e:#}").contains(LAST_OUTPUT); // a `WorkerDied` already has it
             return Err(match handle.last_stderr_line(STDERR_DRAIN_WAIT) {
                 Some(said) if !quoted => anyhow::anyhow!("{e:#} ({LAST_OUTPUT}{said})"),
@@ -3019,6 +3026,25 @@ impl WorkerHandle {
                 Err(e) => format!("try_wait ERROR: {e}"),
             }
         }
+    }
+
+    /// Windows, after a failed handshake: if the worker exited with a status by which the loader
+    /// refused one of its DLLs to application control or Defender, that refusal, paged and as a
+    /// decline (`windows_sandbox::is_app_control_status`): every start of it would end the same.
+    #[cfg(windows)]
+    fn refused_by_app_control(&mut self, backend: &str, path: &Path) -> Option<anyhow::Error> {
+        let code = self.exit_code(Duration::from_millis(500))?;
+        if !crate::windows_sandbox::is_app_control_status(code) {
+            return None;
+        }
+        crate::windows_sandbox::app_control_blocked(backend, path, code);
+        Some(anyhow::anyhow!(
+            "{} Worker {backend} at {} was refused by Windows application control or Defender \
+             as it loaded (status 0x{:08X})",
+            zkminer_prover_protocol::types::WORKER_DECLINED,
+            path.display(),
+            code as u32
+        ))
     }
 
     /// Windows: the worker's exit code, waiting up to `budget` for it to exit; `None` if it has
