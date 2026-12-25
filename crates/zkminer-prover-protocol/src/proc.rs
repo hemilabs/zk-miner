@@ -165,6 +165,13 @@ impl Outcome {
 /// * `EAGAIN` / `ENOMEM` — the fork failed, not the exec. On a box whose provers have been
 ///   measured at ~25 GB RSS, memory pressure is the normal condition.
 /// * `EINTR` — a signal arrived. Says nothing at all.
+///
+/// On Windows, where `CreateProcess` charges the new process's image and stacks to the commit
+/// limit the GPU workers bring the PC to: `ERROR_NOT_ENOUGH_MEMORY`, `ERROR_OUTOFMEMORY`,
+/// `ERROR_NO_SYSTEM_RESOURCES`, the working-set, page-file and quota errors and
+/// `ERROR_COMMITMENT_LIMIT`; and `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`, the binary held
+/// open by an installer or a scanner that has just been given it. A missing file or path, a
+/// refusal and a bad image are the binary's.
 pub fn is_transient_spawn_error(err: &io::Error) -> bool {
     #[cfg(unix)]
     {
@@ -181,12 +188,37 @@ pub fn is_transient_spawn_error(err: &io::Error) -> bool {
             Some(EINTR) | Some(EAGAIN) | Some(ENOMEM) | Some(ENFILE) | Some(EMFILE) | Some(ETXTBSY)
         )
     }
-    // NOT shared with Windows, where `raw_os_error()` is a Win32 code and the mapping is
-    // actively wrong: 11 is ERROR_BAD_FORMAT (a permanent property of the binary, which this
-    // would call transient) and 8 is ERROR_NOT_ENOUGH_MEMORY (genuinely transient, which this
-    // would call permanent). No Windows caller exists today, but this crate is cross-compiled
-    // there, so the honest answer for an unknown platform is "not known to be transient".
-    #[cfg(not(unix))]
+    // Its own list, not the Unix one: `raw_os_error()` is a Win32 code there, and the errno
+    // numbers mean something else (11 is ERROR_BAD_FORMAT, a property of the binary). The SP1
+    // worker's server probes and the miner's `nvidia-smi` runs come through here on Windows.
+    #[cfg(windows)]
+    {
+        const ERROR_NOT_ENOUGH_MEMORY: i32 = 8;
+        const ERROR_OUTOFMEMORY: i32 = 14;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
+        const ERROR_WORKING_SET_QUOTA: i32 = 1453;
+        const ERROR_PAGEFILE_QUOTA: i32 = 1454;
+        const ERROR_COMMITMENT_LIMIT: i32 = 1455;
+        const ERROR_NOT_ENOUGH_QUOTA: i32 = 1816;
+        matches!(
+            err.raw_os_error(),
+            Some(
+                ERROR_NOT_ENOUGH_MEMORY
+                    | ERROR_OUTOFMEMORY
+                    | ERROR_SHARING_VIOLATION
+                    | ERROR_LOCK_VIOLATION
+                    | ERROR_NO_SYSTEM_RESOURCES
+                    | ERROR_WORKING_SET_QUOTA
+                    | ERROR_PAGEFILE_QUOTA
+                    | ERROR_COMMITMENT_LIMIT
+                    | ERROR_NOT_ENOUGH_QUOTA
+            )
+        )
+    }
+    // Elsewhere nothing is known to be transient.
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = err;
         false
@@ -1167,5 +1199,23 @@ mod windows_tests {
             took >= budget && took <= budget + max_overhead() + Duration::from_millis(500),
             "took {took:?} against a {budget:?} budget"
         );
+    }
+
+    /// A `CreateProcess` that fails for the moment (the commit limit, a quota, a binary another
+    /// process holds open) is transient, as on Unix; a property of the binary or its path is not.
+    #[test]
+    fn windows_spawn_errors_of_the_moment_are_transient() {
+        for code in [8, 14, 32, 33, 1450, 1453, 1454, 1455, 1816] {
+            assert!(
+                is_transient_spawn_error(&io::Error::from_raw_os_error(code)),
+                "Win32 error {code} must be transient: declining on it disables the backend"
+            );
+        }
+        for code in [2, 3, 5, 87, 193, 216] {
+            assert!(
+                !is_transient_spawn_error(&io::Error::from_raw_os_error(code)),
+                "Win32 error {code} is a property of the binary"
+            );
+        }
     }
 }
