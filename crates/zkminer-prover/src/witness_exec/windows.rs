@@ -271,7 +271,10 @@ fn run_in(
     let reader = std::thread::spawn(move || read_capped(&mut resp_read, MAX_RESPONSE_BYTES));
     let logger = std::thread::spawn(move || read_tail(&mut log_read, LOG_TAIL_BYTES));
 
-    let deadline = started + timeout;
+    // The guest's time is the time the machine is awake: `Instant` counts a sleep here, and a
+    // deadline on it fired at the wake, the job then judged the guest's (an SP1 execute's timeout
+    // is a guest failure) for the machine's sleep.
+    let awake = crate::slept::AwakeMark::now();
     let (mut timed_out, mut cancelled) = (false, false);
     let mut poll = Duration::from_millis(1);
     let kill_and_reap = |child: &ws::SandboxedChild| -> Result<u32, WitnessExecError> {
@@ -281,8 +284,7 @@ fn run_in(
         child.wait().map_err(WitnessExecError::Wait)
     };
     let code = loop {
-        let now = Instant::now();
-        match child.wait_timeout(poll.min(deadline.saturating_duration_since(now))) {
+        match child.wait_timeout(poll.min(timeout.saturating_sub(awake.elapsed()))) {
             Ok(Some(code)) => break Ok(code),
             Ok(None) => {}
             Err(e) => {
@@ -295,7 +297,7 @@ fn run_in(
             cancelled = true;
             break kill_and_reap(&child);
         }
-        if Instant::now() >= deadline {
+        if awake.elapsed() >= timeout {
             timed_out = true;
             break kill_and_reap(&child);
         }

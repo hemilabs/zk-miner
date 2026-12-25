@@ -2086,7 +2086,11 @@ pub async fn simulate_witness_job(
     let StoreSink { writer, error } = sink;
     if result.aborted {
         return Err(Skip::Aborted {
-            reason: token.reason().unwrap_or(AbortReason::Shutdown),
+            reason: if result.slept {
+                AbortReason::Slept
+            } else {
+                token.reason().unwrap_or(AbortReason::Shutdown)
+            },
             step: B,
         });
     }

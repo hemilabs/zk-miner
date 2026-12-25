@@ -3193,6 +3193,9 @@ impl WitnessRuntime {
             let _ = zkminer_prover::dispatcher::take_measure_cost();
             let end = |e: Sp1VkeyEnd| lock(&budget).finish(caller, hash, e, Instant::now());
             let deadline = Instant::now() + SP1_VKEY_TIMEOUT;
+            // Whether the machine slept while it derived: a worker's watchdog counts a sleep on
+            // Windows, and fired at the wake.
+            let awake = zkminer_prover::slept::AwakeMark::now();
             let e = loop {
                 if token.is_aborted() || shutting_down() {
                     end(Sp1VkeyEnd::NotRun);
@@ -3224,8 +3227,16 @@ impl WitnessRuntime {
             // As the inline path counts it (`sp1_bind::failed_derivation`): a wall clock, a death,
             // or any other answer from a worker the ELF was sent to counts against the ELF (twice
             // and it is the ELF's verdict) and its caller; what never reached a worker does not.
+            // Nor does an end this host caused: the machine slept through the watchdog, the host's
+            // memory ran short, or the host stopped the worker. Counted, two of them made every job
+            // of the ELF a final, caller-blamed refusal for 8 days.
             let reached = zkminer_prover::dispatcher::take_measure_cost().workers_used > 0;
             use super::super::sp1_bind::{failed_derivation, Derived};
+            let ended_by_host = zkminer_prover::slept::slept_since(&awake)
+                || e.downcast_ref::<t::HostMemoryShortage>().is_some()
+                || e.downcast_ref::<t::ShortageFromOutside>().is_some()
+                || e.downcast_ref::<zkminer_prover::dispatcher::WorkerRecycled>()
+                    .is_some();
             match failed_derivation(&e, reached, shutting_down()) {
                 Derived::Refused => {
                     end(Sp1VkeyEnd::Answered);
@@ -3234,7 +3245,14 @@ impl WitnessRuntime {
                         "the ELF is not one SP1 derives a vkey for".to_string(),
                     ));
                 }
-                Derived::Failed => end(Sp1VkeyEnd::Failed),
+                Derived::Failed if sp1_vkey_failed(true, ended_by_host) => end(Sp1VkeyEnd::Failed),
+                Derived::Failed => {
+                    tracing::warn!(
+                        "witness: an SP1 ELF's vkey derivation was ended by this host (a sleep of the \
+                         machine, its memory, or a worker it stopped): not counted against the ELF"
+                    );
+                    end(Sp1VkeyEnd::NotRun)
+                }
                 _ => end(Sp1VkeyEnd::NotRun),
             }
             Err(busy("the ELF's SP1 vkey could not be derived now"))
@@ -8478,6 +8496,13 @@ async fn worker_proof_defect(
         .map(|d| d.to_string())
 }
 
+/// Whether an SP1 vkey derivation that ended without an answer counts against the ELF: its own
+/// end (`timed_out_or_died`: the watchdog over the whole bound, or a death while deriving), and not
+/// one this host caused (`ended_by_host`).
+fn sp1_vkey_failed(timed_out_or_died: bool, ended_by_host: bool) -> bool {
+    timed_out_or_died && !ended_by_host
+}
+
 /// A lock kept through a pause after its lifecycle failed (`run::is_pause_kept`): the brain drives
 /// it again after the lift. Driven by the store pass meanwhile, it ran the proof that had failed
 /// again every five minutes, while the fulfil could not land until the lift anyway.
@@ -9831,6 +9856,17 @@ mod tests {
         rt.shutdown();
         assert!(!rt.drive_recovered(B256::repeat_byte(0x61)));
         assert!(rt.owned_jobs().is_empty());
+    }
+
+    /// An SP1 vkey derivation that ended without an answer counts against its ELF (and caller) only
+    /// when it ended on its own: one this host ended (the machine slept through its watchdog, the
+    /// host's memory ran short, the host stopped the worker) is retried with nothing counted, as the
+    /// risc0 path treats the same ends.
+    #[test]
+    fn a_vkey_derivation_the_host_ended_is_not_the_elfs() {
+        assert!(sp1_vkey_failed(true, false));
+        assert!(!sp1_vkey_failed(true, true));
+        assert!(!sp1_vkey_failed(false, false));
     }
 
     /// A refusal before the claim for a condition that passes on its own (host RAM or commit in use,

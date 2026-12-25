@@ -103,6 +103,9 @@ pub struct BuilderRunResult {
     /// miner's own failure (`RunnerInternal`, never the caller's), but nothing about the job should
     /// be recorded: check this before `verdict`.
     pub aborted: bool,
+    /// (Windows) its wall clock, the runner's own or the miner's, ran out while the machine slept
+    /// through the builder's time: `aborted` too, the host's, retried with nothing recorded.
+    pub slept: bool,
     pub log: String,
     pub elapsed: Duration,
     /// The runner cgroup's `memory.peak` (module, compiled code and runner together), when the
@@ -118,6 +121,7 @@ struct Raw {
     memory_peak: Option<u64>,
     wall_clock_hit: bool,
     aborted: bool,
+    slept: bool,
     summary_bytes: Vec<u8>,
     log: Vec<u8>,
     w_bytes: u64,
@@ -217,6 +221,7 @@ fn run_blocking<S: WitnessSink>(
         memory_peak: None,
         wall_clock_hit: false,
         aborted: false,
+        slept: false,
         summary_bytes: Vec::new(),
         log: Vec::new(),
         w_bytes: 0,
@@ -492,9 +497,12 @@ fn run_blocking<S: WitnessSink>(
             let _ = child.kill();
         }
     });
-    let start = Instant::now();
-    let deadline =
-        start + Duration::from_secs(u64::from(limits.maxBuilderSeconds)) + OUTER_DEADLINE_GRACE;
+    // The builder's time is the time the machine is awake: `Instant` counts a sleep here, and a
+    // deadline on it fired at the wake, judged the builder's own wall clock (final, and the
+    // caller's) for the machine's sleep.
+    let budget = Duration::from_secs(u64::from(limits.maxBuilderSeconds));
+    let awake = zkminer_prover::slept::AwakeMark::now();
+    let outer = budget + OUTER_DEADLINE_GRACE;
     let summary_t = thread::spawn(move || read_capped(sum_read, SUMMARY_PIPE_MAX_BYTES));
     let log_t = thread::spawn(move || read_capped(log_read, MINER_LOG_CAP));
     // The waiter kills the runner at the outer deadline or when the abort token fires (so the W
@@ -510,9 +518,7 @@ fn run_blocking<S: WitnessSink>(
                 match child.wait_timeout(Duration::from_millis(20)) {
                     Ok(Some(code)) => break (code, Killed::No),
                     Ok(None) if abort.is_aborted() => break (kill(&child), Killed::Aborted),
-                    Ok(None) if Instant::now() >= deadline => {
-                        break (kill(&child), Killed::Deadline)
-                    }
+                    Ok(None) if awake.elapsed() >= outer => break (kill(&child), Killed::Deadline),
                     Ok(None) => {}
                     Err(_) => break (kill(&child), Killed::Deadline),
                 }
@@ -558,6 +564,14 @@ fn run_blocking<S: WitnessSink>(
     raw.wall_clock_hit = killed == Killed::Deadline;
     raw.aborted = killed == Killed::Aborted;
     (raw.exit, raw.signal) = windows_exit(code);
+    // The runner's own deadline is kept on its `Instant`, which counts a sleep: its wall clock at
+    // the wake, with the builder's time not spent awake, is the machine's sleep, not the builder's.
+    raw.slept = (raw.wall_clock_hit || raw.exit == Some(zkminer_witness::ipc::exit::WALL_CLOCK))
+        && zkminer_prover::slept::spent_asleep(
+            budget,
+            awake.elapsed(),
+            zkminer_prover::slept::slept_since(&awake),
+        );
     raw.summary_bytes = summary_t.join().unwrap_or_default();
     raw.log = log_t.join().unwrap_or_default();
     // The job's cap refuses a commit rather than killing (an allocation fails, and the runner then
@@ -679,6 +693,7 @@ pub async fn run_builder_abortable<S: WitnessSink>(
         || raw.spawn_error.is_some()
         || stats.is_none()
         || raw.aborted
+        || raw.slept
         || raw.broker_gone;
     let outcome = BuilderOutcome {
         exit: raw.exit,
@@ -713,7 +728,8 @@ pub async fn run_builder_abortable<S: WitnessSink>(
             stats,
             w_bytes: raw.w_bytes,
             w_overflow: raw.w_overflow,
-            aborted: raw.aborted,
+            aborted: raw.aborted || raw.slept,
+            slept: raw.slept,
             log,
             elapsed: started.elapsed(),
             memory_peak: raw.memory_peak,

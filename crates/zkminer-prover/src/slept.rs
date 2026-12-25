@@ -16,6 +16,23 @@
 
 use std::time::{Duration, Instant};
 
+/// How far a clock that counts a sleep may run ahead of [`AwakeMark`] before a stretch counts as
+/// having slept: scheduling alone keeps the two readings milliseconds apart.
+const SLEEP_SEEN: Duration = Duration::from_secs(2);
+
+/// Whether the machine slept since `mark` (Windows, where `Instant` counts a sleep; never
+/// elsewhere, where the two clocks are one).
+pub fn slept_since(mark: &AwakeMark) -> bool {
+    mark.slept() >= SLEEP_SEEN
+}
+
+/// Whether a time budget of `budget` that ran out in a stretch that `slept`, with only `awake` of it
+/// awake, ran out for the sleep: a deadline kept on a clock that counts a sleep (a sandboxed
+/// process's own, on Windows) fired at the wake, before the work had its time.
+pub fn spent_asleep(budget: Duration, awake: Duration, slept: bool) -> bool {
+    slept && awake < budget
+}
+
 /// Time this machine has spent asleep since it booted; zero where it cannot be read.
 pub fn since_boot() -> Duration {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -189,6 +206,24 @@ mod tests {
         assert!(since_boot() + Duration::from_millis(1) >= first);
         assert!(mark.slept() < Duration::from_secs(1));
         assert!(mark.now_counting_sleep() >= Instant::now() - Duration::from_millis(1));
+    }
+
+    /// A stretch with no sleep reads as none.
+    #[test]
+    fn a_stretch_awake_has_not_slept() {
+        let mark = AwakeMark::now();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!slept_since(&mark));
+    }
+
+    /// A budget that ran out across a sleep, with less of it spent awake than the budget, ran out
+    /// for the sleep; one spent awake, or with no sleep, did not.
+    #[test]
+    fn a_budget_spent_asleep_is_told_apart() {
+        let s = Duration::from_secs;
+        assert!(spent_asleep(s(120), s(30), true));
+        assert!(!spent_asleep(s(120), s(121), true), "spent awake");
+        assert!(!spent_asleep(s(120), s(30), false), "no sleep");
     }
 
     /// Awake time leaves a sleep out: of 10 minutes on `Instant` across which the awake clock moved
