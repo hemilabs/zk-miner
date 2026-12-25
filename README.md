@@ -1380,7 +1380,11 @@ Worth knowing:
   locks it holds. A miner started with another key while it holds locks refuses to start
   (`PAGE: KEY-CHANGED`): start it with the old key to drive them, or pass `zkminer run
   --forget-foreign-locks` to give them up (each is slashed at its deadline unless that key
-  drives it). `zkminer init --force` keeps the config's key settings unless given a key option.
+  drives it; those are the old address's losses, and do not stop the new one's claims as a slash
+  of its own does). It does not record the chain or the router: point the same home at another
+  deployment and its entries are kept as unknown until their recorded deadlines pass, then
+  dropped with a log line, again without counting as locks lost. Use a home of its own for each
+  deployment. `zkminer init --force` keeps the config's key settings unless given a key option.
 - **One miner per key.** Two miners on one key drive the same locks and replace each
   other's transactions. `run` holds `~/.zkminer/miner.lock`, so a second one from the same
   home refuses to start (including while the first is still draining); it can't see one in

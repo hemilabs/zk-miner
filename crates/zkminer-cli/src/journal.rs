@@ -193,6 +193,32 @@ pub fn previous_owner() -> Option<Address> {
     PREVIOUS_OWNER.get().copied()
 }
 
+/// The jobs whose entries this run took over from the journal's previous owner, less those it has
+/// claimed itself since ([`taken_over`]).
+static TAKEN_OVER: std::sync::Mutex<Option<std::collections::HashSet<B256>>> =
+    std::sync::Mutex::new(None);
+
+/// Record the jobs (`entries`) the journal held when a key change was accepted: they were the
+/// previous owner's locks.
+pub fn set_taken_over(entries: impl IntoIterator<Item = B256>) {
+    TAKEN_OVER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_or_insert_with(Default::default)
+        .extend(entries);
+}
+
+/// Whether `job_id`'s entry was the previous owner's when this run took the journal over, with no
+/// claim of this run's own confirmed on the job since ([`JobJournal::mark_claimed`]). Such an entry
+/// was never this address's lock: however it ends, that is not a lock this prover lost.
+pub fn taken_over(job_id: B256) -> bool {
+    TAKEN_OVER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .is_some_and(|t| t.contains(&job_id))
+}
+
 /// A job released as a crash loop ([`JobJournal::crash_looped`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrashLoopMark {
@@ -617,6 +643,14 @@ impl JobJournal {
         }
         e.lock_deadline = lock_deadline;
         e.state = JournalState::Claimed;
+        // A lock of this run's own from here on, whoever the entry belonged to before.
+        if let Some(t) = TAKEN_OVER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            t.remove(&job_id);
+        }
     }
 
     /// Record the sizes a claim about to be sent measured clean at. Added to any already recorded: an

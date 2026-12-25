@@ -284,4 +284,48 @@ mod tests {
         assert!(failed(), "entries dropped: saved");
         assert!(journal.lock().unwrap().entries.is_empty());
     }
+    /// An entry recovery drops past its recorded cutoff counts as a lock lost (which stops claims
+    /// until `zkminer resume-claims`) only when it was this prover's lock on this router: not when
+    /// the router has no such job (another deployment's entry), and not when this run took the
+    /// entry over from another address, until a claim of its own is confirmed on the job.
+    #[test]
+    fn only_a_lock_of_this_prover_on_this_router_ends_as_lost() {
+        use alloy::primitives::Address;
+        use zkminer_tui::state::MinerJobStatus;
+        let us = Address::repeat_byte(0x11);
+        let requester = Address::repeat_byte(0x22);
+        let (ours, elsewhere, theirs) = (
+            B256::repeat_byte(0xb1),
+            B256::repeat_byte(0xb2),
+            B256::repeat_byte(0xb3),
+        );
+        let journal: super::super::SharedJournal = Default::default();
+        {
+            let mut j = journal.lock().unwrap();
+            for id in [ours, elsewhere, theirs] {
+                // Held, with a cutoff long past.
+                j.mark_claimed(id, None, 1);
+            }
+        }
+        // (caller, status, prover) of a job reopened after its lock ended.
+        let reopened = (requester, 0u8, Address::ZERO);
+        let end = |id, view| super::super::recovered_lock_end(&journal, id, view, us);
+        assert!(matches!(
+            end(ours, reopened),
+            Some(MinerJobStatus::EndedPastDeadline)
+        ));
+        // The router has no such job: an entry of another deployment.
+        assert!(end(elsewhere, (Address::ZERO, 0, Address::ZERO)).is_none());
+        // Taken over from the previous owner at this start: not this prover's lock...
+        crate::journal::set_taken_over([theirs]);
+        assert!(end(theirs, reopened).is_none());
+        assert!(super::super::lock_end(&journal, theirs, None, us).is_none());
+        // ...until a claim of this run's own is confirmed on the job.
+        journal.lock().unwrap().mark_claimed(theirs, None, 1);
+        assert!(!crate::journal::taken_over(theirs));
+        assert!(matches!(
+            end(theirs, reopened),
+            Some(MinerJobStatus::EndedPastDeadline)
+        ));
+    }
 }

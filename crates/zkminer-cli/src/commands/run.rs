@@ -3414,6 +3414,11 @@ fn lock_end(
     us: alloy::primitives::Address,
 ) -> Option<zkminer_tui::state::MinerJobStatus> {
     use zkminer_tui::state::MinerJobStatus;
+    // An entry this run took over from another address (`--forget-foreign-locks`) was never this
+    // prover's lock: how it ended is not its history, and not a slash of its stake.
+    if crate::journal::taken_over(job_id) {
+        return None;
+    }
     let j = journal.lock().unwrap_or_else(|p| p.into_inner());
     let e = j.entries.get(&job_id)?;
     let held = e.state != crate::journal::JournalState::Claiming;
@@ -4979,6 +4984,8 @@ pub async fn run(
             }
             if let Some(previous) = loaded_journal.prover {
                 crate::journal::set_previous_owner(previous);
+                // Its entries were that address's locks, never this one's (`lock_end`).
+                crate::journal::set_taken_over(loaded_journal.entries.keys().copied());
             }
         }
         crate::journal::set_owner(client.address);
@@ -21846,6 +21853,32 @@ async fn gc_unparsed_journal_entries(client: &ChainClient, journal: &SharedJourn
     });
 }
 
+/// [`lock_end`] for an entry a recovery pass drops, given what the job's view showed (`caller`,
+/// `status`, `prover`): `None`, so no history row and no slash counted, when the router has no such
+/// job (`caller` is zero; the contracts never delete one). The entry is then another deployment's:
+/// this journal was written against another chain or router (a testnet rehearsal, a config pointed
+/// elsewhere). It was kept as unknown while its recorded cutoff was ahead; dropped now, it must not
+/// read as a lock of this prover's that ended past its deadline, which would stop every claim
+/// until `zkminer resume-claims` over a slash that never happened here.
+fn recovered_lock_end(
+    journal: &SharedJournal,
+    job_id: B256,
+    (caller, status, prover): (alloy::primitives::Address, u8, alloy::primitives::Address),
+    us: alloy::primitives::Address,
+) -> Option<zkminer_tui::state::MinerJobStatus> {
+    if caller == alloy::primitives::Address::ZERO {
+        if journal_has(journal, job_id) {
+            tracing::warn!(
+                "recover: {job_id} is not a job of this deployment's router: its journal entry is \
+                 another deployment's (the chain or the router in the config changed under this \
+                 journal). Dropped, and not counted as a lock this prover lost"
+            );
+        }
+        return None;
+    }
+    lock_end(journal, job_id, Some((status, prover)), us)
+}
+
 /// Reconcile every lock we might hold — the journal's breadcrumbs plus every job the chain says we
 /// locked within `lookback_blocks` — against live chain state.
 ///
@@ -22122,7 +22155,12 @@ async fn recover_claimed_jobs(
                 note_page(msg);
             }
             settled.push(*jid);
-            if let Some(end) = lock_end(journal, *jid, Some((v.status, v.prover)), client.address) {
+            if let Some(end) = recovered_lock_end(
+                journal,
+                *jid,
+                (v.caller, v.status, v.prover),
+                client.address,
+            ) {
                 ended.push((*jid, end, lock_block_of(journal, *jid)));
             }
             // Its entry, if it has one, goes with the others' in one save after this loop.
@@ -22238,10 +22276,10 @@ async fn recover_claimed_jobs(
             }
             tracing::info!("recover: {} no longer ours (prover={})", jid, view.prover);
             settled.push(jid);
-            if let Some(end) = lock_end(
+            if let Some(end) = recovered_lock_end(
                 journal,
                 jid,
-                Some((view.status, view.prover)),
+                (view.caller, view.status, view.prover),
                 client.address,
             ) {
                 ended.push((jid, end, lock_block_of(journal, jid)));
@@ -22260,10 +22298,10 @@ async fn recover_claimed_jobs(
                 view.status,
             );
             settled.push(jid);
-            if let Some(end) = lock_end(
+            if let Some(end) = recovered_lock_end(
                 journal,
                 jid,
-                Some((view.status, view.prover)),
+                (view.caller, view.status, view.prover),
                 client.address,
             ) {
                 ended.push((jid, end, lock_block_of(journal, jid)));
