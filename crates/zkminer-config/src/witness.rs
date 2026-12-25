@@ -179,6 +179,10 @@ pub struct RetentionConfig {
     pub quota_bytes: u64,
     #[serde(default = "default_quota_inodes")]
     pub quota_inodes: u64,
+    /// The most bytes one caller's cached bundles may hold in the store (§15.2), once the runtime
+    /// passes it to the store. At least `witness.max_witness_bytes` + 1 MiB: a share smaller than
+    /// one bundle (its `W` and the record's allowance) would refuse every bundle at publication,
+    /// after its whole simulation.
     #[serde(default = "default_per_caller")]
     pub per_caller_bytes: u64,
     /// Free space kept on the store's filesystem, in percent of its size.
@@ -313,6 +317,15 @@ pub fn validate(
         }
         if r.per_caller_bytes > r.quota_bytes {
             e.push("retention.per_caller_bytes above retention.quota_bytes".into());
+        }
+        // One bundle: its `W` and the room its record is given (the store's
+        // `BUNDLE_JSON_ALLOWANCE`, 1 MiB).
+        let one_bundle = w.max_witness_bytes.saturating_add(1 << 20);
+        if r.per_caller_bytes < one_bundle {
+            e.push(format!(
+                "retention.per_caller_bytes must be at least witness.max_witness_bytes + 1 MiB \
+                 ({one_bundle}): a smaller share refuses every bundle"
+            ));
         }
         if dirs_overlap(&r.segment_dir, &r.dir) {
             e.push("retention.segment_dir must be distinct from retention.dir".into());
@@ -558,6 +571,23 @@ mod tests {
         r.segment_dir = "/srv/retention/segments".into();
         let errs = validate(&w, Some(&r), Some(&b), NOW).unwrap_err();
         assert_eq!(errs.0.len(), 6, "{errs}");
+    }
+
+    /// A caller's share must hold one whole bundle: `W` at `max_witness_bytes` and 1 MiB for its
+    /// record.
+    #[test]
+    fn a_per_caller_share_below_one_bundle_is_refused() {
+        let (w, mut r, b) = enabled();
+        r.per_caller_bytes = w.max_witness_bytes + (1 << 20);
+        validate(&w, Some(&r), Some(&b), NOW).unwrap();
+        r.per_caller_bytes -= 1;
+        let errs = validate(&w, Some(&r), Some(&b), NOW).unwrap_err();
+        assert_eq!(errs.0.len(), 1, "{errs}");
+        assert!(
+            errs.to_string()
+                .contains("per_caller_bytes must be at least"),
+            "{errs}"
+        );
     }
 
     /// `segment_dir` and `dir` overlap when one is or is inside the other: as named, ignoring case

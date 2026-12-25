@@ -2021,9 +2021,10 @@ Witness serving stays disabled in code until the steps of its phase are in place
   never counted against admitting new jobs. A bundle that something else holds open (on Windows a
   backup agent or a scanner keeps its directory from being renamed) is skipped and tried after every
   other one later; a pass gives up after three such. The per-caller byte cap (`[retention]
-  per_caller_bytes`) applies only to bundles of Open jobs this host may lock: one caller's cached
-  bundles hold at most that many bytes, pinned ones (held locks) not counted. A new bundle that would
-  pass it evicts the same caller's own cached bundles first (oldest first, before anything else is
+  per_caller_bytes`, at least `max_witness_bytes` + 1 MiB) applies only to bundles of Open jobs this
+  host may lock. The store enforces it once the runtime passes it to the store (not yet in this
+  tree: the share is unenforced until then): one caller's cached bundles hold at most that many
+  bytes, pinned ones (held locks) not counted. A new bundle that would pass it evicts the same caller's own cached bundles first (oldest first, before anything else is
   evicted for it) and is refused (`RetentionFull`, retried later, not the caller's fault) when that
   cannot make room. Content is stored once per trust domain and refcounted.
 - **Deletion** only when an authoritative read shows the job terminal (Fulfilled, Cancelled, or Open
