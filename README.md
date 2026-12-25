@@ -265,7 +265,12 @@ alone: `nvidia-smi` is run from the Windows system directory, where NVIDIA's dri
 (a copy elsewhere on `PATH` is used only where the system directory has none and only if it
 passes the check above; one that does not is named in a warning, and the NVIDIA cards are then
 not seen), Windows PowerShell from its own place in the system directory, and `docker` (the CPU
-build's Groth16 wrap) from `PATH` under the same check.
+build's Groth16 wrap) from `PATH` under the same check. The miner and every worker look for a
+library they load by name only beside themselves and in System32, never in their current
+directory or a `PATH` directory (the GPU drivers' NVML, Level Zero, IGCL and ADLX libraries are
+taken from System32), and `sp1-gpu-server` is given a `PATH` of its own folders and the system's,
+not yours: a program or library of the same name in a `PATH` directory someone else can write is
+never what runs.
 
 ```
 ~/.zkminer/provers/
