@@ -393,8 +393,9 @@ publishes (`.github/workflows/release.yml`).
 The first job of an SP1 program this miner has not seen waits for one CPU set-up before it can be
 claimed: the miner derives the verifying key of the program's ELF on a measure worker (SP1's
 `setup`, minutes for a large guest) and measures and claims its jobs only when that key is the
-job's `programId`. One program is set up at a time, on a measure worker that no job of a program
-already set up is waiting for; the waiting job the miner would claim first goes next, and a
+job's `programId`. One program is set up at a time (witness jobs' set-ups included), on a measure
+worker that no job of a program already set up is waiting for, or, once jobs have waited two
+minutes, on the next worker free; the waiting job the miner would claim first goes next, and a
 submitter gets a few new programs set up an hour. Meanwhile the job's row says "waiting its turn
 for an SP1 program set-up", and when jobs have waited five minutes with no set-up able to run the
 log says why (no host memory, every measure worker busy) and what to do. The keys are kept in

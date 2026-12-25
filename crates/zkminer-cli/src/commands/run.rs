@@ -14060,10 +14060,18 @@ async fn miner_brain(
         {
             let line: Vec<sp1_bind::Waiting> = sp1_line.iter().map(|(w, _)| *w).collect();
             if let Some(turn) = sp1_bind::line_pass(&line) {
+                let overdue = sp1_bind::line_overdue();
                 let ask = sp1_line
                     .into_iter()
                     .find(|(w, _)| w.job == turn)
-                    .and_then(|(_, ask)| ask);
+                    .and_then(|(_, ask)| ask)
+                    .map(|mut a| {
+                        // Waited past its due: one more submitter for a worker.
+                        if overdue {
+                            a.ask.reach = measure_share::Reach::SetsUpOverdue;
+                        }
+                        a
+                    });
                 measure_asks.extend(ask);
             }
         }
@@ -14106,7 +14114,10 @@ async fn miner_brain(
                 } = measure_asks[i];
                 let (sizes2, submitter) = (sizes.clone(), ask.submitter);
                 // Started for its turn in the line of SP1 program set-ups.
-                let sets_up = ask.reach == measure_share::Reach::SetsUp;
+                let sets_up = ask.reach != measure_share::Reach::Measures;
+                if sets_up {
+                    sp1_bind::turn_started(jid);
+                }
                 let (
                     c2,
                     st2,

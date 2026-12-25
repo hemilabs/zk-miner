@@ -76,6 +76,11 @@ pub(crate) enum Reach {
     /// whose turn it is. Admitted after every [`Reach::Measures`] of its backend, so it never
     /// takes the last free worker while one of those waits.
     SetsUp,
+    /// [`Reach::SetsUp`] for a line that has waited past its due (`sp1_bind::line_overdue`): it
+    /// competes for a worker as one more submitter. Every SP1 measurement uses its worker up, and
+    /// a steady flow of them (a busy market, or one address posting fresh inputs) kept every new
+    /// program waiting for good.
+    SetsUpOverdue,
 }
 
 /// A job that wants a measurement this pass.
@@ -148,6 +153,8 @@ pub(crate) fn admit_known(
             }
         }
         let mut pending = of_backend(Reach::Measures);
+        pending.extend(of_backend(Reach::SetsUpOverdue));
+        pending.sort_unstable();
         // Once nothing that measures is left to start, what sets a program up.
         let mut set_ups = Some(of_backend(Reach::SetsUp));
         loop {
@@ -569,6 +576,25 @@ mod tests {
         let mut got = admit(&asks, &[(SP1, who(9), 1)], &used);
         got.sort_unstable();
         assert_eq!(got, vec![(0, 1), (1, 1)]);
+    }
+
+    /// A steady flow of measurements of programs already set up (each uses its worker up) kept a
+    /// set-up waiting for good: it took only a worker none of them asked for. Once the line is
+    /// overdue the set-up competes as one more submitter, and gets the worker the flow's submitter
+    /// leaves at its half.
+    #[test]
+    fn an_overdue_set_up_competes_for_a_worker_as_one_more_submitter() {
+        let (new, flow) = (1, 2);
+        let in_flight = [(SP1, who(flow), 1)];
+        let mut asks = vec![ask(flow, SP1, 1, 2), ask(flow, SP1, 1, 2), set_up(new, 2)];
+        // Before its due: the flow takes every worker it frees, pass after pass.
+        for _ in 0..10 {
+            assert_eq!(admit(&asks, &in_flight, &none_used), vec![(0, 1)]);
+        }
+        asks[2].reach = Reach::SetsUpOverdue;
+        assert_eq!(admit(&asks, &in_flight, &none_used), vec![(2, 1)]);
+        // Nothing else asking: it takes a free worker either way.
+        assert_eq!(admit(&asks[2..], &[], &none_used), vec![(0, 1)]);
     }
 
     /// Five submitters whose jobs wait for a set-up, each with no measure time used (an ask that

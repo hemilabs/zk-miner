@@ -85,12 +85,20 @@ const LINE_FRESH: Duration = Duration::from_secs(60);
 /// free, no memory, a claimed proof took its memory), and how long a caller outside the brain's
 /// line waits before it asks again.
 const RETRY: Duration = Duration::from_secs(20);
+/// How long the turn stays with a job whose measurement was started for it, listed in the brain's
+/// pass or not: a list longer than the candidates looked at in one pass rotates its tail through
+/// them, and the turn moved to another job every pass while the first one's measurement fetched.
+const TURN_START_HOLD: Duration = Duration::from_secs(300);
 /// How long a job that was given the turn and did not come for it (its descriptor or its ELF
 /// could not be fetched) is passed over, so that the next in line is not kept waiting for it.
 const MISSED_TURN_REST: Duration = Duration::from_secs(60);
 /// How long jobs may wait for a set-up with none running to an answer before it is said at WARN,
 /// once per such spell.
 pub(crate) const STALL_WARN_AFTER: Duration = Duration::from_secs(5 * 60);
+/// How long jobs may wait for a set-up with none running before the one whose turn it is competes
+/// for a measure worker as one more submitter (`measure_share::Reach::SetsUpOverdue`), instead of
+/// only taking a worker no measurement asked for.
+pub(crate) const SET_UP_OVERDUE: Duration = Duration::from_secs(120);
 /// The longest a job is set aside on an ELF's verdict before the verdict is read again.
 const VERDICT_RECHECK: Duration = Duration::from_secs(3600);
 /// Bound on the submitters, programs and failed ELFs remembered.
@@ -251,6 +259,9 @@ pub(crate) struct Budget {
     line_at: Option<Instant>,
     /// The waiting job whose turn it is: the only one a set-up is started for.
     turn: Option<B256>,
+    /// The turn's measurement was started then ([`Self::turn_started`]): the turn stays its own
+    /// for [`TURN_START_HOLD`], listed or not.
+    turn_started: Option<(B256, Instant)>,
     /// Jobs passed over until then: given the turn, they did not come for it.
     resting: HashMap<B256, Instant>,
     /// No set-up is started before this: the last one could not run for a reason of this host's.
@@ -343,6 +354,13 @@ impl Budget {
         self.line.extend(waiting.iter().take(MAX_LINE).copied());
         self.line_at = Some(now);
         self.resting.retain(|_, until| now < *until);
+        if let Some((job, at)) = self.turn_started {
+            if self.turn == Some(job) && now.saturating_duration_since(at) < TURN_START_HOLD {
+                // Its measurement is on its way to its set-up: the turn stays its own.
+                return (None, self.note_stall(now));
+            }
+            self.turn_started = None;
+        }
         if !worker_free {
             // Nobody is given the turn now, and whoever has it keeps it: the measurement started
             // for it may be on its way to its set-up.
@@ -380,10 +398,28 @@ impl Budget {
         })
     }
 
+    /// The brain started the measurement of `job`, which has the turn.
+    fn turn_started(&mut self, job: B256, now: Instant) {
+        if self.turn == Some(job) {
+            self.turn_started = Some((job, now));
+        }
+    }
+
+    /// Whether jobs have waited [`SET_UP_OVERDUE`] with no set-up running.
+    fn overdue(&self, now: Instant) -> bool {
+        self.in_flight.is_none()
+            && self
+                .stall
+                .is_some_and(|s| now.saturating_duration_since(s.since) >= SET_UP_OVERDUE)
+    }
+
     /// The measurement started for `job`'s turn has ended. A job that still holds the turn never
     /// came for it (its fetches failed before the set-up was asked for): it is passed over for
     /// [`MISSED_TURN_REST`], so that one such job does not keep the line.
     pub(crate) fn turn_over(&mut self, job: B256, now: Instant) {
+        if self.turn_started.is_some_and(|(j, _)| j == job) {
+            self.turn_started = None;
+        }
         if self.turn != Some(job) {
             return;
         }
@@ -446,6 +482,7 @@ impl Budget {
         let held_turn = matches!(asker, Asker::Job { id, .. } if self.turn == Some(id));
         if held_turn {
             self.turn = None;
+            self.turn_started = None;
         }
         if let Some((wait, why)) = self
             .elf_verdict(&elf, now)
@@ -820,8 +857,12 @@ fn write_file(path: &Path, build: &str, keys: &[(B256, B256)]) -> std::io::Resul
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // Its own name for each write: two writes at once (a set-up ending as the file is read again)
+    // must not share one temporary file.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
+    name.push(format!(".{}.{n}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
     let write = || {
         let mut f = std::fs::File::create(&tmp)?;
@@ -1221,6 +1262,17 @@ fn stall_warning(stalled: &Stalled) -> String {
         stalled.jobs,
         stalled.waited.as_secs() / 60
     )
+}
+
+/// The brain started the measurement of `job` for its turn ([`Budget::turn_started`]).
+pub(crate) fn turn_started(job: B256) {
+    binder().budget.turn_started(job, Instant::now());
+}
+
+/// Whether the line has waited [`SET_UP_OVERDUE`] with no set-up running: the turn's measurement
+/// then competes for a worker as one more submitter (`measure_share::Reach::SetsUpOverdue`).
+pub(crate) fn line_overdue() -> bool {
+    binder().budget.overdue(Instant::now())
 }
 
 /// The measurement the brain started for `job`'s turn has ended ([`Budget::turn_over`]).
@@ -2045,6 +2097,53 @@ mod tests {
         g.admit(Asker::Aside, who(2), elf(6), at(2000)).unwrap();
         g.finish(who(2), elf(6), Derived::Refused, at(2650));
         assert!(g.submitter_held(who(2), at(2700)).is_some());
+    }
+
+    /// A job whose measurement was started for its turn keeps the turn while it fetches, whether
+    /// or not the brain lists it in its next passes (a long candidate list rotates its tail), until
+    /// it comes for the set-up, its measurement ends, or five minutes pass.
+    #[test]
+    fn the_turn_stays_with_a_job_whose_measurement_was_started() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut g = Budget::default();
+        let (first, second) = (waiting(1), waiting(2));
+        assert_eq!(pass(&mut g, &[first, second], at(0)), Some(first.job));
+        g.turn_started(first.job, at(0));
+        // Rotated out of the next passes: the turn is still its own, and nobody else is asked for.
+        assert_eq!(pass(&mut g, &[second], at(5)), None);
+        assert_eq!(pass(&mut g, &[second], at(10)), None);
+        g.admit(turn(1), who(1), elf(1), at(12)).unwrap();
+        g.finish(who(1), elf(1), Derived::Vkey(B256::ZERO), at(30));
+        // Started and never came: after five minutes the next in line has it.
+        assert_eq!(pass(&mut g, &[second], at(31)), Some(second.job));
+        g.turn_started(second.job, at(31));
+        assert_eq!(pass(&mut g, &[waiting(3)], at(31 + 299)), None);
+        assert_eq!(
+            pass(&mut g, &[waiting(3)], at(31 + 300)),
+            Some(waiting(3).job)
+        );
+        // A measurement that ended gives the turn back at once.
+        g.turn_started(waiting(3).job, at(400));
+        g.turn_over(waiting(3).job, at(401));
+        assert_eq!(pass(&mut g, &[waiting(4)], at(402)), Some(waiting(4).job));
+    }
+
+    /// Jobs that wait two minutes with no set-up running make the line overdue; a set-up running
+    /// is not a wait.
+    #[test]
+    fn a_line_with_no_set_up_running_for_two_minutes_is_overdue() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut g = Budget::default();
+        let line = [waiting(1)];
+        g.pass(&line, false, at(0));
+        assert!(!g.overdue(at(119)));
+        g.pass(&line, false, at(119));
+        g.pass(&line, false, at(120));
+        assert!(g.overdue(at(120)));
+        assert!(g.take_external(elf(0x55)));
+        assert!(!g.overdue(at(121)), "one runs");
     }
 
     /// The witness path's set-ups take the same one slot: while one runs, no inline set-up starts
