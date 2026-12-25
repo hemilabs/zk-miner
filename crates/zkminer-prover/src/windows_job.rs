@@ -36,6 +36,9 @@ const JOB_OBJECT_UILIMIT_DISPLAYSETTINGS: u32 = 0x0010;
 const JOB_OBJECT_UILIMIT_GLOBALATOMS: u32 = 0x0020;
 const JOB_OBJECT_UILIMIT_DESKTOP: u32 = 0x0040;
 const JOB_OBJECT_UILIMIT_EXITWINDOWS: u32 = 0x0080;
+/// Newer than the eight above (winnt.h of SDK 10.0.26100; not on learn.microsoft.com).
+const JOB_OBJECT_UILIMIT_IME: u32 = 0x0100;
+const JOB_OBJECT_UILIMIT_INJECTION: u32 = 0x0200;
 
 #[repr(C)]
 #[derive(Default)]
@@ -195,23 +198,26 @@ pub(crate) fn new_worker_job() -> std::io::Result<OwnedHandle> {
         {
             return Err(std::io::Error::last_os_error());
         }
-        let ui = UiRestrictions {
-            class: JOB_OBJECT_UILIMIT_HANDLES
-                | JOB_OBJECT_UILIMIT_READCLIPBOARD
-                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
-                | JOB_OBJECT_UILIMIT_GLOBALATOMS
-                | JOB_OBJECT_UILIMIT_DESKTOP
-                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
-                | JOB_OBJECT_UILIMIT_EXITWINDOWS
-                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
+        let classic = JOB_OBJECT_UILIMIT_HANDLES
+            | JOB_OBJECT_UILIMIT_READCLIPBOARD
+            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_DESKTOP
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+            | JOB_OBJECT_UILIMIT_EXITWINDOWS
+            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS;
+        // And the input-method and injected-input limits of newer builds, where Windows takes
+        // them: a build that does not know them refuses the whole set, and gets the eight.
+        let set = |class: u32| {
+            let ui = UiRestrictions { class };
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JOB_OBJECT_BASIC_UI_RESTRICTIONS,
+                (&ui as *const UiRestrictions).cast(),
+                std::mem::size_of::<UiRestrictions>() as u32,
+            ) != 0
         };
-        if SetInformationJobObject(
-            job.as_raw_handle(),
-            JOB_OBJECT_BASIC_UI_RESTRICTIONS,
-            (&ui as *const UiRestrictions).cast(),
-            std::mem::size_of::<UiRestrictions>() as u32,
-        ) == 0
-        {
+        if !set(classic | JOB_OBJECT_UILIMIT_IME | JOB_OBJECT_UILIMIT_INJECTION) && !set(classic) {
             return Err(std::io::Error::last_os_error());
         }
         Ok(job)
@@ -335,6 +341,39 @@ mod tests {
         assert_eq!(workers_cpu_rate(4), 7_500);
         assert_eq!(workers_cpu_rate(16), 9_375);
         assert_eq!(workers_cpu_rate(32), 9_687);
+    }
+
+    /// A worker's job sets every user-interface limit this build of Windows knows, the input-method
+    /// and injected-input ones included where it takes them (it does here), and the eight
+    /// documented ones always.
+    #[test]
+    fn a_worker_job_sets_every_ui_limit_windows_takes() {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryInformationJobObject(
+                job: *mut std::ffi::c_void,
+                class: i32,
+                info: *mut std::ffi::c_void,
+                length: u32,
+                returned: *mut u32,
+            ) -> i32;
+        }
+        let job = super::new_worker_job().unwrap();
+        let mut class = 0u32;
+        // SAFETY: a valid job handle and a buffer of the size given.
+        let read = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                super::JOB_OBJECT_BASIC_UI_RESTRICTIONS,
+                (&mut class as *mut u32).cast(),
+                4,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(read != 0, "{}", std::io::Error::last_os_error());
+        // All ten (build 26300 takes them), or the eight on a build that knows no more.
+        assert!(class == 0x3FF || class == 0xFF, "{class:#x}");
     }
 
     /// A child joined to the job is ended when the process that joined it ends, however it ends.

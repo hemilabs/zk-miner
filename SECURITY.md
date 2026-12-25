@@ -964,8 +964,9 @@ from the operator's key by the Windows integrity levels instead
 escape its executor:
 
 - **Low integrity, by default.** Each worker is created suspended in a job of its own (no
-  switching or making desktops, no clipboard, no breakaway; it still shares the operator's
-  desktop, see the last point), lowered to Low and resumed. A worker Windows cannot create in its
+  switching or making desktops, no clipboard, no breakaway, and where the build of Windows takes
+  them, no input method and no injected input; it still shares the operator's desktop, see the
+  last point), lowered to Low and resumed. A worker Windows cannot create in its
   job is not started (`PAGE: WORKER-JOB-REFUSED`: the miner runs inside a job that limits the
   user interface, made by whatever started it, where Windows nests no other such job).
   `ZKMINER_WINDOWS_LOW_IL_WORKERS=0`
