@@ -21,8 +21,10 @@
 //!   (`measure_share::Reach`), so a set-up never takes the worker one of those is waiting for;
 //! - a submitter gets [`DERIVATIONS_PER_SUBMITTER`] set-ups per [`WINDOW`];
 //! - an ELF whose derivation ran out of time or killed its worker [`FAILURES_BEFORE_VERDICT`]
-//!   times, or that SP1 refuses, is not derived again for [`FAILURE_TTL`], and a submitter whose
-//!   ELFs did that [`SUBMITTER_FAILURES`] times in the window gets no more derivations there;
+//!   times is not derived again for [`FIRST_FAILURE_VERDICT`] (the trouble may be the host's), and
+//!   for [`FAILURE_TTL`] if it does so again; one that SP1 refuses, for [`FAILURE_TTL`] at once. A
+//!   submitter whose ELFs failed [`SUBMITTER_FAILURES`] times in the window gets no more
+//!   derivations there;
 //! - a derivation that cannot run now (every worker busy, no memory, preempted, the miner
 //!   stopping) leaves the job in line, and is said at WARN once it has lasted
 //!   ([`STALL_WARN_AFTER`]). Nothing is claimed without the answer.
@@ -54,7 +56,13 @@ pub(crate) const WINDOW: Duration = Duration::from_secs(3600);
 /// Derivations of one ELF that ended without an answer (the wall clock, or its worker died) before
 /// that is the ELF's: the derivation is a function of the bytes alone, so a repeat is not bad luck.
 pub(crate) const FAILURES_BEFORE_VERDICT: u8 = 2;
-/// How long an ELF that failed, or that SP1 refused, is remembered.
+/// How long an ELF is not derived again after its first [`FAILURES_BEFORE_VERDICT`] failures. They
+/// may be the host's, and both in a row: a machine that slept through the time limit (on Windows
+/// the clock it runs on counts the sleep), a worker killed for memory, every core proving while a
+/// large guest is set up. A day for that was a day without the program.
+pub(crate) const FIRST_FAILURE_VERDICT: Duration = Duration::from_secs(3600);
+/// How long an ELF that SP1 refused, or whose derivations failed again after its first verdict, is
+/// not derived again; and how long failures are remembered (a day without one, and they start over).
 pub(crate) const FAILURE_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Failed derivations of one submitter's ELFs, any of them, in [`WINDOW`] after which its new ELFs
 /// are not derived: one that posts a fresh slow ELF each time would otherwise hold the one slot
@@ -181,13 +189,43 @@ struct Stall {
     why: Option<NotRun>,
 }
 
+/// What is remembered of an ELF whose derivations did not answer, or that SP1 refused.
+#[derive(Debug, Clone, Copy)]
+struct ElfFailures {
+    /// Derivations that ran out of time or lost their worker since its last verdict.
+    failed: u8,
+    /// The last of those, or of its verdicts.
+    at: Instant,
+    /// Until when it is not derived again.
+    until: Option<Instant>,
+    /// Its verdicts so far.
+    verdicts: u8,
+}
+
+impl ElfFailures {
+    fn new(now: Instant) -> Self {
+        ElfFailures {
+            failed: 0,
+            at: now,
+            until: None,
+            verdicts: 0,
+        }
+    }
+
+    /// Whether anything of it is still to be remembered at `now`.
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < FAILURE_TTL
+            || self.until.is_some_and(|until| now < until)
+    }
+}
+
 /// The pre-claim derivations of new SP1 ELFs' keys: which one starts next, and what is remembered
 /// of those that failed (see the module docs).
 #[derive(Debug, Default)]
 pub(crate) struct Budget {
     in_flight: Option<B256>,
     starts: HashMap<Address, Vec<Instant>>,
-    failures: HashMap<B256, (u8, Instant)>,
+    failures: HashMap<B256, ElfFailures>,
     submitter_failures: HashMap<Address, Vec<Instant>>,
     /// The ELF each program's registry entry named when a job of it was last measured, and when:
     /// what [`Binder::standing`] tells a program that is set up from one that waits by.
@@ -208,10 +246,8 @@ pub(crate) struct Budget {
 impl Budget {
     /// The verdict on the ELF `elf`, while it lasts: how long a job of it is set aside, and why.
     fn elf_verdict(&self, elf: &B256, now: Instant) -> Option<(Duration, &'static str)> {
-        let (n, at) = self.failures.get(elf)?;
-        let age = now.saturating_duration_since(*at);
-        (age < FAILURE_TTL && *n >= FAILURES_BEFORE_VERDICT)
-            .then(|| ((FAILURE_TTL - age).min(VERDICT_RECHECK), ELF_VERDICT))
+        let until = self.failures.get(elf)?.until?;
+        (now < until).then(|| ((until - now).min(VERDICT_RECHECK), ELF_VERDICT))
     }
 
     /// The hold on `submitter`, while its ELFs' failed derivations in the window are too many.
@@ -430,17 +466,40 @@ impl Budget {
                 self.failures.remove(&elf);
             }
             Derived::Refused => {
+                // SP1's own answer on the bytes: the ELF's, at once and for the whole time.
                 self.make_room_for_failure(now);
-                self.failures.insert(elf, (FAILURES_BEFORE_VERDICT, now));
+                let e = self
+                    .failures
+                    .entry(elf)
+                    .or_insert_with(|| ElfFailures::new(now));
+                e.failed = 0;
+                e.at = now;
+                e.until = Some(now + FAILURE_TTL);
+                e.verdicts = e.verdicts.saturating_add(1);
             }
             Derived::Failed => {
                 self.make_room_for_failure(now);
-                let e = self.failures.entry(elf).or_insert((0, now));
-                if now.saturating_duration_since(e.1) >= FAILURE_TTL {
-                    *e = (0, now);
+                let e = self
+                    .failures
+                    .entry(elf)
+                    .or_insert_with(|| ElfFailures::new(now));
+                if !e.live(now) {
+                    // A day with none: it starts over.
+                    *e = ElfFailures::new(now);
                 }
-                e.0 = e.0.saturating_add(1);
-                e.1 = now;
+                e.failed = e.failed.saturating_add(1);
+                e.at = now;
+                if e.failed >= FAILURES_BEFORE_VERDICT {
+                    // The first time it may be the host's; again after that, the ELF's.
+                    let lasts = if e.verdicts == 0 {
+                        FIRST_FAILURE_VERDICT
+                    } else {
+                        FAILURE_TTL
+                    };
+                    e.failed = 0;
+                    e.until = Some(now + lasts);
+                    e.verdicts = e.verdicts.saturating_add(1);
+                }
                 // And against the submitter, whichever of its ELFs it was.
                 if self.submitter_failures.len() >= MAX_ENTRIES {
                     self.submitter_failures.retain(|s, f| {
@@ -472,15 +531,14 @@ impl Budget {
 
     fn make_room_for_failure(&mut self, now: Instant) {
         if self.failures.len() >= MAX_ENTRIES {
-            self.failures
-                .retain(|_, (_, at)| now.saturating_duration_since(*at) < FAILURE_TTL);
+            self.failures.retain(|_, f| f.live(now));
         }
         if self.failures.len() >= MAX_ENTRIES {
             // Every one still live: the one seen longest ago goes.
             if let Some(oldest) = self
                 .failures
                 .iter()
-                .min_by_key(|(_, (_, at))| *at)
+                .min_by_key(|(_, f)| f.at)
                 .map(|(k, _)| *k)
             {
                 self.failures.remove(&oldest);
@@ -1567,6 +1625,76 @@ mod tests {
             now + WINDOW + Duration::from_secs(1),
         )
         .unwrap();
+    }
+
+    /// Two derivations of one ELF that ran out of time or lost their worker set it aside for an
+    /// hour the first time, not a day: both may be the host's (a machine that slept through the
+    /// time limit, a worker killed for memory, every core proving). Then it is set up again, and
+    /// failing twice more is the ELF's, for a day. A day with no failure and it starts over. SP1's
+    /// own refusal of the bytes is a day at once.
+    #[test]
+    fn a_first_failure_verdict_lasts_an_hour_and_a_second_a_day() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        // Each failure from another submitter, so no submitter is held for them.
+        let fail = |g: &mut Budget, n: u8, e: B256, now: Instant| {
+            g.admit(Asker::Aside, who(n), e, now).unwrap();
+            g.finish(who(n), e, Derived::Failed, now);
+        };
+        let mut g = Budget::default();
+        fail(&mut g, 1, elf(1), at(0));
+        // One failure: tried again.
+        g.admit(Asker::Aside, who(2), elf(1), at(60)).unwrap();
+        g.finish(who(2), elf(1), Derived::Failed, at(960));
+        match g.admit(Asker::Aside, who(3), elf(1), at(961)) {
+            Err(Refusal::Verdict { wait, why }) => {
+                assert_eq!(why, ELF_VERDICT);
+                assert!(wait <= FIRST_FAILURE_VERDICT, "{wait:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let first = 960 + FIRST_FAILURE_VERDICT.as_secs();
+        assert!(verdict(g.admit(
+            Asker::Aside,
+            who(3),
+            elf(1),
+            at(first - 1)
+        )));
+        // An hour on it is set up again, and fails twice more: a day.
+        fail(&mut g, 4, elf(1), at(first));
+        fail(&mut g, 5, elf(1), at(first + 900));
+        let second = first + 900;
+        assert!(verdict(g.admit(
+            Asker::Aside,
+            who(6),
+            elf(1),
+            at(second + 23 * 3600)
+        )));
+        // A day on: again, and a day with no failure starts over at an hour.
+        let later = second + FAILURE_TTL.as_secs();
+        fail(&mut g, 6, elf(1), at(later));
+        fail(&mut g, 7, elf(1), at(later + 60));
+        assert!(verdict(g.admit(
+            Asker::Aside,
+            who(8),
+            elf(1),
+            at(later + 61)
+        )));
+        let short = later + 60 + FIRST_FAILURE_VERDICT.as_secs();
+        g.admit(Asker::Aside, who(8), elf(1), at(short)).unwrap();
+        g.finish(who(8), elf(1), Derived::Vkey(B256::ZERO), at(short));
+        assert!(g.failures.get(&elf(1)).is_none(), "an answer clears it");
+        // SP1 refused the bytes: a day at once.
+        g.admit(Asker::Aside, who(9), elf(2), at(0)).unwrap();
+        g.finish(who(9), elf(2), Derived::Refused, at(0));
+        assert!(verdict(g.admit(
+            Asker::Aside,
+            who(9),
+            elf(2),
+            at(23 * 3600)
+        )));
+        g.admit(Asker::Aside, who(9), elf(2), at(FAILURE_TTL.as_secs()))
+            .unwrap();
     }
 
     /// A job that is given the turn and does not come for it (its ELF could not be fetched) is
