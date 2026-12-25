@@ -1244,7 +1244,29 @@ Worth knowing:
   rarely waits that long, and whatever it cuts off keeps its locks. So stop the miner first
   and let it finish, or `zkminer stop --abandon`, or, for maintenance you'll be back from
   soon, `zkminer stop --keep-locks --wait && sudo systemctl stop zkminer` (within the 10 s
-  before systemd restarts it). For a Windows service, see the next point.
+  before systemd restarts it). On Windows, see the next two points.
+- **Windows: sleep, restarts, the clock and antivirus.** While the miner holds a claimed job (or
+  is sending a claim) it asks Windows not to fall asleep by itself, renews the request every
+  minute and after a wake, and withdraws it when it holds none: an idle miner lets the PC sleep
+  on its usual timer, and a sleeping miner sees no jobs. Windows ignores the request for a sleep
+  someone asks for (the Start menu, the power button, closing a lid), at a critical battery
+  level, and on a Modern Standby laptop on battery five minutes after its sleep timer. A lock
+  whose deadline passes while the PC sleeps loses its whole bond; at the wake the miner drives
+  what is left. Set Sleep and Hibernate to Never while it mines, keep a laptop open and on mains,
+  and do not mine on battery. Nothing starts an interactive miner again after a restart, a
+  sign-out or a power cut: run it as the service below (it starts at boot, before anyone signs
+  in), or as a logon task for the signed-in user (`schtasks /create /tn zkminer /sc onlogon /rl
+  limited /tr "\"C:\Program Files\zkminer\zkminer.exe\" run --headless"`, then in Task Scheduler
+  tick "If the task fails, restart every 1 minute"). A start made before the network is up waits
+  for the chain while it holds locks, and pages `CHAIN-UNREACHABLE` after a minute. A PC clock
+  that jumps ahead by more than a job's remaining time makes the miner release the job at the
+  penalty; a clock more than 15 hours off is not corrected by Windows itself (a dual-boot PC, a
+  dead clock battery): set it by hand (`PAGE: CLOCK-SKEW` says which way it is off). Keep your
+  antivirus on: a program it removes from `~/.zkminer\elfs` is simply never claimed, and the
+  risc0 workers write a proof's segment files masked, so no requester can put a byte pattern of
+  its choosing on the disk. If it removes or blocks the miner or a worker binary, every job of
+  that backend held is lost: restore the file, report the false positive to the vendor, and look
+  at its history after the first day.
 - **A Windows service runs as a dedicated standard user, with its key in a file.** The miner's
   workers run requesters' guest programs as the account the miner runs as, so give the miner an
   account of its own with no other rights. `zkminer run` refuses LocalSystem, LocalService and
@@ -1869,6 +1891,17 @@ Check these before restarting a miner (or a script) on this version:
   with a warning when look-ahead is off.
 - `zkminer simulate` refuses while a miner holds this home's `miner.lock`; add `--beside-miner` to
   run it beside the miner anyway.
+- Refused now, accepted before: `chain.fulfill_gas_limit` above 30,000,000, `chain.fee_ceiling_gwei`
+  under 0.02, and on Windows a `[retention] segment_dir` or `SP1_GROTH16_QUEUE_DIR` that is, holds or
+  lies in `~/.zkminer`, `~/.sp1`, `~/.risc0`, the miner's own folder or a `PATH` entry (a
+  Low-integrity worker must not be able to write there). A start whose config is refused while the
+  journal holds locks does not exit: it drives the locks it holds and claims nothing, with this
+  release's new refusals set to what is accepted, or else on the last config that started (each
+  accepted start keeps it as `~/.zkminer/last-good-config.toml`), and pages `CONFIG-REFUSED` with
+  what it uses; the refused Windows directory is paged, and that run proves nothing, releasing each
+  lock near its cutoff unless you fix it and restart first. Fix the file and start again to claim.
+  `zkminer stop --keep-locks` checks the config first and refuses to stop a miner whose next start
+  would not drive the locks it keeps.
 
 ## Upgrading from a version without `zkminer stop`
 

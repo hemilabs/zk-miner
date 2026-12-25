@@ -1398,6 +1398,31 @@ no second one):
   proof's worker can read every bundle in the retention store, other requesters' included.
   Its results go back to the miner over its pipe, and a guest controls its journal, so anything it
   can read it can publish: keep secrets out of the readable paths.
+- **A Low worker can still bring the miner down from outside (Windows).** It can neither open,
+  read nor end the miner's process, but it shares the PC: a worker's job has no memory limit
+  (Windows counts a card's video memory as committed memory, and the amount differs by vendor and
+  driver), so a guest that took its worker over can commit memory until the system has none, or
+  fill the system disk, and every process then fails to allocate, the miner included, which ends
+  at once with no crash line and no page (a Rust allocation failure aborts); and code that reaches
+  the GPU driver can hang the card until Windows resets it (every proof on that card fails, and a
+  sixth reset within a minute stops the PC with a bug check). The crash-loop limit (three runs
+  ended in the middle of one job's proof release it) bounds the repeats only where something
+  starts the miner again: run it as a service.
+- **The PC's own housekeeping (Windows).** The stay-awake request the miner keeps while it holds a
+  claimed job does not stop a sleep someone asks for (the Start menu, the power button, a closed
+  lid), the action at a critical battery level, or, on a Modern Standby laptop on battery, a sleep
+  five minutes after its timer; a lock whose deadline passes meanwhile is slashed in full. A
+  sign-out, a restart of Windows (Windows Update makes them by itself) or a power cut ends an
+  interactive miner with no stop run (it loads gdi32 and user32, and Windows does not tell such a
+  process of a shutdown or a sign-out): its locks stay in the journal, and nothing starts it
+  again unless it runs as a service or a logon task. A wall clock that jumps forward by more than
+  a job's remaining time makes the miner release the job at the penalty (every stop decision reads
+  the larger of the PC's clock and the chain's); Windows does not correct a clock more than 15
+  hours off by itself. A real-time scanner may lock or remove a file it does not like: a program
+  it removes from the ELF cache is never claimed, a worker binary it removes loses every job its
+  backend held, and a risc0 proof's segment files, which hold the guest's memory, are written
+  masked (each XORed with a keystream of its own), so no byte the guest chose reaches the disk
+  for a scanner to match. Keep the scanner on; restore and report a binary it flags.
 - **An SP1 seal is not verified by the miner.** What a worker returns as a proof is checked in the
   miner's own process before anything is built on it. A RISC Zero Groth16 proof (inline and
   witness, and the Groth16 leg of the hybrid id) is verified there for the job's `programId` and
