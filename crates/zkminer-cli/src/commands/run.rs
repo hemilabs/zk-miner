@@ -10512,7 +10512,8 @@ fn setup_on_splash(headless: bool, journal: &JobJournal, held_locks_only: bool) 
 /// its Groth16 circuit artifacts and, where its server supports it, builds the stripped circuit;
 /// risc0 installs its `risc0-groth16` component where it is missing (a host with only its GPU driver
 /// has no rzup to install it with). A failure (a network error, the host short of memory just then)
-/// is retried, more patiently each time.
+/// is retried, more patiently each time (up to hours apart: [`SetupRetry`]), and paged with its
+/// cause when it fails twice in a row the same way.
 ///
 /// Called again whenever a backend is found not warmed before a claim (`backend_warmed` drops SP1's
 /// flag on a Mac once its circuit is gone): one warm-up thread per backend at a time.
@@ -10536,7 +10537,7 @@ fn spawn_sp1_warmup() {
         let spawned = std::thread::Builder::new()
             .name(format!("{backend}-warmup"))
             .spawn(move || {
-                let mut delay = Duration::from_secs(60);
+                let mut retry = SetupRetry::default();
                 loop {
                     match pool.warm_up(backend, zkminer_prover::dispatcher::WARMUP_TIMEOUT) {
                         Ok(summary) => {
@@ -10545,12 +10546,23 @@ fn spawn_sp1_warmup() {
                             return;
                         }
                         Err(e) => {
+                            let why = format!("{e:#}");
+                            let (delay, kind, page) = retry.after_failure(&why);
+                            if page {
+                                tracing::error!(
+                                    "PAGE: SETUP-FAILING ({name}, {kind}) — {name}'s one-time \
+                                     setup failed twice in a row the same way, so {name} jobs \
+                                     are not claimed: {why}. {}. Retrying in {}",
+                                    kind.remedy(),
+                                    retry_wait_text(delay)
+                                );
+                            }
                             tracing::warn!(
-                                "{name}'s one-time setup failed, so {name} jobs are not claimed \
-                                 yet; retrying in {delay:?}: {e:#}"
+                                "{name}'s one-time setup failed ({kind}), so {name} jobs are not \
+                                 claimed yet; retrying in {}: {why}",
+                                retry_wait_text(delay)
                             );
                             std::thread::sleep(delay);
-                            delay = (delay * 2).min(Duration::from_secs(15 * 60));
                         }
                     }
                 }
@@ -10561,6 +10573,89 @@ fn spawn_sp1_warmup() {
                 "could not start {name}'s warm-up ({e}); {name} jobs will not be claimed"
             );
         }
+    }
+}
+
+/// The first wait before a backend's one-time setup is tried again.
+const SETUP_RETRY_FIRST: Duration = Duration::from_secs(60);
+/// The longest: a setup that keeps failing the same way (a disk too small for the unpack, a server
+/// that sends the wrong file) is not repeated every few minutes, each time an unpack of up to 8.4 GB
+/// (a verified download is kept, so never the download itself).
+const SETUP_RETRY_CAP: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// When a backend's one-time setup is tried again after a failure (`spawn_sp1_warmup`): the wait
+/// doubles from [`SETUP_RETRY_FIRST`] to [`SETUP_RETRY_CAP`]; and the second failure in a row of the
+/// same kind (`zkminer_prover_protocol::setup_failure::Kind`) is paged, once until another kind
+/// comes.
+#[derive(Debug, Default)]
+struct SetupRetry {
+    next: Option<Duration>,
+    last: Option<zkminer_prover_protocol::setup_failure::Kind>,
+    paged: bool,
+}
+
+impl SetupRetry {
+    /// After a failure described by `message`: how long to wait, its kind, and whether to page.
+    fn after_failure(
+        &mut self,
+        message: &str,
+    ) -> (Duration, zkminer_prover_protocol::setup_failure::Kind, bool) {
+        let kind = zkminer_prover_protocol::setup_failure::Kind::of(message);
+        let delay = self.next.unwrap_or(SETUP_RETRY_FIRST);
+        self.next = Some((delay * 2).min(SETUP_RETRY_CAP));
+        let repeated = self.last == Some(kind);
+        if !repeated {
+            self.paged = false;
+        }
+        let page = repeated && !self.paged;
+        self.paged |= page;
+        self.last = Some(kind);
+        (delay, kind, page)
+    }
+}
+
+/// A retry wait, as a page or log line says it: in minutes, or hours past two.
+fn retry_wait_text(delay: Duration) -> String {
+    let minutes = delay.as_secs().div_ceil(60);
+    if minutes >= 120 {
+        format!("{:.1} hours", minutes as f64 / 60.0)
+    } else {
+        format!("{minutes} min")
+    }
+}
+
+#[cfg(test)]
+mod setup_retry_tests {
+    use super::{retry_wait_text, SetupRetry, SETUP_RETRY_CAP};
+    use std::time::Duration;
+    use zkminer_prover_protocol::setup_failure::{self, Kind};
+
+    /// The waits double from a minute and stop at hours; the second failure in a row of a kind is
+    /// paged once, and again only after another kind came between.
+    #[test]
+    fn setup_retries_back_off_to_hours_and_page_a_repeated_cause() {
+        let unpack = format!("warm-up of sp1:cuda:0 failed: x {}", setup_failure::UNPACK);
+        let disk = format!("y {}", setup_failure::DISK);
+        let mut retry = SetupRetry::default();
+        let mut waits = Vec::new();
+        let mut pages = Vec::new();
+        for message in [&unpack, &unpack, &unpack, &disk, &disk, &unpack] {
+            let (wait, kind, page) = retry.after_failure(message);
+            waits.push(wait);
+            pages.push(page.then_some(kind));
+        }
+        assert_eq!(
+            pages,
+            [None, Some(Kind::Unpack), None, None, Some(Kind::Disk), None]
+        );
+        let minutes: Vec<u64> = waits.iter().map(|w| w.as_secs() / 60).collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32]);
+        for _ in 0..10 {
+            retry.after_failure(&unpack);
+        }
+        assert_eq!(retry.after_failure(&unpack).0, SETUP_RETRY_CAP);
+        assert_eq!(retry_wait_text(SETUP_RETRY_CAP), "4.0 hours");
+        assert_eq!(retry_wait_text(Duration::from_secs(60)), "1 min");
     }
 }
 

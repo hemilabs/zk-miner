@@ -409,8 +409,12 @@ publishes (`.github/workflows/release.yml`).
   unpack 8.4 GB beside it, a file held open) unpacks the kept copy next time instead of
   downloading again. On Windows the unpack uses the system's own `tar.exe` (Windows 10 version
   1803 or later), and the install works in `~/.sp1/circuits/groth16/.zkminer-install/`, which no
-  Low-integrity process can open. Final Groth16 proofs on one host take turns through lock files in
-  `~/.zkminer/locks/` (hemilabs/sp1 v6.8.1 and later).
+  Low-integrity process can open. A setup that fails (SP1's or RISC Zero's) is tried again a minute
+  later, then twice as long each time up to four hours apart, and the second failure in a row of the
+  same kind is paged with what to do (`PAGE: SETUP-FAILING`: a download, a download that does not
+  match its pin, the unpack, disk space, a file held open, another install's lock, a path). Final
+  Groth16 proofs on one host take turns through lock files in `~/.zkminer/locks/` (hemilabs/sp1
+  v6.8.1 and later).
 
 The first job of an SP1 program this miner has not seen waits for one CPU set-up before it can be
 claimed: the miner derives the verifying key of the program's ELF on a measure worker (SP1's
@@ -1558,7 +1562,7 @@ Worth knowing:
   goes to the Application event log, source `zkminer`, at most once per code every 5 minutes,
   with a fixed event id per code (`SLASHED` 100, `LOCK-LATE` 101, `JOB-CRASH-LOOP` 106,
   `SECRETS-UNLABELLED` 110, `PRIVILEGED-ACCOUNT` 111, `PASSWORD-EXPIRES` 117, `STAKE-DROP` 140,
-  `SLEPT-WHILE-HOLDING` 141, `STAKE-REQUEST` 142, others 199; see
+  `SLEPT-WHILE-HOLDING` 141, `STAKE-REQUEST` 142, `SETUP-FAILING` 156, others 199; see
   `crates/zkminer-cli/src/logging.rs`): a Task Scheduler task "On an event" (log Application,
   source zkminer) or a monitoring agent can alert on them. `zkminer status` prints the last ten
   pages and exits 2 while one is unacknowledged or locks are held with no miner running to drive

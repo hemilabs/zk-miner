@@ -128,6 +128,7 @@ pub fn event_id(code: &str) -> u32 {
         "MINER-CRASHED" => 153,
         "HOST-RELEASE" => 154,
         "BACKEND-UNAVAILABLE" => 155,
+        "SETUP-FAILING" => 156,
         // Key copies.
         "KEY-FILE-READABLE" => 160,
         "SECRETS-IN-SNAPSHOT" => 161,
@@ -607,6 +608,11 @@ mod tests {
         assert_eq!(event_id("PASSWORD-EXPIRES"), 117);
         assert_eq!(event_id("STAKE-DROP"), 140);
         assert_eq!(event_id("WORKERS-RECYCLED"), 151);
+        assert_eq!(event_id("SETUP-FAILING"), 156);
+        assert_eq!(
+            page_code("PAGE: SETUP-FAILING (SP1, unpack) — SP1's one-time setup"),
+            "SETUP-FAILING"
+        );
         assert_eq!(event_id("SECRETS-IN-SNAPSHOT"), 161);
         assert_eq!(event_id("PAGE"), 199);
         assert_eq!(event_id("SOMETHING-NEW"), 199);
