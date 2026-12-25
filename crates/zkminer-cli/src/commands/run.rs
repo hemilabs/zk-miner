@@ -25053,15 +25053,17 @@ async fn release_and_clean_with_nonce(
                 request_recovery();
             }
             if slash_opens != 0 && now >= slash_opens {
+                // The caller's reserved nonce goes back BEFORE the slash is sent: the slash
+                // reserves its own, and one of ours below it held unsent would keep it from mining.
+                if let Some(n) = pre_nonce.take() {
+                    client.abort_nonce(n);
+                }
                 match client.slash_own_expired_lock(job_id).await {
                     Ok(true) => {
                         journal_update(journal, |j| j.remove(job_id));
-                        if let Some(n) = client.take_abandoned_nonce(job_id) {
-                            client.abort_nonce(n);
-                        }
-                        if let Some(n) = pre_nonce {
-                            client.abort_nonce(n);
-                        }
+                        // Settled, not recycled: when the slash mined above it, the stashed fulfil's
+                        // nonce has mined too (the settle reads the mined count).
+                        client.settle_abandoned_nonce(job_id).await;
                         let detail = format!(
                             "Job {} could no longer be proved or released: slashed it ourselves. \
                              Its collateral is lost either way; the keeper share (2%, at least 0.5 \
@@ -29355,6 +29357,12 @@ async fn release_and_clean_with_nonce(",
                         journal_update(journal, |j| j.remove(job_id));"
         ));
         assert!(f[page..release].contains("cannot release; this miner slashes it itself once"));
+        // The caller's reserved nonce is given back before the slash is sent (held unsent below
+        // it, it would keep the slash from mining), and a stashed fulfil nonce is settled, not
+        // recycled, once the slash went through.
+        assert!(f[opens..slash].contains("if let Some(n) = pre_nonce.take() {"));
+        assert!(f[slash..page].contains("client.settle_abandoned_nonce(job_id).await;"));
+        assert!(!f[slash..page].contains("take_abandoned_nonce"));
         assert!(f.contains("let now = zkminer_chain::client::chain_now_floor();"));
         // The deadline fields are a view's that shows the lock ours: a read that lagged behind our
         // lock (pinned_ours) is replaced by one pinned at our lock block, and none is used when
