@@ -2029,6 +2029,12 @@ impl WorkerHandle {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // No real-time scheduling and no priority above the miner's, whatever hard limit
+                // the miner was started with (a desktop session's `rtprio` for the audio group): a
+                // confined worker may set its own limits and scheduling, and SCHED_FIFO is
+                // governed by no cgroup weight (w7-q-procs L1). Lowering a hard limit needs no
+                // privilege.
+                no_priority_above_the_miner()?;
                 // Volunteer as the kernel's OOM victim.
                 //
                 // This is the cheapest protection the miner has and the one that decides whether a
@@ -4380,6 +4386,40 @@ mod secret_env_tests {
     }
 }
 
+/// Linux, in a worker's `pre_exec`: its real-time priority and nice limits, soft and hard, to 0, so
+/// it can take no real-time scheduling and no priority above the miner's (see the call).
+/// Async-signal-safe: two syscalls on stack memory.
+#[cfg(target_os = "linux")]
+fn no_priority_above_the_miner() -> std::io::Result<()> {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    for limit in [libc::RLIMIT_RTPRIO, libc::RLIMIT_NICE] {
+        // SAFETY: a plain syscall on a stack value.
+        if unsafe { libc::setrlimit(limit, &none) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod priority_limit_tests {
+    /// A process started with the worker's limits holds no real-time priority or nice room, hard
+    /// limits included, whatever the test runs with.
+    #[test]
+    fn a_worker_may_not_raise_its_priority() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "ulimit -Hr; ulimit -He"]);
+        // SAFETY: the closure makes two syscalls only.
+        unsafe { cmd.pre_exec(super::no_priority_above_the_miner) };
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n0\n", "{out:?}");
+    }
+}
+
 /// Windows: a worker's home is the miner's, whatever `HOME` it inherits.
 #[cfg(all(test, windows))]
 mod home_tests {
@@ -4489,8 +4529,8 @@ mod tests {
         assert_eq!(sanitize_worker_line("café-π"), "café-π");
     }
     use super::{
-        comm_from_stat, is_secret_env_name, live_group_members, parse_stat_state_pgrp,
-        sanitize_worker_line, witness_dirs_env, worker_env,
+        comm_from_stat, live_group_members, parse_stat_state_pgrp, sanitize_worker_line,
+        witness_dirs_env, worker_env,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;

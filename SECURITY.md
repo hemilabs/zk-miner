@@ -714,7 +714,10 @@ executor:
   (`prlimit64` with a new limit, `setpriority`, `ioprio_set`, `sched_setaffinity`,
   `sched_setscheduler`, `sched_setparam`, `sched_setattr`; `PRIO_PGRP`, `PRIO_USER` and their I/O
   twins too), which Landlock does not scope: a CPU-time limit set on the miner would kill it. Its
-  own stay open (pid 0). One exception: the ROCm worker and SP1's HIP server may set the CPU
+  own stay open (pid 0), but a worker and a witness sandbox start with `RLIMIT_RTPRIO` and
+  `RLIMIT_NICE` at 0, hard limits included: whatever the miner was started with (a desktop
+  session's real-time limit), it can take no real-time scheduling and no priority above the
+  miner's. One exception: the ROCm worker and SP1's HIP server may set the CPU
   affinity of any thread (`sched_setaffinity`), because ROCm starts its threads with a CPU set,
   which glibc applies by the new thread's id (refused, `pthread_create` fails and the runtime
   aborts, or the HIP server finds no device), and the filter cannot tell its own threads from
