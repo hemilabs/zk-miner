@@ -3567,8 +3567,9 @@ pub(crate) struct WorkerChild {
     pub stderr: Option<ChildStderr>,
     /// The handle it was created with, which may do anything to it whatever access list the
     /// process later sets on itself. Shared only weakly, with what ends a worker from outside its
-    /// handle (`crate::stop`): this is still its only owner, and while it is open the pid is not
-    /// given to another process.
+    /// handle (`crate::stop`): this is still its only owner, but for a worker ended that has not
+    /// exited, which `worker::unexited` keeps it for. While it is open the pid is not given to
+    /// another process.
     process: std::sync::Arc<OwnedHandle>,
     pid: u32,
     /// Its job (`windows_job::new_worker_job`), which it was created in. Closing it ends whatever
@@ -3591,6 +3592,13 @@ impl WorkerChild {
     /// Its process handle, for `crate::stop`'s registry (see the field).
     pub(crate) fn process(&self) -> std::sync::Weak<OwnedHandle> {
         std::sync::Arc::downgrade(&self.process)
+    }
+
+    /// Its process handle, kept open past this child: for a worker that was ended and has not
+    /// exited (`worker::unexited`), which is watched until it does. Its pid is not given to
+    /// another process while the handle is open.
+    pub(crate) fn process_handle(&self) -> std::sync::Arc<OwnedHandle> {
+        self.process.clone()
     }
 
     /// When it was created (a FILETIME, `memory::pid_starttime`'s unit), read through the handle it
@@ -3826,6 +3834,65 @@ fn application_control_refused(backend: &str, program: &Path, feature: &str, e: 
 /// it waits for its release point rather than spending its attempts.
 fn declined(why: &str) -> String {
     format!("{}: {why}", zkminer_prover_protocol::types::WORKER_DECLINED)
+}
+
+/// Tests: `program` with `args` started as a Medium worker whose own handles then carry no right to
+/// end it, standing for a process that a driver call keeps from exiting; with a handle that can end
+/// it, and one of its job's (the job ends what is in it when its last handle closes).
+#[cfg(test)]
+pub(crate) fn unkillable_for_test(
+    program: &Path,
+    args: &[&OsStr],
+) -> (WorkerChild, OwnedHandle, OwnedHandle) {
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+    const JOB_OBJECT_QUERY: u32 = 0x0004;
+    // As the tests below declare it (one signature per symbol in a crate).
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DuplicateHandle(
+            sp: Handle,
+            s: Handle,
+            tp: Handle,
+            t: *mut Handle,
+            access: u32,
+            inherit: i32,
+            options: u32,
+        ) -> i32;
+    }
+    let dup = |handle: &OwnedHandle, access: u32| -> OwnedHandle {
+        let mut out: Handle = std::ptr::null_mut();
+        let options = if access == 0 {
+            DUPLICATE_SAME_ACCESS
+        } else {
+            0
+        };
+        // SAFETY: plain kernel32 calls on live handles of this process; the copy is owned at once.
+        unsafe {
+            assert!(
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    handle.as_raw_handle(),
+                    GetCurrentProcess(),
+                    &mut out,
+                    access,
+                    0,
+                    options,
+                ) != 0,
+                "{}",
+                io::Error::last_os_error()
+            );
+            OwnedHandle::from_raw_handle(out)
+        }
+    };
+    let env: Vec<_> = std::env::vars_os().collect();
+    let mut child = spawn(program, args, &env, false).unwrap();
+    let (process, job) = (dup(&child.process, 0), dup(&child.job, 0));
+    child.process = std::sync::Arc::new(dup(
+        &child.process,
+        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+    ));
+    child.job = std::sync::Arc::new(dup(&child.job, JOB_OBJECT_QUERY));
+    (child, process, job)
 }
 
 #[cfg(test)]

@@ -1444,6 +1444,184 @@ pub struct WorkerHandle {
     /// (`Rewrap`). A guest may take over the process that runs it, so from then on its exit status
     /// is whatever that guest chose (see [`WorkerHandle::exited_declined`]).
     sent_guest: bool,
+    /// Windows: the slot it proves jobs for ([`slot_of`]); `None` for one that proves none (a
+    /// measure worker, the Keccak unit). One that does not exit once ended keeps its slot from
+    /// starting another worker on the card while it lives ([`unexited`]).
+    #[cfg(windows)]
+    slot: Option<String>,
+}
+
+/// Windows: what a slot's workers are known by from one spawn to the next: the backend, the binary
+/// and the card it is pinned to (the variables `dispatcher::gpu_env` pins one with).
+#[cfg(windows)]
+fn slot_of(backend: &str, path: &Path, env: &HashMap<String, String>) -> String {
+    const PINS: [&str; 4] = [
+        "CUDA_VISIBLE_DEVICES",
+        zkminer_prover_protocol::types::CUDA_DEVICE_ID_ENV,
+        "HIP_VISIBLE_DEVICES",
+        "ZE_AFFINITY_MASK",
+    ];
+    let mut slot = format!("{backend} ({})", path.display());
+    for pin in PINS {
+        if let Some(value) = env.get(pin) {
+            slot.push_str(&format!(" {pin}={value}"));
+        }
+    }
+    slot
+}
+
+/// How long after a worker of a slot was ended a new one for that slot waits for its process to
+/// exit, before the slot is set aside ([`unexited::wait_for`]). A GPU context's teardown takes
+/// seconds; a process still there after this is held by a driver call that neither completes nor
+/// is cancelled.
+#[cfg(windows)]
+const UNEXITED_WAIT: Duration = Duration::from_secs(30);
+
+/// Windows: workers that were ended and whose process has not exited. `TerminateProcess` and
+/// `TerminateJobObject` only start the end, and a process cannot exit while a call of its into a
+/// driver neither completes nor is cancelled: a GPU driver that does not recover. Waiting for such
+/// a process blocked the thread that dropped its handle for good, and that thread is a request's
+/// (holding its slot and card, so its lock was never released) or the one that starts every
+/// worker. So a handle is never waited on past [`DROP_REAP_BUDGET`]; the process is kept here
+/// instead, and its slot starts no new worker on the card until it exits.
+#[cfg(windows)]
+mod unexited {
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct Unexited {
+        slot: String,
+        pid: u32,
+        process: Arc<OwnedHandle>,
+        since: Instant,
+        paged: bool,
+    }
+
+    static UNEXITED: Mutex<Vec<Unexited>> = Mutex::new(Vec::new());
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+    }
+
+    /// Whether `process` exited within `wait`.
+    fn exited(process: &OwnedHandle, wait: Duration) -> bool {
+        const WAIT_OBJECT_0: u32 = 0;
+        let ms = wait.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: a valid process handle, kept open by the caller for the call.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), ms) == WAIT_OBJECT_0 }
+    }
+
+    /// Worker `pid` of `slot` was ended and has not exited: kept, with the handle it was created
+    /// with (its pid is not given to another process while that is open).
+    pub(super) fn keep(slot: &str, pid: u32, process: Arc<OwnedHandle>) {
+        UNEXITED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Unexited {
+                slot: slot.to_string(),
+                pid,
+                process,
+                since: Instant::now(),
+                paged: false,
+            });
+    }
+
+    /// Before a worker of `slot` starts: Ok once no earlier worker of it that was ended is still
+    /// there, waiting for one until `wait` after it was ended. One still there then is paged
+    /// (once) and the start refused, as a decline: the dispatcher claims nothing for the slot and
+    /// tries it again after the decline's wait.
+    pub(super) fn wait_for(slot: &str, wait: Duration) -> anyhow::Result<()> {
+        let still = {
+            let mut list = UNEXITED.lock().unwrap_or_else(|p| p.into_inner());
+            list.retain(|u| {
+                let gone = exited(&u.process, Duration::ZERO);
+                if gone {
+                    tracing::info!(
+                        "worker pid {} of {} exited {} s after it was ended",
+                        u.pid,
+                        u.slot,
+                        u.since.elapsed().as_secs()
+                    );
+                }
+                !gone
+            });
+            list.iter()
+                .find(|u| u.slot == slot)
+                .map(|u| (u.pid, u.process.clone(), u.since))
+        };
+        let Some((pid, process, since)) = still else {
+            return Ok(());
+        };
+        // Not under the lock: other slots' starts do not wait on this one.
+        if exited(&process, wait.saturating_sub(since.elapsed())) {
+            UNEXITED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|u| u.pid != pid || u.slot != slot);
+            tracing::info!(
+                "worker pid {pid} of {slot} exited {} s after it was ended",
+                since.elapsed().as_secs()
+            );
+            return Ok(());
+        }
+        let secs = since.elapsed().as_secs();
+        let first = UNEXITED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter_mut()
+            .find(|u| u.pid == pid && u.slot == slot)
+            .is_some_and(|u| !std::mem::replace(&mut u.paged, true));
+        if first {
+            tracing::error!(
+                "PAGE: WORKER-UNKILLABLE ({slot}) — worker pid {pid} has not exited {secs} s after \
+                 the miner ended it: a call of it into the GPU driver neither finishes nor is \
+                 cancelled. Its slot starts no worker on that card, and the miner claims nothing \
+                 for it, until the process is gone (looked at again with back-off); if it stays, \
+                 restart the PC"
+            );
+        }
+        anyhow::bail!(
+            "{} Worker {slot}: the worker before it (pid {pid}) has not exited {secs} s after it \
+             was ended, so no new one is started on its card",
+            zkminer_prover_protocol::types::WORKER_DECLINED
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn held(slot: &str) -> bool {
+        UNEXITED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|u| u.slot == slot)
+    }
+}
+
+/// Windows, in `Drop`: whether `child`, ended already, became reapable within
+/// [`DROP_REAP_BUDGET`]. One that did not is not waited for: it is kept with its `slot`, which then
+/// starts no new worker until it exits ([`unexited`]). A worker that proves no job (no slot) is
+/// only warned of.
+#[cfg(windows)]
+fn reap_or_keep(child: &mut Child, backend: &str, slot: Option<&str>) -> bool {
+    if reap_within(child, DROP_REAP_BUDGET) {
+        return true;
+    }
+    let pid = child.id();
+    tracing::warn!(
+        "worker {backend} (PID {pid}) has not exited {DROP_REAP_BUDGET:?} after it was ended; not \
+         waiting for it here{}",
+        if slot.is_some() {
+            ": its slot starts no new worker until it does"
+        } else {
+            ""
+        }
+    );
+    if let Some(slot) = slot {
+        unexited::keep(slot, pid, child.process_handle());
+    }
+    false
 }
 
 /// Request to the spawner thread: build a worker, hand back the handle.
@@ -1526,6 +1704,12 @@ impl WorkerHandle {
         path: &Path,
         env_overrides: &HashMap<String, String>,
     ) -> Result<Self> {
+        // Windows: not while this slot's last worker, ended, is still there (`unexited`). Waited
+        // for here, on the caller's thread, never on the spawner's.
+        #[cfg(windows)]
+        if proves_jobs(env_overrides) {
+            unexited::wait_for(&slot_of(backend, path, env_overrides), UNEXITED_WAIT)?;
+        }
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         spawner()
             .send(SpawnRequest {
@@ -2021,6 +2205,8 @@ impl WorkerHandle {
             oom_kills_at_spawn,
             may_lack_network: false,
             sent_guest: false,
+            #[cfg(windows)]
+            slot: proves_jobs(env_overrides).then(|| slot_of(backend, path, env_overrides)),
         };
 
         // Perform Hello handshake.
@@ -3047,7 +3233,14 @@ impl Drop for WorkerHandle {
                 );
             }
         }
-        #[cfg(not(unix))]
+        // Bounded too, on the same grounds: a process does not exit while a call of its into a
+        // driver neither completes nor is cancelled, and whoever drops this handle (a request
+        // holding its slot and card, the spawner thread) must not wait on it for good.
+        #[cfg(windows)]
+        {
+            self.reaped = reap_or_keep(&mut self.child, &self.backend, self.slot.as_deref());
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = self.child.wait();
             self.reaped = true;
@@ -4628,6 +4821,55 @@ pub(crate) fn isolate_from_console(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(all(test, windows))]
+mod unexited_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+    }
+
+    /// A worker that does not exit once it is ended (here one whose own handles carry no right to
+    /// end it, standing for a process a GPU driver call holds): the drop's reap gives up within its
+    /// budget rather than waiting for it, its slot starts no new worker (refused as a decline once
+    /// the wait is over) while another slot does, and its slot starts again once it is gone.
+    #[test]
+    fn a_worker_that_does_not_exit_is_not_waited_for_and_holds_its_slot() {
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let (mut child, process, job) = crate::windows_sandbox::unkillable_for_test(
+            &cmd,
+            &["/c", "ping -n 30 127.0.0.1 > nul"].map(OsStr::new),
+        );
+        assert!(child.kill().is_err(), "the stand-in could be ended");
+        let slot = format!("test-slot-{}", std::process::id());
+        let started = Instant::now();
+        assert!(!reap_or_keep(&mut child, "test", Some(&slot)));
+        let waited = started.elapsed();
+        drop(child);
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        assert!(unexited::held(&slot));
+        let refused = format!(
+            "{:#}",
+            unexited::wait_for(&slot, Duration::from_millis(500)).unwrap_err()
+        );
+        assert!(
+            refused.contains(zkminer_prover_protocol::types::WORKER_DECLINED),
+            "{refused}"
+        );
+        assert!(unexited::wait_for(&format!("{slot}-other"), Duration::from_millis(500)).is_ok());
+        // SAFETY: a valid process handle with every right.
+        assert!(unsafe { TerminateProcess(process.as_raw_handle(), 1) } != 0);
+        unexited::wait_for(&slot, Duration::from_secs(10)).unwrap();
+        assert!(!unexited::held(&slot));
+        drop(job);
+    }
 }
 
 #[cfg(all(test, windows))]
