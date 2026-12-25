@@ -59,7 +59,9 @@ fn with_reserved<T>(f: impl FnOnce(&mut HashMap<B256, u64>) -> T) -> T {
 }
 
 /// Reserves `need` bytes for `jid`'s proof under `dir` when they fit beside every other
-/// reservation and the floor, in one step with the check.
+/// reservation and the floor, in one step with the check. Where the free space cannot be read at
+/// all nothing is reserved (no risc0 job is claimed that way), and that is paged
+/// ([`unreadable`]): unlike a full disk, it does not pass by itself.
 pub(crate) fn try_reserve(jid: B256, need: u64, dir: &Path) -> Result<(), String> {
     with_reserved(|reserved| {
         let others: u64 = reserved
@@ -76,9 +78,52 @@ pub(crate) fn try_reserve(jid: B256, need: u64, dir: &Path) -> Result<(), String
                 "segments need {need} bytes beside {others} reserved; {free} free under {}",
                 dir.display()
             )),
-            Err(e) => Err(format!("segment directory {}: {e}", dir.display())),
+            Err(e) => {
+                let why = format!("segment directory {}: {e}", dir.display());
+                unreadable(&why, std::time::Instant::now());
+                Err(why)
+            }
         }
     })
+}
+
+/// How often a free-space read that keeps failing is said again, after its page.
+const UNREADABLE_AGAIN: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The segment disk's free space could not be read (`why`) at `now`: every risc0 job whose claim
+/// reserves room there is declined. Paged the first time and whenever the reason changes, then a
+/// WARN at most every [`UNREADABLE_AGAIN`] while it goes on (the claim gate asks for every job).
+fn unreadable(why: &str, now: std::time::Instant) {
+    static LAST: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    match unreadable_says(last.as_ref().map(|(w, at)| (w.as_str(), *at)), why, now) {
+        Some(true) => tracing::error!(
+            "PAGE: SEGMENT-DISK-UNREADABLE — {why}. No risc0 job is claimed while the free space \
+             where its segments go cannot be read: check that the directory exists and is a \
+             directory on a volume that is there ([retention] segment_dir, or ~/.zkminer)"
+        ),
+        Some(false) => tracing::warn!(
+            "still no risc0 job is claimed: the free space where risc0 segments go cannot be read \
+             ({why})"
+        ),
+        None => return,
+    }
+    *last = Some((why.to_string(), now));
+}
+
+/// Whether [`unreadable`] pages (`Some(true)`), warns (`Some(false)`) or says nothing, given what it
+/// said last (`last`: the reason and when) and the reason now.
+fn unreadable_says(
+    last: Option<(&str, std::time::Instant)>,
+    why: &str,
+    now: std::time::Instant,
+) -> Option<bool> {
+    match last {
+        Some((said, _)) if said != why => Some(true),
+        Some((_, at)) if now.saturating_duration_since(at) < UNREADABLE_AGAIN => None,
+        Some(_) => Some(false),
+        None => Some(true),
+    }
 }
 
 /// Reserves an inline risc0 proof of `cycles` sized cycles ([`inline_need`]) where inline segments
@@ -125,10 +170,13 @@ fn short_in(dir: &Path, jid: B256, need: u64) -> bool {
     free_bytes(dir).is_ok_and(|free| !segments_fit(need, others, free))
 }
 
-/// `dir`, or its nearest ancestor that exists (a worker makes its directory at its start).
+/// `dir`, or its nearest ancestor that is a directory (a worker makes its directory at its start).
+/// Not a file in its place, whose free space cannot be read (on Windows one a Low process left
+/// where the workers' `inline` folder goes, which the miner replaces before the next worker):
+/// every inline risc0 claim was declined over it.
 fn existing(dir: &Path) -> PathBuf {
     dir.ancestors()
-        .find(|a| a.exists())
+        .find(|a| a.is_dir())
         .unwrap_or(dir)
         .to_path_buf()
 }
@@ -262,5 +310,42 @@ mod windows_tests {
             r"\\?\Volume{00000000-0000-0000-0000-000000000000}\"
         ))
         .is_err());
+    }
+
+    /// A file where the workers' `inline` folder goes (a Low process can leave one) is not read for
+    /// free space, which fails on a file (error 267) and declined every inline risc0 claim: the
+    /// folder it is in is.
+    #[test]
+    fn a_file_in_place_of_the_inline_folder_is_not_read_for_free_space() {
+        let root = tempfile::tempdir().unwrap();
+        let inline = root.path().join("inline");
+        std::fs::write(&inline, b"planted").unwrap();
+        assert!(free_bytes(&inline).is_err());
+        assert_eq!(existing(&inline), root.path());
+        assert!(free_bytes(&existing(&inline)).is_ok());
+        assert_eq!(existing(&inline.join("1-2")), root.path());
+    }
+}
+
+#[cfg(test)]
+mod unreadable_tests {
+    use super::*;
+
+    /// A free space that cannot be read is paged at once and when its reason changes, and said
+    /// again only every ten minutes while it goes on.
+    #[test]
+    fn an_unreadable_segment_disk_is_paged_then_warned_now_and_then() {
+        let t0 = std::time::Instant::now();
+        let minute = std::time::Duration::from_secs(60);
+        assert_eq!(unreadable_says(None, "a", t0), Some(true));
+        assert_eq!(unreadable_says(Some(("a", t0)), "a", t0 + minute), None);
+        assert_eq!(
+            unreadable_says(Some(("a", t0)), "a", t0 + UNREADABLE_AGAIN),
+            Some(false)
+        );
+        assert_eq!(
+            unreadable_says(Some(("a", t0)), "b", t0 + minute),
+            Some(true)
+        );
     }
 }
