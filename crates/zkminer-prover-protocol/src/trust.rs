@@ -2047,6 +2047,46 @@ mod tests {
         /// What each refusal tells the operator to do fits what was found: the command that
         /// resets a label, gives an owner's place to Administrators, or takes an entry off, and
         /// where else the workers can go.
+        /// Every account a printed fix names is named by SID (`*S-1-…`): icacls resolves names in
+        /// the system's language, and one it cannot map (SYSTEM is `Système` on a French Windows)
+        /// voids the whole command.
+        #[test]
+        fn printed_fixes_name_accounts_by_sid() {
+            let writers = vec![
+                "S-1-5-18".to_string(),
+                "S-1-5-32-544".to_string(),
+                "S-1-5-32-545".to_string(),
+                "S-1-5-11".to_string(),
+                OTHER.to_string(),
+            ];
+            for found in [
+                Replacers {
+                    owner: Some(OTHER.to_string()),
+                    ..Replacers::default()
+                },
+                Replacers {
+                    writers: writers.clone(),
+                    ..Replacers::default()
+                },
+                Replacers {
+                    writers,
+                    link: true,
+                    ..Replacers::default()
+                },
+            ] {
+                let text = Refusal {
+                    path: PathBuf::from(r"C:\zk"),
+                    found: Ok(found),
+                }
+                .remedy();
+                for command in icacls_commands(&text) {
+                    for arg in command.iter().skip(1).filter(|a| !a.starts_with('/')) {
+                        assert!(arg.starts_with("*S-1-"), "{arg} in {text}");
+                    }
+                }
+            }
+        }
+
         #[test]
         fn each_refusal_says_what_to_do() {
             let base = Scratch::new("remedy");
