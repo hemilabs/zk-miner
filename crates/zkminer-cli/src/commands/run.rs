@@ -8276,10 +8276,10 @@ pub async fn run(
                     s.block_number = block;
                 }
                 if let Some(eth) = data.eth_balance {
-                    s.eth_balance = Some(eth.to::<u128>());
+                    s.eth_balance = Some(eth.saturating_to::<u128>());
                 }
                 if let Some(hemi) = data.hemi_balance {
-                    s.hemi_balance = hemi.to::<u128>();
+                    s.hemi_balance = hemi.saturating_to::<u128>();
                 }
                 if let Some(stake) = data.stake {
                     // Surface the collateral picture at startup and warn if most of it is
@@ -8680,10 +8680,10 @@ pub async fn run(
                         s.block_number = block;
                     }
                     if let Some(eth) = data.eth_balance {
-                        s.eth_balance = Some(eth.to::<u128>());
+                        s.eth_balance = Some(eth.saturating_to::<u128>());
                     }
                     if let Some(hemi) = data.hemi_balance {
-                        s.hemi_balance = hemi.to::<u128>();
+                        s.hemi_balance = hemi.saturating_to::<u128>();
                     }
                     // Stamp last_refresh ONLY when the stake sub-call
                     // actually returned — matching the startup path. `last_refresh` is the
