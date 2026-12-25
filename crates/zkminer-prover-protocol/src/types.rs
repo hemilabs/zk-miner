@@ -664,6 +664,44 @@ pub enum WorkerResponse {
     },
 }
 
+impl WorkerResponse {
+    /// The variant's name.
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            Self::HelloAck { .. } => "HelloAck",
+            Self::CapabilitiesReport { .. } => "CapabilitiesReport",
+            Self::BenchmarkResult { .. } => "BenchmarkResult",
+            Self::BenchmarkProgress { .. } => "BenchmarkProgress",
+            Self::ProofResult { .. } => "ProofResult",
+            Self::ExecuteResult { .. } => "ExecuteResult",
+            Self::Progress { .. } => "Progress",
+            Self::Cancelled { .. } => "Cancelled",
+            Self::Error { .. } => "Error",
+            Self::CalibrationResult { .. } => "CalibrationResult",
+            Self::WarmupDone { .. } => "WarmupDone",
+            Self::ProgramIdResult { .. } => "ProgramIdResult",
+            Self::SetupProgress { .. } => "SetupProgress",
+            Self::JournalDiverged { .. } => "JournalDiverged",
+            Self::ProveStage { .. } => "ProveStage",
+            Self::PqParamsResult { .. } => "PqParamsResult",
+            Self::RewrapResult { .. } => "RewrapResult",
+            Self::GrindResult { .. } => "GrindResult",
+            Self::GrindNeeded { .. } => "GrindNeeded",
+        }
+    }
+
+    /// What a log line or an error says of a frame the miner did not expect: the variant's name
+    /// and its encoded size, e.g. `RewrapResult (67108901 bytes)`. Never the frame itself
+    /// (`{:?}`): every field is the worker's own word, a worker that ran a guest may be the
+    /// guest's, and one frame may be [`MAX_FRAME_SIZE`], which `{:?}` writes out five times over.
+    pub fn describe(&self) -> String {
+        match bincode::serialized_size(self) {
+            Ok(bytes) => format!("{} ({bytes} bytes)", self.variant_name()),
+            Err(_) => self.variant_name().to_string(),
+        }
+    }
+}
+
 /// A stage of a proof, in the order a proof goes through them (`WorkerResponse::ProveStage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ProveStage {
@@ -4435,5 +4473,33 @@ mod tests {
         assert!(boxed.downcast_ref::<MeasureSetupFailed>().is_some());
         assert!(boxed.downcast_ref::<MeasurePreempted>().is_none());
         assert!(boxed.downcast_ref::<MeasureWallClockTimeout>().is_none());
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::WorkerResponse;
+
+    /// A frame the miner did not expect is described by kind and size: a megabyte of a worker's
+    /// text is not copied into a log line or an error.
+    #[test]
+    fn an_unexpected_frame_is_described_by_kind_and_size_only() {
+        let frame = WorkerResponse::WarmupDone {
+            request_id: 7,
+            summary: "x\n".repeat(1 << 19),
+            groth16_helper: false,
+        };
+        let said = frame.describe();
+        assert!(said.starts_with("WarmupDone ("), "{said}");
+        assert!(said.ends_with(" bytes)"), "{said}");
+        assert!(said.len() < 40 && !said.contains('x') && !said.contains('\n'));
+        let bytes: u64 = said["WarmupDone (".len()..said.len() - " bytes)".len()]
+            .parse()
+            .unwrap();
+        assert_eq!(bytes, bincode::serialize(&frame).unwrap().len() as u64);
+        assert_eq!(
+            WorkerResponse::Cancelled { request_id: 1 }.variant_name(),
+            "Cancelled"
+        );
     }
 }

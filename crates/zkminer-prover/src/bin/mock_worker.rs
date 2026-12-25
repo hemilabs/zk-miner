@@ -62,6 +62,10 @@
 //!   `MOCK_PROVE_ERROR_MESSAGE` as its message. `MOCK_PROVE_ERROR_AFTER`: how many Proves this
 //!   process answers with a proof first (default 0), as a worker that a proof's guest took over
 //!   may fail every later job.
+//! - `MOCK_PROVE_FLOOD`: `<kind>:<count>`: before it answers a Prove, send this many frames nobody
+//!   asked for, as a worker that a guest took over may: `unexpected` (a `WarmupDone` with a
+//!   megabyte of text each), `stage` (stage reports whose count moves within one stage) or
+//!   `changes` (stage reports that change stage every time).
 //! - `MOCK_OOM_UNLESS_CAP_AT_MOST`: answer a Prove, and a Benchmark, with a `ResourceExhausted`
 //!   error unless `ZKMINER_SP1_ELEMENT_THRESHOLD_CAP` (the SP1 shard-size cap the dispatcher spawns
 //!   a worker with) is set to at most this: a program, or a card, that fits only at the smaller size.
@@ -460,6 +464,38 @@ fn main() {
                     };
                     write_message(&mut stdout, &resp).unwrap();
                     continue;
+                }
+                if let Ok(flood) = std::env::var("MOCK_PROVE_FLOOD") {
+                    use zkminer_prover_protocol::{ProveStage, StageReport};
+                    let (kind, count) = flood.split_once(':').expect("MOCK_PROVE_FLOOD");
+                    let count: u32 = count.parse().expect("MOCK_PROVE_FLOOD");
+                    for i in 1..=count {
+                        let frame = match kind {
+                            "unexpected" => WorkerResponse::WarmupDone {
+                                request_id,
+                                summary: "x".repeat(1 << 20),
+                                groth16_helper: false,
+                            },
+                            "stage" | "changes" => WorkerResponse::ProveStage {
+                                request_id,
+                                report: StageReport {
+                                    stage: if kind == "changes" && i % 2 == 0 {
+                                        ProveStage::Finish
+                                    } else {
+                                        ProveStage::Prove
+                                    },
+                                    done: i,
+                                    total: count,
+                                    total_final: true,
+                                },
+                            },
+                            other => panic!("MOCK_PROVE_FLOOD={other}"),
+                        };
+                        // The miner may stop reading and end this worker: no panic then.
+                        if write_message(&mut stdout, &frame).is_err() {
+                            std::process::exit(0);
+                        }
+                    }
                 }
                 let oom = oom_at_cap;
                 let proved_before = proves;

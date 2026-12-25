@@ -262,7 +262,7 @@ impl PqUnit {
                 if let Some(mut h) = st.handle.take() {
                     h.kill();
                 }
-                bail!("the CPU unit answered a Rewrap with {other:?}")
+                bail!("the CPU unit answered a Rewrap with {}", other.describe())
             }
             Err(e) => {
                 st.handle = None;
@@ -303,7 +303,7 @@ fn ask_params(handle: &mut WorkerHandle) -> Result<[u8; 32]> {
         WorkerResponse::Error { message, .. } => {
             bail!("the CPU unit refused PqParams (not a CPU-only build?): {message}")
         }
-        other => bail!("the CPU unit answered PqParams with {other:?}"),
+        other => bail!("the CPU unit answered PqParams with {}", other.describe()),
     }
 }
 
@@ -350,7 +350,10 @@ fn recv_rewrap(
             WorkerResponse::Progress { .. } | WorkerResponse::ProveStage { .. } => {}
             other => {
                 stale += 1;
-                tracing::warn!("CPU unit: dropping an answer to another request: {other:?}");
+                tracing::warn!(
+                    "CPU unit: dropping an answer to another request: {}",
+                    other.describe()
+                );
                 if stale > 16 {
                     bail!("the CPU unit keeps answering other requests");
                 }
@@ -376,7 +379,10 @@ fn recv_for(handle: &mut WorkerHandle, request_id: u64) -> Result<WorkerResponse
             None => continue,
             Some(_) => {
                 stale += 1;
-                tracing::warn!("CPU unit: dropping an answer to another request: {resp:?}");
+                tracing::warn!(
+                    "CPU unit: dropping an answer to another request: {}",
+                    resp.describe()
+                );
                 if stale > 16 {
                     bail!("the CPU unit keeps answering other requests");
                 }

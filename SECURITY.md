@@ -812,6 +812,13 @@ such a worker can make the miner believe, on every platform:
   a guest had taken over could fail each of the next jobs it was handed, and have each blamed,
   with one frame. It is not held against the card. The cost is a worker start per failed job
   (for SP1 its GPU server too), and honest proofs rarely fail.
+- **What a worker sends while the miner waits is bounded.** A frame that answers nothing the miner
+  asked for is logged by its kind and size, never its contents (one frame may be 256 MiB), and the
+  sixteenth such frame of a request, stale answers included, fails the request and ends the
+  worker. A proof's progress reports are passed on only as fast as they are of use (every start
+  and change of stage; counts within a stage at most twenty a second), and a request that carries
+  more than 4,096 starts and changes of stage, or about a million reports in all, fails the same
+  way. No worker the miner ships comes near these.
 
 ## Windows workers: Low integrity
 

@@ -344,7 +344,7 @@ pub(crate) fn install_artifacts_at_medium(
             }),
             Ok(WorkerResponse::WarmupDone { summary, .. }) => break Ok(summary),
             Ok(WorkerResponse::Error { message, .. }) => break Err(message),
-            Ok(other) => break Err(format!("it answered {other:?}")),
+            Ok(other) => break Err(format!("it answered {}", other.describe())),
             Err(e) => break Err(format!("no answer ({e})")),
         }
     };
@@ -1898,8 +1898,9 @@ impl WorkerHandle {
             }
             other => {
                 bail!(
-                    "Expected HelloAck from worker {}, got: {other:?}",
-                    self.backend
+                    "Expected HelloAck from worker {}, got: {}",
+                    self.backend,
+                    other.describe()
                 );
             }
         }
@@ -1972,6 +1973,12 @@ impl WorkerHandle {
     /// Receive proof responses, forwarding Progress updates via callback.
     /// Returns on ProofResult, Error, or Cancelled matching `expected_request_id`.
     /// Stale responses from previous requests are discarded with a warning.
+    ///
+    /// What the worker sends meanwhile is bounded, since a worker that a guest took over chooses
+    /// it: its progress and stage reports by [`ProgressGate`], and a frame that answers no
+    /// request of this kind counts toward the same limit as a stale answer. Past a limit the
+    /// read fails ("protocol desync") and the caller ends the worker. Such a frame is logged by
+    /// its kind and size, never whole: one may be as large as a frame may be.
     pub fn recv_proof(
         &mut self,
         expected_request_id: u64,
@@ -1979,27 +1986,39 @@ impl WorkerHandle {
     ) -> Result<WorkerResponse> {
         const MAX_STALE_DISCARDS: u32 = 16;
         let mut stale_count: u32 = 0;
+        let mut gate = ProgressGate::new(Instant::now());
 
         loop {
             let resp = self.recv()?;
-            match &resp {
-                // The start of an attempt (`Progress`; its fraction is no longer read) and each
-                // stage report after it.
+            // The start of an attempt (`Progress`; its fraction is no longer read) and each
+            // stage report after it.
+            let event = match &resp {
                 WorkerResponse::Progress { request_id, .. } => {
-                    if *request_id == expected_request_id {
+                    Some((*request_id, zkminer_prover_protocol::ProveEvent::Started))
+                }
+                WorkerResponse::ProveStage { request_id, report } => Some((
+                    *request_id,
+                    zkminer_prover_protocol::ProveEvent::Stage(*report),
+                )),
+                _ => None,
+            };
+            if let Some((request_id, event)) = event {
+                match gate.admit(event, request_id == expected_request_id, Instant::now()) {
+                    Ok(true) => {
                         if let Some(cb) = on_progress {
-                            cb(zkminer_prover_protocol::ProveEvent::Started);
+                            cb(event);
                         }
                     }
-                    // Continue reading (don't count progress toward stale limit)
+                    Ok(false) => {}
+                    Err(why) => bail!(
+                        "Worker {} protocol desync: {why} while waiting for request \
+                         {expected_request_id}",
+                        self.backend
+                    ),
                 }
-                WorkerResponse::ProveStage { request_id, report } => {
-                    if *request_id == expected_request_id {
-                        if let Some(cb) = on_progress {
-                            cb(zkminer_prover_protocol::ProveEvent::Stage(*report));
-                        }
-                    }
-                }
+                continue;
+            }
+            match &resp {
                 WorkerResponse::ProofResult { request_id, .. }
                 | WorkerResponse::JournalDiverged { request_id, .. }
                 | WorkerResponse::ExecuteResult { request_id, .. }
@@ -2015,30 +2034,38 @@ impl WorkerHandle {
                         "Discarding stale response for request {request_id} \
                          (expected {expected_request_id}) [{stale_count}/{MAX_STALE_DISCARDS}]"
                     );
-                    if stale_count >= MAX_STALE_DISCARDS {
-                        bail!(
-                            "Worker {} protocol desync: discarded {MAX_STALE_DISCARDS} stale \
-                             responses while waiting for request {expected_request_id}",
-                            self.backend,
-                        );
-                    }
                 }
+                // No answer to a proof, an execution or a derivation at all: counted like a
+                // stale one, so their number is bounded too.
                 other => {
+                    stale_count += 1;
                     tracing::warn!(
-                        "Unexpected response from worker {} during proving: {other:?}",
-                        self.backend
+                        "Discarding an unexpected response from worker {} during proving: {} \
+                         [{stale_count}/{MAX_STALE_DISCARDS}]",
+                        self.backend,
+                        other.describe()
                     );
                 }
+            }
+            if stale_count >= MAX_STALE_DISCARDS {
+                bail!(
+                    "Worker {} protocol desync: discarded {MAX_STALE_DISCARDS} stale or \
+                     unexpected responses while waiting for request {expected_request_id}",
+                    self.backend,
+                );
             }
         }
     }
 
     /// Receive benchmark responses, forwarding BenchmarkProgress updates via callback.
-    /// Returns the final BenchmarkResult response.
+    /// Returns the final BenchmarkResult response. A frame that is neither is logged by its kind
+    /// and size, and the read fails at the sixteenth, as [`Self::recv_proof`]'s does.
     pub fn recv_benchmark(
         &mut self,
         on_progress: &dyn Fn(&zkminer_prover_protocol::BenchmarkEntry, u32, u32),
     ) -> Result<WorkerResponse> {
+        const MAX_UNEXPECTED: u32 = 16;
+        let mut unexpected: u32 = 0;
         loop {
             let resp = self.recv()?;
             match &resp {
@@ -2053,10 +2080,20 @@ impl WorkerHandle {
                     return Ok(resp);
                 }
                 other => {
+                    unexpected += 1;
                     tracing::warn!(
-                        "Unexpected response from worker {} during benchmarking: {other:?}",
-                        self.backend
+                        "Discarding an unexpected response from worker {} during benchmarking: \
+                         {} [{unexpected}/{MAX_UNEXPECTED}]",
+                        self.backend,
+                        other.describe()
                     );
+                    if unexpected >= MAX_UNEXPECTED {
+                        bail!(
+                            "Worker {} protocol desync: discarded {MAX_UNEXPECTED} unexpected \
+                             responses during a benchmark",
+                            self.backend,
+                        );
+                    }
                 }
             }
         }
@@ -2636,6 +2673,239 @@ const DROP_REAP_BUDGET: Duration = Duration::from_millis(300);
 /// not the worker is reading; only a worker that left its pipe full of what it never read makes
 /// them wait, and such a worker is not waited for.
 const UNWATCHED_SEND_BUDGET: Duration = Duration::from_secs(1);
+
+/// Progress and stage reports one request may carry at all ([`ProgressGate`]). A RISC Zero proof
+/// sends one per segment and a handful per attempt (2^20 segments are 2^36 cycles at the smallest
+/// segment size), an SP1 proof at most two a second.
+const MAX_PROGRESS_FRAMES: u32 = 1 << 20;
+/// Of those, the starts of an attempt and the changes of stage one request may report: a proof
+/// has four stages and is started over a few times at most.
+const MAX_STAGE_CHANGES: u32 = 4096;
+/// Reports within one stage that are passed on at once after a quiet spell.
+const PROGRESS_BURST: u32 = 64;
+/// Reports within one stage that are passed on per second after that.
+const PROGRESS_PER_SEC: u32 = 20;
+
+/// Bounds what a worker's progress costs the miner while it waits for an answer
+/// (`WorkerHandle::recv_proof`).
+///
+/// Every report is the worker's own word, and a worker that a guest took over may send them as
+/// fast as a pipe carries them for as long as its proof may run. Each one passed on is an event
+/// its consumer queues and takes a lock for. So:
+/// - a start, or a report of another stage than the last one's, is passed on, up to
+///   [`MAX_STAGE_CHANGES`] of them;
+/// - a report that only moves the count within its stage is passed on while they come no faster
+///   than [`PROGRESS_PER_SEC`] (after [`PROGRESS_BURST`] at once): a faster one is dropped, as the
+///   next says all it said, and so is one that repeats the last word for word;
+/// - past [`MAX_PROGRESS_FRAMES`] reports, or the starts and changes above, the read fails.
+///
+/// An honest worker meets none of the limits, and a count of its that is dropped (segments
+/// proven faster than twenty a second) is followed by the next count or the next stage's first
+/// report, which is always passed on.
+struct ProgressGate {
+    /// Every `Progress` and `ProveStage` frame seen, whatever request it names.
+    frames: u32,
+    /// The starts and changes of stage passed on.
+    changes: u32,
+    /// The stage of the last report seen since the last start.
+    stage: Option<zkminer_prover_protocol::ProveStage>,
+    /// The last report passed on since the last start.
+    last: Option<zkminer_prover_protocol::StageReport>,
+    /// Reports within a stage that may be passed on now.
+    tokens: u32,
+    /// Up to when `tokens` has been topped up.
+    refilled: Instant,
+}
+
+impl ProgressGate {
+    fn new(now: Instant) -> Self {
+        Self {
+            frames: 0,
+            changes: 0,
+            stage: None,
+            last: None,
+            tokens: PROGRESS_BURST,
+            refilled: now,
+        }
+    }
+
+    /// Whether `event`, received at `now`, is passed on (`ours`: it names the request waited
+    /// for), or why the request's read fails.
+    fn admit(
+        &mut self,
+        event: zkminer_prover_protocol::ProveEvent,
+        ours: bool,
+        now: Instant,
+    ) -> std::result::Result<bool, String> {
+        use zkminer_prover_protocol::ProveEvent;
+        self.frames += 1;
+        if self.frames > MAX_PROGRESS_FRAMES {
+            return Err(format!("more than {MAX_PROGRESS_FRAMES} progress reports"));
+        }
+        if !ours {
+            // Another request's: not passed on (as ever), but counted above.
+            return Ok(false);
+        }
+        let report = match event {
+            ProveEvent::Started => {
+                self.stage = None;
+                self.last = None;
+                return self.change();
+            }
+            ProveEvent::Stage(report) => report,
+        };
+        if self.last == Some(report) {
+            return Ok(false);
+        }
+        if self.stage != Some(report.stage) {
+            self.stage = Some(report.stage);
+            self.last = Some(report);
+            return self.change();
+        }
+        // Top up: one more for each `1 / PROGRESS_PER_SEC` since the last top-up.
+        let per_token = Duration::from_secs(1) / PROGRESS_PER_SEC;
+        let earned =
+            now.saturating_duration_since(self.refilled).as_millis() / per_token.as_millis().max(1);
+        if earned > 0 {
+            let earned = u32::try_from(earned).unwrap_or(u32::MAX);
+            self.tokens = self.tokens.saturating_add(earned).min(PROGRESS_BURST);
+            // Below the cap, keep the part of the next one already waited for.
+            self.refilled = if self.tokens == PROGRESS_BURST {
+                now
+            } else {
+                self.refilled + per_token * earned
+            };
+        }
+        if self.tokens == 0 {
+            return Ok(false);
+        }
+        self.tokens -= 1;
+        self.last = Some(report);
+        Ok(true)
+    }
+
+    /// Counts a start or a change of stage, which is passed on.
+    fn change(&mut self) -> std::result::Result<bool, String> {
+        self.changes += 1;
+        if self.changes > MAX_STAGE_CHANGES {
+            return Err(format!(
+                "more than {MAX_STAGE_CHANGES} starts and changes of stage"
+            ));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod progress_gate_tests {
+    use super::*;
+    use zkminer_prover_protocol::{ProveEvent, ProveStage, StageReport};
+
+    fn stage(stage: ProveStage, done: u32, total: u32) -> ProveEvent {
+        ProveEvent::Stage(StageReport {
+            stage,
+            done,
+            total,
+            total_final: true,
+        })
+    }
+
+    fn pass(gate: &mut ProgressGate, e: ProveEvent, at: Instant) {
+        assert_eq!(gate.admit(e, true, at), Ok(true), "{e:?}");
+    }
+
+    /// What a RISC Zero worker sends for a proof of 500 segments, ten a second, started over
+    /// once, and what an SP1 worker sends: every report is passed on.
+    #[test]
+    fn an_honest_workers_reports_are_all_passed_on() {
+        let t0 = Instant::now();
+        let mut gate = ProgressGate::new(t0);
+        let mut at = t0;
+        for _attempt in 0..2 {
+            pass(&mut gate, ProveEvent::Started, at);
+            pass(&mut gate, stage(ProveStage::Execute, 0, 0), at);
+            pass(&mut gate, stage(ProveStage::Prove, 0, 500), at);
+            for done in 1..=500 {
+                at += Duration::from_millis(100);
+                pass(&mut gate, stage(ProveStage::Prove, done, 500), at);
+            }
+            // The last segment's report and the next stage's first come together.
+            pass(&mut gate, stage(ProveStage::Finish, 0, 0), at);
+        }
+        // SP1: a report when the count moved, looked at twice a second.
+        let mut gate = ProgressGate::new(at);
+        pass(&mut gate, ProveEvent::Started, at);
+        pass(&mut gate, stage(ProveStage::Setup, 0, 0), at);
+        for done in 0..200 {
+            at += Duration::from_millis(500);
+            pass(&mut gate, stage(ProveStage::Prove, done, done + 3), at);
+        }
+        pass(&mut gate, stage(ProveStage::Finish, 0, 0), at);
+    }
+
+    /// Counts that come faster than they are of use are thinned: a burst, then a steady rate,
+    /// and the next stage's first report is passed on whatever came before it.
+    #[test]
+    fn a_flood_within_a_stage_is_thinned() {
+        let t0 = Instant::now();
+        let mut gate = ProgressGate::new(t0);
+        let mut passed = 0;
+        for done in 0..100_000 {
+            let e = stage(ProveStage::Prove, done, 100_000);
+            passed += u32::from(gate.admit(e, true, t0).unwrap());
+        }
+        // The first report of the stage, then the burst.
+        assert_eq!(passed, 1 + PROGRESS_BURST);
+        let later = t0 + Duration::from_secs(1);
+        let mut passed = 0;
+        for done in 0..100_000 {
+            let e = stage(ProveStage::Prove, done, 200_000);
+            passed += u32::from(gate.admit(e, true, later).unwrap());
+        }
+        assert_eq!(passed, PROGRESS_PER_SEC);
+        let finish = stage(ProveStage::Finish, 0, 0);
+        assert_eq!(gate.admit(finish, true, later), Ok(true));
+        // Said again word for word, it tells nothing.
+        assert_eq!(gate.admit(finish, true, later), Ok(false));
+        // Another request's reports are not passed on.
+        assert_eq!(gate.admit(ProveEvent::Started, false, later), Ok(false));
+    }
+
+    /// The two limits that fail the read: starts and changes of stage, and reports in all.
+    #[test]
+    fn a_request_carries_a_bounded_number_of_reports() {
+        let t0 = Instant::now();
+        let mut gate = ProgressGate::new(t0);
+        let mut failed_at = None;
+        for i in 0..2 * MAX_STAGE_CHANGES {
+            let s = if i % 2 == 0 {
+                ProveStage::Prove
+            } else {
+                ProveStage::Finish
+            };
+            if gate.admit(stage(s, i, i), true, t0).is_err() {
+                failed_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(failed_at, Some(MAX_STAGE_CHANGES));
+        let mut gate = ProgressGate::new(t0);
+        for _ in 0..MAX_STAGE_CHANGES {
+            assert_eq!(gate.admit(ProveEvent::Started, true, t0), Ok(true));
+        }
+        assert!(gate.admit(ProveEvent::Started, true, t0).is_err());
+
+        let mut gate = ProgressGate::new(t0);
+        for done in 0..MAX_PROGRESS_FRAMES {
+            let e = stage(ProveStage::Prove, done, u32::MAX);
+            assert!(gate.admit(e, false, t0).is_ok());
+        }
+        let err = gate
+            .admit(stage(ProveStage::Prove, 0, 0), true, t0)
+            .unwrap_err();
+        assert!(err.contains("progress reports"), "{err}");
+    }
+}
 
 /// Bound on waiting for the stderr forwarder. Normally instant: the pipe is at EOF the moment the
 /// last holder dies.

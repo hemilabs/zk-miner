@@ -2496,6 +2496,113 @@ fn a_prove_worker_that_answered_without_a_proof_is_not_asked_again() {
     }
 }
 
+// ---- What a worker may send while the miner waits for its answer ----
+
+/// A mock worker that sends `flood` (`MOCK_PROVE_FLOOD`) before it answers a proof.
+fn flooding(flood: &str) -> HashMap<String, String> {
+    let mut env = mock_env("", "");
+    env.insert("MOCK_PROVE_FLOOD".to_string(), flood.to_string());
+    env
+}
+
+/// A proof request sent to `handle`, and what the miner reads for it.
+fn proof_answer(
+    handle: &mut zkminer_prover::worker::WorkerHandle,
+    on_progress: &Option<Box<dyn Fn(zkminer_prover_protocol::ProveEvent) + Send>>,
+) -> anyhow::Result<zkminer_prover_protocol::WorkerResponse> {
+    handle.send(&zkminer_prover_protocol::WorkerCommand::Prove {
+        request_id: 7,
+        elf: Vec::new(),
+        input_data: Vec::new(),
+        po2: None,
+        program_id: None,
+        witness: None,
+        measured: None,
+        output: zkminer_prover_protocol::OutputKind::Groth16,
+    })?;
+    handle.recv_proof(7, on_progress)
+}
+
+/// Frames that answer nothing were skipped one by one, each printed whole into the log, for as
+/// long as the worker cared to send them (a megabyte each here; a frame may be 256). They now
+/// count toward the limit on stale answers, at which the read fails and the worker is ended.
+#[test]
+fn frames_that_answer_nothing_fail_the_read_at_the_stale_limit() {
+    use zkminer_prover::worker::WorkerHandle;
+    use zkminer_prover_protocol::WorkerResponse;
+    // A few strays are skipped, as before.
+    let mut few =
+        WorkerHandle::spawn("mock", &mock_worker_path(), &flooding("unexpected:3")).expect("spawn");
+    let answer = proof_answer(&mut few, &None).expect("three stray frames are skipped");
+    assert!(matches!(answer, WorkerResponse::ProofResult { .. }));
+
+    let mut many = WorkerHandle::spawn("mock", &mock_worker_path(), &flooding("unexpected:500"))
+        .expect("spawn");
+    let err = proof_answer(&mut many, &None).expect_err("the sixteenth fails the read");
+    many.kill();
+    let said = format!("{err:#}");
+    assert!(said.contains("protocol desync"), "{said}");
+    assert!(
+        said.len() < 300,
+        "the error quotes no frame: {} bytes",
+        said.len()
+    );
+
+    // Through the pool: the proof fails and its worker is ended.
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker(
+        "mock:generic",
+        "mock",
+        mock_worker_path(),
+        flooding("unexpected:500"),
+    )
+    .expect("failed to spawn mock worker");
+    let pid = pool.test_pid("mock:generic").unwrap();
+    pool.prove("mock", &[], &[], None, Some(Duration::from_secs(30)), None)
+        .expect_err("no proof from a worker that floods");
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    assert!(
+        !process_exists(pid),
+        "the flooding worker outlived its request"
+    );
+}
+
+/// Stage reports are the worker's to send, and each one passed on is queued and takes a lock in
+/// the miner. A worker that sends them as fast as its pipe carries them is still read to its
+/// answer, but only a bounded number are passed on; one that reports a new stage every time is
+/// cut off.
+#[test]
+fn a_flood_of_stage_reports_is_thinned_or_cut_off() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use zkminer_prover::worker::WorkerHandle;
+    use zkminer_prover_protocol::WorkerResponse;
+    let mut chatty =
+        WorkerHandle::spawn("mock", &mock_worker_path(), &flooding("stage:50000")).expect("spawn");
+    let passed = Arc::new(AtomicU32::new(0));
+    let count: Option<Box<dyn Fn(zkminer_prover_protocol::ProveEvent) + Send>> = {
+        let passed = passed.clone();
+        Some(Box::new(move |_| {
+            passed.fetch_add(1, Ordering::Relaxed);
+        }))
+    };
+    let started = Instant::now();
+    let answer = proof_answer(&mut chatty, &count).expect("its proof is still its proof");
+    assert!(matches!(answer, WorkerResponse::ProofResult { .. }));
+    let passed = passed.load(Ordering::Relaxed);
+    // The first report, a burst of 64, then 20 a second.
+    let most = 1 + 64 + 20 * (started.elapsed().as_secs() as u32 + 1);
+    assert!(
+        (1..=most).contains(&passed),
+        "{passed} of 50,000 reports were passed on (at most {most})"
+    );
+
+    let mut erratic = WorkerHandle::spawn("mock", &mock_worker_path(), &flooding("changes:50000"))
+        .expect("spawn");
+    let err = proof_answer(&mut erratic, &None).expect_err("cut off");
+    erratic.kill();
+    assert!(format!("{err:#}").contains("protocol desync"), "{err:#}");
+}
+
 // ---- A worker cannot keep the miner waiting ----
 
 /// More than any pipe holds, so that sending it to a worker that does not read waits.

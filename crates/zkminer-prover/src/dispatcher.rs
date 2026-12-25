@@ -8268,7 +8268,7 @@ impl WorkerPool {
                 Ok(())
             }
             Ok(other) => {
-                tracing::warn!("{key}: its set-up answered {other:?}");
+                tracing::warn!("{key}: its set-up answered {}", other.describe());
                 Err(MeasureSetupError {
                     gone: false,
                     declined: false,
@@ -8738,7 +8738,8 @@ impl WorkerPool {
                 ))
             }
             Ok(other) => Err(anyhow::anyhow!(
-                "{key} sent an unexpected response to calibration: {other:?}"
+                "{key} sent an unexpected response to calibration: {}",
+                other.describe()
             )),
             Err(e) => {
                 if entry.intentional_kill.load(Ordering::Acquire) {
@@ -9137,7 +9138,10 @@ impl WorkerPool {
                 Ok(summary)
             }
             WorkerResponse::Error { message, .. } => bail!("warm-up of {key} failed: {message}"),
-            other => bail!("Unexpected response from {key} to Warmup: {other:?}"),
+            other => bail!(
+                "Unexpected response from {key} to Warmup: {}",
+                other.describe()
+            ),
         }
     }
 
@@ -9290,7 +9294,7 @@ impl WorkerPool {
             WorkerResponse::Error { kind, message, .. } => Err((kind, message)),
             other => Err((
                 ErrorKind::ProtocolError,
-                format!("unexpected response {other:?}"),
+                format!("unexpected response {}", other.describe()),
             )),
         })
     }
@@ -11028,7 +11032,7 @@ impl WorkerPool {
             WorkerResponse::Error { message, .. } => {
                 anyhow::bail!("cycle measurement failed: {message}")
             }
-            other => anyhow::bail!("unexpected response to Execute: {other:?}"),
+            other => anyhow::bail!("unexpected response to Execute: {}", other.describe()),
         }
     }
 
@@ -11246,7 +11250,7 @@ impl WorkerPool {
             WorkerResponse::Error { message, .. } => {
                 anyhow::bail!("program id derivation failed: {message}")
             }
-            other => anyhow::bail!("unexpected response to ProgramId: {other:?}"),
+            other => anyhow::bail!("unexpected response to ProgramId: {}", other.describe()),
         }
     }
 
@@ -18360,7 +18364,7 @@ impl WorkerPool {
             }
             other => {
                 Self::end_unproven_worker(&mut slot, entry, key);
-                bail!("Unexpected response from {key}: {other:?}")
+                bail!("Unexpected response from {key}: {}", other.describe())
             }
         }
     }
