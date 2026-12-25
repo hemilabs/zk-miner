@@ -796,9 +796,13 @@ mod tests {
             PageSink::files_only(dir.clone()),
         );
         let (done_tx, done) = std::sync::mpsc::channel();
+        let (held_tx, held) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
             tracing::subscriber::with_default(subscriber, || {
-                for n in 0..200 {
+                tracing::warn!(target: "zkminer::run", "line 0");
+                // Until the console is held in the write of that first line.
+                let _ = held.recv();
+                for n in 1..200 {
                     tracing::warn!(target: "zkminer::run", "line {n}");
                 }
                 tracing::error!(target: "zkminer::run", "PAGE: LOCK-LATE — still paged");
@@ -809,6 +813,7 @@ mod tests {
         entered
             .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
+        held_tx.send(()).unwrap();
         done.recv_timeout(std::time::Duration::from_secs(30))
             .expect("a log line waited for the console");
         let logged = file.text();
@@ -821,10 +826,9 @@ mod tests {
         let shown = text(&console);
         let lines: Vec<&str> = shown.lines().collect();
         assert_eq!(lines.len(), 10, "{shown}");
-        assert!(
-            lines[0].ends_with("line 0") && lines[8].ends_with("line 8"),
-            "{shown}"
-        );
+        for (n, line) in lines[..9].iter().enumerate() {
+            assert!(line.ends_with(&format!("line {n}")), "{shown}");
+        }
         assert!(lines[9].contains("192 line(s)"), "{shown}");
         let _ = std::fs::remove_dir_all(&dir);
     }
