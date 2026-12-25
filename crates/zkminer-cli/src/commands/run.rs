@@ -7811,47 +7811,50 @@ pub async fn run(
         abandoned = false;
         kept = true;
     }
-    if kept {
+    // A keep-locks stop a console close or a system shutdown made (Windows ends the process some
+    // 5 s after the event), or a supervisor's SIGTERM during one: the locks too close to keep are
+    // released FIRST, at once, and the proofs being submitted are waited for only with the time
+    // left (after the release pass below), not up to KEEP_LOCKS_SUBMIT_GRACE before it: those
+    // locks were otherwise slashed in full while the miner waited.
+    // (When, and the locks released first, for that wait.)
+    let mut wait_for_submitting_after: Option<(
+        std::time::Instant,
+        std::collections::HashSet<B256>,
+    )> = None;
+    if kept && (supervised || SUPERVISED_STOP.load(std::sync::atomic::Ordering::SeqCst)) {
+        shutdown_stage(&state, zkminer_tui::state::ShutdownStage::KeepingLocks).await;
+        // As the wait below finds them after it: those within the horizon, and those exempted
+        // already that are still held.
+        let mut too_close = keep_too_close(&journal, &client);
+        {
+            let exempt = KEEP_LOCKS_EXEMPT.lock().unwrap_or_else(|p| p.into_inner());
+            let j = journal.lock().unwrap_or_else(|e| e.into_inner());
+            too_close.extend(
+                exempt
+                    .iter()
+                    .flatten()
+                    .filter(|id| j.entries.contains_key(*id))
+                    .copied(),
+            );
+        }
+        if !too_close.is_empty() {
+            exempt_from_keep(too_close.iter().copied());
+            let msg = format!(
+                "Releasing {} lock(s) too close to their deadline for a restart to save them, \
+                 first (the window is closing)...",
+                too_close.len()
+            );
+            tracing::warn!("keep-locks: {msg}");
+            shutdown_say(&state, msg).await;
+            release_only = Some(too_close.clone());
+        }
+        wait_for_submitting_after = Some((std::time::Instant::now(), too_close));
+    } else if kept {
         shutdown_stage(&state, zkminer_tui::state::ShutdownStage::KeepingLocks).await;
         let grace_end = std::time::Instant::now() + KEEP_LOCKS_SUBMIT_GRACE;
-        loop {
-            // Exempted at once, and again each second: a lifecycle reaching its release margin
-            // during this wait must be free to release, not held back by the keep.
-            exempt_from_keep(keep_too_close(&journal, &client));
-            if ladder_phase() == PHASE_ABANDONING {
-                tracing::warn!("keep-locks stop escalated — abandoning");
-                abandoned = true;
-                break;
-            }
-            let submitting = {
-                let s = state.read().await;
-                s.active_jobs
-                    .iter()
-                    .filter(|j| matches!(j.status, MinerJobStatus::Submitting))
-                    .count()
-            };
-            if submitting == 0 {
-                break;
-            }
-            if std::time::Instant::now() >= grace_end {
-                tracing::warn!(
-                    "keep-locks: {submitting} proof(s) still being submitted after {}s — exiting \
-                     anyway; the next start re-checks them",
-                    KEEP_LOCKS_SUBMIT_GRACE.as_secs()
-                );
-                break;
-            }
-            shutdown_status(
-                &state,
-                headless,
-                format!("keeping locks: waiting for {submitting} proof(s) being submitted"),
-            )
-            .await;
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
-                _ = sig_rx.changed() => {}
-            }
-        }
+        abandoned =
+            keep_wait_for_submitting(&state, &journal, &client, &mut sig_rx, headless, grace_end)
+                .await;
         if !abandoned {
             // A lock this close to its cutoff would not survive a restart: the next start needs
             // the release margin plus its own start-up to release it, so keeping it trades a
@@ -7894,6 +7897,33 @@ pub async fn run(
         let partial = release_only.is_some();
         if !partial && !abandoned {
             if kept {
+                // A closing window's keep released its too-close locks first: the proofs being
+                // submitted now, with the time left, then the locks that came within the keep's
+                // horizon meanwhile, as the first were.
+                if let Some((began, first)) = wait_for_submitting_after.take() {
+                    if keep_wait_for_submitting(
+                        &state,
+                        &journal,
+                        &client,
+                        &mut sig_rx,
+                        headless,
+                        began + KEEP_LOCKS_SUBMIT_GRACE,
+                    )
+                    .await
+                    {
+                        abandoned = true;
+                        continue;
+                    }
+                    let more: std::collections::HashSet<B256> = keep_too_close(&journal, &client)
+                        .into_iter()
+                        .filter(|id| !first.contains(id))
+                        .collect();
+                    if !more.is_empty() {
+                        exempt_from_keep(more.iter().copied());
+                        release_only = Some(more);
+                        continue;
+                    }
+                }
                 // Commit the keep, unless an abandon won the race to the phase meanwhile.
                 if move_ladder_phase(&[PHASE_KEEPING], PHASE_KEPT).is_err() {
                     tracing::warn!("keep-locks stop overtaken by an abandon — abandoning");
@@ -23099,6 +23129,55 @@ async fn release_and_clean_with_nonce(
                 short_id(job_id)
             ),
         );
+    }
+}
+
+/// A keep-locks stop's wait for the proofs being submitted to reach the chain, until `grace_end`.
+/// The locks within the keep's horizon are freed to release at once and again each second: a
+/// lifecycle reaching its release margin during the wait must not be held back by the keep.
+/// `true` when the stop was escalated to an abandon meanwhile.
+async fn keep_wait_for_submitting(
+    state: &zkminer_tui::state::SharedState,
+    journal: &SharedJournal,
+    client: &ChainClient,
+    sig_rx: &mut tokio::sync::watch::Receiver<u8>,
+    headless: bool,
+    grace_end: std::time::Instant,
+) -> bool {
+    loop {
+        exempt_from_keep(keep_too_close(journal, client));
+        if ladder_phase() == PHASE_ABANDONING {
+            tracing::warn!("keep-locks stop escalated — abandoning");
+            return true;
+        }
+        let submitting = {
+            let s = state.read().await;
+            s.active_jobs
+                .iter()
+                .filter(|j| matches!(j.status, MinerJobStatus::Submitting))
+                .count()
+        };
+        if submitting == 0 {
+            return false;
+        }
+        if std::time::Instant::now() >= grace_end {
+            tracing::warn!(
+                "keep-locks: {submitting} proof(s) still being submitted after {}s — exiting \
+                 anyway; the next start re-checks them",
+                KEEP_LOCKS_SUBMIT_GRACE.as_secs()
+            );
+            return false;
+        }
+        shutdown_status(
+            state,
+            headless,
+            format!("keeping locks: waiting for {submitting} proof(s) being submitted"),
+        )
+        .await;
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            _ = sig_rx.changed() => {}
+        }
     }
 }
 
