@@ -433,6 +433,9 @@ pub(super) struct GateConfig {
     pub dev_backlog: Option<u64>,
     /// `[prover] pq_final_chunk_margin_secs` (0: the default margin).
     pub final_chunk_margin_secs: u64,
+    /// Why sessions cannot go out at the configured starting tip ([`tip_error`]): every hash claim
+    /// is held with it.
+    pub tip_error: Option<String>,
 }
 
 impl GateConfig {
@@ -468,6 +471,7 @@ impl GateConfig {
             inline_fulfil_da_cap_bytes: c.witness.fulfil_da_cap_bytes,
             dev_backlog: c.dev_da_backlog_bytes(),
             final_chunk_margin_secs: pq.final_chunk_margin_secs(),
+            tip_error: tip_error(u128::from(pq.upload_tip_wei()), ceiling),
         }
     }
 }
@@ -481,6 +485,11 @@ pub(super) fn configure(c: GateConfig) {
         tracing::error!(
             "PAGE: RATE-INVALID — {e}. No Keccak STARK job is claimed until it is fixed; the rate is \
              read when the miner starts"
+        );
+    }
+    if let Some(e) = &c.tip_error {
+        tracing::error!(
+            "PAGE: PQ-TIP-ABOVE-CEILING — {e}. No Keccak STARK job is claimed until it is fixed"
         );
     }
     if let Some(rate) = c.hemi_per_eth {
@@ -498,6 +507,24 @@ pub(super) fn configure(c: GateConfig) {
         );
     }
     let _ = CONFIG.set(c);
+}
+
+/// Why a session cannot start at `start_tip` (`[prover] pq_upload_tip_wei`, by default the testnet
+/// RPC's floor) under the fee ceiling `ceiling`: the uploader holds every tip to the ceiling, so a
+/// ceiling below the starting tip sends each session transaction under it, where the node refuses
+/// it as underpriced and the lock is released at the penalty. Claims are held instead.
+fn tip_error(start_tip: u128, ceiling: u128) -> Option<String> {
+    (start_tip > ceiling).then(|| {
+        format!(
+            "[chain] fee_ceiling_gwei ({} gwei) is below the session's starting tip \
+             ([prover] pq_upload_tip_wei, {} gwei; the default {} gwei is the lowest tip the Hemi \
+             testnet's public RPC accepts): its transactions would be refused as underpriced. \
+             Raise the ceiling, or lower pq_upload_tip_wei on a node that accepts less",
+            ceiling as f64 / 1e9,
+            start_tip as f64 / 1e9,
+            zkminer_config::pq::TESTNET_RPC_MIN_TIP_WEI as f64 / 1e9,
+        )
+    })
 }
 
 /// A hash job's modelled gas (its claim, a session below the hold, its fulfil with the default
@@ -913,6 +940,9 @@ pub(super) fn claim_terms(
     keys: usize,
 ) -> Result<ClaimTerms, Hold> {
     if let Some(e) = &cfg.rate_error {
+        return Err(hold(CLAIMS_HELD, format!("Keccak STARK: {e}")));
+    }
+    if let Some(e) = &cfg.tip_error {
         return Err(hold(CLAIMS_HELD, format!("Keccak STARK: {e}")));
     }
     let (rate, expires) =
@@ -1436,6 +1466,7 @@ mod tests {
             inline_fulfil_da_cap_bytes: 2_048,
             dev_backlog: None,
             final_chunk_margin_secs: 0,
+            tip_error: None,
         }
     }
 
@@ -1694,6 +1725,41 @@ mod tests {
         assert_eq!(window(900), default + 900 - 240);
         // At or below the default's own margin it adds nothing (the default is 240 s).
         assert_eq!(window(200), default);
+    }
+
+    /// A fee ceiling below the session's starting tip holds every hash claim: the uploader would
+    /// send each session transaction under the tip the node accepts, and release the lock when it
+    /// is refused.
+    #[test]
+    fn a_ceiling_below_the_session_tip_holds_hash_claims() {
+        let now = 1_900_000_000;
+        let mut c = zkminer_config::ZkMinerConfig::default();
+        c.chain.fee_ceiling_gwei = Some(0.05);
+        let g = GateConfig::from_config_at(&c, now);
+        let e = g.tip_error.clone().expect("held");
+        assert!(e.contains("0.05 gwei") && e.contains("0.1 gwei"), "{e}");
+        let held = claim_terms(
+            job(),
+            &readings(Backlog::Known(0)),
+            &GateConfig {
+                tip_error: g.tip_error,
+                ..cfg()
+            },
+            &Seen::default(),
+            now,
+            16,
+            1,
+        )
+        .expect_err("held");
+        assert!(held.detail.contains("fee_ceiling_gwei"), "{}", held.detail);
+        // At the default ceiling, or with a lower starting tip, nothing is held.
+        assert!(
+            GateConfig::from_config_at(&zkminer_config::ZkMinerConfig::default(), now)
+                .tip_error
+                .is_none()
+        );
+        c.prover.pq.pq_upload_tip_wei = Some(10_000_000);
+        assert!(GateConfig::from_config_at(&c, now).tip_error.is_none());
     }
 
     /// The callback gas the requester set is priced on the fulfil: a larger limit costs more.

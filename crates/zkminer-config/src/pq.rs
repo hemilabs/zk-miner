@@ -73,8 +73,12 @@ pub const DEFAULT_PQ_GAS_HEADROOM: f64 = 3.0;
 pub const DEFAULT_PQ_L1_FEE_HEADROOM: f64 = 3.0;
 pub const DEFAULT_PQ_CLAIM_HOLD_BYTES: u64 = 1_500_000;
 pub const DEFAULT_PQ_FULFIL_DA_CAP_BYTES: u64 = 7_113;
-/// 0.1 gwei.
-pub const DEFAULT_PQ_UPLOAD_TIP_WEI: u64 = 100_000_000;
+/// The lowest priority fee the Hemi testnet's public RPC (chain 743111) accepts, 0.1 gwei: below it
+/// a transaction is refused as underpriced. The figure the uploader's default tip was set to; the
+/// plan's mainnet start is lower (10^5 wei).
+pub const TESTNET_RPC_MIN_TIP_WEI: u64 = 100_000_000;
+/// A session transaction's starting tip: [`TESTNET_RPC_MIN_TIP_WEI`].
+pub const DEFAULT_PQ_UPLOAD_TIP_WEI: u64 = TESTNET_RPC_MIN_TIP_WEI;
 /// The plan's fixed rung, 0.01 gwei (zkminer-chain's `MIN_PRIORITY_FEE_WEI`).
 pub const DEFAULT_PQ_UPLOAD_FIXED_TIP_WEI: u64 = 10_000_000;
 /// 0.003 ETH: two worst-case sessions' gas limits at a 0.1-gwei tip.
