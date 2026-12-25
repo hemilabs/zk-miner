@@ -1236,8 +1236,9 @@ Worth knowing:
   directory only administrators can write (`C:\Program Files\zkminer`), not in a new folder under
   `C:\`, which every local user can write to: a user who can replace any of them runs code as
   the miner's account, key included. Keep a `--config` file there too, or in the account's own
-  `.zkminer`. `zkminer doctor` fails when any of these, or its directory, can be written by
-  anyone but SYSTEM, Administrators, TrustedInstaller and the miner's account. NSSM grants the account "Log on as a service". Its home is `C:\Users\zkminer`, so the
+  `.zkminer`. `zkminer doctor` fails when any of these, or its directory, is owned or can be
+  written by anyone but SYSTEM, Administrators, TrustedInstaller and the miner's account, or
+  stands below a directory someone else owns or may rename. NSSM grants the account "Log on as a service". Its home is `C:\Users\zkminer`, so the
   miner keeps its `.zkminer` there; run `zkminer` commands for it as that account (`runas
   /user:zkminer cmd`, then `zkminer init`, `zkminer doctor`, `zkminer stop`). Give it its key in
   a key file (`key_source = "file"`), never in its environment: NSSM keeps `AppEnvironmentExtra`
