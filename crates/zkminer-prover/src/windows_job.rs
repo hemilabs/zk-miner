@@ -165,11 +165,12 @@ pub(crate) fn end_with_this_process(process: RawHandle, pid: u32) {
 /// the miner's job, so the worker still ends with the miner. It ends everything in it when its
 /// handle closes (the worker's handle holds it), refuses a process in it that asks to break away (a
 /// process a worker starts as another process's child, naming that one as its parent, is in that
-/// one's jobs instead: SECURITY.md), ends a process on an
-/// unhandled exception rather than waiting on an error dialog, and keeps its processes from the
-/// desktop: other processes' windows and hooks, the clipboard, the global atom table, other
-/// desktops, display and system settings, and logging off or shutting down. A prover needs none of
-/// it (the GPU runtimes do not go through the desktop for compute).
+/// one's jobs instead: SECURITY.md), ends a process on an unhandled exception rather than waiting
+/// on an error dialog, and keeps its processes from the desktop: other processes' windows and
+/// hooking their threads (it does not keep another process's hook out of its threads:
+/// `windows_sandbox::WORKER_MITIGATIONS`), the clipboard, the global atom table, other desktops,
+/// display and system settings, and logging off or shutting down. A prover needs none of it (the
+/// GPU runtimes do not go through the desktop for compute).
 ///
 /// No limit on processes (the SP1 worker starts `sp1-gpu-server`, the risc0 one its Groth16 helper
 /// and `nvidia-smi`) nor on memory: Windows charges a process's VRAM to its commit, so a commit
@@ -179,7 +180,8 @@ pub(crate) fn new_worker_job() -> std::io::Result<OwnedHandle> {
     struct UiRestrictions {
         class: u32,
     }
-    // SAFETY: plain kernel32 calls; the handle is owned at once, and every `info` outlives its call.
+    // SAFETY: plain kernel32 calls; the handle is owned at once, and every `info` outlives its
+    // call.
     unsafe {
         let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
         if job.is_null() {
@@ -268,8 +270,8 @@ pub(crate) fn workers_job() -> std::io::Result<RawHandle> {
 }
 
 /// A job (see [`workers_job`]) whose processes keep the Normal priority class and get together at
-/// most `rate` 1/10,000 of the machine's CPU, whatever their threads' priorities, and that ends them
-/// when its last handle closes.
+/// most `rate` 1/10,000 of the machine's CPU, whatever their threads' priorities, and that ends
+/// them when its last handle closes.
 pub(crate) fn capped_job(rate: u32) -> std::io::Result<OwnedHandle> {
     const JOB_OBJECT_LIMIT_PRIORITY_CLASS: u32 = 0x0000_0020;
     const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;

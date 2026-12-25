@@ -4533,6 +4533,16 @@ pub(crate) fn medium_command(program: &Path) -> std::process::Command {
     cmd
 }
 
+/// The mitigation policy every worker is created with: `PROCESS_CREATION_MITIGATION_POLICY_
+/// EXTENSION_POINT_DISABLE_ALWAYS_ON` (winbase.h). Windows then loads none of its legacy extension
+/// points into the worker: global window hooks, AppInit DLLs, Winsock layered service providers,
+/// legacy IMEs, through which another program of the desktop (an overlay, an FPS counter, a macro
+/// tool) would put its DLL, and the channel it keeps to its own program, in a process that runs a
+/// requester's guest. A hook another program aims at one of the worker's threads is still loaded
+/// (measured, w11-e-gaming R1): the job's user-interface limits keep the worker from hooking other
+/// processes, not others from hooking it. Its children (SP1's server) are not created with it.
+const WORKER_MITIGATIONS: u64 = 1 << 32;
+
 /// [`spawn_worker`] for any program: `args` after it, exactly `env`, at Low integrity if `low`, in
 /// its own directory ([`worker_directory`]).
 fn spawn(
@@ -4548,6 +4558,7 @@ fn spawn(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
     const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
+    const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: usize = 0x0002_0007;
 
     // In the miner's job before the first worker: the job all workers share is nested where the
     // first worker is created, and every later one must be created in that same hierarchy.
@@ -4596,16 +4607,19 @@ fn spawn(
     // listed is joined first, and the worker's own then nests in it.
     let job = std::sync::Arc::new(crate::windows_job::new_worker_job()?);
     let jobs: [Handle; 2] = [crate::windows_job::workers_job()?, job.as_raw_handle()];
+    // No legacy extension point loads into it: no global hook, AppInit DLL, Winsock layered
+    // provider or legacy IME of another program (`WORKER_MITIGATIONS`).
+    let mitigations: u64 = WORKER_MITIGATIONS;
 
     // SAFETY: the attribute list is sized by the first call, initialised once, deleted below, and
-    // `inherited` and `jobs` outlive every use of it; every structure passed to CreateProcess
+    // `inherited`, `jobs` and `mitigations` outlive every use of it; every structure passed to CreateProcess
     // outlives the call; every handle it returns is owned at once.
     let (process, pid) = unsafe {
         let mut size = 0usize;
-        InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size);
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 3, 0, &mut size);
         let mut list = vec![0u64; size.div_ceil(8)];
         let list = list.as_mut_ptr().cast::<c_void>();
-        if InitializeProcThreadAttributeList(list, 2, 0, &mut size) == 0 {
+        if InitializeProcThreadAttributeList(list, 3, 0, &mut size) == 0 {
             return Err(io::Error::last_os_error());
         }
         struct List(*mut c_void);
@@ -4626,6 +4640,11 @@ fn spawn(
                 PROC_THREAD_ATTRIBUTE_JOB_LIST,
                 jobs.as_ptr().cast(),
                 std::mem::size_of_val(&jobs),
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+                (&mitigations as *const u64).cast(),
+                std::mem::size_of_val(&mitigations),
             ),
         ] {
             if UpdateProcThreadAttribute(
@@ -8188,6 +8207,45 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(miner & ENABLED, 0, "{miner:#x}");
+    }
+
+    /// Every worker, at Medium or Low, is created with Windows' legacy extension points off
+    /// (`WORKER_MITIGATIONS`): no global hook, AppInit DLL, layered provider or legacy IME of
+    /// another program is loaded into it.
+    #[test]
+    fn a_worker_is_created_with_extension_points_disabled() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetProcessMitigationPolicy(
+                process: Handle,
+                policy: i32,
+                buffer: *mut c_void,
+                length: usize,
+            ) -> i32;
+        }
+        const PROCESS_EXTENSION_POINT_DISABLE_POLICY: i32 = 6;
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let cmd = system.join("System32").join("cmd.exe");
+        let env = vec![("SystemRoot".into(), system.into_os_string())];
+        for low in [false, true] {
+            // Waits on its stdin, so its policy can be read while it runs.
+            let mut child = spawn(&cmd, &["/c", "set /p X="].map(OsStr::new), &env, low).unwrap();
+            let mut flags = 0u32;
+            // SAFETY: a live process handle of the creation (full access) and a 4-byte buffer.
+            let read = unsafe {
+                GetProcessMitigationPolicy(
+                    child.process.as_raw_handle(),
+                    PROCESS_EXTENSION_POINT_DISABLE_POLICY,
+                    (&mut flags as *mut u32).cast(),
+                    std::mem::size_of::<u32>(),
+                )
+            };
+            let error = io::Error::last_os_error();
+            drop(child.stdin.take());
+            let _ = child.wait();
+            assert_ne!(read, 0, "{error}");
+            assert_eq!(flags & 1, 1, "low {low}: extension points on ({flags:#x})");
+        }
     }
 
     /// A worker, at Medium or Low, runs in its own directory, never the miner's current one, where a

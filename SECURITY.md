@@ -966,7 +966,9 @@ escape its executor:
 - **Low integrity, by default.** Each worker is created suspended in a job of its own (no
   switching or making desktops, no clipboard, no breakaway, and where the build of Windows takes
   them, no input method and no injected input; it still shares the operator's desktop, see the
-  last point), lowered to Low and resumed. A worker Windows cannot create in its
+  last point), with Windows' legacy extension points off (no global hook, AppInit DLL, Winsock
+  layered provider or legacy IME of another program is loaded into it; its own children, such as
+  SP1's server, are not created so), lowered to Low and resumed. A worker Windows cannot create in its
   job is not started (`PAGE: WORKER-JOB-REFUSED`: the miner runs inside a job that limits the
   user interface, made by whatever started it, where Windows nests no other such job).
   `ZKMINER_WINDOWS_LOW_IL_WORKERS=0`
@@ -1192,7 +1194,11 @@ escape its executor:
   a file it made open so that it cannot be deleted, or hold an oplock on it so that each delete
   waits about ten seconds (the miner deletes such files only on a background thread). It cannot
   change those directories themselves (above), nor put anything in their place. Reach the GPU
-  driver's kernel interface. Take CPU time: a Low process may raise its own threads'
+  driver's kernel interface. Use what another program's hook brings into it: a hook aimed at
+  one of a worker's threads is still loaded there (the job's user-interface limits keep a worker
+  from hooking other processes, not others from hooking it: measured), so a hook-based tool of
+  the desktop (an overlay, an FPS counter, a macro tool) can put its DLL in a worker, and a guest
+  can use whatever such a tool opens to Low processes. Take CPU time: a Low process may raise its own threads'
   priority above the miner's (to 15 with no privilege). Every worker is in one job all workers
   share, which keeps their priority class Normal and holds them together, whatever their
   threads' priorities, to all of the machine's logical CPUs but one, so the miner keeps at least
