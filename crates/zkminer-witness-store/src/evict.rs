@@ -2,12 +2,13 @@
 //! first) and terminal deletion (only on an authoritative terminal read, with no pin, re-checked
 //! under the lock).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use alloy_primitives::{Address, B256};
 
-use crate::error::{Reject, StoreError};
-use crate::layout::{b256_name, parse_pin_name, version_name};
+use crate::error::{Reject, StoreError, UnavailableKind};
+use crate::fsutil::errc;
+use crate::layout::{b256_name, elf_name, parse_pin_name, version_name};
 use crate::store::{
     BundleKey, BundleMeta, BundleRef, Inner, State, Store, TerminalProof, Usage, VersionInfo,
 };
@@ -17,11 +18,120 @@ use crate::store::{
 pub struct EvictReport {
     pub evicted: Vec<BundleRef>,
     pub elfs_removed: Vec<B256>,
+    /// Versions this pass could not remove because something else held them (on Windows a file
+    /// below the version's directory open by name elsewhere, such as a backup agent or a scanner,
+    /// refuses its rename): skipped, and tried after every other candidate in later passes.
+    pub busy: Vec<BundleRef>,
     pub freed: Usage,
     /// [`Store::headroom`] afterwards.
     pub headroom: u64,
     /// `headroom >= target_free_bytes`.
     pub reached: bool,
+}
+
+/// How many removals one eviction pass skips because something else holds the entry before it
+/// stops: each refusal costs the rename's retry (about a second on Windows) under the store lock.
+const MAX_BUSY_SKIPS: usize = 3;
+
+/// A removal refused before anything changed because something else holds the entry: the rename
+/// into `tmp/`, or the walk below the entry that sizes it, failed with `EACCES` or `EBUSY` (on
+/// Windows after the rename's own retry).
+fn refused_as_busy(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::Unavailable {
+            kind: UnavailableKind::Io {
+                errno: Some(errc::EACCES | errc::EBUSY)
+            },
+            ..
+        }
+    )
+}
+
+/// Unprotected versions of jobs not spared, in eviction order: lowest `value_fn` first (ties: the
+/// older block, then the lower reference), and those whose removal an earlier pass found held
+/// (`busy`) after all the others.
+fn rank(
+    metas: &[BundleMeta],
+    spared: &HashSet<B256>,
+    busy: &HashSet<BundleRef>,
+    value_fn: &dyn Fn(&BundleMeta) -> u64,
+) -> Vec<BundleRef> {
+    let mut ranked: Vec<(bool, u64, u64, BundleRef)> = metas
+        .iter()
+        .filter(|m| !m.protected() && !spared.contains(&m.bundle.job_id))
+        .map(|m| {
+            (
+                busy.contains(&m.bundle),
+                value_fn(m),
+                m.record.as_ref().map_or(0, |s| s.created_at_block),
+                m.bundle,
+            )
+        })
+        .collect();
+    ranked.sort();
+    ranked.into_iter().map(|(.., r)| r).collect()
+}
+
+/// One eviction pass: its report so far, and the removals it skipped because something else held
+/// the entry.
+struct Pass {
+    report: EvictReport,
+    before: Usage,
+    skips: usize,
+    /// The first skipped removal's error: the pass's answer when it frees nothing.
+    first_busy: Option<StoreError>,
+}
+
+impl Pass {
+    fn new(st: &State) -> Pass {
+        Pass {
+            report: EvictReport::default(),
+            before: st.total(),
+            skips: 0,
+            first_busy: None,
+        }
+    }
+
+    /// The pass has skipped as many held entries as it may: it tries nothing more.
+    fn stopped(&self) -> bool {
+        self.skips >= MAX_BUSY_SKIPS
+    }
+
+    fn skip(&mut self, e: StoreError) {
+        self.skips += 1;
+        if self.first_busy.is_none() {
+            self.first_busy = Some(e);
+        }
+    }
+
+    /// The report, or the first busy refusal when the pass freed nothing and fell short: as before
+    /// skipping existed, a pass that something else blocks altogether fails, naming the entry.
+    fn end(
+        mut self,
+        inner: &Inner,
+        st: &mut State,
+        target_free_bytes: u64,
+    ) -> Result<EvictReport, StoreError> {
+        let after = st.total();
+        self.report.freed = Usage::new(
+            self.before.bytes.saturating_sub(after.bytes),
+            self.before.inodes.saturating_sub(after.inodes),
+        );
+        self.report.headroom = inner.headroom(st)?;
+        self.report.reached = self.report.headroom >= target_free_bytes;
+        st.forget_busy();
+        match self.first_busy {
+            Some(e)
+                if !self.report.reached
+                    && self.report.evicted.is_empty()
+                    && self.report.elfs_removed.is_empty() =>
+            {
+                Err(e)
+            }
+            _ => Ok(self.report),
+        }
+    }
 }
 
 /// What [`Store::delete_job`] did.
@@ -73,6 +183,76 @@ impl Inner {
         }
         Ok((info, removed.is_some()))
     }
+
+    /// Evicts `r` if it is still indexed and unprotected (re-checked under the lock), then the ELF
+    /// it leaves unreferenced. A removal something else refused before anything changed is skipped
+    /// and remembered ([`State::busy_versions`]).
+    fn evict_one(&self, st: &mut State, r: &BundleRef, pass: &mut Pass) -> Result<(), StoreError> {
+        let Some(info) = st.versions.get(r) else {
+            return Ok(());
+        };
+        if st.meta(r, info).protected() || st.spared.contains(&r.job_id) {
+            return Ok(());
+        }
+        let (info, removed) = match self.remove_version(st, r) {
+            Ok(v) => v,
+            Err(e) if refused_as_busy(&e) && st.versions.contains_key(r) => {
+                st.busy_versions.insert(*r);
+                pass.report.busy.push(*r);
+                pass.skip(e);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        st.busy_versions.remove(r);
+        self.prune_empty(st, &r.key())?;
+        if removed {
+            pass.report.evicted.push(*r);
+        }
+        if let Some(Ok(s)) = info.map(|i| i.record) {
+            self.collect_elfs_in(st, &[s.image_id], pass)?;
+        }
+        Ok(())
+    }
+
+    /// [`Inner::collect_elfs`] within an eviction pass: an ELF whose removal something else holds
+    /// up is skipped and remembered ([`State::busy_elfs`]); unreferenced, it costs nothing but its
+    /// space until a later pass removes it.
+    fn collect_elfs_in(
+        &self,
+        st: &mut State,
+        candidates: &[B256],
+        pass: &mut Pass,
+    ) -> Result<(), StoreError> {
+        let mut elfs = None;
+        for id in candidates {
+            if pass.stopped() {
+                break;
+            }
+            if !st.elf_collectable(id) {
+                continue;
+            }
+            let dir = match &elfs {
+                Some(d) => d,
+                None => elfs.insert(self.elfs()?),
+            };
+            let mut renamed = false;
+            match self.remove_entry(st, dir, &elf_name(id), false, &mut |_| renamed = true) {
+                Ok(removed) => {
+                    st.busy_elfs.remove(id);
+                    if removed.is_some() {
+                        pass.report.elfs_removed.push(*id);
+                    }
+                }
+                Err(e) if !renamed && refused_as_busy(&e) => {
+                    st.busy_elfs.insert(*id);
+                    pass.skip(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Store {
@@ -105,6 +285,14 @@ impl Store {
     /// fsynced, and only then is it deleted. One already gone from disk is dropped from the index
     /// and not reported as evicted. A version behind a symlink is never followed:
     /// [`crate::UnavailableKind::BadLayout`].
+    ///
+    /// A version or ELF whose removal something else refuses before anything changed (Windows
+    /// refuses to rename a directory while a file below it is open by name elsewhere, such as by a
+    /// backup agent or a scanner, and a file opened without delete sharing) is skipped
+    /// ([`EvictReport::busy`]) and the pass goes on with the next candidate; later passes try such
+    /// a version after every other one, and such an ELF only once room is still short. A pass
+    /// skips at most three (each refusal costs the rename's retry, about a second, under the store
+    /// lock), and fails with the first refusal only when it freed nothing and fell short.
     pub fn evict_to(
         &self,
         target_free_bytes: u64,
@@ -112,7 +300,7 @@ impl Store {
     ) -> Result<EvictReport, StoreError> {
         let inner = &self.inner;
         inner.check_usable()?;
-        let (metas, spared) = {
+        let (metas, spared, busy) = {
             let st = inner.state();
             if !st.scan_complete {
                 return Err(StoreError::EvictionDisabled);
@@ -125,56 +313,29 @@ impl Store {
                     ..Default::default()
                 });
             }
-            (st.metas(), st.spared.clone())
+            (st.metas(), st.spared.clone(), st.busy_versions.clone())
         };
-        let mut ranked: Vec<(u64, u64, BundleRef)> = metas
-            .iter()
-            .filter(|m| !m.protected() && !spared.contains(&m.bundle.job_id))
-            .map(|m| {
-                (
-                    value_fn(m),
-                    m.record.as_ref().map_or(0, |s| s.created_at_block),
-                    m.bundle,
-                )
-            })
-            .collect();
-        ranked.sort();
+        let ranked = rank(&metas, &spared, &busy, value_fn);
 
         let mut st = inner.state();
         inner.check_usable()?;
-        let mut report = EvictReport::default();
-        let before = st.total();
-        let ids = inner.elf_ids()?;
-        report.elfs_removed = inner.collect_elfs(&mut st, &ids)?;
-        for (_, _, r) in ranked {
-            if inner.headroom(&st)? >= target_free_bytes {
+        let mut pass = Pass::new(&st);
+        let short = |st: &State| inner.headroom(st).map(|h| h < target_free_bytes);
+        let (held_before, ids): (Vec<B256>, Vec<B256>) = inner
+            .elf_ids()?
+            .into_iter()
+            .partition(|id| st.busy_elfs.contains(id));
+        inner.collect_elfs_in(&mut st, &ids, &mut pass)?;
+        for r in &ranked {
+            if !short(&st)? || pass.stopped() {
                 break;
             }
-            let Some(info) = st.versions.get(&r) else {
-                continue;
-            };
-            if st.meta(&r, info).protected() || st.spared.contains(&r.job_id) {
-                continue;
-            }
-            let (info, removed) = inner.remove_version(&mut st, &r)?;
-            inner.prune_empty(&mut st, &r.key())?;
-            if removed {
-                report.evicted.push(r);
-            }
-            if let Some(Ok(s)) = info.map(|i| i.record) {
-                report
-                    .elfs_removed
-                    .extend(inner.collect_elfs(&mut st, &[s.image_id])?);
-            }
+            inner.evict_one(&mut st, r, &mut pass)?;
         }
-        let after = st.total();
-        report.freed = Usage::new(
-            before.bytes.saturating_sub(after.bytes),
-            before.inodes.saturating_sub(after.inodes),
-        );
-        report.headroom = inner.headroom(&st)?;
-        report.reached = report.headroom >= target_free_bytes;
-        Ok(report)
+        if short(&st)? {
+            inner.collect_elfs_in(&mut st, &held_before, &mut pass)?;
+        }
+        pass.end(inner, &mut st, target_free_bytes)
     }
 
     /// Bytes of retained versions per `BundleV1.caller` (readable versions; the per-caller cap of

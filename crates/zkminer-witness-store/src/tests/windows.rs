@@ -377,6 +377,47 @@ fn a_store_compressed_with_compact_still_verifies() {
     assert_eq!(read_back(&s, &r), w);
 }
 
+/// A file below an unpinned version's directory that something else holds open by name (a backup
+/// agent, a scanner, a process that opened `W` by its path) makes NTFS refuse the version's rename:
+/// eviction skips that version, evicts the next one, and takes it once the file is closed.
+#[test]
+fn eviction_goes_on_past_a_version_held_open_elsewhere() {
+    let d = tmpdir();
+    let s = open_with(
+        d.path(),
+        crate::StoreOptions {
+            quota_bytes: 1 << 20,
+            ..opts()
+        },
+    );
+    let a = put_and_publish(
+        &s,
+        &Spec {
+            block: 1,
+            ..Spec::new(job(0x50))
+        },
+        &witness(1, 4000),
+    );
+    let b = put_and_publish(
+        &s,
+        &Spec {
+            block: 2,
+            ..Spec::new(job(0x51))
+        },
+        &witness(2, 4000),
+    );
+    s.mark_recovery_scan_complete();
+    let by_block = |m: &crate::BundleMeta| m.record.as_ref().map_or(0, |r| r.created_at_block);
+    let held = fs::File::open(vdir(d.path(), &a).join("w.bin")).unwrap();
+    let rep = s.evict_to(s.headroom().unwrap() + 1, &by_block).unwrap();
+    assert_eq!((rep.evicted, rep.busy), (vec![b], vec![a]));
+    s.verify(&a, &desc_hash, &image_id).unwrap();
+    drop(held);
+    let rep = s.evict_to(s.headroom().unwrap() + 1, &by_block).unwrap();
+    assert_eq!(rep.evicted, vec![a]);
+    assert_accounting(&s);
+}
+
 /// The test disk is a local NTFS (or ReFS) volume: accepted, with free space and a working
 /// directory flush.
 #[test]

@@ -357,6 +357,12 @@ pub(crate) struct State {
     pub anomalies: Vec<Anomaly>,
     /// Jobs whose versions eviction leaves alone, whatever their pins ([`Store::spare_jobs`]).
     pub spared: HashSet<B256>,
+    /// Versions whose removal an eviction pass found held by something else: later passes try them
+    /// after every other candidate.
+    pub busy_versions: HashSet<BundleRef>,
+    /// ELFs whose removal an eviction pass found held by something else: later passes try them only
+    /// once room is still short.
+    pub busy_elfs: HashSet<B256>,
 }
 
 impl State {
@@ -463,6 +469,20 @@ impl State {
         self.unknown_refs == 0
             && !self.elf_refs.contains_key(image_id)
             && !self.elf_holds.contains_key(image_id)
+    }
+
+    /// Drops what eviction remembered as held for versions no longer indexed and ELFs no longer
+    /// collectable.
+    pub(crate) fn forget_busy(&mut self) {
+        let versions = &self.versions;
+        self.busy_versions.retain(|r| versions.contains_key(r));
+        let elfs: HashSet<B256> = self
+            .busy_elfs
+            .iter()
+            .filter(|id| self.elf_collectable(id))
+            .copied()
+            .collect();
+        self.busy_elfs = elfs;
     }
 }
 
@@ -968,8 +988,9 @@ impl Inner {
         }
     }
 
-    /// Removes an empty directory: `true` when it is gone, `false` when it is not empty or not a
-    /// directory.
+    /// Removes an empty directory: `true` when it is gone, `false` when it is not empty, not a
+    /// directory, or held by something else (`EACCES`, `EBUSY`: an empty directory is left for a
+    /// later eviction to remove).
     fn rmdir_if_empty(&self, st: &mut State, parent: &Dir, name: &str) -> Result<bool, StoreError> {
         match parent.rmdir(name) {
             Ok(()) => {
@@ -980,7 +1001,9 @@ impl Inner {
             Err(e)
                 if matches!(
                     errno(&e),
-                    Some(errc::ENOTEMPTY | errc::EEXIST | errc::ENOTDIR)
+                    Some(
+                        errc::ENOTEMPTY | errc::EEXIST | errc::ENOTDIR | errc::EACCES | errc::EBUSY
+                    )
                 ) =>
             {
                 Ok(false)

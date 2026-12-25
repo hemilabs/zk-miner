@@ -41,8 +41,8 @@ pub(crate) use win::{
 pub(crate) mod errc {
     #[allow(unused_imports)]
     pub(crate) use libc::{
-        EACCES, EDQUOT, EEXIST, EIO, EISDIR, ELOOP, ENOENT, ENOMEM, ENOSPC, ENOTDIR, ENOTEMPTY,
-        ENXIO, EPERM, EROFS,
+        EACCES, EBUSY, EDQUOT, EEXIST, EIO, EISDIR, ELOOP, ENOENT, ENOMEM, ENOSPC, ENOTDIR,
+        ENOTEMPTY, ENXIO, EPERM, EROFS,
     };
 }
 

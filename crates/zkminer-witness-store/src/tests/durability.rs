@@ -399,6 +399,110 @@ fn an_eviction_whose_fsync_fails_has_already_left_the_index() {
     assert_accounting(&s);
 }
 
+/// Eviction skips a version whose removal something else refuses before anything changes (on
+/// Windows a file below it open by name elsewhere: the rename fails `EBUSY` or `EACCES` after its
+/// retry), evicts the next one instead, and tries the held one after every other candidate in
+/// later passes. A pass skips at most three and fails, with the first refusal, only when it freed
+/// nothing.
+#[test]
+fn eviction_skips_versions_something_else_holds() {
+    let d = tmpdir();
+    drop(open(d.path()));
+    let s = open_with(
+        d.path(),
+        StoreOptions {
+            quota_bytes: 1 << 20,
+            ..opts()
+        },
+    );
+    let rs: Vec<BundleRef> = (0..6u8)
+        .map(|i| {
+            let spec = Spec {
+                block: u64::from(i),
+                ..Spec::new(job(0x60 + i))
+            };
+            put_and_publish(&s, &spec, &witness(i, 4000))
+        })
+        .collect();
+    s.mark_recovery_scan_complete();
+    let by_block = |m: &BundleMeta| m.record.as_ref().map_or(0, |r| r.created_at_block);
+    let hold = |f: &faults::Faults, r: &BundleRef| {
+        let at = format!("{}/v{}", key_sub(r), r.version);
+        f.fail(Op::Rename, &at, errc::EBUSY, 0, 1)
+    };
+    let one_more = || s.headroom().unwrap() + 1;
+    let f = faults::install();
+
+    // The oldest is held: the next one goes instead.
+    hold(&f, &rs[0]);
+    let rep = s.evict_to(one_more(), &by_block).unwrap();
+    assert_eq!(
+        (rep.evicted, rep.busy, rep.reached),
+        (vec![rs[1]], vec![rs[0]], true)
+    );
+    // Released, it is still tried after the others.
+    let rep = s.evict_to(one_more(), &by_block).unwrap();
+    assert_eq!((rep.evicted, rep.busy), (vec![rs[2]], vec![]));
+
+    // Three held in a row: the pass stops there, untried the fourth (the one held before), and
+    // having freed nothing fails with the first refusal.
+    for r in &rs[3..6] {
+        hold(&f, r);
+    }
+    let e = s.evict_to(u64::MAX, &by_block).unwrap_err();
+    assert_eq!(
+        unavailable(e),
+        UnavailableKind::Io {
+            errno: Some(errc::EBUSY)
+        }
+    );
+    assert!(!s.is_poisoned());
+    for r in [rs[0], rs[3], rs[4], rs[5]] {
+        s.verify(&r, &desc_hash, &image_id).unwrap();
+    }
+    // All released: everything goes, the shared ELF last.
+    let rep = s.evict_to(u64::MAX, &by_block).unwrap();
+    assert_eq!(rep.evicted, vec![rs[0], rs[3], rs[4], rs[5]]);
+    assert_eq!(rep.elfs_removed, vec![sha256(&elf(1))]);
+    assert!(rep.busy.is_empty());
+    assert!(s.inner.state().busy_versions.is_empty());
+    drop(f);
+    assert_accounting(&s);
+}
+
+/// An unreferenced ELF whose removal something else holds up is skipped, never stopping versions
+/// from being evicted, and taken by a later pass that is still short of room.
+#[test]
+fn eviction_skips_an_elf_something_else_holds() {
+    let d = tmpdir();
+    let s = open(d.path());
+    let r = put_and_publish(&s, &Spec::new(job(0x70)), &witness(1, 4000));
+    let id = sha256(&elf(9));
+    drop(s.put_elf(id, &elf(9), &image_id).unwrap());
+    s.mark_recovery_scan_complete();
+    let f = faults::install();
+    f.fail(
+        Op::Rename,
+        &format!("/elfs/{}", hex::encode(id)),
+        errc::EACCES,
+        0,
+        1,
+    );
+    let rep = s.evict_to(s.headroom().unwrap() + 1, &|_| 0).unwrap();
+    assert_eq!(rep.evicted, vec![r]);
+    assert_eq!(
+        rep.elfs_removed,
+        vec![sha256(&elf(1))],
+        "the version's own ELF"
+    );
+    assert_eq!(s.inner.state().busy_elfs.len(), 1);
+    let rep = s.evict_to(u64::MAX, &|_| 0).unwrap();
+    assert_eq!(rep.elfs_removed, vec![id]);
+    assert!(s.inner.state().busy_elfs.is_empty());
+    drop(f);
+    assert_accounting(&s);
+}
+
 /// A failed mkdir of a missing parent before anything is visible is a plain error; once a parent
 /// was created, its parent's fsync failing poisons.
 #[test]
