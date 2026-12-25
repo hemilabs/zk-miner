@@ -3274,6 +3274,8 @@ impl Samples {
                         }
                         None => self.foreign_unknown.store(true, Ordering::Release),
                     }
+    /// The least physical memory seen free (Windows `ullAvailPhys`).
+    ram_lowest: std::sync::atomic::AtomicU64,
                 }
             }
             if let Some((pid, started)) = self.tree {
@@ -3294,6 +3296,8 @@ impl Samples {
             }
         }
         #[cfg(not(windows))]
+                self.ram_lowest
+                    .fetch_min(status.avail_phys, Ordering::AcqRel);
         let _ = (self.tree, self.committed_start, self.ours_start);
     }
 }
@@ -3362,6 +3366,7 @@ impl LowWater {
             self.samples
                 .tree_peak
                 .load(std::sync::atomic::Ordering::Acquire),
+                ram_lowest: AtomicU64::new(u64::MAX),
         )
         .filter(|v| *v != 0)
     }
@@ -3437,6 +3442,18 @@ pub const HOST_SHORT_FALL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// prover? Then it is not the card's fault, and a retry should neither avoid the card nor shrink
 /// what it proves at.
 ///
+    /// Whether free physical memory stayed above [`ram_trim_margin`] of `total` at every sample,
+    /// so Windows had no cause to trim working sets: only then is `tree_ram_peak` what the proof
+    /// needs, rather than what was left of it in RAM (trimmed or compressed pages are not in a
+    /// working set). `false` when nothing was read.
+    pub fn ram_stayed_clear(&self, total: u64) -> bool {
+        let lowest = self
+            .samples
+            .ram_lowest
+            .load(std::sync::atomic::Ordering::Acquire);
+        lowest != u64::MAX && lowest > ram_trim_margin(total)
+    }
+
 /// Linux reads its OOM-kill counter for this (`WorkerHandle::died_of_host_oom`). Windows kills
 /// nothing: an allocation past the commit limit fails, and the process that asked dies of it or
 /// reports it. A CUDA host allocation that fails says `cudaErrorMemoryAllocation: out of memory`,
@@ -3459,6 +3476,14 @@ pub const HOST_SHORT_FALL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// aborts share. Those read as the worker's failure. The other error, a card out of memory while another proof
 /// drained commit, costs the attempt and goes back to the same card at the same size (for SP1,
 /// lowered on the next out-of-memory there); a host shortage read as the card's excludes a healthy
+/// Free RAM below which a proof's working set may have been trimmed (`LowWater::ram_stayed_clear`):
+/// an eighth of RAM, at least 4 GiB. Windows' own trimming thresholds are not documented; this is a
+/// margin chosen well above where it is believed to start, so a reading taken while RAM was short
+/// teaches nothing rather than lowering a card's figure.
+pub fn ram_trim_margin(total: u64) -> u64 {
+    (total / 8).max(4 * 1024 * 1024 * 1024)
+}
+
 /// card from the job and, for SP1, lowers what the card proves at for good.
 pub fn windows_failure_is_host_shortage(
     exit_code: Option<i32>,

@@ -19525,7 +19525,12 @@ impl WorkerPool {
                     (cfg!(windows) && low_water.tree_complete()).then(|| ProofHostPeaks {
                         key: key.to_string(),
                         po2,
-                        ram: low_water.tree_ram_peak(),
+                        // Not a RAM reading Windows may have trimmed: RAM ran short meanwhile.
+                        ram: low_water.tree_ram_peak().filter(|_| {
+                            low_water.ram_stayed_clear(
+                                crate::memory::mem_total_bytes().unwrap_or(u64::MAX),
+                            )
+                        }),
                         commit: low_water.tree_peak(),
                     });
                 if let Some((tier, _)) = ran_tier {
