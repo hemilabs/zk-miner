@@ -2270,10 +2270,11 @@ fn enforce_per_caller_cap(v: &mut Vec<TrackedJob>, per_caller: usize) {
     enforce_per_key_cap(v, per_caller, |j| j.info.caller);
 }
 
-/// Cap how many Open candidates name any one program, as [`enforce_per_caller_cap`] caps a caller's:
-/// no program's jobs, whoever posted them, hold more than a share of the set.
+/// Cap how many Open candidates one submitter's jobs of one program hold. Per (program,
+/// submitter): capped per program alone, one address's jobs of a program pushed out every other
+/// requester's jobs of it, and a busy program lost those past the cap until a restart.
 fn enforce_per_program_cap(v: &mut Vec<TrackedJob>, per_program: usize) {
-    enforce_per_key_cap(v, per_program, |j| j.info.program_id);
+    enforce_per_key_cap(v, per_program, |j| (j.info.program_id, j.info.caller));
 }
 
 /// For each `key` holding more than `per_key` of `v`, drop all but its `per_key` best ([`open_key`]:
@@ -2314,8 +2315,8 @@ fn enforce_per_key_cap<K: std::hash::Hash + Eq + Copy>(
     v.retain(|j| !to_drop.contains(&j.info.job_id));
 }
 
-/// The Open set's bounds, in the order they apply: each submitter's share, each program's share,
-/// then the whole set, the lowest dropped ([`open_key`]).
+/// The Open set's bounds, in the order they apply: each submitter's share, its share of one
+/// program, then the whole set, the lowest dropped ([`open_key`]).
 fn cap_open_set(v: &mut Vec<TrackedJob>) {
     enforce_per_caller_cap(v, MAX_OPEN_JOBS_PER_CALLER);
     enforce_per_program_cap(v, MAX_OPEN_JOBS_PER_PROGRAM);
@@ -2326,7 +2327,7 @@ fn cap_open_set(v: &mut Vec<TrackedJob>) {
 const MAX_OPEN_JOBS: usize = 4096;
 /// Per-submitter share of [`MAX_OPEN_JOBS`].
 const MAX_OPEN_JOBS_PER_CALLER: usize = 512;
-/// Per-program share of [`MAX_OPEN_JOBS`], whoever submitted them.
+/// Share of [`MAX_OPEN_JOBS`] one submitter's jobs of one program may hold.
 const MAX_OPEN_JOBS_PER_PROGRAM: usize = 512;
 /// Memory bound on the startup backfill's staged history (see [`admit_backfilled_jobs`]).
 const MAX_STAGED_BACKFILL: usize = 65_536;
@@ -28519,12 +28520,20 @@ mod r2_sizing_tests {
             .iter()
             .any(|j| j.info.job_id == new_program.info.job_id));
 
-        // One program's jobs, from many addresses, hold no more than their share, the measurable
-        // first.
+        // A busy program's jobs from many addresses all stay; one address's jobs of it are held to
+        // their share, and do not push out another's.
         let busy = keccak256(b"w5-one-program");
         let mut open: Vec<TrackedJob> = (0..600).map(|n| job(n, n, busy, 5)).collect();
         cap_open_set(&mut open);
-        assert_eq!(open.len(), MAX_OPEN_JOBS_PER_PROGRAM);
+        assert_eq!(open.len(), 600);
+        let mut open: Vec<TrackedJob> = (0..600).map(|n| job(n, 1, busy, 9)).collect();
+        open.push(job(700, 2, busy, 1));
+        cap_open_set(&mut open);
+        assert_eq!(open.len(), MAX_OPEN_JOBS_PER_PROGRAM + 1);
+        assert!(
+            open.iter().any(|j| j.info.job_id == id(700)),
+            "another's job of it stays"
+        );
 
         // Six hours with no measurable moment, and a job is dropped; one that could be measured for
         // an hour in between starts its spell over. A pass every ten minutes.

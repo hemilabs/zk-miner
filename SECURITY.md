@@ -1451,7 +1451,7 @@ no second one):
   macOS user of its own, with a key that holds only what mining needs
   ([docs/macos-beta.md](docs/macos-beta.md), "No confinement on a Mac").
 - **The jobs the miner sees are a bounded set that requesters can fill.** The miner keeps at most
-  4,096 Open jobs, 512 per submitter address and 512 per program, and a job it drops is not seen
+  4,096 Open jobs, 512 per submitter address, and a job it drops is not seen
   again until a restart. When the set is full the jobs it cannot claim go first (those whose
   program's registry entry lists no ELF source, or, for SP1, no `elf_hash` yet), then the lowest
   priced, and between jobs of one price those of programs whose ELF it has not fetched in this run;
