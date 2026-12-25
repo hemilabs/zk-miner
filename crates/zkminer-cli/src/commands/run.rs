@@ -246,6 +246,26 @@ pub(crate) fn gpu_memory_wait(
     }
 }
 
+/// What a held lock does whose proof was refused host memory (RAM, or commit on Windows) that
+/// nothing of the miner's holds, after waiting `waited` for it: the GPU-memory rule
+/// ([`gpu_memory_wait`]: wait while `left` covers the shortest usable `estimate`, then release as
+/// the host's), or while the job clock is held (`clock_held`); with no estimate or no deadline,
+/// [`HOST_MEMORY_HOPELESS_WAIT`] (`CapReached` past it). It used to be that spell always: a lock with
+/// hours left was released a minute after a game or a VM took the memory its proof needed.
+pub(crate) fn host_memory_held_wait(
+    waited: Duration,
+    estimate: Option<Duration>,
+    left: Option<Duration>,
+    clock_held: bool,
+) -> GpuMemoryWait {
+    match (estimate, left) {
+        (Some(_), _) if clock_held => GpuMemoryWait::Wait,
+        (Some(_), Some(_)) => gpu_memory_wait(estimate, left, 0, false),
+        _ if waited < HOST_MEMORY_HOPELESS_WAIT => GpuMemoryWait::Wait,
+        _ => GpuMemoryWait::CapReached,
+    }
+}
+
 /// Whether [`gpu_memory_wait`] judges by the old cap for these arguments (no estimate or no
 /// deadline bounds the wait, or our own memory is in the way): only such waits are counted toward
 /// [`MAX_GPU_MEMORY_WAITS`], so a long wait bounded by the deadline, or one while the job clock is
@@ -20156,13 +20176,29 @@ async fn process_job_lifecycle(
                         let hopeless = !shortage.attempted
                             && !behind_ours
                             && !pool.fits_when_ours_finish(backend, shortage.needed, shortage.kind);
-                        if hopeless && waited >= HOST_MEMORY_HOPELESS_WAIT {
+                        // How long: as for GPU memory another program holds, while the window still
+                        // covers the proof (a game or a VM closes at any moment, and the release
+                        // penalty is the same later), the 60 s spell only where no estimate or no
+                        // deadline bounds the wait.
+                        let hopeless_next = hopeless.then(|| {
+                            let left = inline_attempt_budget(lock_deadline, pq_reserve_bound)
+                                .map(|b| b + clock_coming);
+                            host_memory_held_wait(waited, shortest_estimate, left, clock_held)
+                        });
+                        if hopeless_next == Some(GpuMemoryWait::ReleaseForTime)
+                            || hopeless_next == Some(GpuMemoryWait::CapReached)
+                        {
                             tracing::warn!(
                                 "{} gives up waiting for {}: {msg_log}; even with every proof and \
                                  idle worker of the miner's done it would not fit, so the memory is \
-                                 held by something else on this host",
+                                 held by something else on this host{}",
                                 short_id(job_id),
                                 shortage.kind.name(),
+                                if hopeless_next == Some(GpuMemoryWait::ReleaseForTime) {
+                                    ", for as long as the lock's window allowed"
+                                } else {
+                                    ""
+                                },
                             );
                             page_host_release(HostCause::HostMemory, job_id);
                             return Err(anyhow::anyhow!(
@@ -20173,7 +20209,9 @@ async fn process_job_lifecycle(
                             ));
                         }
                         if (!shortage.attempted || outside)
-                            && (waited < HOST_MEMORY_WAIT_LIMIT || behind_ours)
+                            && (waited < HOST_MEMORY_WAIT_LIMIT
+                                || behind_ours
+                                || hopeless_next == Some(GpuMemoryWait::Wait))
                         {
                             memory_waits += 1;
                             attempt = attempt.saturating_sub(1);
@@ -28756,6 +28794,39 @@ mod tests {
         );
     }
 
+    /// Host memory another program holds is waited for as GPU memory is: while the window covers
+    /// the proof, then released as the host's; the 60 s spell only with no estimate or deadline.
+    /// A lock with 3,000 s left and a 600 s proof was released a minute after a game took the RAM.
+    #[test]
+    fn host_memory_another_program_holds_is_waited_for_while_the_window_allows() {
+        let s = Duration::from_secs;
+        assert_eq!(
+            host_memory_held_wait(s(61), Some(s(600)), Some(s(3000)), false),
+            GpuMemoryWait::Wait
+        );
+        assert_eq!(
+            host_memory_held_wait(s(2000), Some(s(600)), Some(s(620)), false),
+            GpuMemoryWait::ReleaseForTime
+        );
+        assert_eq!(
+            host_memory_held_wait(s(2000), Some(s(600)), Some(s(620)), true),
+            GpuMemoryWait::Wait,
+            "the job clock held: the window is not running out"
+        );
+        assert_eq!(
+            host_memory_held_wait(s(59), None, Some(s(3000)), false),
+            GpuMemoryWait::Wait
+        );
+        assert_eq!(
+            host_memory_held_wait(s(61), None, Some(s(3000)), false),
+            GpuMemoryWait::CapReached
+        );
+        assert_eq!(
+            host_memory_held_wait(s(61), Some(s(600)), None, false),
+            GpuMemoryWait::CapReached
+        );
+    }
+
     /// The work ahead of a claim is charged at the deadline margin, as its own proof is: the card
     /// that runs slow runs both slow. Two cards and one SP1 proof at a time: a 300 s SP1 job with a
     /// 2000 s window behind a 1500 s one was claimed on 1500 + 1.5 x 300 = 1950 s, and missed once
@@ -28881,7 +28952,10 @@ mod tests {",
             )
             .unwrap()];
         assert!(code.contains("if (!shortage.attempted || outside)"));
-        assert!(code.contains("&& (waited < HOST_MEMORY_WAIT_LIMIT || behind_ours)"));
+        assert!(code.contains(concat!(
+            "&& (waited < HOST_MEMORY_WAIT_LIMIT\n",
+            "                                || behind_ours\n"
+        )));
         assert!(code.contains("if rode_measurement && shortage.attempted && !outside {"));
     }
 
