@@ -278,8 +278,10 @@ mod tests {
         assert!(!scan.window_read(), "its jobs are not checked yet");
         assert_eq!(scan.admit_unread(), BACKLOG_IDS_PER_PASS);
         assert_eq!(scan.known.len(), BACKLOG_IDS_PER_PASS + 1);
-        assert!(scan.known.contains(&id(BACKLOG_IDS_PER_PASS)));
-        assert!(!scan.known.contains(&id(BACKLOG_IDS_PER_PASS + 1)));
+        // Newest first: the last claims of the part are the first a pass reads.
+        assert!(scan.known.contains(&id(2 * BACKLOG_IDS_PER_PASS + 9)));
+        assert!(scan.known.contains(&id(BACKLOG_IDS_PER_PASS + 10)));
+        assert!(!scan.known.contains(&id(BACKLOG_IDS_PER_PASS + 9)));
         assert_eq!(
             scan.left_line(),
             Some(format!(
