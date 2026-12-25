@@ -2015,6 +2015,19 @@ impl std::fmt::Display for HandBack {
 }
 impl std::error::Error for HandBack {}
 
+/// The lifecycle's check that the descriptor it proves hashes to the job's on-chain hash, for a
+/// lock this miner holds. A mismatch is judged from endpoint answers alone (the descriptor came
+/// from one read, the hash from another), so it is handed back, as recovery's twin keeps the lock:
+/// recovery looks again, and its room rule releases the lock in time if it never matches. A plain
+/// error here released the lock at its penalty on an endpoint's word.
+fn held_descriptor_check(
+    descriptor: &zkminer_contracts::bindings::JobDescriptor,
+    expected: B256,
+) -> Result<()> {
+    verify_descriptor_hash(descriptor, expected)
+        .map_err(|e| HandBack(format!("descriptor hash mismatch: {e:#}")).into())
+}
+
 /// What an attempt that failed while the workers are being shut down (the miner is stopping)
 /// ends as: stopped, not failed, so its lock is handed back. The stop decides what becomes of it,
 /// as each stop's text says: a keep-locks stop keeps it, an abandon releases it itself, a force
@@ -19058,8 +19071,7 @@ async fn process_job_lifecycle(
             }
         }
     };
-    verify_descriptor_hash(&descriptor, view.descriptorHash)
-        .map_err(|e| anyhow::anyhow!("descriptor hash mismatch: {e:#}"))?;
+    held_descriptor_check(&descriptor, view.descriptorHash)?;
     // A Keccak STARK job's proof leaves the post-proof reserve (plan risc0-full §7.5: the CPU unit's
     // stage, a simulation pass, the upload and two blocks) off each attempt's budget, never off the
     // watchdog or the fulfil's. Bound (nothing withheld): a journal-prefix or NONE-binding job.
@@ -29732,8 +29744,29 @@ async fn release_and_clean_with_nonce(",
         let rebuild = job
             .find("\"descriptor reconstruction\"")
             .expect("the lifecycle's rebuild");
-        let next = job[rebuild..].find("verify_descriptor_hash").unwrap() + rebuild;
+        // The check after it hands back too: the lifecycle calls it, and a mismatch is a HandBack.
+        let next = job[rebuild..]
+            .find("held_descriptor_check(&descriptor, view.descriptorHash)?;")
+            .expect("the hash check after the rebuild")
+            + rebuild;
         assert!(!job[rebuild..next].contains("UndecodableDescriptor"));
+        assert!(!job.contains("descriptor hash mismatch: {e:#}\"))?;"));
+        let d = zkminer_contracts::bindings::JobDescriptor {
+            programId: B256::repeat_byte(0xA2),
+            proofSystemId: B256::ZERO,
+            callbackContract: alloy::primitives::Address::ZERO,
+            assignedProver: alloy::primitives::Address::ZERO,
+            tag: B256::ZERO,
+            inputData: alloy::primitives::Bytes::new(),
+            callbackExtraData: alloy::primitives::Bytes::new(),
+            extraVerifierData: alloy::primitives::Bytes::new(),
+            expectedJournalHash: B256::ZERO,
+            journalFields: B256::ZERO,
+        };
+        let e = held_descriptor_check(&d, B256::repeat_byte(0x5c)).expect_err("a mismatch");
+        assert!(e.downcast_ref::<HandBack>().is_some(), "{e:#}");
+        let right = zkminer_chain::descriptor::compute_descriptor_hash(&d);
+        assert!(held_descriptor_check(&d, right).is_ok());
         assert!(job[rebuild..next]
             .contains("Err(e) => return Err(HandBack(format!(\"{e:#}\")).into()),"));
     }
