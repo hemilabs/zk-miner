@@ -8,14 +8,15 @@ use alloy::{
         },
         Identity, Provider, ProviderBuilder, RootProvider,
     },
-    signers::local::PrivateKeySigner,
+    signers::{local::PrivateKeySigner, Signer as _},
 };
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use zkminer_config::ZkMinerConfig;
 
-/// Concrete provider type returned by ProviderBuilder::new().wallet().connect_http().
+/// Concrete provider type `connect` builds: alloy's recommended fillers (with the chain id set from
+/// the config, never asked of the endpoint) and the wallet.
 pub type HttpProvider = FillProvider<
     JoinFill<
         JoinFill<
@@ -386,6 +387,14 @@ impl ChainClient {
         // production chain is refused before anything connects anywhere.
         config.validate_network()?;
         let elf_fetcher = crate::programs::ElfFetcher::from_config(config)?;
+        // The chain every signature of this key is for is the CONFIGURED one, which the endpoint
+        // confirms once below. Left unset, alloy asks the endpoint for the id when the first
+        // transaction is sent and signs whatever it answers then: an endpoint that changes its
+        // answer after the check (or anyone on the path of a plain-http one) would get every
+        // transaction of the key signed for a chain of its choosing, where the same address may
+        // hold funds. Bound in the signer (a transaction naming another chain is not signed) and
+        // in the provider's chain-id filler below (no send asks).
+        let signer = signer.with_chain_id(Some(config.chain.chain_id));
         let wallet = EthereumWallet::from(signer.clone());
 
         let rpc_url = config.chain.rpc_url.parse().context("Invalid RPC URL")?;
@@ -447,7 +456,19 @@ impl ChainClient {
             .layer(crate::rpc_meter::MeterLayer::new(rpc_meter.clone()))
             .transport(http, false)
             .with_poll_interval(std::time::Duration::from_secs(12));
-        let provider = ProviderBuilder::new()
+        // alloy's recommended fillers (`ProviderBuilder::new()`), but for the chain id: filled from
+        // the config, where the default filler would read it from the endpoint at the first send.
+        let provider = ProviderBuilder::<_, _, alloy::network::Ethereum>::default()
+            .filler(JoinFill::new(
+                GasFiller,
+                JoinFill::new(
+                    BlobGasFiller::default(),
+                    JoinFill::new(
+                        NonceFiller::default(),
+                        ChainIdFiller::new(Some(config.chain.chain_id)),
+                    ),
+                ),
+            ))
             .wallet(wallet)
             .connect_client(rpc_client);
 
@@ -489,6 +510,7 @@ impl ChainClient {
         // Verify the RPC's chain_id matches what the config claims. Prevents
         // silent misconfiguration (e.g., testnet config pointed at mainnet RPC)
         // which would cause EIP-712 signatures to fail on-chain and wasted gas.
+        // Only a check: what is signed is the configured id (above), not this answer.
         let rpc_chain_id = provider
             .get_chain_id()
             .await
