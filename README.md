@@ -2066,9 +2066,11 @@ Worth knowing:
   attempt, for up to 5 minutes in all (past that its attempts count again; a job released for it
   is paged as the host's). The same goes for
   an SP1 proof on Windows when the volume of the workers' temporary directory has under 1 GiB free.
-  Space a worker's own segment directory still holds when its proof failed, and (Windows) what the
-  Low workers' shared directories grew by during the attempt, counts as the job's: a guest that
-  broke out of its worker and filled the disk from there fails as the job's failure. Each proof
+  Whose a disk-full failure is goes by when the disk ran short: short already as the attempt began,
+  it is this host's; with room then (for its segments beside every other proof's and 1 GiB) and
+  short by its end, it is the job's, as a guest that broke out of its worker and filled the disk
+  would make it (what the page file grew by meanwhile counts as this host's). So keep other
+  programs from filling the segment disk while proofs run: that too reads as the job's. Each proof
   empties its directory, and a worker that was killed has its directory removed when the next one
   starts. That sweep tells a live worker by its pid and start time (`/proc` on Linux, the
   process's creation time on Windows). On another OS it cannot, and keeps every directory: remove

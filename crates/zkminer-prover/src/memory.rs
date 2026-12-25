@@ -675,6 +675,22 @@ pub fn disk_held_changed() {
     win32::forget_claim_growth();
 }
 
+/// How large the page files are now, in bytes, summed (Windows; `None` elsewhere or where they
+/// cannot be read): a page file that grew during a proof attempt took that much of its disk.
+pub fn page_files_size() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let files = win32::page_files();
+        (!files.is_empty()).then(|| {
+            files
+                .iter()
+                .fold(0u64, |sum, (current, _, _)| sum.saturating_add(*current))
+        })
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 /// The commit figures a CLAIM is weighed against (Windows): [`commit_figures`], with the page files'
 /// growth counted only into disk space the miner has not promised to a proof's files already
 /// ([`page_file_growth_beside`]). Not for a proof already held: its start is admitted on

@@ -19125,6 +19125,9 @@ async fn process_job_lifecycle(
         // out meanwhile is the host's.
         let mut waiting_for_disk = false;
         let mut disk_waited = Duration::ZERO;
+        // Set once an attempt found the disk short that had room when it began: the job's doing
+        // (`segment_disk::verdict`), so a disk still short from it is never the host's for this job.
+        let mut job_took_disk = false;
         let mut attempt = 0u32;
         // Where this risc0 job can go, for the claim gate's free-card count; removed when proving ends.
         let _placement = (backend == zkminer_prover_protocol::BACKEND_RISC0)
@@ -19274,7 +19277,7 @@ async fn process_job_lifecycle(
             // hold its files. Bounded by the budget above, which pages it as the host's.
             if waiting_for_disk {
                 if disk_waited < DISK_ROOM_WAIT_LIMIT
-                    && disk_room_short(backend, job_id, sizing_cycles, None)
+                    && disk_room_short(backend, job_id, sizing_cycles, 0)
                 {
                     attempt = attempt.saturating_sub(1);
                     tokio::time::sleep(DISK_ROOM_WAIT).await;
@@ -19293,9 +19296,12 @@ async fn process_job_lifecycle(
                     }
                 );
             }
-            // What the Low workers' shared directories hold as this attempt begins: what they grow
-            // by until it fails is the attempt's, not this host's shortage.
-            let attempt_disk = segment_disk::AttemptDisk::now();
+            // The disk as this attempt begins (read again when a worker accepts the proof, once its
+            // commit is admitted and the page file grown for it): a disk that runs short only after
+            // it is the job's (`segment_disk::verdict`).
+            let attempt_disk: Arc<Mutex<Option<segment_disk::AttemptStart>>> = Arc::new(
+                Mutex::new(Some(attempt_start(backend, job_id, sizing_cycles))),
+            );
             let elf_clone = elf.clone();
             let input_clone = input_bytes.clone();
             let backend_str = backend.to_string();
@@ -19511,6 +19517,8 @@ async fn process_job_lifecycle(
             );
             let started_flag = proof_started.clone();
             let counted_start = prove_start.clone();
+            let disk_at_start = attempt_disk.clone();
+            let backend_at_start = backend.to_string();
             // For the out-of-memory arm, which steps a slot down a size (see `po2_caps`).
             let sizes_this_attempt = job_sizes.clone();
             let (proof_result, used_slot) = match tokio::task::spawn_blocking(move || {
@@ -19598,6 +19606,8 @@ async fn process_job_lifecycle(
                     if matches!(event, zkminer_prover_protocol::ProveEvent::Started) {
                         started_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                         counted_start.count();
+                        *disk_at_start.lock().unwrap_or_else(|p| p.into_inner()) =
+                            Some(attempt_start(&backend_at_start, job_id, sizing_cycles));
                     } else {
                         counted_start.save_again();
                     }
@@ -20324,11 +20334,38 @@ async fn process_job_lifecycle(
                     let health_fail = !invalid && !real_oom;
                     // This host's disk, read now: a full disk (ENOSPC or a quota) is the host's,
                     // whatever the worker said, and is not held against the job's program or
-                    // submitter below. What the workers' segment directories still hold, and what
-                    // the Low workers' directories grew by during the attempt, count as room: a
-                    // guest that broke out and filled the disk from there before failing does not
-                    // make its failure read as this host's (`segment_disk::inline_short`).
-                    if disk_room_short(backend, job_id, sizing_cycles, Some(&attempt_disk)) {
+                    // submitter below, when it was short as the attempt began (or its page file
+                    // grew into the room). One that had the room then and lost it during the
+                    // attempt is the job's: the miner's own writers keep to their reservations, and
+                    // a guest that broke out of its worker can fill the disk from anywhere a Low
+                    // worker may write (`segment_disk::verdict`).
+                    let disk = if backend == zkminer_prover_protocol::BACKEND_SP1 {
+                        if disk_room_short(backend, job_id, sizing_cycles, 0) {
+                            segment_disk::DiskVerdict::Host
+                        } else {
+                            segment_disk::DiskVerdict::Room
+                        }
+                    } else {
+                        segment_disk::verdict(
+                            *attempt_disk.lock().unwrap_or_else(|p| p.into_inner()),
+                            zkminer_prover::memory::page_files_size(),
+                            job_took_disk,
+                            |credit| disk_room_short(backend, job_id, sizing_cycles, credit),
+                        )
+                    };
+                    if disk == segment_disk::DiskVerdict::Job {
+                        // Its own doing: counted, and marked if every attempt fails, as any failure
+                        // of the job's; a disk it leaves short stays its own for later attempts.
+                        job_took_disk = true;
+                        disk_short = false;
+                        tracing::warn!(
+                            "{}: the disk had room for the proof's files when this attempt began \
+                             and ran short during it: counted as the job's failure, not this \
+                             host's: {msg_log}",
+                            short_id(job_id),
+                        );
+                    }
+                    if disk == segment_disk::DiskVerdict::Host {
                         disk_short = true;
                         tracing::warn!(
                             "{}: this host's disk has too little room for the proof's files (see \
@@ -25187,24 +25224,24 @@ const DISK_ROOM_WAIT_LIMIT: Duration = HOST_MEMORY_WAIT_LIMIT;
 
 /// Whether this host's disk is short of room for a `backend` proof of `job_id` (sized at `cycles`)
 /// now: risc0, its segments beside the other proofs' ([`segment_disk::inline_short`]); SP1 on
-/// Windows, the Low workers' temporary directory ([`segment_disk::sp1_short`]). `attempt`: what
-/// the Low workers' directories held when the attempt that failed began (`None`: no attempt is
-/// being judged). Elsewhere an SP1 worker writes only a private directory of its own, whose
+/// Windows, the Low workers' temporary directory ([`segment_disk::sp1_short`]); `credit` bytes
+/// counted as room. Elsewhere an SP1 worker writes only a private directory of its own, whose
 /// filling would be its own doing: not read as the host's.
-fn disk_room_short(
-    backend: &str,
-    job_id: B256,
-    cycles: u64,
-    attempt: Option<&segment_disk::AttemptDisk>,
-) -> bool {
-    let none = segment_disk::AttemptDisk::default();
-    let attempt = attempt.unwrap_or(&none);
+fn disk_room_short(backend: &str, job_id: B256, cycles: u64, credit: u64) -> bool {
     match backend {
         zkminer_prover_protocol::BACKEND_RISC0 => {
-            segment_disk::inline_short(job_id, cycles, attempt)
+            segment_disk::inline_short(job_id, cycles, credit)
         }
-        zkminer_prover_protocol::BACKEND_SP1 => cfg!(windows) && segment_disk::sp1_short(attempt),
+        zkminer_prover_protocol::BACKEND_SP1 => cfg!(windows) && segment_disk::sp1_short(credit),
         _ => false,
+    }
+}
+
+/// The disk as an attempt of `job_id` begins ([`segment_disk::AttemptStart`]).
+fn attempt_start(backend: &str, job_id: B256, cycles: u64) -> segment_disk::AttemptStart {
+    segment_disk::AttemptStart {
+        short: disk_room_short(backend, job_id, cycles, 0),
+        page_files: zkminer_prover::memory::page_files_size(),
     }
 }
 
@@ -25455,13 +25492,22 @@ mod host_release_tests {
         let job = &src[src.find("\nasync fn process_job_lifecycle(").unwrap()..];
         let job = &job[..job.find("\n}\n").unwrap()];
         let judged = job
-            .find("if disk_room_short(backend, job_id, sizing_cycles, Some(&attempt_disk)) {")
+            .find("let disk = ")
             .expect("a failed attempt reads the disk");
         let counted = job[judged..]
             .find("if attempt < MAX_PROVE_ATTEMPTS {")
             .unwrap()
             + judged;
         let arm = &job[judged..counted];
+        // The job's verdict is counted and spares no mark; only the host's waits.
+        let job_arm = arm
+            .find("if disk == segment_disk::DiskVerdict::Job {")
+            .unwrap();
+        let host_arm = arm
+            .find("if disk == segment_disk::DiskVerdict::Host {")
+            .unwrap();
+        assert!(arm[job_arm..host_arm].contains("disk_short = false;"));
+        assert!(!arm[job_arm..host_arm].contains("continue;"));
         assert!(arm.contains("disk_short = true;"));
         assert!(arm.contains("&& disk_waited < DISK_ROOM_WAIT_LIMIT"));
         assert!(arm.contains("attempt = attempt.saturating_sub(1);"));
@@ -25469,10 +25515,14 @@ mod host_release_tests {
         assert!(arm.contains("continue;"));
         let wait = job.find("if waiting_for_disk {").expect("waited out");
         let starts = job
-            .find("let attempt_disk = segment_disk::AttemptDisk::now();")
+            .find("Some(attempt_start(backend, job_id, sizing_cycles))")
             .unwrap();
         assert!(wait < starts && starts < judged);
-        assert!(job[wait..starts].contains("disk_room_short(backend, job_id, sizing_cycles, None)"));
+        assert!(job[wait..starts].contains("disk_room_short(backend, job_id, sizing_cycles, 0)"));
+        // Read again when a worker accepts the proof (after its commit's page-file growth).
+        let accepted = job.find("counted_start.count();").unwrap();
+        assert!(job[accepted..accepted + 300]
+            .contains("Some(attempt_start(&backend_at_start, job_id, sizing_cycles));"));
         assert!(job.contains("&& !disk_short\n"));
         assert!(job.contains("if disk_short {\n                            page_host_release(HostCause::SegmentDisk, job_id);"));
         assert!(job.contains("if rode_measurement && !env_declined && !disk_short {"));

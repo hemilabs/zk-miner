@@ -1128,10 +1128,14 @@ escape its executor:
   what is in the temporary and cache directories every Low worker shares (a poisoned kernel cache,
   or a full disk), which can fail other jobs' proofs (a full disk also holds new claims,
   and a proof that fails on it waits up to 5 minutes for room before its attempts count; a lock
-  released for it pays the release penalty, paged as the host's). Its own job's failure on a disk it
-  filled from its segment directory or those shared directories reads as the job's, not the
-  host's; filled from elsewhere the guest may write (`AppData\LocalLow`), it still reads as the
-  host's. And it can tamper with what is in the `inline` folder of the
+  released for it pays the release penalty, paged as the host's). A risc0 job's failure on a disk
+  that had room when its attempt began (beside every proof's reservation and a 1 GiB floor) and ran
+  short during it reads as the job's, wherever the space went (any Low-writable directory, a file's
+  alternate stream): the miner's own writers keep to their reservations, and the page file's growth
+  during the attempt is counted as the host's. A disk already short as an attempt began is the
+  host's; once one of the job's attempts ran it short, it stays the job's for that job's later
+  attempts. The cost of this rule: something else on the host (another program) filling the disk
+  during an attempt is read as the job's too. And it can tamper with what is in the `inline` folder of the
   witness proofs' segment directory (`[retention] segment_dir`), where every risc0 worker's own
   directory is: it can read another proof's segments (the guest's memory) or spoil them, failing
   that proof. No DACL tells one Low worker from another (they are all the user at Low), so a
