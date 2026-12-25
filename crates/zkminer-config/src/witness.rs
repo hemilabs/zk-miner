@@ -111,7 +111,8 @@ pub struct WitnessConfig {
     pub da_backlog_hold_bytes: u64,
     /// HEMI per ETH, operator-set; never read from an on-chain pool (§17.2).
     pub hemi_per_eth: Option<f64>,
-    /// RFC 3339 expiry of `hemi_per_eth`, at most 31 days ahead.
+    /// RFC 3339 expiry of `hemi_per_eth`, at most 31 days ahead. Both are read when the miner
+    /// starts: a renewal takes a restart (no witness job is admitted once it has passed).
     pub hemi_per_eth_expires: Option<String>,
     pub k: f64,
     pub unit_prices: Option<UnitPrices>,

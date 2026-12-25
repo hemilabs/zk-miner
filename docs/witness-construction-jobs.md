@@ -2450,7 +2450,10 @@ provider units, retention bytes.
 
 ### 20.4 Runbook items
 
-- Renew `hemi_per_eth` at least monthly.
+- Renew `hemi_per_eth` at least monthly: set it and a new `hemi_per_eth_expires`, then restart
+  the miner (drain witness locks first): both are read when it starts. Once the expiry passes, no
+  witness job is admitted (`PAGE: RATE-EXPIRED`, logged once and then hourly; open witness jobs
+  are set aside meanwhile, held witness locks continue).
 - **An unusable lock journal** (unreadable, or from a newer release) is left as it is: the miner
   drives held locks only, writes its journal beside the file, and takes no new claim until restarted
   with a usable journal (`PAGE: JOURNAL-UNUSABLE`).

@@ -185,6 +185,18 @@ const CONFIG_CHECK_EVERY: Duration = Duration::from_secs(15);
 /// Bound on one self-test (sandbox or broker): one that does not finish is a failure, so a wedged
 /// broker or spawner never holds serving (or the miner's start) hostage.
 const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often `PAGE: RATE-EXPIRED` is logged again while the `[witness]` rate stays expired.
+const RATE_PAGE_EVERY_SECS: u64 = 3600;
+
+/// Whether the expired rate's page is due at `now` (unix seconds), noting it in `last` when it
+/// is: the first time, then once per [`RATE_PAGE_EVERY_SECS`], whichever caller asks first.
+fn rate_page_due(last: &AtomicU64, now: u64) -> bool {
+    let prior = last.load(Ordering::SeqCst);
+    (prior == 0 || now.saturating_sub(prior) >= RATE_PAGE_EVERY_SECS)
+        && last
+            .compare_exchange(prior, now.max(1), Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+}
 /// How often the retention store is reconciled with the chain.
 const STORE_PASS_EVERY: Duration = Duration::from_secs(300);
 /// Simulations at once (each runs a builder and executes the guest at every po2, on the CPU).
@@ -1023,6 +1035,8 @@ pub(crate) struct WitnessRuntime {
     witness: WitnessConfig,
     retention: Option<RetentionConfig>,
     rate_expires: Option<i64>,
+    /// When `PAGE: RATE-EXPIRED` was last logged (unix seconds; 0: not yet).
+    rate_paged_at: AtomicU64,
     secret_path: PathBuf,
     store: Mutex<Option<Arc<Store>>>,
     serving: Mutex<Option<Arc<Serving>>>,
@@ -1245,6 +1259,7 @@ impl WitnessRuntime {
                 .hemi_per_eth_expires
                 .as_deref()
                 .and_then(|s| rate_expiry(s).ok()),
+            rate_paged_at: AtomicU64::new(0),
             secret_path,
             store: Mutex::new(None),
             serving: Mutex::new(None),
@@ -2586,14 +2601,35 @@ impl WitnessRuntime {
                 return unserved(UNSERVED_SET_ASIDE, super::UNSERVED_POST_LOCK);
             }
         }
+        // An expired rate is decided here, as serving off is: a task started for the job would only
+        // find it out and page, on every pass (looked at again a minute later).
+        if self.rate_expired() {
+            return unserved(SERVING_OFF_SET_ASIDE, super::UNSERVED_RATE_EXPIRED);
+        }
         // Not now, and not the job's doing: the brain has not said what its cards are doing yet, or
         // the host's prove-worker builds are not all known yet. A busy card does not hold the
         // simulation back: it runs on the CPU, and only the claim waits for a card ([`take_card`]).
-        if lock(&self.cards).is_none()
-            || self
-                .worker_builds(backend == zkminer_prover_protocol::BACKEND_SP1)
-                .is_none()
-        {
+        let sp1 = backend == zkminer_prover_protocol::BACKEND_SP1;
+        if lock(&self.cards).is_none() {
+            return Route::Witness;
+        }
+        if self.worker_builds(sp1).is_none() {
+            // Not "not yet" but "not here" when no prove slot of its backend could still name a
+            // build (none on this host, or every one declined at its handshake): set aside, and
+            // said, as a job this host does not serve is. Kept every pass instead, it held a
+            // price slot of the brain's cut for good, with nothing logged.
+            if self.no_prove_slot(sp1) {
+                if self.notice(jid, "no-prove-worker") {
+                    tracing::info!(
+                        "witness job {}: no {} prove worker here can prove it (none, or every one \
+                         declined at its start) — not simulated; looked at again in {} s",
+                        short(jid),
+                        if sp1 { "SP1" } else { "risc0" },
+                        UNSERVED_SET_ASIDE.as_secs()
+                    );
+                }
+                return unserved(UNSERVED_SET_ASIDE, super::UNSERVED_NO_PROVE_WORKER);
+            }
             return Route::Witness;
         }
         let token = AbortToken::new();
@@ -2765,6 +2801,18 @@ impl WitnessRuntime {
         builds.sort();
         builds.dedup();
         (!builds.is_empty()).then_some(builds)
+    }
+
+    /// Whether this host has no prove slot of the backend `sp1` that could still name a build: none
+    /// at all, or every one declined at its handshake (a slot whose handshake is pending still may).
+    /// Not without a worker pool (nothing is known yet).
+    fn no_prove_slot(&self, sp1: bool) -> bool {
+        let backend = if sp1 {
+            zkminer_prover_protocol::BACKEND_SP1
+        } else {
+            zkminer_prover_protocol::BACKEND_RISC0
+        };
+        zkminer_prover::engine::worker_pool().is_some_and(|p| p.worker_builds(backend).is_empty())
     }
 
     /// [`Self::prove_worker_builds`] and the execute worker's build (its handshake's; its journals are
@@ -3588,14 +3636,23 @@ impl WitnessRuntime {
     }
 
     /// `[witness] hemi_per_eth_expires` has passed (`PAGE: RATE-EXPIRED`; held locks continue).
+    /// Paged when it is first found so, then at most every [`RATE_PAGE_EVERY_SECS`]: it is asked
+    /// of every open witness job on every pass, and one page each turned `pages.log` over within
+    /// minutes, the pages that mattered with it.
     fn rate_expired(&self) -> bool {
+        let now = chrono::Utc::now().timestamp();
         match self.rate_expires {
-            Some(t) if rate_secs_left(t, chrono::Utc::now().timestamp()) > 0 => false,
+            Some(t) if rate_secs_left(t, now) > 0 => false,
             _ => {
-                tracing::error!(
-                    "PAGE: RATE-EXPIRED [witness] hemi_per_eth_expires has passed (or is unset): no \
-                     witness job is admitted until it is renewed; held witness locks continue"
-                );
+                let now = u64::try_from(now).unwrap_or(0);
+                if rate_page_due(&self.rate_paged_at, now) {
+                    tracing::error!(
+                        "PAGE: RATE-EXPIRED [witness] hemi_per_eth_expires has passed (or is unset): no \
+                         witness job is admitted until it is renewed; held witness locks continue. Set \
+                         hemi_per_eth and a new hemi_per_eth_expires, then restart the miner: both are \
+                         read when it starts (with witness locks held, drain first)"
+                    );
+                }
                 true
             }
         }
@@ -9521,6 +9578,40 @@ mod tests {
         rt.shutdown();
         assert!(!rt.drive_recovered(B256::repeat_byte(0x61)));
         assert!(rt.owned_jobs().is_empty());
+    }
+
+    /// An expired rate is paged once, then at most hourly, however many jobs ask on however many
+    /// passes: one page per open job per 5 s pass turned `pages.log` over within minutes.
+    #[test]
+    fn an_expired_rate_is_paged_once_an_hour() {
+        let last = AtomicU64::new(0);
+        let t = 1_800_000_000u64;
+        assert!(rate_page_due(&last, t), "the first time");
+        for dt in [0, 5, 60, RATE_PAGE_EVERY_SECS - 1] {
+            assert!(!rate_page_due(&last, t + dt), "again after {dt} s");
+        }
+        assert!(rate_page_due(&last, t + RATE_PAGE_EVERY_SECS));
+        assert!(!rate_page_due(&last, t + RATE_PAGE_EVERY_SECS + 5));
+    }
+
+    /// `offer` decides an expired rate before any task starts (set aside, as serving off is), and
+    /// sets a job aside, with a note, when no prove slot of its backend could name a build, instead
+    /// of routing it `Witness` (kept, never simulated) on every pass.
+    #[test]
+    fn offer_sets_aside_jobs_this_host_cannot_serve_before_a_task_starts() {
+        let src = include_str!("runtime.rs");
+        let offer = &src[src.find("    fn offer(\n").unwrap()..];
+        let offer = &offer[..offer.find("\n    }\n").unwrap()];
+        let task = offer.find("t.insert(jid, Task::new(").unwrap();
+        let rate = offer
+            .find("return unserved(SERVING_OFF_SET_ASIDE, super::UNSERVED_RATE_EXPIRED);")
+            .unwrap();
+        let no_worker = offer
+            .find("return unserved(UNSERVED_SET_ASIDE, super::UNSERVED_NO_PROVE_WORKER);")
+            .unwrap();
+        assert!(rate < task && no_worker < task);
+        assert!(offer[..rate].contains("if self.rate_expired() {"));
+        assert!(offer[..no_worker].contains("if self.no_prove_slot(sp1) {"));
     }
 
     /// A dispatch that chose no card (its filters left none) ran nothing: the lock waits for a card
