@@ -1376,7 +1376,8 @@ Worth knowing:
   runs and puts it back as it exits. On any OS a console that takes no output (the Pause key,
   Ctrl+S, a pipe nobody reads) costs only console lines: the miner writes them from a thread of
   its own, drops what does not fit in its queue, says how many once output flows again, and its
-  log files keep everything. Signing out, restarting or shutting Windows down ends the miner
+  log files keep everything it logged or said from the moment logging started (its stop messages
+  and reports included; a worker's output the miner forwards on request is the console's only). Signing out, restarting or shutting Windows down ends the miner
   without warning (Windows does not tell a program that loads its graphics libraries, as the miner
   does, that it is shutting down): it releases nothing, its locks stay in the journal, and a proof
   it was in the middle of counts as an interrupted one. Windows Update restarts a PC by itself.
