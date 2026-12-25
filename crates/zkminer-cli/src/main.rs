@@ -151,7 +151,7 @@ enum Commands {
         /// for a restart to save it is released first. For restarts and upgrades.
         #[arg(long)]
         keep_locks: bool,
-        /// Release every job held now (each pays a 5-30% release penalty), then exit
+        /// Release every job held now (each pays its release penalty, 5% of its collateral by default), then exit
         #[arg(long)]
         abandon: bool,
         /// Exit at once, releasing nothing (exit code 130: a service is not restarted; start

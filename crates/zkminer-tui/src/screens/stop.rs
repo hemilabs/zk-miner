@@ -3,7 +3,7 @@
 //!
 //! Quitting used to close the dashboard at once and leave a drain of up to 50 minutes running
 //! behind a blank terminal, where a reflexive second Ctrl+C abandoned every lock (a release
-//! penalty of 5-30% of each lock's collateral). Now quit asks first when jobs are held, a second
+//! penalty on each lock's collateral). Now quit asks first when jobs are held, a second
 //! Ctrl+C at the prompt does nothing, and the dashboard stays open until the miner exits.
 
 use crate::state::{
@@ -89,20 +89,11 @@ pub fn held_jobs(state: &MinerState, now: u64) -> HeldJobs {
                 if !is_idle {
                     held.proving += 1;
                 }
-                // Both known, or the 5% floor would understate it (the penalty scales up to 30%
-                // with the time left in the fulfilment window).
-                if job.info.locked_collateral > 0 && job.info.fulfillment_timeout > 0 {
-                    // `lock_deadline` here is the miner's working cutoff, the contract's
-                    // `lockDeadline` plus PROVER_GRACE; the penalty scales with the time left to
-                    // the contract's own deadline.
-                    held.release_penalty += zkminer_chain::auction::compute_release_penalty(
-                        job.info.locked_collateral,
-                        job.info.fulfillment_timeout,
-                        job.info
-                            .lock_deadline
-                            .saturating_sub(zkminer_chain::auction::PROVER_GRACE_SECS),
-                        now,
-                    );
+                // The router charges a flat penalty snapshotted when the job was submitted
+                // (`releasePenaltyBps` of the locked collateral; 5% by default), whatever time is
+                // left: the dashboard quotes the default (`RELEASE_PENALTY_DEFAULT_BPS`).
+                if job.info.locked_collateral > 0 {
+                    held.release_penalty += default_release_penalty(job.info.locked_collateral);
                 } else {
                     held.penalty_unknown += 1;
                 }
@@ -144,12 +135,24 @@ fn fmt_time(unix: u64) -> String {
     crate::clock::local_cutoff(unix)
 }
 
+/// The router's default release penalty, in basis points of the lock's collateral (its
+/// `releasePenaltyBps`, snapshotted per job when it is submitted; governance may set another).
+const RELEASE_PENALTY_DEFAULT_BPS: u128 = 500;
+
+/// What releasing a lock of `collateral` costs at the default rate, rounded down as the router
+/// rounds.
+fn default_release_penalty(collateral: u128) -> u128 {
+    collateral.saturating_mul(RELEASE_PENALTY_DEFAULT_BPS) / 10_000
+}
+
 fn fmt_penalty(held: &HeldJobs) -> String {
     let known = zkminer_chain::staking::fmt_hemi_ceil(held.release_penalty);
     match held.penalty_unknown {
-        0 => format!("≈ {known} HEMI"),
-        n if n == held.proving + held.held_idle => "5-30% of each lock's collateral".to_string(),
-        n => format!("≈ {known} HEMI + 5-30% of {n} more lock(s)"),
+        0 => format!("≈ {known} HEMI (5% of each lock's collateral by default)"),
+        n if n == held.proving + held.held_idle => {
+            "5% of each lock's collateral by default".to_string()
+        }
+        n => format!("≈ {known} HEMI + 5% of {n} more lock(s), by default"),
     }
 }
 
@@ -706,8 +709,9 @@ mod tests {
         assert_eq!((s.stop_prompt, s.stop_request), (None, None));
     }
 
-    /// The penalty quoted is the contract's: 5% at the deadline, up to 30% with the whole
-    /// fulfilment window left; a job being submitted is not released, so not counted.
+    /// The penalty quoted is the router's flat one (5% of the locked collateral by default),
+    /// whatever time is left in the window: once quoted with an older formula at up to 30%. A
+    /// job being submitted is not released, so not counted.
     #[test]
     fn the_quoted_penalty_follows_the_contract() {
         let now = 1_000_000;
@@ -727,9 +731,12 @@ mod tests {
             .push(job(MinerJobStatus::Submitting, 100 * hemi, now + 5));
         let held = held_jobs(&s, now);
         assert_eq!((held.proving, held.submitting), (2, 1));
-        assert_eq!(held.release_penalty, 30 * hemi + 5 * hemi);
+        assert_eq!(held.release_penalty, 5 * hemi + 5 * hemi);
         assert_eq!(held.earliest_deadline, Some(now + 5));
-        assert_eq!(fmt_penalty(&held), "≈ 35.00 HEMI");
+        assert_eq!(
+            fmt_penalty(&held),
+            "≈ 10.00 HEMI (5% of each lock's collateral by default)"
+        );
     }
 
     fn rendered(state: &MinerState) -> String {

@@ -75,7 +75,7 @@ fn what_it_does(mode: StopMode) -> &'static str {
              next start finishes the jobs held"
         }
         StopMode::Abandon => {
-            "abandoning: it releases every job it holds (each pays a 5-30% release penalty), then \
+            "abandoning: it releases every job it holds (each pays its release penalty, 5% of its collateral by default), then \
              exits"
         }
         StopMode::Force => "exiting at once, releasing nothing",

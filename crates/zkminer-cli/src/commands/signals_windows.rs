@@ -153,7 +153,7 @@ async fn console_interrupt(
     } else {
         "Ctrl+C"
     };
-    let release = "to release the locks held now instead (abandon: a penalty of 5-30% of each)";
+    let release = "to release the locks held now instead (abandon: a penalty of 5% of each lock's collateral by default)";
     let force = "to force an exit (it stops waiting for the releases to land)";
     let next = match press {
         Press::Ignore => return,

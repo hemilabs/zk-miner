@@ -8483,8 +8483,8 @@ pub async fn run(
         let first = "it finishes the jobs in flight first";
         let banner = format!(
             "zkminer running in headless mode. Press Ctrl+C{} to stop ({first}). SIGTERM (`kill`, \
-             `docker stop`, a plain systemd stop) releases every held job at once, at a 5-30% \
-             penalty each.",
+             `docker stop`, a plain systemd stop) releases every held job at once, each at its release \
+             penalty (5% of its collateral by default).",
             if watch_only() {
                 ""
             } else {
