@@ -445,7 +445,8 @@ impl LogWindow {
     fn on_failed(&mut self, start: u64, end: u64, refused: bool) -> Option<u64> {
         self.ok_streak = 0;
         if end > start {
-            self.size = ((end - start + 1) / 2).max(1);
+            // Half the blocks asked for (`end > start`, so at least one).
+            self.size = (end - start).div_ceil(2);
             self.stuck = None;
             return None;
         }
