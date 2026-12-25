@@ -636,6 +636,34 @@ fn nonce_jam_page(nonce: Option<u64>, held: usize, ceiling: u128, by: Option<Str
     )
 }
 
+/// The spells of a miner too short of ETH to claim, with nothing held at risk: paged once a
+/// spell. A spell ends only once the balance has covered a claim for [`IdleFunds::REARM`]: near
+/// the threshold the verdict flips with every fee quote and every lock taken or settled, and each
+/// flip would otherwise page again.
+#[derive(Debug, Default)]
+struct IdleFunds {
+    paged: bool,
+    open_since: Option<std::time::Instant>,
+}
+
+impl IdleFunds {
+    const REARM: Duration = Duration::from_secs(30 * 60);
+
+    /// The balance covers a claim at `now`.
+    fn open(&mut self, now: std::time::Instant) {
+        let since = *self.open_since.get_or_insert(now);
+        if now.duration_since(since) >= Self::REARM {
+            self.paged = false;
+        }
+    }
+
+    /// The balance is short: whether to page now (the first time in a spell).
+    fn short_due(&mut self) -> bool {
+        self.open_since = None;
+        !std::mem::replace(&mut self.paged, true)
+    }
+}
+
 /// Whether to page a jam now: `jammed` is the stuck nonce (`None`: no jam, which forgets the last
 /// one paged), `held` the locks and claims held. Once per jammed nonce, only with something held,
 /// never when watching. Returns the nonce to page.
@@ -13315,8 +13343,8 @@ async fn miner_brain(
     let mut last_fee_quote: Option<std::time::Instant> = None;
     // When the funds gate last paged that the locks held cannot all get their fulfils sent.
     let mut last_funds_page: Option<std::time::Instant> = None;
-    // Whether this spell of an idle miner too short of ETH to claim was paged (once a spell).
-    let mut idle_funds_paged = false;
+    // Whether this spell of a miner too short of ETH to claim was paged (once a spell).
+    let mut idle_funds = IdleFunds::default();
     // The jammed nonce whose page went out while locks were held (once a jam).
     let mut jam_paged: Option<Option<u64>> = None;
     // Whether the clock-skew claim gate is closed (to log its opening and closing once), and when it
@@ -14771,11 +14799,11 @@ async fn miner_brain(
             }
             let short = match funds_verdict(eth, need, client.funds_short(), watch_only()) {
                 FundsVerdict::Open => {
-                    idle_funds_paged = false;
+                    idle_funds.open(std::time::Instant::now());
                     false
                 }
                 FundsVerdict::Recovered => {
-                    idle_funds_paged = false;
+                    idle_funds.open(std::time::Instant::now());
                     client.clear_funds_short();
                     tracing::info!(
                         "FUNDS: balance {} covers a fulfil again — claiming resumes",
@@ -14813,12 +14841,16 @@ async fn miner_brain(
                     );
                     tracing::error!("{msg}");
                     state.write().await.add_log_logged(LogLevel::Error, msg);
-                } else if !idle_funds_paged && !watch_only() && (held == 0 || have >= held_need) {
+                } else if !watch_only()
+                    && (held == 0 || have >= held_need)
+                    && idle_funds.short_due()
+                {
                     // Nothing held is at risk, but the miner claims nothing until it is sent ETH:
-                    // paged once a spell (an idle miner otherwise stays idle unannounced).
-                    idle_funds_paged = true;
+                    // paged once a spell (an idle miner otherwise stays idle unannounced), under a
+                    // code of its own so it never takes the event-log slot of the FUNDS-SHORT page
+                    // above, whose locks are at risk.
                     tracing::error!(
-                        "PAGE: FUNDS-SHORT — {address} holds {}, under the {} that {held} held \
+                        "PAGE: FUNDS-LOW-IDLE — {address} holds {}, under the {} that {held} held \
                          fulfil(s) plus one claim need at today's fees: no new job is claimed until \
                          it has that. Send at least {} to {address}.",
                         fmt_eth(have, false),
@@ -35859,6 +35891,22 @@ mod nonce_jam_page_tests {
             "{page}"
         );
     }
+    /// An idle miner short of gas is paged once a spell, and a spell ends only after the balance
+    /// has covered a claim for half an hour: flips near the threshold page nothing more.
+    #[test]
+    fn idle_funds_are_paged_once_a_spell_with_hysteresis() {
+        let t0 = std::time::Instant::now();
+        let mut f = super::IdleFunds::default();
+        assert!(f.short_due());
+        assert!(!f.short_due());
+        f.open(t0);
+        f.open(t0 + std::time::Duration::from_secs(600));
+        assert!(!f.short_due(), "a flip back within the band pages nothing");
+        f.open(t0 + std::time::Duration::from_secs(700));
+        f.open(t0 + std::time::Duration::from_secs(700 + 1_800));
+        assert!(f.short_due(), "a new spell after half an hour covered");
+    }
+
     /// The jam is paged once per stuck nonce while something is held, again for a new nonce or
     /// after the jam cleared, never with nothing held: the brain asks every pass, before the
     /// claim gate's exits (slots full, no job open), so a busy miner is paged too.

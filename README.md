@@ -2403,7 +2403,7 @@ switch that card off again in Settings.
 The event id each page code is reported under in the Application event log (source `zkminer`);
 a code not listed is 199. 100-109 locks and funds, 110-121 the account, its secrets and the
 workers, 130-136 the journal, 140-143 the stake and the slash latch, 150-156 the chain watch,
-workers and host, 160-162 copies of the key, 170-177 claims stopped, 181-184 a held lock that
+workers and host, 160-162 copies of the key, 170-177 and 180 claims stopped, 181-184 a held lock that
 needs you before its deadline. (A test keeps this table equal to `event_id` in
 `crates/zkminer-cli/src/logging.rs`.)
 
@@ -2461,6 +2461,7 @@ needs you before its deadline. (A test keeps this table equal to `event_id` in
 | `POST-CLAIM-FAILURES` | 175 |
 | `PROTOCOL-PAUSED` | 176 |
 | `CONNECTOR-SELF-TEST` | 177 |
+| `FUNDS-LOW-IDLE` | 180 |
 | `NONCE-JAMMED` | 181 |
 | `LOCKS-KEPT` | 182 |
 | `SYS-RAND-RULE` | 183 |

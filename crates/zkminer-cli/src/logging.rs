@@ -146,6 +146,8 @@ pub fn event_id(code: &str) -> u32 {
         "POST-CLAIM-FAILURES" => 175,
         "PROTOCOL-PAUSED" => 176,
         "CONNECTOR-SELF-TEST" => 177,
+        // A miner short of ETH for one more claim, nothing held at risk.
+        "FUNDS-LOW-IDLE" => 180,
         // A held lock that needs the operator before its deadline.
         "NONCE-JAMMED" => 181,
         "LOCKS-KEPT" => 182,
