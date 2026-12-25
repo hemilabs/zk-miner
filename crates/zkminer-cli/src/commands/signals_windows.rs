@@ -134,9 +134,12 @@ fn locks_held() -> bool {
     held.caveat().is_some() || !held.live(now).is_empty()
 }
 
-/// `PAGE: LOCKS-KEPT` for a close of the console window (or a Windows shutdown) with `held` live
+/// How long the window-close path waits for the job journal before paging without it.
+const CLOSE_JOURNAL_READ: Duration = Duration::from_millis(500);
+
+/// `PAGE: LOCKS-KEPT` for a close of the console window with `held` live
 /// locks on record, the earliest cutoff among them `cutoffs` (unix seconds, 0 unknown), and
-/// `caveat` when the journal cannot be used. A window close is not an operator's stop: it is also
+/// `caveat` when the journal cannot be used or was not read in time. A window close is not an operator's stop: it is also
 /// what a Microsoft Store update of Windows Terminal does to every tab, with nobody there, and
 /// nothing starts an interactive miner again. So it reaches `pages.log` and the event log, with
 /// the time to start again by.
@@ -145,12 +148,12 @@ pub(crate) fn locks_kept_page(held: usize, cutoffs: &[u64], caveat: bool) -> Str
         .map(|t| format!("by {t} at the latest"))
         .unwrap_or_else(|| "soon".to_string());
     let what = if caveat {
-        "with the job journal unusable (locks may be held)".to_string()
+        "with the job journal unusable or not read in time (locks may be held)".to_string()
     } else {
         format!("with {held} lock(s) held")
     };
     format!(
-        "PAGE: LOCKS-KEPT — the miner's console window closed (or Windows is shutting down) {what}: \
+        "PAGE: LOCKS-KEPT — the miner's console window closed {what}: \
          they are kept for the next start, and nothing starts this miner again by itself. START \
          IT AGAIN {by}, or each lock still held at its cutoff is slashed in full. A Microsoft \
          Store update of Windows Terminal closes its windows this way: for unattended mining run \
@@ -432,10 +435,22 @@ fn spawn_ladder(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState, at_c
                 super::run::SUPERVISED_STOP.store(true, Ordering::SeqCst);
                 // Paged first: Windows ends the process within seconds, before the stop's own
                 // verdict is reached.
+                // The journal read is bounded: on a slow disk it would eat the seconds Windows
+                // gives, and a journal not read in time counts as one that may hold locks.
                 if !super::run::watch_only() {
-                    let report = crate::journal::JobJournal::report();
-                    let live = report.live(zkminer_chain::client::chain_now_floor());
-                    let caveat = report.caveat().is_some();
+                    let read = tokio::time::timeout(
+                        CLOSE_JOURNAL_READ,
+                        tokio::task::spawn_blocking(|| {
+                            let report = crate::journal::JobJournal::report();
+                            let live = report.live(zkminer_chain::client::chain_now_floor());
+                            (live, report.caveat().is_some())
+                        }),
+                    )
+                    .await;
+                    let (live, caveat) = match read {
+                        Ok(Ok(read)) => read,
+                        _ => (Vec::new(), true),
+                    };
                     if caveat || !live.is_empty() {
                         tracing::error!("{}", locks_kept_page(live.len(), &live, caveat));
                     }
