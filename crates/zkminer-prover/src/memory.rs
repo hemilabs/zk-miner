@@ -927,6 +927,7 @@ impl CommitHeld {
         self.private.saturating_add(self.shared)
     }
 
+    #[cfg(windows)]
     fn add(&mut self, other: CommitHeld) {
         self.private = self.private.saturating_add(other.private);
         self.shared = self.shared.saturating_add(other.shared);
