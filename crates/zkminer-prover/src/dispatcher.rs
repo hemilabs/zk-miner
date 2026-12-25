@@ -4495,6 +4495,32 @@ fn is_intel_slot(key: &str) -> bool {
     key.split(':').nth(1) == Some("intel")
 }
 
+/// A risc0 GPU worker answered its warm-up (`warm_up_slot`) with a failure: its Groth16 proof on
+/// its card was admitted, ran, and did not give a receipt that verifies.
+#[derive(Debug)]
+struct WarmUpProofFailed {
+    key: String,
+    message: String,
+}
+
+impl std::fmt::Display for WarmUpProofFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "warm-up of {} failed: {}", self.key, self.message)
+    }
+}
+
+impl std::error::Error for WarmUpProofFailed {}
+
+/// Whether the failed warm-up `e` of `key` declines its slot (`WorkerPool::warm_up`): a risc0 CUDA
+/// or ROCm card whose own warm-up proof ran and failed ([`WarmUpProofFailed`]). Nothing else is held
+/// against the card: not a wait for it, a shortage of host or card memory, nor an install.
+fn declined_by_failed_warm_up(key: &str, e: &anyhow::Error) -> bool {
+    let mut parts = key.split(':');
+    parts.next() == Some(zkminer_prover_protocol::BACKEND_RISC0)
+        && matches!(parts.next(), Some("cuda" | "rocm"))
+        && e.is::<WarmUpProofFailed>()
+}
+
 /// Whether a failed proof's answer (`kind`, `message`) from a worker of `backend` says its SP1 server
 /// cannot run here (`SP1_SERVER_CANNOT_RUN`): what `WorkerPool::sp1_server_declined` checks with a
 /// fresh worker.
@@ -9030,9 +9056,11 @@ impl WorkerPool {
     /// RTX 4090 whose SP1 worker had no CUDA server beside it kept two AMD cards with working HIP
     /// servers from proving SP1 at all.
     ///
-    /// Then it warms each of the backend's other Intel cards, whose kernels are compiled per card
-    /// (see `ensure_warmed`), so none does it inside its first claimed proof; one that fails is
-    /// warmed before its first proof instead.
+    /// Then it warms each of the backend's other cards whose warm-up proves on the card
+    /// (`warm_up_proves_on_card`): every risc0 GPU card is checked with its own Groth16 proof, and an
+    /// Intel card compiles its kernels, so none does it inside its first claimed proof. A risc0 CUDA
+    /// or ROCm card whose own proof failed is declined (`declined_by_failed_warm_up`); any other
+    /// that fails is warmed before its first proof instead.
     pub fn warm_up(&self, backend: &str, timeout: Duration) -> Result<String> {
         let keys = self.warm_up_order(backend);
         if keys.is_empty() {
@@ -9044,7 +9072,10 @@ impl WorkerPool {
             tracing::info!("{backend}'s one-time setup ran on {key}");
         }
         self.mark_warmed(&key);
-        for other in keys.iter().filter(|k| **k != key && is_intel_slot(k)) {
+        for other in keys
+            .iter()
+            .filter(|k| **k != key && warm_up_proves_on_card(k))
+        {
             if self.slot_warmed(other) {
                 continue;
             }
@@ -9052,6 +9083,26 @@ impl WorkerPool {
                 Ok(done) => {
                     self.mark_warmed(other);
                     tracing::info!("{other} warmed up: {done}");
+                }
+                // A card whose own warm-up proof failed is not given the jobs that proof stands for:
+                // its slot is declined, and tried again with a fresh worker after the decline's wait.
+                Err(e) if declined_by_failed_warm_up(other, &e) => {
+                    if let Some(entry) = self.workers.get(other) {
+                        let mut slot = entry.slot.lock().unwrap_or_else(|p| p.into_inner());
+                        entry.clear_pid();
+                        if let Some(h) = slot.handle.as_mut() {
+                            h.shutdown();
+                        }
+                        Self::mark_slot_dead(&mut slot, entry);
+                        Self::note_decline(
+                            &mut slot,
+                            other,
+                            format!(
+                                "{}: its warm-up proof failed: {e:#}",
+                                zkminer_prover_protocol::types::WORKER_DECLINED
+                            ),
+                        );
+                    }
                 }
                 Err(e) => tracing::warn!(
                     "{other}: its warm-up failed, so it warms up before its first proof instead: {e:#}"
@@ -9082,7 +9133,7 @@ impl WorkerPool {
     fn slot_warmed(&self, key: &str) -> bool {
         let backend = key.split(':').next().unwrap_or(key);
         self.backend_warmed(backend)
-            && (!is_intel_slot(key)
+            && (!warm_up_proves_on_card(key)
                 || self
                     .warmed
                     .lock()
@@ -9097,7 +9148,7 @@ impl WorkerPool {
         let backend = key.split(':').next().unwrap_or(key);
         let mut warmed = self.warmed.lock().unwrap_or_else(|e| e.into_inner());
         warmed.insert(backend.to_string());
-        if is_intel_slot(key) {
+        if warm_up_proves_on_card(key) {
             warmed.insert(key.to_string());
         }
     }
@@ -9429,6 +9480,12 @@ impl WorkerPool {
                         .store(groth16_helper, Ordering::Release);
                 }
                 Ok(summary)
+            }
+            WorkerResponse::Error { message, .. } if risc0_proof => {
+                Err(anyhow::Error::new(WarmUpProofFailed {
+                    key: key.to_string(),
+                    message,
+                }))
             }
             WorkerResponse::Error { message, .. } => bail!("warm-up of {key} failed: {message}"),
             other => bail!(
@@ -25979,6 +26036,45 @@ mod tests {
         ] {
             assert!(!super::warm_up_proves_on_card(key), "{key}");
         }
+    }
+
+    /// A risc0 CUDA or ROCm card whose own warm-up proof failed is declined; a shortage of host or
+    /// card memory, or any other failure, is not held against the card, and other slots are not
+    /// declined by this rule.
+    #[test]
+    fn a_card_whose_warm_up_proof_failed_is_declined() {
+        use zkminer_prover_protocol::types::{GpuMemoryShortage, HostMemoryKind, HostMemoryShortage};
+        let failed = anyhow::Error::new(super::WarmUpProofFailed {
+            key: "risc0:cuda:1".into(),
+            message: "the warm-up proof does not verify".into(),
+        });
+        let other = anyhow::anyhow!("risc0:cuda:1: its warm-up waited 60 min for its card");
+        assert!(!super::declined_by_failed_warm_up("risc0:cuda:1", &other));
+        assert!(super::declined_by_failed_warm_up("risc0:cuda:1", &failed));
+        assert!(super::declined_by_failed_warm_up("risc0:rocm:0", &failed));
+        for key in ["risc0:intel:0", "risc0:metal", "sp1:cuda:0"] {
+            assert!(!super::declined_by_failed_warm_up(key, &failed), "{key}");
+        }
+        let host = anyhow::Error::new(HostMemoryShortage {
+            kind: HostMemoryKind::Ram,
+            attempted: false,
+            slot_key: "risc0:cuda:1".into(),
+            needed: 1,
+            reserved: 0,
+            available: 0,
+        });
+        assert!(!super::declined_by_failed_warm_up("risc0:cuda:1", &host));
+        let card = anyhow::Error::new(GpuMemoryShortage {
+            slot_key: "risc0:cuda:1".into(),
+            foreign_bytes: 0,
+            sibling_bytes: 0,
+            available_bytes: 0,
+            needed_bytes: None,
+            ours_in_the_way: false,
+            total_bytes: 0,
+            evicted_bytes: 0,
+        });
+        assert!(!super::declined_by_failed_warm_up("risc0:cuda:1", &card));
     }
 
     /// Only an SP1 worker's own failure that names its server as unable to run here has a fresh

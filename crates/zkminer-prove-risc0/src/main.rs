@@ -428,8 +428,9 @@ fn main() {
         tracing::warn!("{w}");
     }
 
-    // `--install-artifacts`: the Groth16 component only, answered as a `Warmup` is, then exit. For the
-    // Windows miner, at its own integrity, before a Low-integrity worker's warm-up. No GPU, no guest.
+    // `--install-artifacts`: the Groth16 component only, answered as a `Warmup` is, then exit. Run by
+    // the miner, at its own integrity, before a GPU worker's warm-up proof (so the card is not held
+    // through the download) and a Low-integrity worker's warm-up. No GPU, no guest.
     if std::env::args().any(|a| a == zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG) {
         std::process::exit(install_artifacts(ipc_stdout));
     }
@@ -3356,6 +3357,10 @@ const CALIBRATION_ITERS: u32 = 6_000_000;
 /// claimed job. The wrap is the first step that opens the component's files, through the fork's
 /// own file calls: on Windows those read paths in the process's code page, and a profile path they
 /// cannot read failed every claimed job's wrap after its STARK while the warm-up passed.
+///
+/// The miner sends it to every card's worker (`WorkerPool::warm_up`), having installed the component
+/// first (`--install-artifacts`), so only the proof holds the card. A CUDA or ROCm card whose proof
+/// fails is declined, not given jobs.
 ///
 /// On Intel the proof also compiles the kernels: SYCL compiles those shipped as SPIR-V (the zkp and
 /// Groth16 ones) for the device on first use, which took ~8 minutes on an Arc B580, longer than a

@@ -95,10 +95,10 @@ install is in place, so an attempt that fails after it (too little disk to unpac
 unpacks the kept copy next time; on Windows the install works in `~/.risc0/tmp/zkminer-install`,
 which no Low-integrity process can open. `rzup install risc0-groth16` installs the same files.
 risc0 3.2 refuses the 3.1 and 3.0 components (`v0.2.0-risc0-groth16`, `v0.1.0-risc0-groth16`),
-which can be deleted. Then one GPU worker of each kind (CUDA, ROCm,
-Metal; every Intel card) proves one small Groth16 receipt and verifies it, holding its card
-meanwhile, so a host that cannot wrap is found before the miner claims a risc0 job, not by a claimed
-job's failure.
+which can be deleted. Then every risc0 GPU card (CUDA, ROCm, Intel; the GPU of a Mac) proves one
+small Groth16 receipt and verifies it, holding its card only for that proof, so a card or a host that
+cannot wrap is found before the miner claims a risc0 job, not by a claimed job's failure. A CUDA or
+ROCm card whose proof fails gets no risc0 job; it is tried again with a fresh worker later.
 
 ### risc0 3.2 and the on-chain verifier
 
