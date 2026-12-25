@@ -7175,6 +7175,8 @@ pub async fn run(
     // And there its inline proofs' segments go too (else under `~/.zkminer`): where the claim gate
     // reserves their disk.
     segment_disk::set_inline_root(config.retention.as_ref().map(|r| r.segment_dir.as_path()));
+    // Windows: a claim does not count on the page file growing into the segment space reserved.
+    zkminer_prover::memory::set_disk_held(segment_disk::disk_held);
     // Watch-only proves nothing, and only measures what this build serves: no worker for another
     // backend (SP1's has host-wide startup effects: it installs its bundled `sp1-gpu-server` and
     // reaps orphaned servers' sockets, beside whatever miner runs on this host).
@@ -12019,6 +12021,10 @@ fn sp1_metal_pause_note(backend: &str, pause: Option<&str>) -> Option<String> {
     Some(line)
 }
 
+/// The arguments a risc0 claim's host-memory gate was asked with (`backend_fits_for_claim_at_po2`):
+/// its charge, the jobs outstanding and those of its backend, its size and its card.
+type Risc0MemoryGate = (u64, usize, usize, Option<u8>, Option<String>);
+
 #[allow(clippy::too_many_arguments)]
 async fn miner_brain(
     client: ChainClient,
@@ -14158,6 +14164,10 @@ async fn miner_brain(
         let mut sp1_line: Vec<(sp1_bind::Waiting, Option<MeasureAsk>)> = Vec::new();
         for job in &candidates {
             let jid = job.info.job_id;
+            // The host-memory gate a risc0 job passed, last as it was asked (charge, outstanding,
+            // of its backend, size, card): asked again once its segments are reserved, which on
+            // Windows takes their disk space from what the page file is counted on to grow into.
+            let mut risc0_memory_gate: Option<Risc0MemoryGate> = None;
             // Guard against a double-claim: open_jobs is pushed without dedup, and a job
             // claimed earlier in THIS tick was inserted into in_flight after the candidate
             // filter ran. Either way, claiming the same job twice spawns two lifecycle
@@ -14746,6 +14756,15 @@ async fn miner_brain(
                                 }
                                 None => (None, None),
                             };
+                            if backend == zkminer_prover_protocol::BACKEND_RISC0 {
+                                risc0_memory_gate = Some((
+                                    want,
+                                    outstanding,
+                                    same_backend_outstanding,
+                                    claim_po2,
+                                    claim_slot.map(str::to_string),
+                                ));
+                            }
                             if !pool.backend_fits_for_claim_at_po2(
                                 want,
                                 backend,
@@ -15355,6 +15374,13 @@ async fn miner_brain(
                         .iter()
                         .filter(|j| in_flight.contains_key(*j) && !proved.contains(*j))
                         .count();
+                    risc0_memory_gate = Some((
+                        want,
+                        outstanding,
+                        outstanding.saturating_sub(sp1_outstanding),
+                        Some(po2),
+                        Some(slot.clone()),
+                    ));
                     if !pool.backend_fits_for_claim_at_po2(
                         want,
                         backend_name,
@@ -16139,6 +16165,40 @@ async fn miner_brain(
             {
                 if let Err(why) = segment_disk::try_reserve_inline(jid, params.estimated_cycles) {
                     tracing::debug!("job {}: its segments do not fit now ({why})", short_id(jid));
+                    declines.note(jid, "its segments do not fit on the segment disk now");
+                    continue;
+                }
+                // Windows: the page file grows into the same free space, and the memory gate above
+                // counted that space before these segments had it. One byte is room for one of
+                // them: asked again with the segments' space promised (`memory::
+                // claim_commit_figures`), and not claimed when both no longer fit.
+                let still_fits = match (zkminer_prover::engine::worker_pool(), &risc0_memory_gate) {
+                    (Some(pool), Some((want, outstanding, same, po2, slot)))
+                        if zkminer_prover::memory::claim_commit_figures().is_some() =>
+                    {
+                        pool.backend_fits_for_claim_at_po2(
+                            *want,
+                            zkminer_prover_protocol::BACKEND_RISC0,
+                            *outstanding,
+                            *same,
+                            max_concurrent,
+                            *po2,
+                            slot.as_deref(),
+                        )
+                    }
+                    _ => true,
+                };
+                if !still_fits {
+                    segment_disk::release(jid);
+                    tracing::debug!(
+                        "job {}: its segments and the page file's growth do not both fit on \
+                         the disk now",
+                        short_id(jid)
+                    );
+                    declines.note(
+                        jid,
+                        "its segments and the page file's growth do not both fit on the disk",
+                    );
                     continue;
                 }
             }

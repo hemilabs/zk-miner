@@ -10,6 +10,9 @@
 //!
 //! The same reading tells a failed inline proof attempt that this host's disk could not hold its
 //! segments ([`inline_short`]) from a failure of the job's, which no worker text can fake.
+//!
+//! On Windows the page file grows into the same free space: a claim's commit figures do not count
+//! on it growing into the space reserved here ([`disk_held`], `memory::claim_commit_figures`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,12 +53,59 @@ fn inline_root() -> Option<&'static Path> {
     INLINE_ROOT.get().map(PathBuf::as_path)
 }
 
-/// The bytes reserved, by job.
-static RESERVED: Mutex<Option<HashMap<B256, u64>>> = Mutex::new(None);
+/// The bytes reserved, by job, and the directory they are reserved under (`None`: where inline
+/// segments go).
+static RESERVED: Mutex<Option<HashMap<B256, Reservation>>> = Mutex::new(None);
 
-fn with_reserved<T>(f: impl FnOnce(&mut HashMap<B256, u64>) -> T) -> T {
-    let mut g = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
-    f(g.get_or_insert_with(HashMap::new))
+#[derive(Debug, Clone)]
+struct Reservation {
+    bytes: u64,
+    dir: Option<PathBuf>,
+}
+
+fn with_reserved<T>(f: impl FnOnce(&mut HashMap<B256, Reservation>) -> T) -> T {
+    let out = {
+        let mut g = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
+        f(g.get_or_insert_with(HashMap::new))
+    };
+    // A claim's commit figures count the page files' growth beside these: read again.
+    zkminer_prover::memory::disk_held_changed();
+    out
+}
+
+/// The bytes reserved by every job but `jid`.
+fn others_of(reserved: &HashMap<B256, Reservation>, jid: B256) -> u64 {
+    reserved
+        .iter()
+        .filter(|(j, _)| **j != jid)
+        .fold(0u64, |sum, (_, r)| sum.saturating_add(r.bytes))
+}
+
+/// The segment bytes reserved on each drive (`C:`), for the page files' growth
+/// (`memory::set_disk_held`): a claim's commit figures do not count on a page file growing into
+/// them. Every reservation counts whole, though a running proof has written part of it already
+/// (and that part is no longer free): for a claim, the cautious side.
+pub(crate) fn disk_held() -> Vec<(String, u64)> {
+    let entries: Vec<(u64, Option<PathBuf>)> = {
+        let g = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
+        g.as_ref()
+            .map(|r| r.values().map(|r| (r.bytes, r.dir.clone())).collect())
+            .unwrap_or_default()
+    };
+    let mut held: Vec<(String, u64)> = Vec::new();
+    for (bytes, dir) in entries {
+        let Some(dir) = dir.or_else(|| inline_root().map(Path::to_path_buf)) else {
+            continue;
+        };
+        let Some(drive) = drive_of(&existing(&dir)) else {
+            continue;
+        };
+        match held.iter_mut().find(|(d, _)| *d == drive) {
+            Some((_, sum)) => *sum = sum.saturating_add(bytes),
+            None => held.push((drive, bytes)),
+        }
+    }
+    held
 }
 
 /// Reserves `need` bytes for `jid`'s proof under `dir` when they fit beside every other
@@ -64,14 +114,16 @@ fn with_reserved<T>(f: impl FnOnce(&mut HashMap<B256, u64>) -> T) -> T {
 /// ([`unreadable`]): unlike a full disk, it does not pass by itself.
 pub(crate) fn try_reserve(jid: B256, need: u64, dir: &Path) -> Result<(), String> {
     with_reserved(|reserved| {
-        let others: u64 = reserved
-            .iter()
-            .filter(|(j, _)| **j != jid)
-            .map(|(_, b)| *b)
-            .sum();
+        let others = others_of(reserved, jid);
         match free_bytes(dir) {
             Ok(free) if segments_fit(need, others, free) => {
-                reserved.insert(jid, need);
+                reserved.insert(
+                    jid,
+                    Reservation {
+                        bytes: need,
+                        dir: Some(dir.to_path_buf()),
+                    },
+                );
                 Ok(())
             }
             Ok(free) => Err(format!(
@@ -139,7 +191,13 @@ pub(crate) fn try_reserve_inline(jid: B256, cycles: u64) -> Result<(), String> {
 #[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn reserve(jid: B256, need: u64) {
     with_reserved(|reserved| {
-        reserved.insert(jid, need);
+        reserved.insert(
+            jid,
+            Reservation {
+                bytes: need,
+                dir: None,
+            },
+        );
     });
 }
 
@@ -153,7 +211,7 @@ pub(crate) fn release(jid: B256) {
 /// What `jid` has reserved, if anything.
 #[cfg(test)]
 pub(crate) fn reserved(jid: B256) -> Option<u64> {
-    with_reserved(|reserved| reserved.get(&jid).copied())
+    with_reserved(|reserved| reserved.get(&jid).map(|r| r.bytes))
 }
 
 /// Whether this host's segment disk, as it reads now, is short of room for an inline proof of
@@ -172,9 +230,41 @@ pub(crate) fn short_under(dir: &Path, jid: B256, need: u64) -> bool {
 
 /// Whether `need` bytes for `jid` do not fit under `dir` now beside the other reservations.
 fn short_in(dir: &Path, jid: B256, need: u64) -> bool {
-    let others: u64 =
-        with_reserved(|r| r.iter().filter(|(j, _)| **j != jid).map(|(_, b)| *b).sum());
+    let others = with_reserved(|r| others_of(r, jid));
     free_bytes(dir).is_ok_and(|free| !segments_fit(need, others, free))
+}
+
+/// The drive (`C:`) of the volume holding `dir`, where that volume is mounted at a drive's root
+/// (Windows; where page files are). `None` elsewhere, or for a volume mounted in a folder.
+#[cfg(windows)]
+fn drive_of(dir: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn GetVolumePathNameW(file: *const u16, volume: *mut u16, len: u32) -> i32;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut out = [0u16; 1024];
+    // SAFETY: a NUL-terminated path and a buffer of the length given.
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let len = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+    drive_root(&String::from_utf16_lossy(&out[..len]))
+}
+
+#[cfg(not(windows))]
+fn drive_of(_dir: &Path) -> Option<String> {
+    None
+}
+
+/// `C:` for a volume path `C:\` (also `\\?\C:\`); `None` for any other (a folder mount point).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn drive_root(volume: &str) -> Option<String> {
+    let v = volume.strip_prefix(r"\\?\").unwrap_or(volume);
+    let b = v.as_bytes();
+    (b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
+        .then(|| v[..2].to_ascii_uppercase())
 }
 
 /// `dir`, or its nearest ancestor that is a directory (a worker makes its directory at its start).
@@ -238,17 +328,19 @@ pub(crate) fn free_bytes(_dir: &Path) -> std::io::Result<u64> {
     ))
 }
 
+/// The reservations are process-wide: the tests that fill the disk with them take turns.
+#[cfg(test)]
+static SERIAL: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::super::witness::policy::SEGMENT_FLOOR_BYTES;
     use super::*;
-
-    /// The reservations are process-wide: the tests that fill the disk with them take turns.
-    static SERIAL: Mutex<()> = Mutex::new(());
-
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|p| p.into_inner())
-    }
 
     #[test]
     fn an_inline_proof_reserves_beside_witness_proofs_and_gives_it_back() {
@@ -299,9 +391,43 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+
+    /// The page files' drive is read from a volume's root path; a folder mount is no drive's.
+    #[test]
+    fn a_volume_root_names_its_drive() {
+        assert_eq!(drive_root(r"C:\").as_deref(), Some("C:"));
+        assert_eq!(drive_root(r"\\?\d:\").as_deref(), Some("D:"));
+        assert_eq!(drive_root(r"C:\mnt\data\"), None);
+        assert_eq!(drive_root(""), None);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+
+    /// A reservation counts on the drive its directory is on, and is given back.
+    #[test]
+    fn a_reservation_is_held_on_its_drive() {
+        let _serial = serial();
+        let dir = std::env::temp_dir();
+        let drive = drive_of(&dir).expect("the temporary directory's drive");
+        let job = B256::repeat_byte(0x7d);
+        let before = disk_held()
+            .iter()
+            .find(|(d, _)| *d == drive)
+            .map_or(0, |(_, b)| *b);
+        try_reserve(job, 1 << 20, &dir).unwrap();
+        let held = disk_held()
+            .iter()
+            .find(|(d, _)| *d == drive)
+            .map_or(0, |(_, b)| *b);
+        release(job);
+        assert!(held >= before + (1 << 20), "{held} {before}");
+    }
 
     /// The free-space read works here: a failed read refuses every inline risc0 claim.
     #[test]

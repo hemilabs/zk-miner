@@ -2133,7 +2133,11 @@ Worth knowing:
   already running have still to take. Until a card has proved, those figures are 8 / 30 GiB for
   RISC Zero and 40 / 64 GiB for SP1; after that, they are that card's own peaks plus an eighth.
   Windows' default page file (system-managed) grows by itself when commit runs short, so it needs
-  no setting: the miner counts how far it can still grow. A fixed page file can't grow, so with
+  no setting: the miner counts how far it can still grow. It grows into the free space of its
+  drive (C:), which by default also holds `~/.zkminer` and the risc0 segments: a claim counts
+  each free byte once, as room for the page file to grow or for a proof's segments, and keeps
+  4 GiB of it free. Keep that drive's free space above the commit your proofs need beyond RAM,
+  plus their segments and 2 GiB. A fixed page file can't grow, so with
   one, keep it at least as large as the commit the proofs you run at once need beyond RAM, or make
   it system-managed again (System Properties → Advanced → Performance → Virtual memory). Only the
   VRAM part of a proof's commit counts on the page file growing: the miner waits to start a proof

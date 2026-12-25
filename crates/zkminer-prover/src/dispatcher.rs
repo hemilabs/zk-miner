@@ -15558,7 +15558,9 @@ impl WorkerPool {
         ram_want: u64,
         on_slot: Option<&str>,
     ) -> bool {
-        let Some(figures) = crate::memory::commit_figures() else {
+        // A claim's figures: the page files are not counted on to grow into disk space a proof's
+        // segment files were promised (`memory::claim_commit_figures`).
+        let Some(figures) = crate::memory::claim_commit_figures() else {
             return true;
         };
         let reserve = crate::memory::DEFAULT_HOST_RESERVE_BYTES;

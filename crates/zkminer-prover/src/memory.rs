@@ -622,6 +622,73 @@ pub fn page_file_growth(page_files: &[(u64, u64, Option<u64>)]) -> u64 {
 /// Free disk space a growing page file is not counted on to take.
 pub const PAGE_FILE_DISK_MARGIN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// [`page_file_growth`] for a claim: each page file's disk (`page_files`: drive such as `C:`, then
+/// [`page_file_growth`]'s figures) less what `held` says the miner has promised on that drive
+/// already (a proof's segment files: [`set_disk_held`]). The same free bytes are then counted once:
+/// as room for the page file to grow or as room for a proof's files, never as both.
+pub fn page_file_growth_beside(
+    page_files: &[(Option<String>, u64, u64, Option<u64>)],
+    held: &[(String, u64)],
+) -> u64 {
+    let files: Vec<(u64, u64, Option<u64>)> = page_files
+        .iter()
+        .map(|(drive, current, maximum, disk_free)| {
+            let on_drive = drive.as_deref().map_or(0, |drive| {
+                held.iter()
+                    .filter(|(d, _)| d.eq_ignore_ascii_case(drive))
+                    .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes))
+            });
+            (
+                *current,
+                *maximum,
+                disk_free.map(|f| f.saturating_sub(on_drive)),
+            )
+        })
+        .collect();
+    page_file_growth(&files)
+}
+
+/// Reads what the miner has promised on each drive (`C:`, bytes) for files it will write.
+pub type DiskHeldReader = fn() -> Vec<(String, u64)>;
+
+/// What the miner has promised on each drive for files it will write: registered once at startup
+/// by the miner ([`set_disk_held`]); none when not registered.
+static DISK_HELD: std::sync::OnceLock<DiskHeldReader> = std::sync::OnceLock::new();
+
+/// At startup: how to read the disk space the miner has promised on each drive (`C:`) for files it
+/// will write, such as a proof's risc0 segments. A claim's commit figures
+/// ([`claim_commit_figures`]) do not count on a page file growing into it.
+pub fn set_disk_held(read: DiskHeldReader) {
+    let _ = DISK_HELD.set(read);
+}
+
+/// What [`set_disk_held`]'s reader says now.
+#[cfg(windows)]
+fn disk_held() -> Vec<(String, u64)> {
+    DISK_HELD.get().map_or_else(Vec::new, |read| read())
+}
+
+/// The promised disk space changed (a reservation made or given back): the next claim reads it
+/// again rather than a cached figure.
+pub fn disk_held_changed() {
+    #[cfg(windows)]
+    win32::forget_claim_growth();
+}
+
+/// The commit figures a CLAIM is weighed against (Windows): [`commit_figures`], with the page files'
+/// growth counted only into disk space the miner has not promised to a proof's files already
+/// ([`page_file_growth_beside`]). Not for a proof already held: its start is admitted on
+/// [`commit_figures`], as before, so a lock is never refused at its start for this.
+#[cfg(windows)]
+pub fn claim_commit_figures() -> Option<CommitFigures> {
+    win32::memory_status_with_claim_growth().map(|s| commit_figures_of(&s))
+}
+
+#[cfg(not(windows))]
+pub fn claim_commit_figures() -> Option<CommitFigures> {
+    None
+}
+
 /// Physical memory, in bytes (`mem_total_bytes`, read without the cgroup or commit question).
 pub fn physical_total_bytes() -> Option<u64> {
     #[cfg(all(windows, any(test, feature = "testing")))]
@@ -1555,6 +1622,35 @@ mod win32 {
     static GROWTH: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
         std::sync::Mutex::new(None);
 
+    /// `memory_status`, with how far the page files can grow into disk space the miner has not
+    /// promised to a proof's files (`super::page_file_growth_beside`), for a claim
+    /// (`super::claim_commit_figures`). Read at most every `GROWTH_REFRESH`, and again at once
+    /// after the promised space changed (`forget_claim_growth`) or a page file grew.
+    pub fn memory_status_with_claim_growth() -> Option<super::WindowsMemoryStatus> {
+        const GROWTH_REFRESH: std::time::Duration = std::time::Duration::from_secs(2);
+        let mut status = memory_status()?;
+        let mut cached = CLAIM_GROWTH.lock().unwrap_or_else(|e| e.into_inner());
+        status.commit_growth = match *cached {
+            Some((at, growth)) if at.elapsed() < GROWTH_REFRESH => growth,
+            _ => {
+                let growth =
+                    super::page_file_growth_beside(&page_files_by_drive(), &super::disk_held());
+                *cached = Some((std::time::Instant::now(), growth));
+                growth
+            }
+        };
+        Some(status)
+    }
+
+    /// The last claim growth read, and when (`memory_status_with_claim_growth`).
+    static CLAIM_GROWTH: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
+        std::sync::Mutex::new(None);
+
+    /// The disk space promised to proofs changed: the claim growth is read again.
+    pub fn forget_claim_growth() {
+        *CLAIM_GROWTH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
     const MEM_RELEASE: u32 = 0x8000;
@@ -1576,6 +1672,7 @@ mod win32 {
         unsafe { VirtualFree(p, 0, MEM_RELEASE) };
         // The page file just grew: the growth left is less than the cached figure.
         *GROWTH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        forget_claim_growth();
         true
     }
 
@@ -1589,6 +1686,14 @@ mod win32 {
     /// `NtQuerySystemInformation(SystemPageFileInformationEx)`, which needs no privilege. Empty when
     /// it cannot be read: the page files are then not counted on to grow.
     pub fn page_files() -> Vec<(u64, u64, Option<u64>)> {
+        page_files_by_drive()
+            .into_iter()
+            .map(|(_, current, maximum, disk)| (current, maximum, disk))
+            .collect()
+    }
+
+    /// `page_files`, each with the drive it is on (`C:`) where its name gives one.
+    pub fn page_files_by_drive() -> Vec<(Option<String>, u64, u64, Option<u64>)> {
         // The layout read below is the 64-bit one.
         if cfg!(not(target_pointer_width = "64")) {
             return Vec::new();
@@ -1667,10 +1772,11 @@ mod win32 {
             let disk = if drive.is_some() && seen.contains(&drive) {
                 Some(0)
             } else {
-                seen.push(drive);
+                seen.push(drive.clone());
                 disk_free_of(&name)
             };
             out.push((
+                drive,
                 u64::from(total) * PAGE_FILE_PAGE,
                 u64::from(maximum) * PAGE_FILE_PAGE,
                 disk,
@@ -4615,6 +4721,38 @@ mod windows_commit_tests {
         );
         // The pinned margin: 4 GiB, or a twentieth of a small limit.
         assert_eq!(pinned_commit_margin(100 * GIB), PINNED_COMMIT_MARGIN_BYTES);
+    }
+
+    /// For a claim, disk space already promised to a proof's segment files on a page file's drive
+    /// is not also counted as room for the page file to grow: on a C: with 14 GiB free, a proof
+    /// whose segments may take 7.45 GiB leaves the page file 14 - 4 - 7.45 GiB, not 10.
+    #[test]
+    fn a_claim_counts_disk_promised_to_segments_once() {
+        let segments = 7 * GIB + GIB * 45 / 100;
+        let c = vec![(Some("C:".to_string()), 5 * GIB, 96 * GIB, Some(14 * GIB))];
+        assert_eq!(page_file_growth_beside(&c, &[]), 10 * GIB);
+        assert_eq!(
+            page_file_growth_beside(&c, &[("c:".to_string(), segments)]),
+            14 * GIB - PAGE_FILE_DISK_MARGIN_BYTES - segments
+        );
+        // Promised on another drive, or more than the disk has: as it should be.
+        assert_eq!(
+            page_file_growth_beside(&c, &[("D:".to_string(), 100 * GIB)]),
+            10 * GIB
+        );
+        assert_eq!(
+            page_file_growth_beside(
+                &c,
+                &[("C:".to_string(), 8 * GIB), ("C:".to_string(), 8 * GIB)]
+            ),
+            0
+        );
+        // A page file whose drive is not known keeps its growth.
+        let unnamed = vec![(None, 5 * GIB, 96 * GIB, Some(14 * GIB))];
+        assert_eq!(
+            page_file_growth_beside(&unnamed, &[("C:".to_string(), segments)]),
+            10 * GIB
+        );
         assert_eq!(pinned_commit_margin(40 * GIB), 2 * GIB);
     }
 
