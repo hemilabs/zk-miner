@@ -13,8 +13,10 @@
 //! - A `Rewrap` waits for its turn (behind other jobs' `Rewrap`s) and for its host-memory charge
 //!   without spending its own time: its watchdog counts from when the unit works on it. Waits end
 //!   at the Keccak stage's deadline ([`UnitBusy`], or the caller's memory shortage): nothing ran.
-//! - A `Rewrap` past its watchdog kills the unit; any death mid-`Rewrap` drops it, and the next
-//!   `Rewrap` starts a fresh one. The caller decides whether to re-run.
+//! - A `Rewrap` past its watchdog kills the unit; any death mid-`Rewrap` drops it, and so does any
+//!   answer but a receipt (a refusal of the receipt included), or a receipt the caller's check
+//!   fails ([`PqUnit::retire`]); the next `Rewrap` starts a fresh one. The caller decides whether
+//!   to re-run.
 //!
 //! - Its query proof of work (`GrindNeeded`) is handed to the caller's relay, which may have an idle
 //!   CUDA card search it (`Grind`); a nonce is checked here before it goes back (`GrindNonce`), and
@@ -166,6 +168,8 @@ pub struct PqUnit {
     turn_freed: Condvar,
     /// Variables the unit is started with besides its own (tests: the mock unit's settings).
     extra_env: Mutex<HashMap<String, String>>,
+    /// Set by [`PqUnit::retire`]: the next use ends the live unit and starts another.
+    retire: AtomicBool,
 }
 
 impl Default for PqUnit {
@@ -182,6 +186,7 @@ impl PqUnit {
             turns: Mutex::new(Turns::default()),
             turn_freed: Condvar::new(),
             extra_env: Mutex::new(HashMap::new()),
+            retire: AtomicBool::new(false),
         }
     }
 
@@ -249,6 +254,12 @@ impl PqUnit {
         }
     }
 
+    /// Have the next use start a fresh unit (the live one's answer failed the caller's check). Not
+    /// at once: another job's `Rewrap` may be running on it.
+    pub fn retire(&self) {
+        self.retire.store(true, Ordering::SeqCst);
+    }
+
     /// Start the unit if none is live and check its parameters against `expected` (the host's own
     /// `pq_params_digest`). An error says why no Keccak STARK job can be served.
     pub fn ensure_ready(&self, expected: [u8; 32]) -> Result<()> {
@@ -258,6 +269,16 @@ impl PqUnit {
 
     /// The live unit, started (and its parameters checked) if needed.
     fn live<'a>(&self, st: &'a mut UnitState, expected: [u8; 32]) -> Result<&'a mut WorkerHandle> {
+        if self.retire.swap(false, Ordering::SeqCst) {
+            if let Some(mut h) = st.handle.take() {
+                tracing::warn!(
+                    "Keccak STARK CPU unit pid {}: its last answer failed the host's check; \
+                     starting a fresh unit",
+                    h.pid()
+                );
+                h.kill();
+            }
+        }
         if st.handle.is_none() {
             let path = self.path().with_context(|| {
                 format!(
@@ -377,13 +398,17 @@ impl PqUnit {
                 grind_card: grind_card.filter(|_| grind_on_gpu),
             }),
             Ok(WorkerResponse::Error { kind, message, .. }) => {
+                // Any answer but a receipt ends the unit, a refusal of the receipt included: it is
+                // the one worker kept across every requester's job, and one that refuses every
+                // receipt (a unit that is no longer this miner's code) must not stay until a
+                // restart. The next Rewrap starts a fresh one; whose failure a refusal was is the
+                // caller's to judge, with its own check of the receipt.
+                if let Some(mut h) = st.handle.take() {
+                    h.kill();
+                }
                 if matches!(kind, ErrorKind::InvalidInput) {
                     Err(RewrapRefused(message).into())
                 } else {
-                    // Its own failure: start a fresh unit next time.
-                    if let Some(mut h) = st.handle.take() {
-                        h.kill();
-                    }
                     bail!("the CPU unit's Keccak stage failed ({kind:?}): {message}")
                 }
             }

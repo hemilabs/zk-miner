@@ -1690,7 +1690,12 @@ no second one):
   escaped guest's control can therefore still return a seal the chain's verifier refuses: that
   costs one reverted fulfil's gas and the release penalty of that lock. A single-leg Keccak STARK
   proof carries no Groth16 seal; its receipt is re-proven by the CPU unit and that result is
-  verified.
+  verified. The CPU unit is the one worker kept across every requester's job, so it is ended
+  after any answer that is not a receipt (a refusal of the receipt included) and after a receipt
+  that fails the miner's check; a fresh one serves the next job. When it refused a receipt, or its
+  answer failed the check twice, the miner checks the GPU worker's receipt itself: only a receipt
+  that fails that check too is held against the proving card (and a witness caller); one that
+  verifies makes it the unit's failure, paged as `PQ-UNIT-FAILED`.
 - **System V IPC of an inline worker (Linux).** The confinement of the inline workers and of
   SP1's server leaves the System V IPC calls open (`shmget` and `shmat`, message queues,
   semaphores): it has not been shown that the GPU runtimes do without them, and Landlock has no

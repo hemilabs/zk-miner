@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zkminer_prover::dispatcher::WorkerPool;
-use zkminer_prover::pq_unit::{PqUnit, UnitBusy};
+use zkminer_prover::pq_unit::{PqUnit, RewrapRefused, UnitBusy};
 use zkminer_prover::slept::Deadline;
 
 /// What the mock unit answers `PqParams` with (`mock_worker.rs`'s `MOCK_PQ_PARAMS`).
@@ -221,4 +221,55 @@ fn a_hung_card_grind_ends_at_the_rewraps_deadline() {
     let took = asked.elapsed();
     assert!(took < Duration::from_secs(30), "{took:?}: {r:?}");
     assert!(r.is_err(), "the unit's own watchdog ended it: {r:?}");
+}
+
+/// A unit that refuses a receipt is not kept: the next Rewrap runs on a fresh one. The unit is the
+/// one worker kept across every requester's job, and one that refuses every receipt (no longer the
+/// miner's code) used to fail every Keccak STARK job until the miner restarted.
+#[test]
+fn a_unit_that_refuses_a_receipt_is_replaced() {
+    let record = record_file("refuse");
+    let refusing = unit("refuse", 0, Some(&record));
+    for _ in 0..2 {
+        let e = refusing
+            .rewrap(
+                PARAMS,
+                b"succinct",
+                0,
+                Deadline::after(Duration::from_secs(120)),
+                Duration::from_secs(30),
+                |_| Ok(()),
+                &no_card,
+            )
+            .expect_err("refused");
+        assert!(e.downcast_ref::<RewrapRefused>().is_some(), "{e:#}");
+    }
+    let pids = rewrap_pids(&record);
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    assert_ne!(pids[0], pids[1], "a fresh unit for the second: {pids:?}");
+    // And one the caller retires (its answer failed the caller's check) too.
+    let record2 = record_file("retire");
+    let ok = unit("ok", 0, Some(&record2));
+    let run = || {
+        ok.rewrap(
+            PARAMS,
+            b"succinct",
+            0,
+            Deadline::after(Duration::from_secs(120)),
+            Duration::from_secs(30),
+            |_| Ok(()),
+            &no_card,
+        )
+        .expect("answered")
+    };
+    run();
+    run();
+    ok.retire();
+    run();
+    let pids = rewrap_pids(&record2);
+    assert_eq!(pids.len(), 3, "{pids:?}");
+    assert_eq!(pids[0], pids[1], "kept while its answers pass: {pids:?}");
+    assert_ne!(pids[1], pids[2], "a fresh unit once retired: {pids:?}");
+    remove_record(&record);
+    remove_record(&record2);
 }

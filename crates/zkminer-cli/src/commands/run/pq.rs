@@ -306,12 +306,11 @@ pub(super) struct Encoded {
     pub plan: &'static str,
 }
 
-/// Why a seal cannot go out under an unbound plan: its withheld query's position repeats one of
-/// queries 0..15, so its opening is already published (App. E.2 *Final chunk*). Re-grind past it.
 /// The succinct receipt the risc0 worker returned could not be staged, by its own defect: what the
 /// CPU unit made of it failed the host check twice (it proves another claim than the job's, or
 /// does not verify). With [`zkminer_prover::pq_unit::RewrapRefused`] (the unit refused it), the
-/// proof's failure, not the unit's or the chain's: see [`is_receipt_defect`].
+/// proof's failure, not the unit's or the chain's: see [`is_receipt_defect`]. Either is said only
+/// once the miner's own check of the receipt ([`succinct_verifies`]) agrees ([`judged`]).
 #[derive(Debug)]
 pub(super) struct ReceiptDefect;
 
@@ -330,6 +329,71 @@ pub(super) fn is_receipt_defect(e: &anyhow::Error) -> bool {
             .is_some()
 }
 
+/// The most bytes of a succinct receipt the CPU unit takes (`zkminer-prove-risc0`'s
+/// `MAX_SUCCINCT_BYTES`).
+const MAX_SUCCINCT_BYTES: usize = 4 << 20;
+
+/// The miner's own check of the GPU worker's succinct receipt, the one the CPU unit re-proves: at
+/// most what the unit takes, it decodes, verifies under the default verifier context and proves
+/// `claim`. Milliseconds; run only when the unit failed on the receipt, to tell whose failure that
+/// was ([`judged`]).
+pub(super) fn succinct_verifies(succinct: &[u8], claim: B256) -> Result<()> {
+    ensure!(
+        succinct.len() <= MAX_SUCCINCT_BYTES,
+        "the succinct receipt has {} bytes, more than the CPU unit takes ({MAX_SUCCINCT_BYTES})",
+        succinct.len()
+    );
+    let receipt: risc0_zkvm::SuccinctReceipt<risc0_zkvm::ReceiptClaim> =
+        bincode::deserialize(succinct).context("the succinct receipt does not decode")?;
+    receipt
+        .verify_integrity_with_context(&risc0_zkvm::VerifierContext::default())
+        .context("the succinct receipt does not verify")?;
+    let got = B256::from_slice(receipt.claim.digest().as_bytes());
+    ensure!(
+        got == claim,
+        "the succinct receipt proves claim {got}, not this job's {claim}"
+    );
+    Ok(())
+}
+
+/// The stage's error `e` after the CPU unit failed on a receipt (refused it, or twice answered with
+/// what fails the host check), once the miner checked that receipt itself (`own`): a receipt the
+/// miner's check fails too is the proof's defect, and `e` keeps what says so; one it verifies makes
+/// the failure the unit's, which neither the proving card nor a witness caller is held to.
+fn judged(e: anyhow::Error, own: &Result<()>) -> anyhow::Error {
+    match own {
+        Err(why) => e.context(format!(
+            "the miner's own check of the receipt agrees ({why:#})"
+        )),
+        Ok(()) => anyhow::anyhow!(
+            "the CPU unit failed on a receipt this miner verified itself: {}",
+            zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
+        ),
+    }
+}
+
+/// [`succinct_verifies`] off the async threads; a check that cannot run counts as failed.
+async fn own_check(succinct: &Arc<Vec<u8>>, claim: B256) -> Result<()> {
+    let s = succinct.clone();
+    tokio::task::spawn_blocking(move || succinct_verifies(&s, claim))
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("the receipt check panicked: {e}")))
+}
+
+/// The CPU unit failed on job `job`'s receipt, which this miner verified: said so, as the unit is
+/// replaced and the proof is not blamed.
+fn page_unit_failed(job: B256, how: &str) {
+    tracing::error!(
+        "PAGE: PQ-UNIT-FAILED — the Keccak STARK CPU unit {how} for {}'s receipt, which this miner \
+         verified itself: the unit is replaced and the proof is not held against its card. If this \
+         repeats, the unit binary is not the one built with this zkminer or was tampered with: \
+         install zkminer-prove-risc0-cpu again and restart",
+        short(job)
+    );
+}
+
+/// Why a seal cannot go out under an unbound plan: its withheld query's position repeats one of
+/// queries 0..15, so its opening is already published (App. E.2 *Final chunk*). Re-grind past it.
 #[derive(Debug)]
 pub(super) struct WithheldPositionRepeats;
 
@@ -699,11 +763,23 @@ pub(super) async fn keccak_stark_stage(
         report.rewraps = attempts;
         let rewrapped = match rewrap {
             Ok(r) => r,
+            // The unit refused the receipt (and was replaced). The proof is blamed only if the
+            // miner's own check of the receipt agrees; a refusal of a receipt it verifies is the
+            // unit's failure, tried again once on the fresh unit.
             Err(e)
-                if attempts < 2
-                    && e.downcast_ref::<zkminer_prover::pq_unit::RewrapRefused>()
-                        .is_none() =>
+                if e.downcast_ref::<zkminer_prover::pq_unit::RewrapRefused>()
+                    .is_some() =>
             {
+                let own = own_check(&succinct, claim).await;
+                if own.is_ok() {
+                    page_unit_failed(job_id, "refused its Keccak stage");
+                    if attempts < 2 {
+                        continue;
+                    }
+                }
+                return Err(judged(e.context("the Keccak stage on the CPU unit"), &own));
+            }
+            Err(e) if attempts < 2 => {
                 tracing::warn!(
                     "{}: the Keccak stage failed ({}); running it again",
                     short(job_id),
@@ -764,17 +840,28 @@ pub(super) async fn keccak_stark_stage(
             Ok((_, Err(e))) => {
                 return Err(e.context("the Keccak seal failed the host's encoding check"))
             }
+            // What the unit made of the receipt fails the host check: the unit is suspect, and a
+            // fresh one runs the stage again.
             Err(e) if attempts < 2 => {
+                pool.pq_unit().retire();
                 tracing::warn!(
-                    "{}: the CPU unit's receipt failed the host check ({}); running the stage again",
+                    "{}: the CPU unit's receipt failed the host check ({}); running the stage again \
+                     on a fresh unit",
                     short(job_id),
                     zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
                 );
             }
             Err(e) => {
-                return Err(e
-                    .context(ReceiptDefect)
-                    .context("the CPU unit's receipt failed the host check twice"))
+                pool.pq_unit().retire();
+                let own = own_check(&succinct, claim).await;
+                if own.is_ok() {
+                    page_unit_failed(job_id, "twice answered with a receipt that fails the check");
+                }
+                return Err(judged(
+                    e.context(ReceiptDefect)
+                        .context("the CPU unit's receipt failed the host check twice"),
+                    &own,
+                ));
             }
         }
     };
@@ -887,6 +974,44 @@ mod tests {
         let upload =
             anyhow::anyhow!("the session's transaction reverted").context("the Keccak STARK stage");
         assert!(!is_receipt_defect(&upload));
+    }
+
+    /// A unit's refusal, or a receipt of the unit's failing the host check twice, is the proof's
+    /// defect only when the miner's own check of the GPU worker's receipt fails too; for a receipt
+    /// that check verifies it is the unit's, held against no card and no caller.
+    #[test]
+    fn a_unit_failure_on_a_receipt_the_miner_verified_is_not_the_proofs() {
+        let refused = || {
+            anyhow::Error::from(zkminer_prover::pq_unit::RewrapRefused(
+                "does not verify".into(),
+            ))
+            .context("the Keccak stage on the CPU unit")
+        };
+        let ours = judged(refused(), &Err(anyhow::anyhow!("does not decode")));
+        assert!(is_receipt_defect(&ours), "{ours:#}");
+        let theirs = judged(refused(), &Ok(()));
+        assert!(!is_receipt_defect(&theirs), "{theirs:#}");
+        assert!(
+            format!("{theirs:#}").contains("verified itself"),
+            "{theirs:#}"
+        );
+        let twice = || {
+            anyhow::anyhow!("the CPU unit's receipt proves claim 0x01")
+                .context(ReceiptDefect)
+                .context("the CPU unit's receipt failed the host check twice")
+        };
+        assert!(is_receipt_defect(&judged(
+            twice(),
+            &Err(anyhow::anyhow!("proves claim 0x02"))
+        )));
+        assert!(!is_receipt_defect(&judged(twice(), &Ok(()))));
+        // The miner's own check verifies nothing that is not a receipt of the claim.
+        assert!(succinct_verifies(b"mock succinct", B256::ZERO).is_err());
+        let big = succinct_verifies(&vec![0; MAX_SUCCINCT_BYTES + 1], B256::ZERO).unwrap_err();
+        assert!(
+            format!("{big:#}").contains("more than the CPU unit takes"),
+            "{big:#}"
+        );
     }
 
     /// A Rewrap may run at least 600 s once the unit works on it, and twice what the claim gate
