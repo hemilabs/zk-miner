@@ -2620,7 +2620,55 @@ fn prepare_low_dirs(local: &Path, home: &Path) -> Result<Vec<(&'static str, Path
     {
         lowdir::sweep_progress_files(base.join("tmp"));
     }
-    Ok(dirs)
+    // Named to the worker by letters in ASCII where the profile's path has others: the GPU runtimes
+    // and their compilers open these through the ANSI code page, in which `C:\Users\Женя` is
+    // `C:\Users\????`.
+    Ok(dirs
+        .into_iter()
+        .map(|(var, dir)| (var, ascii_name(&dir)))
+        .collect())
+}
+
+/// `dir`, by its short (8.3) name when its own has letters outside ASCII and the short one has
+/// none; as it is otherwise (a volume with short names turned off has none to give).
+fn ascii_name(dir: &Path) -> PathBuf {
+    if dir.as_os_str().to_str().is_some_and(str::is_ascii) {
+        return dir.to_path_buf();
+    }
+    match short_path_name(dir) {
+        Some(short) if short.as_os_str().to_str().is_some_and(str::is_ascii) => short,
+        _ => {
+            tracing::warn!(
+                "{} has letters outside ASCII and no short name without them: a GPU runtime may \
+                 not open it (turn short names on for its volume, `fsutil 8dot3name set`, or \
+                 give the profile a name in ASCII)",
+                dir.display()
+            );
+            dir.to_path_buf()
+        }
+    }
+}
+
+/// The short (8.3) name of the existing `path` (`GetShortPathNameW`), if it has one.
+fn short_path_name(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+    }
+    let long = wide(path.as_os_str());
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: a NUL-terminated path, and a buffer of the length given.
+        let n = unsafe { GetShortPathNameW(long.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        match n as usize {
+            0 => return None,
+            n if n < buf.len() => {
+                return Some(PathBuf::from(OsString::from_wide(&buf[..n])));
+            }
+            n => buf.resize(n, 0),
+        }
+    }
 }
 
 /// The access list of the Low directories for this user ([`lowdir::low_dir_dacl`]).
@@ -5708,6 +5756,31 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok, "mklink /J {}", link.display());
+    }
+
+    /// A directory named outside ASCII is handed to a worker by its short name where the volume
+    /// gives one in ASCII, and as it is otherwise.
+    #[test]
+    fn low_dirs_are_named_in_ascii_where_they_can_be() {
+        let root = std::env::temp_dir().join(format!("zkminer-ascii-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ascii = root.join("plain");
+        let named = root.join("Женя 王小明 long name");
+        std::fs::create_dir_all(&ascii).unwrap();
+        std::fs::create_dir_all(&named).unwrap();
+        assert_eq!(ascii_name(&ascii), ascii);
+        let short = ascii_name(&named);
+        match short_path_name(&named) {
+            // A volume with short names: the worker is given the ASCII one, which is the same
+            // directory.
+            Some(s) if s.to_str().is_some_and(str::is_ascii) => {
+                assert_eq!(short, s);
+                std::fs::write(short.join("probe"), b"x").unwrap();
+                assert!(named.join("probe").exists());
+            }
+            _ => assert_eq!(short, named),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A file and a junction planted where Low directories go are replaced by directories, the

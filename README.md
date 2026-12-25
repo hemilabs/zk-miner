@@ -35,7 +35,10 @@ page and with long paths. Windows 10 version 1903 and later honour the first: th
 the zkVMs' native code then read a path with letters outside ASCII (a profile such as
 `C:\Users\José`) as it is written. On an older Windows such a profile stops every RISC Zero
 Groth16 wrap, so RISC Zero declines its warm-up, naming the path, and claims nothing;
-`zkminer doctor`'s "code page" line says so too. Long paths
+`zkminer doctor`'s "code page" line says so too. The temporary and cache directories a
+Low-integrity worker is given (below `%LOCALAPPDATA%\zkminer\worker`) are named to it by their
+short (8.3) name in such a profile, where the volume has short names, as a GPU runtime's own
+compiler may not honour the code page. Long paths
 (260 characters or more, as a configured `[retention] segment_dir` or store root can be) work only
 where an administrator has turned on Windows' `LongPathsEnabled` policy (the DWORD
 `LongPathsEnabled = 1` under `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, then a restart).
