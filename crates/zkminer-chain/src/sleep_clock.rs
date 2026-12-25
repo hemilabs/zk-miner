@@ -118,9 +118,32 @@ mod tests {
                         continue;
                     }
                     let text = std::fs::read_to_string(&path).unwrap();
-                    // The tests at a file's end are not the miner's.
-                    let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or("");
-                    let lines: Vec<&str> = code.lines().collect();
+                    // Test modules (wherever they sit in a file) are not the miner's: their
+                    // lines are left out, by brace depth from `#[cfg(test)]` + `mod ... {`.
+                    let all: Vec<&str> = text.lines().collect();
+                    let mut lines: Vec<&str> = Vec::with_capacity(all.len());
+                    let mut skip_depth: Option<i64> = None;
+                    for (j, line) in all.iter().enumerate() {
+                        if let Some(depth) = skip_depth.as_mut() {
+                            *depth += line.matches('{').count() as i64;
+                            *depth -= line.matches('}').count() as i64;
+                            if *depth <= 0 {
+                                skip_depth = None;
+                            }
+                            lines.push("");
+                            continue;
+                        }
+                        let opens_test_mod = j > 0
+                            && all[j - 1].trim() == "#[cfg(test)]"
+                            && line.trim_start().starts_with("mod ")
+                            && line.trim_end().ends_with('{');
+                        if opens_test_mod {
+                            skip_depth = Some(1);
+                            lines.push("");
+                            continue;
+                        }
+                        lines.push(line);
+                    }
                     for (i, line) in lines.iter().enumerate() {
                         let creates = line.contains("tokio::time::interval(")
                             || line.contains("tokio::time::interval_at(")
