@@ -2115,8 +2115,9 @@ fn apply_device_toggles(
 }
 
 /// A WARN for each dangerous override set in this process's environment
-/// (`zkminer_config::env::DANGEROUS_OVERRIDES`): each turns off a check that protects the stake or
-/// the host, and should not outlive the reason it was set.
+/// (`zkminer_config::env::DANGEROUS_OVERRIDES`), and for each variable set to a value that lifts a
+/// limit (`LIFTED_LIMITS`): each turns off a check or a bound that protects the stake, the host or
+/// the key, and should not outlive the reason it was set.
 fn warn_dangerous_overrides() {
     for o in zkminer_config::env::active_dangerous_overrides() {
         let whose = if o.in_worker {
@@ -2128,6 +2129,18 @@ fn warn_dangerous_overrides() {
             "{}{whose} is set: {} is OFF. Unset it once you no longer need it",
             o.name,
             o.disables
+        );
+    }
+    for (l, value) in zkminer_config::env::active_lifted_limits() {
+        let whose = if l.in_worker {
+            " (passed to the prover workers)"
+        } else {
+            ""
+        };
+        tracing::warn!(
+            "{}={value:?}{whose} is set: {} is LIFTED. Unset it once you no longer need it",
+            l.name,
+            l.limit
         );
     }
 }

@@ -69,9 +69,10 @@ pub(crate) const DEFAULT_STAKE_FRACTION: f64 = 0.5;
 /// The config key naming the stake-wide share, for log lines.
 pub(crate) const STAKE_FRACTION_KEY: &str = "[prover] max_locked_stake_fraction";
 
-/// The share `raw` (the variable's value) names: unset is the default; a finite number from 0 up is
+/// The share `raw` (the variable's value) names: unset is the default; a number from 0 to 1 is
 /// itself; anything else is `Err` with the text, and the caller falls back to the default after
-/// saying so.
+/// saying so. Above 1 is refused as the config's `max_locked_stake_fraction` is: `5` meant as 5%
+/// would be a cap of five times the stake, which no job reaches, so the cap would be off unsaid.
 pub(crate) fn parse_fraction(raw: Option<&str>) -> Result<f64, String> {
     let Some(raw) = raw else {
         return Ok(DEFAULT_FRACTION);
@@ -79,7 +80,7 @@ pub(crate) fn parse_fraction(raw: Option<&str>) -> Result<f64, String> {
     raw.trim()
         .parse::<f64>()
         .ok()
-        .filter(|f| f.is_finite() && *f >= 0.0)
+        .filter(|f| (0.0..=1.0).contains(f))
         .ok_or_else(|| raw.to_string())
 }
 
@@ -212,8 +213,9 @@ fn fraction() -> f64 {
             Ok(f) => f,
             Err(raw) => {
                 tracing::warn!(
-                    "{FRACTION_ENV}={raw:?} is not a number from 0 up: one job may lock at most {:.0}% \
-                     of the stake (the default)",
+                    "{FRACTION_ENV}={raw:?} is not a fraction of the stake from 0 to 1 (0.05 for 5%; \
+                     0 turns the cap off): ignored, so one job may lock at most {:.0}% of the stake \
+                     (the default)",
                     DEFAULT_FRACTION * 100.0
                 );
                 DEFAULT_FRACTION
@@ -1214,7 +1216,8 @@ mod tests {
         assert_eq!(parse_fraction(Some(" 1 ")), Ok(1.0));
         assert_eq!(parse_fraction(Some("0")), Ok(0.0));
         // Unreadable: refused, with the text, for the caller's warning.
-        for bad in ["", "half", "-0.5", "NaN", "inf", "50%"] {
+        // Above 1 too: `5` meant as 5% would be a cap no job reaches.
+        for bad in ["", "half", "-0.5", "NaN", "inf", "50%", "5", "1.01", "100"] {
             assert_eq!(parse_fraction(Some(bad)), Err(bad.to_string()), "{bad:?}");
         }
     }

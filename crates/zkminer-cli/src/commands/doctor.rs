@@ -2477,12 +2477,13 @@ const SYSMEM_BEHAVIOUR: &str = "not readable here (the NVIDIA driver hides its C
 /// Each dangerous override set in the environment (`zkminer_config::env::DANGEROUS_OVERRIDES`), as
 /// a warning naming what it turns off; one passing line when none is.
 fn dangerous_overrides_check(report: &mut Report, get: impl Fn(&str) -> Option<String>) {
-    let active = zkminer_config::env::active_dangerous_overrides_with(get);
-    if active.is_empty() {
+    let active = zkminer_config::env::active_dangerous_overrides_with(&get);
+    let lifted = zkminer_config::env::active_lifted_limits_with(&get);
+    if active.is_empty() && lifted.is_empty() {
         report.say(
             Level::Pass,
             "overrides",
-            "no dangerous override is set (README: Dangerous overrides)",
+            "no dangerous override is set and no limit is lifted (README: Dangerous overrides)",
         );
     }
     for o in active {
@@ -2490,6 +2491,13 @@ fn dangerous_overrides_check(report: &mut Report, get: impl Fn(&str) -> Option<S
             Level::Warn,
             "override",
             format!("{} is set: {} is OFF", o.name, o.disables),
+        );
+    }
+    for (l, value) in lifted {
+        report.say(
+            Level::Warn,
+            "override",
+            format!("{}={value:?} is set: {} is LIFTED", l.name, l.limit),
         );
     }
 }
@@ -2651,6 +2659,20 @@ mod tests {
         let mut report = Report::default();
         dangerous_overrides_check(&mut report, |_| None);
         assert_eq!((report.warnings, report.lines[0].0), (0, Level::Pass));
+        // A variable that lifts a limit at its lifting value is named too; a value that keeps
+        // the limit is not.
+        let mut report = Report::default();
+        dangerous_overrides_check(&mut report, |n| match n {
+            "ZKMINER_MIN_AVAILABLE_VRAM_MB" => Some("0".to_string()),
+            "ZKMINER_CRASH_DUMP" => Some("1".to_string()),
+            "ZKMINER_ELF_CACHE_MAX_BYTES" => Some("1000".to_string()),
+            _ => None,
+        });
+        assert_eq!(report.warnings, 2, "{:?}", report.lines);
+        assert!(report.lines.iter().any(|l| l.2.contains("ZKMINER_MIN_AVAILABLE_VRAM_MB=\"0\"")
+            && l.2.contains("spilling")));
+        assert!(report.lines.iter().any(|l| l.2.contains("ZKMINER_CRASH_DUMP")
+            && l.2.contains("signing key")));
     }
 
     /// The workers' copy of the flag rules and of their overrides' table (they do not depend on
