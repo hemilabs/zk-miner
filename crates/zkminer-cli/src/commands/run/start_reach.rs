@@ -483,4 +483,54 @@ mod tests {
             .expect("the refused account's hold too");
         assert!(lock < connect);
     }
+
+    /// The provers' one-time set-up (downloads, kernel builds: an hour per attempt, nothing
+    /// bounding their sum) is waited for on the splash only on the dashboard with nothing on
+    /// record. With a lock in the journal, an entry that did not parse, or a journal that could not
+    /// be read, the start goes straight on to the brain (recovery, fulfils, releases), the set-up
+    /// runs in the background as it does headless, holding back only new claims of its backend,
+    /// and the start-up problems are logged rather than paused on.
+    #[test]
+    fn locks_on_record_never_wait_for_the_provers_set_up() {
+        use crate::commands::run::{locks_on_record, setup_on_splash};
+        let empty = JobJournal::default();
+        assert!(setup_on_splash(false, &empty, false));
+        assert!(
+            !setup_on_splash(true, &empty, false),
+            "headless never waits"
+        );
+        assert!(!setup_on_splash(
+            false,
+            &journal(&[(1, NOW + 3_600, 0)]),
+            false
+        ));
+        assert!(
+            !setup_on_splash(false, &empty, true),
+            "an unreadable journal"
+        );
+        let mut unparsed = JobJournal::default();
+        unparsed
+            .unparsed
+            .insert("0xdead".into(), serde_json::json!({"x": 1}));
+        assert!(!setup_on_splash(false, &unparsed, false));
+        assert!(locks_on_record(&unparsed, false) && !locks_on_record(&empty, false));
+        // `run` asks it at the splash's set-up; the background warm-up follows in every case, and
+        // the brain is spawned after both.
+        let run = include_str!("../run.rs");
+        let start = &run[run.find("\npub async fn run(").unwrap()..];
+        let start = &start[..start.find("\n}\n").unwrap()];
+        let ask = start
+            .find("if setup_on_splash(headless, &loaded_journal, held_locks_only()) {")
+            .expect("the splash's set-up asks");
+        let setup = start
+            .find("zkminer_tui::splash::run_setup(&status, &backends)")
+            .unwrap();
+        let background = start.find("spawn_sp1_warmup();").unwrap();
+        let brain = start
+            .find("let brain_handle = tokio::spawn(async move {")
+            .unwrap();
+        assert!(ask < setup && setup < background && background < brain);
+        assert_eq!(start.matches("run_setup(").count(), 1);
+        assert!(start.contains("let pause = !locks_on_record(&loaded_journal, held_locks_only());"));
+    }
 }

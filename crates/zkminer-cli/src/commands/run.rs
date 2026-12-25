@@ -5548,8 +5548,11 @@ pub async fn run(
     // GPU, and a watch-only run proves nothing.
     if !watch_only() {
         // On the splash, where a first run's downloads can be watched; headless, the background
-        // warm-up below does it while mining starts. It also retries what fails here.
-        if !headless {
+        // warm-up below does it while mining starts. It also retries what fails here. Not with
+        // locks on record: the set-up can take as long as its downloads and kernel builds, and
+        // until the brain starts nothing proves, fulfils or releases them (a lock kept by a
+        // keep-locks stop has ten minutes' allowance for the restart).
+        if setup_on_splash(headless, &loaded_journal, held_locks_only()) {
             let status = splash.status_line();
             let backends = [
                 zkminer_prover_protocol::BACKEND_SP1,
@@ -5565,11 +5568,17 @@ pub async fn run(
         spawn_sp1_warmup();
     }
 
-    // Long enough to read: once the TUI opens the splash is gone.
+    // Long enough to read: once the TUI opens the splash is gone. Not with locks on record, which
+    // wait for nothing: then each is logged instead.
     if !headless {
+        let pause = !locks_on_record(&loaded_journal, held_locks_only());
         for problem in &startup_problems {
             splash.status(format!("Problem: {problem}"));
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            if pause {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            } else {
+                tracing::warn!("start-up problem: {problem}");
+            }
         }
     }
     splash.status(format!("Reading GPU details (found {found})"));
@@ -9803,6 +9812,22 @@ async fn operator_disabled_slots(state: &zkminer_tui::state::SharedState) -> Vec
 /// backend, only a card in `cards` for risc0.
 fn risc0_job_device(backend: &str, cards: &[Risc0Card], device: &str) -> bool {
     backend != zkminer_prover_protocol::BACKEND_RISC0 || cards.iter().any(|c| c.device == device)
+}
+
+/// Whether the journal read at the start holds anything a lock may hang on: an entry, parsed or not,
+/// or (`held_locks_only`) a journal that could not be read, whose locks are unknown.
+fn locks_on_record(journal: &JobJournal, held_locks_only: bool) -> bool {
+    held_locks_only || !journal.entries.is_empty() || !journal.unparsed.is_empty()
+}
+
+/// Whether a start waits on the splash for the provers' one-time set-up (downloads, kernel builds)
+/// before the brain starts: only on the dashboard (headless, it runs in the background from the
+/// start), and never with locks on record ([`locks_on_record`]). Each attempt is bounded by an hour
+/// and nothing bounds their sum, while the locks wait for the brain to drive them; in the
+/// background ([`spawn_sp1_warmup`]) it holds back only new claims of the backend, and a proof that
+/// needs it waits for it within its own deadline.
+fn setup_on_splash(headless: bool, journal: &JobJournal, held_locks_only: bool) -> bool {
+    !headless && !locks_on_record(journal, held_locks_only)
 }
 
 /// Warms SP1 and risc0 up in the background, each until it succeeds (see `WorkerPool::warm_up`), so
