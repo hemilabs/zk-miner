@@ -92,6 +92,62 @@ pub(crate) fn last_good_path() -> PathBuf {
     zkminer_home().join("last-good-config.toml")
 }
 
+/// `~/.zkminer/miner.lock.config`: the config file the running miner was started with, beside its
+/// lock, for `zkminer stop --keep-locks` to judge the config the next start will read.
+fn running_config_record() -> PathBuf {
+    zkminer_home().join("miner.lock.config")
+}
+
+/// Recorded at the start of `run`, once it holds the instance lock: the config file it was started
+/// with (`config_path`, made absolute; the default file when `None`).
+pub(crate) fn record_running_config(config_path: Option<&Path>) {
+    let path = match config_path {
+        Some(p) => std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()),
+        None => ZkMinerConfig::default_path(),
+    };
+    let _ = std::fs::write(running_config_record(), path.to_string_lossy().as_bytes());
+}
+
+/// The config the running miner was started with, as it recorded it.
+fn running_config() -> Option<PathBuf> {
+    std::fs::read_to_string(running_config_record())
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// The config the next start of the running miner reads, for a keep-locks pre-flight given
+/// `given` (`-c`): that one, else the one the running miner recorded (`None`: the default).
+pub(crate) fn next_start_config(given: Option<&Path>) -> Option<PathBuf> {
+    judged_config(given, running_config()).0
+}
+
+/// Which config the keep-locks pre-flight judges: the one given to `stop` (`given`), else the one
+/// the running miner was started with (`running`), else the default; and a note when `given`
+/// differs from the running miner's.
+fn judged_config(
+    given: Option<&Path>,
+    running: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<String>) {
+    match (given, running) {
+        (Some(g), Some(r)) => {
+            let same = std::path::absolute(g).is_ok_and(|g| g == r);
+            let note = (!same).then(|| {
+                format!(
+                    "the running miner was started with --config {}, not {}: its next start reads \
+                     that one (pass the miner's --config to judge it)",
+                    r.display(),
+                    g.display()
+                )
+            });
+            (Some(g.to_path_buf()), note)
+        }
+        (Some(g), None) => (Some(g.to_path_buf()), None),
+        (None, Some(r)) if r == ZkMinerConfig::default_path() => (None, None),
+        (None, running) => (running, None),
+    }
+}
+
 /// The config at `path` (`None`: the default), as `run` loads and checks it.
 fn load_checked(path: Option<&Path>) -> Result<ZkMinerConfig> {
     let config = ZkMinerConfig::load_for(path, zkminer_config::ConfigUse::Chain)?;
@@ -369,6 +425,13 @@ pub(crate) fn keep_locks_preflight(config_path: Option<&Path>) -> Result<Option<
     if !locks.any() {
         return Ok(None);
     }
+    // The running miner's config, unless another is named: a service started with --config.
+    let (judged, note) = judged_config(config_path, running_config());
+    let config_path = judged.as_deref();
+    let with_note = |text: String| match &note {
+        Some(n) => format!("{text} ({n})"),
+        None => text,
+    };
     let (config, warning) = match next_start(config_path, &locks) {
         NextStart::Good(config, _, ignored) => (
             config,
@@ -381,8 +444,9 @@ pub(crate) fn keep_locks_preflight(config_path: Option<&Path>) -> Result<Option<
                     .to_string(),
             ),
         ),
-        NextStart::Refused(e) => return Err(format!("{e:#}")),
+        NextStart::Refused(e) => return Err(with_note(format!("{e:#}"))),
     };
+    let warning = warning.or_else(|| note.clone());
     // A config or key file another account could replace: the next start holds the locks on what
     // of it may be trusted, or ends (`replaceable_config_held`, as `run` decides it). The folders
     // the workers write are asked by `worker_folders::keep_locks_preflight`.
@@ -403,7 +467,7 @@ pub(crate) fn keep_locks_preflight(config_path: Option<&Path>) -> Result<Option<
                 super::load_trusted_last_good,
                 |c| super::held_key_usable(c, prover),
             ) {
-                Err(text) => return Err(text),
+                Err(text) => return Err(with_note(text)),
                 Ok((_, page)) => Some(page.trim_start_matches("PAGE: ").to_string()),
             }
         }
@@ -642,6 +706,32 @@ mod tests {
             NextStart::Refused(_)
         ));
         let _ = good;
+    }
+
+    /// The keep-locks pre-flight judges the config the running miner was started with, unless
+    /// another is named, and says when the one named is not the miner's.
+    #[test]
+    fn the_keep_locks_preflight_judges_the_running_miners_config() {
+        let default = ZkMinerConfig::default_path();
+        let etc = std::path::absolute(Path::new("etc-zkminer/config.toml")).unwrap();
+        assert_eq!(judged_config(None, None), (None, None));
+        assert_eq!(judged_config(None, Some(default.clone())), (None, None));
+        assert_eq!(
+            judged_config(None, Some(etc.clone())),
+            (Some(etc.clone()), None)
+        );
+        let (judged, note) = judged_config(Some(Path::new("other.toml")), Some(etc.clone()));
+        assert_eq!(judged.as_deref(), Some(Path::new("other.toml")));
+        assert!(note.unwrap().contains("started with --config"));
+        assert_eq!(judged_config(Some(&etc), Some(etc.clone())).1, None);
+        // `run` records it once it holds the lock.
+        let run = include_str!("../run.rs");
+        let start = &run[run.find("\npub async fn run(").unwrap()..];
+        let lock = start.find("hold_instance_lock(\"miner\")?;").unwrap();
+        let record = start
+            .find("start_config::record_running_config(config_path);")
+            .unwrap();
+        assert!(lock < record);
     }
 
     /// Each cause of a held-locks-only run has its own claim-hold text, and the start's wait for

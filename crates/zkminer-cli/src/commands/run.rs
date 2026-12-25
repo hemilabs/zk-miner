@@ -6705,6 +6705,8 @@ pub async fn run(
     }
     if watch.is_none() {
         hold_instance_lock("miner")?;
+        // Which config this miner runs on, for `zkminer stop --keep-locks` (`start_config`).
+        start_config::record_running_config(config_path);
         // Another miner of this user (another user's may well have its own key): a warning, as
         // it may use another key of ours too.
         let others = super::signer_guard::other_running_miners_of_this_user();

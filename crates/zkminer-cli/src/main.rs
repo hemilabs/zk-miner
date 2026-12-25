@@ -1129,7 +1129,9 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             // the workers write; say now, while the drain is still a choice.
             #[cfg(windows)]
             if mode == StopMode::KeepLocks {
-                commands::run::worker_folders::keep_locks_preflight(config_path)
+                // The running miner's config, unless `-c` names another (`start_config`).
+                let judged = commands::run::start_config::next_start_config(config_path);
+                commands::run::worker_folders::keep_locks_preflight(judged.as_deref())
                     .map_err(|why| anyhow::anyhow!("{why}"))?;
             }
             commands::stop::run(mode, wait, timeout, config_path)

@@ -461,13 +461,18 @@ pub(crate) fn miner_secrets(
         config.chain.ws_url.as_deref(),
         config.artifacts.rpc_url.as_deref(),
     ];
-    if let Some(file) = &config.source {
-        if urls.into_iter().flatten().any(reach::url_carries_key) {
+    if urls.into_iter().flatten().any(reach::url_carries_key) {
+        if let Some(file) = &config.source {
             named.push((
                 file.clone(),
                 "the config, whose URLs carry a provider's key",
             ));
         }
+        // Its copy as the last config that started (`start_config`), in `~/.zkminer`.
+        named.push((
+            super::start_config::last_good_path(),
+            "the last config that started (a copy of the config), whose URLs carry a provider's key",
+        ));
     }
     if let Some(home) = dirs::home_dir() {
         named.push((home.join(".zkminer").join(".env"), "the miner's .env file"));
