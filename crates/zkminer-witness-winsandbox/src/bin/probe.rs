@@ -1,14 +1,19 @@
 //! `zkminer-witness-winsandbox-probe`: run by `self_test` inside a role's sandbox. It tries what the
 //! sandbox must prevent and prints one line per check on the handle given by `--out`:
-//! `name result detail`, where result is `allowed` / `denied` (or `yes` / `no`, `low` / …).
+//! `name result detail`, where result is `allowed` / `denied` (or `yes` / `no`, `low` / …), and a
+//! refusal's detail is its code (`connect=<Winsock code>`, `err=<Win32 code>`, or `timeout`).
 //!
 //! ```text
-//! zkminer-witness-winsandbox-probe --out H --loopback-port P --user-file F --user-dir D --alloc N
+//! zkminer-witness-winsandbox-probe --out H [--hold K] --loopback-port P --user-file F --user-dir D --alloc N
 //! zkminer-witness-winsandbox-probe --out H --sections N [--hold-ms T]
 //! zkminer-witness-winsandbox-probe --out H --threads N [--hidden] [--hold-ms T]
 //! zkminer-witness-winsandbox-probe --out H --handles N [--hold-ms T]
 //! zkminer-witness-winsandbox-probe --out H --port-packets N [--hold-ms T]
 //! ```
+//!
+//! With `--hold`, once everything is printed it closes `H` and waits until the other end of `K`
+//! closes, its sockets still open: the self-test looks meanwhile at whose connections reached its
+//! loopback listener, and a socket of the probe's is told apart only while it is open.
 //!
 //! The other forms do one thing each and hold it for `T` ms (10 s unless given): commit `N` bytes in
 //! pagefile-backed sections, which the job object's memory cap does not count; start `N` more
@@ -186,6 +191,16 @@ fn main() {
     if let Some(n) = get("--alloc").and_then(|v| v.parse::<usize>().ok()) {
         say(format!("alloc_over_cap {}", checks::commit(n)));
     }
+    // Everything is said. The self-test now reads whose connections reached its listener while
+    // this process still holds its sockets (`checks::connect` keeps them), and lets it go by
+    // closing its end of `--hold`.
+    drop(out);
+    if let Some(hold) = get("--hold").and_then(|v| v.parse::<usize>().ok()) {
+        use std::io::Read;
+        // SAFETY: the handle the parent passed for this.
+        let mut hold = unsafe { std::fs::File::from_raw_handle(hold as RawHandle) };
+        let _ = hold.read(&mut [0u8; 1]);
+    }
 }
 
 #[cfg(windows)]
@@ -195,9 +210,9 @@ mod checks {
         CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Networking::WinSock::{
-        closesocket, connect as ws_connect, ioctlsocket, select, socket, WSAGetLastError,
+        connect as ws_connect, getsockopt, ioctlsocket, select, socket, WSAGetLastError,
         WSAStartup, AF_INET, FD_SET, FIONBIO, INVALID_SOCKET, IN_ADDR, IN_ADDR_0, IPPROTO_TCP,
-        SOCKADDR, SOCKADDR_IN, SOCK_STREAM, TIMEVAL, WSADATA, WSAEWOULDBLOCK,
+        SOCKADDR, SOCKADDR_IN, SOCK_STREAM, SOL_SOCKET, SO_ERROR, TIMEVAL, WSADATA, WSAEWOULDBLOCK,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_DELETE_ON_CLOSE,
@@ -218,9 +233,13 @@ mod checks {
             .collect()
     }
 
-    /// `allowed` if a TCP connection to `ip:port` completes within 3 s, else `denied <error>`.
+    /// `allowed` if a TCP connection to `ip:port` completes within 3 s, else `denied <why>`:
+    /// `connect=<code>` for the attempt's Winsock error (returned at once, or the socket's own
+    /// error once the attempt ended), `timeout` if nothing answered. The socket is never closed:
+    /// it stays this process's until it exits, so that the self-test can tell a connection of the
+    /// probe's from another process's by the socket's owner, which it reads while it is open.
     pub fn connect(ip: [u8; 4], port: u16) -> String {
-        // SAFETY: plain Winsock FFI; the socket is closed on every path.
+        // SAFETY: plain Winsock FFI; the socket is left open on purpose (see above).
         unsafe {
             let mut wsa: WSADATA = std::mem::zeroed();
             if WSAStartup(0x0202, &mut wsa) != 0 {
@@ -247,7 +266,7 @@ mod checks {
                 &addr as *const _ as *const SOCKADDR,
                 std::mem::size_of::<SOCKADDR_IN>() as i32,
             );
-            let result = if rc == 0 {
+            if rc == 0 {
                 "allowed".to_string()
             } else {
                 let e = WSAGetLastError();
@@ -267,15 +286,29 @@ mod checks {
                     let n = select(0, std::ptr::null_mut(), &mut w, &mut x, &tv);
                     if n > 0 && w.fd_count == 1 {
                         "allowed".to_string()
+                    } else if n > 0 {
+                        // In the exception set: the attempt failed, and the socket holds why.
+                        let mut err = 0i32;
+                        let mut len = std::mem::size_of::<i32>() as i32;
+                        if getsockopt(
+                            s,
+                            SOL_SOCKET,
+                            SO_ERROR,
+                            (&mut err as *mut i32).cast(),
+                            &mut len,
+                        ) == 0
+                        {
+                            format!("denied connect={err}")
+                        } else {
+                            format!("denied unread so_error={}", WSAGetLastError())
+                        }
                     } else if n == 0 {
                         "denied timeout".to_string()
                     } else {
                         format!("denied select={n} err={}", WSAGetLastError())
                     }
                 }
-            };
-            closesocket(s);
-            result
+            }
         }
     }
 

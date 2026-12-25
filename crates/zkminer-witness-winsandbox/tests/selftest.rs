@@ -158,6 +158,129 @@ fn a_secret_every_appcontainer_may_read_fails_the_self_test() {
     assert!(still.is_empty(), "{still:#?}");
 }
 
+/// The loopback TCP listeners this process holds, by port (`GetExtendedTcpTable`, the table every
+/// local process may read, with each socket's owning pid).
+fn own_loopback_listeners() -> Vec<u16> {
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetExtendedTcpTable(
+            table: *mut std::ffi::c_void,
+            size: *mut u32,
+            order: i32,
+            family: u32,
+            class: i32,
+            reserved: u32,
+        ) -> u32;
+    }
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_LISTENER: i32 = 3;
+    let mut buf = vec![0u32; 4096];
+    let mut size = (buf.len() * 4) as u32;
+    // SAFETY: the buffer and its size are this call's own.
+    let rc = unsafe {
+        GetExtendedTcpTable(
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if rc != 0 {
+        return Vec::new();
+    }
+    let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+    let (&n, rows) = buf.split_first().unwrap();
+    rows.chunks_exact(6)
+        .take(n as usize)
+        .filter(|r| r[5] == std::process::id() && r[1] == loopback)
+        .map(|r| u16::from_be(r[2] as u16))
+        .collect()
+}
+
+/// A connection another local process makes to the self-test's loopback listener (any process may
+/// reach a loopback port: a Low-integrity worker, another account) is not held against the
+/// sandbox; only one from the probe's own socket would be. A stranger here connects to each such
+/// listener of this process as soon as it appears, three times: a connection it holds, one it
+/// closes at once and one it resets at once (`SO_LINGER` 0).
+#[test]
+fn a_strangers_connection_to_the_loopback_listener_does_not_fail_the_self_test() {
+    use std::os::windows::io::AsRawSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, LINGER, SOL_SOCKET, SO_LINGER};
+
+    let probe = Path::new(env!("CARGO_BIN_EXE_zkminer-witness-winsandbox-probe"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stranger = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut hit = std::collections::HashSet::new();
+            let mut held = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                for port in own_loopback_listeners() {
+                    if !hit.insert(port) {
+                        continue;
+                    }
+                    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                    let timeout = std::time::Duration::from_secs(1);
+                    if let Ok(s) = std::net::TcpStream::connect_timeout(&addr, timeout) {
+                        held.push(s);
+                    }
+                    drop(std::net::TcpStream::connect_timeout(&addr, timeout));
+                    if let Ok(s) = std::net::TcpStream::connect_timeout(&addr, timeout) {
+                        let linger = LINGER {
+                            l_onoff: 1,
+                            l_linger: 0,
+                        };
+                        // SAFETY: a socket this thread owns; the option is a LINGER.
+                        unsafe {
+                            setsockopt(
+                                s.as_raw_socket() as usize,
+                                SOL_SOCKET,
+                                SO_LINGER,
+                                (&linger as *const LINGER).cast(),
+                                std::mem::size_of::<LINGER>() as i32,
+                            )
+                        };
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            hit.len()
+        })
+    };
+    let report =
+        zkminer_witness_winsandbox::self_test_role(Role::BuilderRunner, probe, &Secrets::default())
+            .expect("the self-test ran");
+    stop.store(true, Ordering::SeqCst);
+    let listeners_hit = stranger.join().unwrap();
+    for c in &report.checks {
+        println!(
+            "{:<28} {:<5} {}",
+            c.name,
+            if c.ok { "ok" } else { "FAIL" },
+            c.observed
+        );
+    }
+    assert!(
+        listeners_hit > 0,
+        "the stranger found no listener to connect to"
+    );
+    assert!(report.passed(), "{:#?}", report.failures());
+    let listener = report
+        .checks
+        .iter()
+        .find(|c| c.name == "loopback_listener_untouched")
+        .unwrap();
+    assert!(
+        listener.observed.contains("another local process"),
+        "{}",
+        listener.observed
+    );
+}
+
 /// A sandboxed process and its thread are created with a descriptor no Low-integrity process can
 /// open (a Medium label, no read, write or execute up): with the creator's default, a Low GPU
 /// worker of the same user could open it, inject code, and forge what it reports.

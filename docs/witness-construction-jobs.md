@@ -1318,6 +1318,16 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
   startup and hourly, like §10.3's, and any failure keeps or switches serving off
   (`PAGE: WITNESS-DISABLED`). `zkminer witness self-test` runs both by hand, and `zkminer doctor`
   runs the sandbox part (its "witness sandbox" line fails only when `[witness] enabled` is set).
+  A refusal passes only with the sandbox's own code: `WSAEACCES` (10013) for the internet (a
+  host that cannot reach the address, which times out or has no route, does not pass it), a
+  timeout or 10013 for loopback, `ERROR_ACCESS_DENIED` (5) for the user's file and directory,
+  `ERROR_CHILD_PROCESS_BLOCKED` (367, the child-process policy's; the job's process limit would
+  answer 1816) and `ERROR_COMMITMENT_LIMIT` (1455). The loopback listener is a port every local
+  process can reach (a Low-integrity worker, another account), so a connection to it counts
+  against the sandbox only when it comes from the probe's own socket, by the socket's owner in
+  the system's TCP table (the probe holds its sockets open until the miner has looked); one from
+  another process is noted ("… from another local process … were not counted") and the role's
+  probe runs again with a fresh listener, up to 3 times.
 - `zkminer artifact publish` takes `--password-file <path>` (the file's first line) where Linux has
   `--password-fd`; the file is left in place.
 
