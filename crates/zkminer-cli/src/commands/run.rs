@@ -13512,7 +13512,9 @@ async fn miner_brain(
         if !pages.is_empty() {
             let mut s = state.write().await;
             for (at, msg) in pages {
-                let msg = zkminer_chain::programs::sanitize_log(&msg);
+                // URLs cut to their host as in `pages.log`: a page may quote an RPC error, whose
+                // URL carries the provider's key, and the banner is what a screenshot shows.
+                let msg = zkminer_chain::programs::clean_error_text(&msg);
                 s.note_active_page(at, msg.clone());
                 let now = std::time::Instant::now();
                 if pages_shown

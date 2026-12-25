@@ -2254,17 +2254,29 @@ impl MinerState {
     pub fn add_log_logged(&mut self, level: LogLevel, message: impl Into<String>) {
         let mut message = message.into();
         // The dashboard draws a line's characters as they are: a control character (an ESC
-        // sequence in an RPC's error text) would reach the terminal. Callers clean such text; this
-        // is the backstop.
-        if message.chars().any(char::is_control) {
+        // sequence in an RPC's error text) would reach the terminal, and a bidi control or an
+        // invisible character would change what the line seems to say. Callers clean such text;
+        // this is the backstop.
+        if message
+            .chars()
+            .any(|c| c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c))
+        {
             message = message
                 .chars()
                 .filter_map(|c| match c {
                     '\n' | '\r' | '\t' => Some(' '),
-                    c if c.is_control() => None,
+                    c if c.is_control() || zkminer_chain::programs::is_log_unsafe_format(c) => {
+                        None
+                    }
                     c => Some(c),
                 })
                 .collect();
+        }
+        // Every URL cut to its scheme and host, as in the log file: an RPC client's error quotes
+        // the request URL, and the operator's RPC URL carries the provider's key; a screenshot of
+        // the dashboard is what an operator shares for help.
+        if message.contains("://") {
+            message = zkminer_chain::programs::redact_urls(&message);
         }
         self.activity_log.push_back(ActivityEntry {
             timestamp: chrono::Utc::now(),
@@ -2359,6 +2371,26 @@ mod activity_log_tests {
                 (tracing::Level::INFO, "done".to_string()),
             ]
         );
+    }
+
+    /// The activity log keeps no RPC key: a monitor or claim error quoting the request URL (with
+    /// a key in the path, the query or the userinfo) shows the scheme and host only, and no bidi
+    /// control reorders the line.
+    #[test]
+    fn the_activity_log_cuts_urls_to_their_host() {
+        let mut s = MinerState::default();
+        s.add_log_logged(
+            LogLevel::Error,
+            "Monitor: Failed to get logs 1..=2: error sending request for url \
+             (https://u:p@rpc.example.org/v2/SECRETKEY?k=K2) \u{202e}x",
+        );
+        let shown = &s.activity_log.back().unwrap().message;
+        assert!(
+            !shown.contains("SECRETKEY") && !shown.contains("K2") && !shown.contains("u:p"),
+            "{shown}"
+        );
+        assert!(shown.contains("(https://rpc.example.org/…)"), "{shown}");
+        assert!(!shown.contains('\u{202e}'), "{shown:?}");
     }
 }
 
