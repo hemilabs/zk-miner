@@ -661,12 +661,7 @@ where
     }
 }
 
-/// Where a job's seal, its encoding and the signed session transactions are kept.
-pub(super) fn job_dir(job_id: B256) -> Option<PathBuf> {
-    seals_root().map(|r| r.join(format!("{job_id:x}")))
-}
-
-/// Where every job's seal and session records are kept.
+/// Where every job's seal and session records are kept (each job's in `<root>/<jobId>`).
 fn seals_root() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".zkminer").join("pq-seals"))
 }
@@ -683,6 +678,35 @@ fn claim_index_entry(root: &std::path::Path, claim: B256, job: B256) -> (PathBuf
     (claim_index(root, claim), format!("{job:x}").into_bytes())
 }
 
+/// What a restart resumes `job`'s session from, under the seals' `root`: in the job's directory
+/// the seal (`words`) and its journal's digest, for the hybrid its Groth16 seal, which the caller checked;
+/// then the claim index. A single-leg job's `groth16_seal` is not written: on the inline path it
+/// is the worker's own and unchecked (an honest worker returns none), and nothing on disk may
+/// pass for a checked seal.
+fn resume_files(
+    root: &std::path::Path,
+    ps: ProofSystem,
+    job: B256,
+    claim: B256,
+    words: &[u32],
+    journal: &[u8],
+    groth16_seal: &[u8],
+) -> Vec<(PathBuf, Vec<u8>)> {
+    let dir = root.join(format!("{job:x}"));
+    let mut files = vec![
+        (
+            dir.join("seal.bin"),
+            words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        ),
+        (dir.join(JOURNAL_DIGEST), journal_digest(journal)),
+    ];
+    if matches!(ps, ProofSystem::Risc0Hybrid) && !groth16_seal.is_empty() {
+        files.push((dir.join("groth16.bin"), groth16_seal.to_vec()));
+    }
+    files.push(claim_index_entry(root, claim, job));
+    files
+}
+
 /// Note (fsynced) that `job`'s directory holds the seal of `claim`'s session.
 #[cfg(test)]
 fn write_claim_index(root: &std::path::Path, claim: B256, job: B256) -> Result<()> {
@@ -690,15 +714,16 @@ fn write_claim_index(root: &std::path::Path, claim: B256, job: B256) -> Result<(
     zkminer_chain::pq_session::write_synced(&path, &body)
 }
 
-/// What a restart resumes a job's session from (`files`: its seal, journal and the hybrid's Groth16
-/// seal in `dir`, and the claim index), written before the session's first send, each tried three
-/// times a second apart. One that still cannot be written (a full disk; on Windows another program
-/// holding the old file open) costs only the resume, never the finished proof: a restart before
-/// the fact is written proves the job again and opens another session. Paged; the session goes on
-/// from memory.
-async fn record_for_resume(job: B256, dir: &std::path::Path, files: &[(PathBuf, Vec<u8>)]) {
-    let _ = std::fs::create_dir_all(dir);
+/// What a restart resumes a job's session from ([`resume_files`]), written before the session's
+/// first send, each tried three times a second apart. One that still cannot be written (a full
+/// disk; on Windows another program holding the old file open) costs only the resume, never the
+/// finished proof: a restart before the fact is written proves the job again and opens another
+/// session. Paged; the session goes on from memory.
+async fn record_for_resume(job: B256, files: &[(PathBuf, Vec<u8>)]) {
     for (path, body) in files {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let mut tries = 0;
         let failed = loop {
             match zkminer_chain::pq_session::write_synced(path, body) {
@@ -856,7 +881,6 @@ pub(super) async fn keccak_stark_stage(
     })
     .await??;
     let expected = host_pq_params();
-    let dir = job_dir(job_id);
     let succinct = Arc::new(succinct);
     // The unit's Rewrap, checked; a repeat of the withheld position or a failed check re-runs it
     // once (fresh noise, or a start past the used nonce).
@@ -959,20 +983,10 @@ pub(super) async fn keccak_stark_stage(
         report.check_secs += t.elapsed().as_secs_f64();
         match outcome {
             Ok((checked, Ok(encoded))) => {
-                if let Some(d) = &dir {
-                    let seal: Vec<u8> =
-                        checked.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    let mut files = vec![
-                        (d.join("seal.bin"), seal),
-                        (d.join(JOURNAL_DIGEST), journal_digest(journal)),
-                    ];
-                    if !groth16_seal.is_empty() {
-                        files.push((d.join("groth16.bin"), groth16_seal.to_vec()));
-                    }
-                    if let Some(r) = &root {
-                        files.push(claim_index_entry(r, claim, job_id));
-                    }
-                    record_for_resume(job_id, d, &files).await;
+                if let Some(r) = &root {
+                    let files =
+                        resume_files(r, ps, job_id, claim, &checked.words, journal, groth16_seal);
+                    record_for_resume(job_id, &files).await;
                 }
                 break (checked, encoded);
             }
@@ -1151,13 +1165,24 @@ mod tests {
         let job = B256::repeat_byte(0x31);
         let claim = B256::repeat_byte(0x32);
         let dir = root.join(format!("{job:x}"));
-        let files = vec![
-            (dir.join("seal.bin"), vec![1u8; 8]),
-            (dir.join("journal.bin"), b"j".to_vec()),
-            claim_index_entry(&root, claim, job),
-        ];
-        record_for_resume(job, &dir, &files).await;
-        assert_eq!(std::fs::read(dir.join("seal.bin")).unwrap(), vec![1u8; 8]);
+        let files = resume_files(
+            &root,
+            ProofSystem::Risc0KeccakStark,
+            job,
+            claim,
+            &[1, 2],
+            b"j",
+            &[],
+        );
+        record_for_resume(job, &files).await;
+        assert_eq!(
+            std::fs::read(dir.join("seal.bin")).unwrap(),
+            [1u32.to_le_bytes(), 2u32.to_le_bytes()].concat()
+        );
+        assert_eq!(
+            std::fs::read(dir.join(JOURNAL_DIGEST)).unwrap(),
+            journal_digest(b"j")
+        );
         assert_eq!(
             std::fs::read_to_string(claim_index(&root, claim)).unwrap(),
             format!("{job:x}")
@@ -1166,9 +1191,41 @@ mod tests {
         let blocked = root.join("blocked");
         std::fs::write(&blocked, b"a file").unwrap();
         let started = Instant::now();
-        record_for_resume(job, &blocked, &[(blocked.join("seal.bin"), vec![1])]).await;
+        record_for_resume(job, &[(blocked.join("seal.bin"), vec![1])]).await;
         assert!(started.elapsed() >= Duration::from_secs(2), "tried again");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A single-leg job's Groth16 seal (on the inline path the worker's own, unchecked) is not
+    /// recorded for a restart; the hybrid's, which its caller checked, is.
+    #[test]
+    fn only_the_hybrids_checked_groth16_seal_is_recorded() {
+        let root = std::path::Path::new("pq-seals");
+        let names = |ps: ProofSystem| -> Vec<String> {
+            resume_files(
+                root,
+                ps,
+                B256::repeat_byte(1),
+                B256::repeat_byte(2),
+                &[7, 8],
+                b"journal",
+                &[9; 260],
+            )
+            .into_iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+        };
+        let single = names(ProofSystem::Risc0KeccakStark);
+        assert_eq!(
+            single,
+            vec![
+                "seal.bin".to_string(),
+                JOURNAL_DIGEST.to_string(),
+                format!("claim-{:x}", B256::repeat_byte(2)),
+            ]
+        );
+        let hybrid = names(ProofSystem::Risc0Hybrid);
+        assert!(hybrid.iter().any(|n| n == "groth16.bin"), "{hybrid:?}");
     }
 
     /// A session tip set above the fee ceiling is said at start (the uploader holds it to the
