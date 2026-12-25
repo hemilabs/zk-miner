@@ -568,9 +568,14 @@ executor:
   `overlay`, `squashfs`, `proc`, `sysfs`, ...); anything else is refused, unknown types included.
   Every path it is granted must be on a local filesystem by `statfs`, and so must its working
   directory and every file or directory it holds open. The error names each mount, its type and
-  its source. The exceptions:
+  its source; the mount table is read as bytes, so a mount whose name is not text (any local user
+  can make one with FUSE) is judged like any other and named with those bytes escaped, instead of
+  making the whole table unreadable. The exceptions:
   - another user's FUSE mount without `allow_other`: the kernel refuses this user's lookups before
-    the daemon sees them (a `statx` of its root must fail to confirm it);
+    the daemon sees them (the kernel is asked too: a `statx` of its root that the mount itself
+    answers means this user can get in after all, and refuses it; an error, or an answer from
+    another mount because this one is already gone, does not, or the mount's owner could end every
+    worker with a mount point the lookup fails on);
   - two FUSE filesystems that only root can mount and that serve only what is on this host: lxcfs
     (`fuse.lxcfs`, root's, source `lxcfs`: containers' views of `/proc` and `/sys` computed from
     this kernel's data) and a FUSE driver of a block device (`fuseblk`, root's, whose source must
@@ -659,7 +664,8 @@ executor:
   (`/bin/sh` in a session of its own, reading a pipe only the miner writes) sees the pipe end and
   kills every worker's cgroup and process group; no worker starts without it. A thread of the
   miner, outside every confinement, watches the mount table and kills every worker when a mount
-  they could reach is not local, within microseconds of seeing the change; the workers that
+  they could reach is not local, within microseconds of seeing the change, and pages it (`PAGE:
+  MOUNT-NOT-LOCAL`, naming the mount by its mount point, type and source); the workers that
   replace them refuse guests until it is gone.
 - **Kernel surface.** No namespaces and no mounts: seccomp denies `unshare`, `setns`, `clone` with
   any `CLONE_NEW*` flag, `mount`, `umount2`, `pivot_root`, `chroot` and the new mount API

@@ -59,7 +59,6 @@ pub mod confine;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub mod confine_probe;
-#[cfg(target_os = "linux")]
 pub mod localfs;
 #[cfg(target_os = "linux")]
 pub mod netdeny;
