@@ -677,12 +677,51 @@ fn claim_index(root: &std::path::Path, claim: B256) -> PathBuf {
     root.join(format!("claim-{claim:x}"))
 }
 
+/// The claim index's file and what it holds once `job`'s directory holds the seal of `claim`'s
+/// session.
+fn claim_index_entry(root: &std::path::Path, claim: B256, job: B256) -> (PathBuf, Vec<u8>) {
+    (claim_index(root, claim), format!("{job:x}").into_bytes())
+}
+
 /// Note (fsynced) that `job`'s directory holds the seal of `claim`'s session.
+#[cfg(test)]
 fn write_claim_index(root: &std::path::Path, claim: B256, job: B256) -> Result<()> {
-    zkminer_chain::pq_session::write_synced(
-        &claim_index(root, claim),
-        format!("{job:x}").as_bytes(),
-    )
+    let (path, body) = claim_index_entry(root, claim, job);
+    zkminer_chain::pq_session::write_synced(&path, &body)
+}
+
+/// What a restart resumes a job's session from (`files`: its seal, journal and the hybrid's Groth16
+/// seal in `dir`, and the claim index), written before the session's first send, each tried three
+/// times a second apart. One that still cannot be written (a full disk; on Windows another program
+/// holding the old file open) costs only the resume, never the finished proof: a restart before
+/// the fact is written proves the job again and opens another session. Paged; the session goes on
+/// from memory.
+async fn record_for_resume(job: B256, dir: &std::path::Path, files: &[(PathBuf, Vec<u8>)]) {
+    let _ = std::fs::create_dir_all(dir);
+    for (path, body) in files {
+        let mut tries = 0;
+        let failed = loop {
+            match zkminer_chain::pq_session::write_synced(path, body) {
+                Ok(()) => break None,
+                Err(e) if tries >= 2 => break Some(e),
+                Err(_) => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        };
+        if let Some(e) = failed {
+            tracing::error!(
+                "PAGE: PQ-RECORD-UNWRITABLE — {}: what a restart resumes its Keccak STARK session \
+                 from cannot be written at {} ({e:#}): the session goes on from memory, and a \
+                 restart before its fact is written proves the job again. Check the disk's free \
+                 space, and that no other program keeps files there open",
+                short(job),
+                path.display()
+            );
+            return;
+        }
+    }
 }
 
 /// The seal a session of `claim` was recorded with before a restart: `job`'s own, else the one
@@ -921,23 +960,19 @@ pub(super) async fn keccak_stark_stage(
         match outcome {
             Ok((checked, Ok(encoded))) => {
                 if let Some(d) = &dir {
-                    let _ = std::fs::create_dir_all(d);
                     let seal: Vec<u8> =
                         checked.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    zkminer_chain::pq_session::write_synced(&d.join("seal.bin"), &seal)?;
-                    zkminer_chain::pq_session::write_synced(
-                        &d.join(JOURNAL_DIGEST),
-                        &journal_digest(journal),
-                    )?;
+                    let mut files = vec![
+                        (d.join("seal.bin"), seal),
+                        (d.join(JOURNAL_DIGEST), journal_digest(journal)),
+                    ];
                     if !groth16_seal.is_empty() {
-                        zkminer_chain::pq_session::write_synced(
-                            &d.join("groth16.bin"),
-                            groth16_seal,
-                        )?;
+                        files.push((d.join("groth16.bin"), groth16_seal.to_vec()));
                     }
                     if let Some(r) = &root {
-                        write_claim_index(r, claim, job_id)?;
+                        files.push(claim_index_entry(r, claim, job_id));
                     }
+                    record_for_resume(job_id, d, &files).await;
                 }
                 break (checked, encoded);
             }
@@ -1103,6 +1138,37 @@ mod tests {
         let upload =
             anyhow::anyhow!("the session's transaction reverted").context("the Keccak STARK stage");
         assert!(!is_receipt_defect(&upload));
+    }
+
+    /// What a restart resumes the session from is written with a few tries; one that cannot be
+    /// written at all is paged, and the stage goes on from memory (it used to end the stage, and
+    /// the lock was released with its proof done).
+    #[tokio::test]
+    async fn a_resume_record_that_cannot_be_written_does_not_end_the_stage() {
+        let root = std::env::temp_dir().join(format!("pq-resume-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let job = B256::repeat_byte(0x31);
+        let claim = B256::repeat_byte(0x32);
+        let dir = root.join(format!("{job:x}"));
+        let files = vec![
+            (dir.join("seal.bin"), vec![1u8; 8]),
+            (dir.join("journal.bin"), b"j".to_vec()),
+            claim_index_entry(&root, claim, job),
+        ];
+        record_for_resume(job, &dir, &files).await;
+        assert_eq!(std::fs::read(dir.join("seal.bin")).unwrap(), vec![1u8; 8]);
+        assert_eq!(
+            std::fs::read_to_string(claim_index(&root, claim)).unwrap(),
+            format!("{job:x}")
+        );
+        // Its directory a file: nothing can be written, and the call still returns.
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, b"a file").unwrap();
+        let started = Instant::now();
+        record_for_resume(job, &blocked, &[(blocked.join("seal.bin"), vec![1])]).await;
+        assert!(started.elapsed() >= Duration::from_secs(2), "tried again");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A session tip set above the fee ceiling is said at start (the uploader holds it to the

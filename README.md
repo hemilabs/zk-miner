@@ -1254,6 +1254,12 @@ goes on with what it holds, no Keccak STARK job is claimed while
 no key can pay for a session, and a held Keccak STARK lock whose session finds no key that can is
 released at the penalty, as before when no key could be funded. You may always send ETH to an
 uploader address yourself, or raise `pq_uploader_top_up_wei`, which raises both bounds.
+Each session transaction is recorded in `~/.zkminer/pq-seals` before it is sent, and so is the
+seal a session is resumed from, so that a restart knows what is pending. A record that cannot be
+written (a full disk; on Windows, another program holding the file open) is tried again, then
+paged (`PQ-RECORD-UNWRITABLE`), and the session goes on from memory rather than give up a finished
+proof; a crash before records can be written again leaves the restart without them, and the job
+is proven again. Free space on that disk as the page says.
 
 `run --watch-only` runs every check up to the claim against the live market and logs each
 job's verdict instead of claiming it: `WATCH <job>: WOULD CLAIM at …` for a job this miner

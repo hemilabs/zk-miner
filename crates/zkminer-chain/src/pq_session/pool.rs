@@ -520,6 +520,46 @@ fn est_da(calldata_len: usize) -> u64 {
     da_bytes_upper_bound(calldata_len + 90)
 }
 
+/// [`record::write`], tried three times a second apart: another program that holds the previous
+/// record open without delete sharing (on Windows), or a disk that was full, passes in a moment.
+async fn write_record(root: &std::path::Path, rec: &TxRecord) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        match record::write(root, rec) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries >= 2 => return Err(e),
+            Err(_) => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+/// A session transaction's record could not be written: paged (at most every ten minutes; logged
+/// each time), saying what was done instead.
+fn page_record_unwritable(rec: &TxRecord, root: &std::path::Path, e: &anyhow::Error) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let line = format!(
+        "{}: the record of Keccak STARK {} at nonce {} of uploader {} cannot be written under {} \
+         ({e:#}): it is sent all the same, from the record kept in memory, and the session goes \
+         on. A crash before records can be written again leaves the next start without it. Check \
+         the disk's free space, and that no other program keeps files there open",
+        short(rec.job_id),
+        rec.what,
+        rec.nonce,
+        rec.key,
+        root.display()
+    );
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+        tracing::warn!("{line}");
+        return;
+    }
+    *last = Some(Instant::now());
+    tracing::error!("PAGE: PQ-RECORD-UNWRITABLE — {line}");
+}
+
 impl UploaderPool {
     /// The pool of `policy.keys` keys derived from `client`'s signer; `root` holds the records
     /// (`~/.zkminer/pq-seals`; `None` records in memory only).
@@ -2448,7 +2488,7 @@ impl UploaderPool {
                 let base = self.base_fee().await;
                 let (t, m) =
                     rules::over_floor(ladder.tip(), rules::max_fee(base, ladder.tip()), o.floor);
-                let raw = self.sign_and_record(st, nonce, p, t, m, o)?;
+                let raw = self.sign_and_record(st, nonce, p, t, m, o).await?;
                 (t, m, raw)
             }
         };
@@ -2642,7 +2682,7 @@ impl UploaderPool {
                     tip = t2;
                     max_fee = m2;
                     ladder.raise_to(tip);
-                    raw = self.sign_and_record(st, nonce, p, tip, max_fee, o)?;
+                    raw = self.sign_and_record(st, nonce, p, tip, max_fee, o).await?;
                     hashes.push(keccak256(&raw));
                     bumps += 1;
                     tracing::warn!(
@@ -2729,7 +2769,14 @@ impl UploaderPool {
         }
     }
 
-    fn sign_and_record(
+    /// Sign the transaction at `nonce` and record it before its broadcast. A record that cannot be
+    /// written (after a few tries: another program holding the old file, a full disk) does not end
+    /// the session, whose lock would be released with its proof done: the transaction goes out
+    /// from the record kept in memory, which this run settles by, and that is paged. A replacement
+    /// so sent leaves the disk with the earlier rung's record of the same payload, which a restart
+    /// settles like any other (from a lower tip); a first send leaves none, so a crash before
+    /// records can be written again leaves the next start without it.
+    async fn sign_and_record(
         &self,
         st: &KeyState,
         nonce: u64,
@@ -2767,7 +2814,9 @@ impl UploaderPool {
         // Written (fsynced) before the broadcast: a restart finds it and never signs another
         // session payload at this nonce.
         if let Some(root) = &self.root {
-            record::write(root, &rec)?;
+            if let Err(e) = write_record(root, &rec).await {
+                page_record_unwritable(&rec, root, &e);
+            }
         }
         self.records
             .lock()
@@ -4128,6 +4177,43 @@ mod stub_chain_tests {
             "{finals:?}"
         );
         one_payload_per_nonce(&c, w.key);
+    }
+
+    /// A session whose transactions' records cannot be written (here the job's record directory
+    /// is a file; on Windows another program holding a record open does the same) goes on from
+    /// the records kept in memory, its fee bumps included, and ends with its fact: it used to end
+    /// at the first record, and the lock was released with its proof done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_whose_records_cannot_be_written_still_ends_with_the_fact() {
+        let root = std::env::temp_dir().join(format!("pq-unwritable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let s = session("unwritable");
+        std::fs::write(root.join(format!("{:x}", s.job_id)), b"not a directory").unwrap();
+        let w = world_with(
+            Some(root.clone()),
+            |_| {},
+            |c, key| {
+                c.counts.insert(key, 0);
+                // Below it a transaction pools and is not mined: each needs a fee bump.
+                c.min_tip = 5_000_000;
+            },
+        )
+        .await;
+        let started = Instant::now();
+        let up = tokio::time::timeout(Duration::from_secs(60), w.pool.upload(&s))
+            .await
+            .expect("the session ends")
+            .expect("the session goes on from memory");
+        assert!(started.elapsed() < Duration::from_secs(45));
+        assert_ne!(up.fact_block, 0);
+        assert!(up.txs.iter().any(|t| t.bumps >= 1), "{:?}", up.txs);
+        let c = w.stub.chain();
+        assert_eq!(c.facts.get(&s.claim).copied(), Some(up.fact_block));
+        one_payload_per_nonce(&c, w.key);
+        drop(c);
+        assert!(record::scan(&root).is_empty(), "nothing could be written");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Records another chain's run left under the same home (the uploader keys are the same on
