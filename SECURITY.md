@@ -1243,6 +1243,15 @@ no second one):
   worker is Linux's (Landlock, seccomp, cgroups) or Windows's (Low integrity). Run a Mac miner as a
   macOS user of its own, with a key that holds only what mining needs
   ([docs/macos-beta.md](docs/macos-beta.md), "No confinement on a Mac").
+- **The jobs the miner sees are a bounded set that requesters can fill.** The miner keeps at most
+  4,096 Open jobs, 512 per submitter address and 512 per program, and a job it drops is not seen
+  again until a restart. When the set is full the jobs it can least claim go first: those whose
+  program has no ELF source (or, for SP1, no `elf_hash` yet), then those of programs whose ELF it
+  has not fetched in this run, then the lowest priced; a job that could not be measured for six
+  hours is dropped. So a requester can still keep lower-priced jobs out with jobs it lets the miner
+  measure, priced above them, for as long as it leaves them open (its deposits come back when it
+  cancels them), and right after a start, before any program has been tried, the set is filled by
+  price alone.
 
 - **DNS lookups leak, to public resolvers.** Resolving a requester's name tells the
   DNS-over-HTTPS resolver the name, and the name's own DNS servers that the resolver asked, and

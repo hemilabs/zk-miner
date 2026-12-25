@@ -2076,53 +2076,73 @@ where
 }
 
 /// Cap how many Open candidates any single `caller` (the submitter address) may occupy, dropping
-/// that caller's LOWEST-`current_price` jobs beyond `per_caller`. The global cap alone ranks purely
+/// that caller's lowest-ranked jobs ([`open_rank`]) beyond `per_caller`. The global cap alone ranked
 /// on `current_price = min_price`, which the SUBMITTER chooses — so one hostile address could flood
 /// `>= MAX_OPEN_JOBS` high-priced jobs it will never let us claim and, because the monitor is
 /// forward-only with no re-discovery, PERMANENTLY evict every other submitter's work. Bounding each
 /// caller's footprint first means one address can only ever displace its OWN entries. A no-op (one
 /// O(n) pass) when every caller is within cap; otherwise O(n log n) in the over-cap callers' jobs.
 fn enforce_per_caller_cap(v: &mut Vec<TrackedJob>, per_caller: usize) {
+    enforce_per_key_cap(v, per_caller, |j| j.info.caller);
+}
+
+/// Cap how many Open candidates name any one program, as [`enforce_per_caller_cap`] caps a caller's:
+/// no program's jobs, whoever posted them, hold more than a share of the set.
+fn enforce_per_program_cap(v: &mut Vec<TrackedJob>, per_program: usize) {
+    enforce_per_key_cap(v, per_program, |j| j.info.program_id);
+}
+
+/// For each `key` holding more than `per_key` of `v`, drop all but its `per_key` best ranked
+/// ([`open_rank`]: a job that can be measured before one that cannot, then by price).
+fn enforce_per_key_cap<K: std::hash::Hash + Eq + Copy>(
+    v: &mut Vec<TrackedJob>,
+    per_key: usize,
+    key: impl Fn(&TrackedJob) -> K,
+) {
     use std::collections::{HashMap, HashSet};
-    let mut counts: HashMap<alloy::primitives::Address, usize> = HashMap::new();
+    let mut counts: HashMap<K, usize> = HashMap::new();
     for j in v.iter() {
-        *counts.entry(j.info.caller).or_insert(0) += 1;
+        *counts.entry(key(j)).or_insert(0) += 1;
     }
     // Cheap early-out: nobody is over the cap (the common case).
-    if counts.values().all(|&c| c <= per_caller) {
+    if counts.values().all(|&c| c <= per_key) {
         return;
     }
-    // For each over-cap caller, drop all but its `per_caller` highest-priced jobs.
-    let mut by_caller: HashMap<
-        alloy::primitives::Address,
-        Vec<(u128, usize, alloy::primitives::B256)>,
-    > = HashMap::new();
+    let mut by_key: HashMap<K, Vec<(u128, usize, alloy::primitives::B256)>> = HashMap::new();
     for (i, j) in v.iter().enumerate() {
-        by_caller
-            .entry(j.info.caller)
-            .or_default()
-            .push((j.current_price, i, j.info.job_id));
+        if counts[&key(j)] > per_key {
+            by_key
+                .entry(key(j))
+                .or_default()
+                .push((open_rank(j), i, j.info.job_id));
+        }
     }
     let mut to_drop: HashSet<alloy::primitives::B256> = HashSet::new();
-    for (_caller, mut jobs) in by_caller {
-        if jobs.len() <= per_caller {
-            continue;
-        }
-        // Highest price first, and among equal prices the NEWEST (later in `v`) first: an old
-        // entry is likelier to be settled history than a live job. Everything past `per_caller`
-        // is dropped.
+    for (_key, mut jobs) in by_key {
+        // Best ranked first, and among equals the NEWEST (later in `v`) first: an old entry is
+        // likelier to be settled history than a live job. Everything past `per_key` is dropped.
         jobs.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        for (_, _, jid) in jobs.into_iter().skip(per_caller) {
+        for (_, _, jid) in jobs.into_iter().skip(per_key) {
             to_drop.insert(jid);
         }
     }
     v.retain(|j| !to_drop.contains(&j.info.job_id));
 }
 
+/// The Open set's bounds, in the order they apply: each submitter's share, each program's share,
+/// then the whole set, the lowest ranked dropped ([`open_rank`]).
+fn cap_open_set(v: &mut Vec<TrackedJob>) {
+    enforce_per_caller_cap(v, MAX_OPEN_JOBS_PER_CALLER);
+    enforce_per_program_cap(v, MAX_OPEN_JOBS_PER_PROGRAM);
+    retain_top_by_key(v, MAX_OPEN_JOBS, open_rank);
+}
+
 /// Bound on the Open-candidate set (see the monitor ingest arm).
 const MAX_OPEN_JOBS: usize = 4096;
 /// Per-submitter share of [`MAX_OPEN_JOBS`].
 const MAX_OPEN_JOBS_PER_CALLER: usize = 512;
+/// Per-program share of [`MAX_OPEN_JOBS`], whoever submitted them.
+const MAX_OPEN_JOBS_PER_PROGRAM: usize = 512;
 /// Memory bound on the startup backfill's staged history (see [`admit_backfilled_jobs`]).
 const MAX_STAGED_BACKFILL: usize = 65_536;
 
@@ -2177,8 +2197,7 @@ async fn admit_backfilled_jobs(
                     admitted += 1;
                 }
             }
-            enforce_per_caller_cap(&mut s.open_jobs, MAX_OPEN_JOBS_PER_CALLER);
-            retain_top_by_key(&mut s.open_jobs, MAX_OPEN_JOBS, open_rank);
+            cap_open_set(&mut s.open_jobs);
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -3395,14 +3414,104 @@ fn cut_candidates<T: Copy>(candidates: &mut Vec<T>, rotation: &mut usize) {
 /// The Open-set ranking key: a job settled as bound (FULL/FIELDS while bound-job claiming is off, by
 /// its one descriptor fetch), or one set aside on a verdict that lasts (assigned elsewhere, too slow
 /// to prove), ranks LAST, so a pile of high-priced decoys like these can never push a claimable job
-/// out of the capped Open set. A job merely backing off a temporary refusal keeps its price: it is
-/// the one just put back, and eviction from the Open set is for good.
+/// out of the capped Open set. So does a job that cannot be measured now ([`open_unmeasurable`]:
+/// its program has no ELF source, or no registry `elf_hash` yet), which the candidate loop skips at
+/// no cost and at full price: jobs naming a program nobody registered, priced above honest work,
+/// held every lower-priced job out of the set for as long as their submitter left them Open. And a
+/// job of a program whose ELF this miner has fetched ranks above every job of a program it has not
+/// ([`KNOWN_SOURCE_TIER`]), so decoys that each name another unregistered program, not yet tried,
+/// cannot push out work it can measure. A job merely backing off a temporary refusal keeps its
+/// price: it is the one just put back, and eviction from the Open set is for good.
 fn open_rank(j: &TrackedJob) -> u128 {
-    if job_is_bound(j.info.job_id) || job_set_aside(j.info.job_id) {
-        0
-    } else {
-        j.current_price
+    if job_is_bound(j.info.job_id) || job_set_aside(j.info.job_id) || open_unmeasurable(j) {
+        return 0;
     }
+    let price = j.current_price.min(KNOWN_SOURCE_TIER - 1);
+    if program_has_known_source(j.info.program_id) {
+        KNOWN_SOURCE_TIER | price
+    } else {
+        price
+    }
+}
+
+/// The rank a job of a program whose ELF this miner has fetched starts from ([`open_rank`]): above
+/// any price a job can carry.
+const KNOWN_SOURCE_TIER: u128 = 1 << 127;
+
+/// Whether nothing of `j` can be measured now, so it cannot be claimed: its program's registry
+/// entry lists no ELF source, or (SP1) names no `elf_hash` yet ([`open_rank`]).
+fn open_unmeasurable(j: &TrackedJob) -> bool {
+    program_has_no_elf_source(j.info.program_id) || sp1_elf_hash_missing_recently(j.info.program_id)
+}
+
+/// Programs whose ELF this run fetched (`note_registry_fetch_ok`): ones it can measure, unless its
+/// source has gone since ([`open_rank`]). Bounded like the brain maps.
+static PROGRAMS_WITH_SOURCE: std::sync::Mutex<Option<std::collections::HashMap<B256, ()>>> =
+    std::sync::Mutex::new(None);
+
+fn note_program_has_source(program_id: B256) {
+    let mut g = PROGRAMS_WITH_SOURCE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    bounded_insert(
+        g.get_or_insert_with(Default::default),
+        program_id,
+        (),
+        MEASURED_CYCLES_CAP,
+    );
+}
+
+fn program_has_known_source(program_id: B256) -> bool {
+    PROGRAMS_WITH_SOURCE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&program_id))
+}
+
+/// How long a job may stay in the Open set while nothing of it can be measured
+/// ([`open_unmeasurable`]) before it is dropped: an honest requester registers its program, or gives
+/// it a source, well within it; a decoy that keeps failing ages out instead of staying listed for
+/// good. A spell ends when the job has been measurable for [`OPEN_UNMEASURABLE_RESET`].
+const OPEN_UNMEASURABLE_AGE_OUT: Duration = Duration::from_secs(6 * 3600);
+/// See [`OPEN_UNMEASURABLE_AGE_OUT`]: longer than the marks' own lifetime (`NO_ELF_SOURCE_TTL`,
+/// after which the next measure attempt reads the registry again), so a program read again and
+/// found still without a source carries on its spell.
+const OPEN_UNMEASURABLE_RESET: Duration = Duration::from_secs(30 * 60);
+
+/// The spells in which Open jobs could not be measured: when each began, and when it was last seen.
+static OPEN_UNMEASURABLE_SINCE: std::sync::Mutex<
+    Option<std::collections::HashMap<B256, (std::time::Instant, std::time::Instant)>>,
+> = std::sync::Mutex::new(None);
+
+/// The Open jobs to drop now: those that have not been measurable for
+/// [`OPEN_UNMEASURABLE_AGE_OUT`], by the pass at `now` over `open` (whether each job can be measured
+/// now). What is remembered is kept to the jobs in `open`.
+fn open_jobs_aged_out(open: &[(B256, bool)], now: std::time::Instant) -> Vec<B256> {
+    let mut g = OPEN_UNMEASURABLE_SINCE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let spells = g.get_or_insert_with(Default::default);
+    let listed: std::collections::HashSet<B256> = open.iter().map(|(id, _)| *id).collect();
+    spells.retain(|id, _| listed.contains(id));
+    let mut aged = Vec::new();
+    for &(id, unmeasurable) in open {
+        if !unmeasurable {
+            continue;
+        }
+        let spell = spells.entry(id).or_insert((now, now));
+        if now.saturating_duration_since(spell.1) >= OPEN_UNMEASURABLE_RESET {
+            *spell = (now, now);
+        }
+        spell.1 = now;
+        if now.saturating_duration_since(spell.0) >= OPEN_UNMEASURABLE_AGE_OUT {
+            aged.push(id);
+        }
+    }
+    for id in &aged {
+        spells.remove(id);
+    }
+    aged
 }
 
 /// A job's tag for the dispatcher's memory line (`with_job_tag`): the first 8 bytes of its id.
@@ -3896,8 +4005,7 @@ async fn requeue_open_job(state: &zkminer_tui::state::SharedState, job: TrackedJ
     let mut s = state.write().await;
     if !s.open_jobs.iter().any(|j| j.info.job_id == job.info.job_id) {
         s.open_jobs.push(job);
-        enforce_per_caller_cap(&mut s.open_jobs, MAX_OPEN_JOBS_PER_CALLER);
-        retain_top_by_key(&mut s.open_jobs, MAX_OPEN_JOBS, open_rank);
+        cap_open_set(&mut s.open_jobs);
     }
 }
 
@@ -5824,8 +5932,7 @@ pub async fn run(
                     // a deposit per job per address and is the documented residual; a fully
                     // Sybil-proof fix needs on-chain re-discovery or stake-weighting.) The global cap
                     // then bounds the aggregate, still dropping the cheapest across whoever remains.
-                    enforce_per_caller_cap(&mut s.open_jobs, MAX_OPEN_JOBS_PER_CALLER);
-                    retain_top_by_key(&mut s.open_jobs, MAX_OPEN_JOBS, open_rank);
+                    cap_open_set(&mut s.open_jobs);
                 }
                 // Event-driven pruning: a job claimed (by ANYONE — including our
                 // own claim, where this is an idempotent no-op) or cancelled is no longer
@@ -11704,6 +11811,26 @@ async fn miner_brain(
             s.open_jobs
                 .retain(|j| !undecodable_now.contains(&j.info.job_id));
         }
+        // Jobs nothing of which could be measured for hours (their program has no ELF source, or no
+        // `elf_hash`): dropped, so decoys that keep failing are not listed for good.
+        let aged_out: std::collections::HashSet<B256> = {
+            let seen: Vec<(B256, bool)> = open_jobs
+                .iter()
+                .map(|j| (j.info.job_id, open_unmeasurable(j)))
+                .collect();
+            open_jobs_aged_out(&seen, std::time::Instant::now())
+                .into_iter()
+                .collect()
+        };
+        if !aged_out.is_empty() {
+            tracing::debug!(
+                "{} Open job(s) dropped: nothing of them could be measured for {} h",
+                aged_out.len(),
+                OPEN_UNMEASURABLE_AGE_OUT.as_secs() / 3600
+            );
+            let mut s = state.write().await;
+            s.open_jobs.retain(|j| !aged_out.contains(&j.info.job_id));
+        }
         other_backend_in_flight.retain(|j| in_flight.contains_key(j));
         sp1_in_flight.retain(|j| in_flight.contains_key(j));
         // A witness lock of a Keccak STARK id is the witness runtime's, never in `in_flight`: it
@@ -11720,6 +11847,7 @@ async fn miner_brain(
             .iter()
             .filter(|j| !in_flight.contains_key(&j.info.job_id))
             .filter(|j| !undecodable_now.contains(&j.info.job_id))
+            .filter(|j| !aged_out.contains(&j.info.job_id))
             .filter(|j| {
                 let jid = j.info.job_id;
                 let why = if let Some(why) = claim_backoff_reason(jid) {
@@ -20846,8 +20974,10 @@ fn note_rollout_pending(program_id: B256) -> u32 {
     }
 }
 
-/// A fetch of `program_id`'s ELF succeeded: its rollout is over, and its back-off starts over.
+/// A fetch of `program_id`'s ELF succeeded: its rollout is over, its back-off starts over, and its
+/// jobs rank as ones this miner can measure ([`open_rank`]).
 fn note_registry_fetch_ok(program_id: B256) {
+    note_program_has_source(program_id);
     let mut g = REGISTRY_ELF_HASH.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(e) = g.as_mut().and_then(|m| m.get_mut(&program_id)) {
         e.rollout_pending = 0;
@@ -26333,6 +26463,98 @@ mod r2_sizing_tests {
         open.push(honest.clone());
         retain_top_by_key(&mut open, 1, open_rank);
         assert_eq!(open[0].info.job_id, honest.info.job_id);
+    }
+
+    /// Jobs that cannot be measured (their program has no ELF source) rank last in the Open set,
+    /// whatever their price: 4,096 of them from eight addresses, priced above an honest job, kept it
+    /// out of the set, at every ingest. Nor do decoys that each name another program not tried yet
+    /// push out a job of a program whose ELF this miner has fetched. No program's jobs hold more
+    /// than their share, and a job that cannot be measured for six hours is dropped.
+    #[test]
+    fn jobs_that_cannot_be_measured_never_keep_a_measurable_one_out_of_the_open_set() {
+        let id = |n: u32| {
+            B256::from(alloy::primitives::U256::from(
+                0x00A5_0000_0000u64 + n as u64,
+            ))
+        };
+        let job = |n: u32, caller: u32, program: B256, price: u128| TrackedJob {
+            info: zkminer_chain::jobs::JobInfo {
+                job_id: id(n),
+                caller: alloy::primitives::Address::left_padding_from(&caller.to_be_bytes()),
+                program_id: program,
+                ..Default::default()
+            },
+            status: zkminer_tui::state::MinerJobStatus::Open,
+            current_price: price,
+            gpu_bus_id: None,
+            prover_backend: String::new(),
+            estimated_cycles: 0,
+        };
+        let full = MAX_OPEN_JOBS as u32;
+        // Eight unregistered programs, 512 jobs each from eight addresses, at price 2.
+        let unregistered = |n: u32| keccak256(format!("w5-unregistered-{}", n % 8));
+        for n in 0..8 {
+            mark_program_no_elf_source(unregistered(n));
+        }
+        let honest = job(full, 9_999, keccak256(b"w5-honest"), 1);
+        let decoys: Vec<TrackedJob> = (0..full)
+            .map(|n| job(n, n % 8, unregistered(n), 2))
+            .collect();
+        let mut open = decoys.clone();
+        cap_open_set(&mut open);
+        assert_eq!(open.len(), MAX_OPEN_JOBS);
+        open.push(honest.clone());
+        cap_open_set(&mut open);
+        assert!(
+            open.iter().any(|j| j.info.job_id == honest.info.job_id),
+            "the measurable job stays"
+        );
+        assert_eq!(open.len(), MAX_OPEN_JOBS, "a decoy went instead");
+        // As it was (by price alone): the honest job was the one dropped.
+        let mut by_price = decoys.clone();
+        by_price.push(honest.clone());
+        retain_top_by_key(&mut by_price, MAX_OPEN_JOBS, |j| j.current_price);
+        assert!(!by_price.iter().any(|j| j.info.job_id == honest.info.job_id));
+
+        // Each decoy names another program, none tried yet: a job of a program whose ELF was
+        // fetched outranks them all.
+        let fetched = keccak256(b"w5-fetched");
+        note_registry_fetch_ok(fetched);
+        let mut open: Vec<TrackedJob> = (0..full)
+            .map(|n| job(n, n % 8, keccak256(format!("w5-untried-{n}")), 2))
+            .collect();
+        let known = job(full + 1, 9_998, fetched, 1);
+        open.push(known.clone());
+        cap_open_set(&mut open);
+        assert!(open.iter().any(|j| j.info.job_id == known.info.job_id));
+
+        // One program's jobs, from many addresses, hold no more than their share, the measurable
+        // first.
+        let busy = keccak256(b"w5-one-program");
+        let mut open: Vec<TrackedJob> = (0..600).map(|n| job(n, n, busy, 5)).collect();
+        cap_open_set(&mut open);
+        assert_eq!(open.len(), MAX_OPEN_JOBS_PER_PROGRAM);
+
+        // Six hours with no measurable moment, and a job is dropped; one that could be measured for
+        // an hour in between starts its spell over. A pass every ten minutes.
+        let t0 = std::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let (stuck, healed) = (id(900_001), id(900_002));
+        let six = OPEN_UNMEASURABLE_AGE_OUT.as_secs();
+        let measurable = |secs: u64| (3 * 3600..4 * 3600).contains(&secs);
+        let mut dropped: Vec<(B256, u64)> = Vec::new();
+        for secs in (0..=2 * six).step_by(600) {
+            let listed: Vec<(B256, bool)> = [(stuck, true), (healed, !measurable(secs))]
+                .into_iter()
+                .filter(|(id, _)| !dropped.iter().any(|(d, _)| d == id))
+                .collect();
+            for id in open_jobs_aged_out(&listed, at(secs)) {
+                dropped.push((id, secs));
+            }
+        }
+        assert_eq!(dropped, vec![(stuck, six), (healed, 4 * 3600 + six)]);
+        // Jobs no longer listed are forgotten.
+        assert!(open_jobs_aged_out(&[], at(3 * six)).is_empty());
     }
 
     #[test]
