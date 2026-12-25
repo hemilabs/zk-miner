@@ -801,7 +801,7 @@ fn main() {
     {
         confinement::prepare();
         if !sp1_measure_only() {
-            if let Err(e) = confinement::route_server_through_shim() {
+            if let Err(e) = confinement::route_server_through_shim(our_cuda_device) {
                 tracing::error!(
                     "cannot start sp1-gpu-server through its confinement ({e}): this worker will \
                      start no server"
@@ -2133,7 +2133,10 @@ fn own_server_socket(device: Option<u32>) -> Option<std::path::PathBuf> {
 ///
 /// `None` for a name no socket could have: this comes from a process's environment and ends up
 /// being unlinked.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+///
+/// In `/tmp`, where the SDK puts the socket when no directory is named for it. On Linux this worker
+/// names one for its own server (`confinement`), so this is no longer where its own socket is.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn server_socket_path(server_name: &str, device: u32) -> Option<std::path::PathBuf> {
     if server_name.contains('/') {
         return None;
@@ -2151,11 +2154,27 @@ fn server_socket_path(server_name: &str, device: u32) -> Option<std::path::PathB
 /// and the child inherits `SP1_GPU_SERVER_NAME` from the worker, so this is more reliable than
 /// guessing, and right for a server of another vendor's build. An `environ` is empty once its
 /// process has started exiting, which yields `None`.
-#[cfg(target_os = "linux")]
+///
+/// `None` too for a server whose worker named a directory for its socket
+/// (`confinement::SOCKET_DIR_ENV`), as every worker of this build does: that directory was the
+/// worker's own and is removed whole once the worker is gone (`private_tmpdir`), no other worker's
+/// client looks there, and nothing in a directory is unlinked on the word of another process's
+/// environment. What is left to remove is a socket in `/tmp`: a server of an earlier build, or one
+/// started by hand.
+#[cfg(any(target_os = "linux", test))]
 fn server_socket_of_environ(environ: &[u8]) -> Option<std::path::PathBuf> {
     let mut device = None;
     let mut name = "";
+    let mut in_a_directory_of_its_own = false;
     for entry in environ.split(|b| *b == 0) {
+        // On the bytes: a directory that is not UTF-8 is a directory named all the same.
+        if let Some(dir) = entry
+            .strip_prefix(confinement::SOCKET_DIR_ENV.as_bytes())
+            .and_then(|rest| rest.strip_prefix(b"="))
+        {
+            in_a_directory_of_its_own = !dir.is_empty();
+            continue;
+        }
         // `continue`, NOT `?`. An `environ` blob is arbitrary bytes, and one non-UTF8 entry
         // anywhere before ours — a path, LS_COLORS, anything inherited from an operator's shell —
         // must not abort the whole scan and answer "cannot tell".
@@ -2167,6 +2186,9 @@ fn server_socket_of_environ(environ: &[u8]) -> Option<std::path::PathBuf> {
         } else if let Some(v) = text.strip_prefix("SP1_GPU_SERVER_NAME=") {
             name = v;
         }
+    }
+    if in_a_directory_of_its_own {
+        return None;
     }
     server_socket_path(name, device?)
 }
@@ -2347,16 +2369,11 @@ fn reap_orphaned_gpu_servers(our_device: Option<u32>, wait: Duration) {
         if killed.is_empty() {
             return;
         }
-        // Our own as well: the orphan on our card may have been past telling us its name. A
-        // measure-only worker has none. It starts no server, and it has no device of its own: its
-        // default of 0 would name the live socket of whichever worker proves on card 0.
-        if !sp1_measure_only() {
-            if let Some(own) =
-                server_socket_path(&confinement::sdk_server_name(), our_device.unwrap_or(0))
-            {
-                let _ = std::fs::remove_file(own);
-            }
-        }
+        // Nothing of our own to remove. This worker's server listens in the worker's private
+        // directory (`confinement`), which is new with this process: no orphan was ever there, and
+        // this worker's client connects nowhere else. It used to listen at a fixed path in `/tmp`,
+        // which an orphan on our card could have left behind (and which any other user could take).
+        let _ = our_device;
         tracing::warn!(
             "reaped {} orphaned sp1-gpu-server process(es)",
             killed.len()
@@ -5785,6 +5802,51 @@ mod orphan_reap_tests {
         let parsed = ppid_from_proc_stat(&stat).expect("parse");
         let expected = unsafe { libc::getppid() };
         assert_eq!(parsed, expected, "parsed ppid must match getppid()");
+    }
+}
+
+/// What the orphan reaper unlinks, which is decided the same on every host.
+#[cfg(test)]
+mod orphan_socket_tests {
+    use super::server_socket_of_environ;
+
+    /// A server whose worker kept its socket in a directory of its own leaves nothing for another
+    /// worker to remove: that directory goes with its worker, and no path in a directory is unlinked
+    /// on the word of a process's environment. One with no directory named listened in `/tmp`, and
+    /// its socket there is removed as before.
+    #[test]
+    fn only_an_orphans_socket_in_tmp_is_removed() {
+        let path = |env: &[u8]| server_socket_of_environ(env).map(|p| p.display().to_string());
+        assert_eq!(
+            path(b"SP1_GPU_SERVER_NAME=sp1-gpu-server-hip\0CUDA_VISIBLE_DEVICES=2\0").as_deref(),
+            Some("/tmp/sp1-gpu-server-hip-2.sock")
+        );
+        for dir in ["/tmp/zkminer-sp1-4242-AbCdEf", "/", "/etc", "relative"] {
+            let env = format!(
+                "CUDA_VISIBLE_DEVICES=2\0SP1_GPU_SERVER_SOCKET_DIR={dir}\0\
+                 SP1_GPU_SERVER_NAME=zkminer-confined-sp1-gpu-server-hip\0"
+            );
+            assert_eq!(path(env.as_bytes()), None, "{dir}");
+        }
+        // Not UTF-8: a directory named all the same.
+        assert_eq!(
+            path(b"CUDA_VISIBLE_DEVICES=2\0SP1_GPU_SERVER_SOCKET_DIR=/tmp/\xff\0"),
+            None
+        );
+        // An empty value names none, as the SDK reads it.
+        assert_eq!(
+            path(b"CUDA_VISIBLE_DEVICES=1\0SP1_GPU_SERVER_SOCKET_DIR=\0").as_deref(),
+            Some("/tmp/sp1-cuda-1.sock")
+        );
+        // A variable that only begins the same is another variable.
+        assert_eq!(
+            path(b"CUDA_VISIBLE_DEVICES=1\0SP1_GPU_SERVER_SOCKET_DIRECTORY=/x\0").as_deref(),
+            Some("/tmp/sp1-cuda-1.sock")
+        );
+        assert_eq!(
+            format!("{}=", crate::confinement::SOCKET_DIR_ENV),
+            "SP1_GPU_SERVER_SOCKET_DIR="
+        );
     }
 }
 

@@ -828,8 +828,8 @@ the job is retried unblamed (up to 6 times) when its builder gave up or trapped.
 The prover workers that run requesters' guests are confined before the first one runs: no
 sockets of any kind, the filesystem limited by Landlock to what proving needs (nothing of your
 home directory but `~/.risc0`/`~/.sp1` and a private temporary directory), and no reaching the
-miner or other processes; `sp1-gpu-server` likewise, under a supervisor (its socket is now
-`/tmp/zkminer-confined-<server>-<device>.sock`). This needs Linux with Landlock ABI 6, and ABI 8
+miner or other processes; `sp1-gpu-server` likewise, under a supervisor (its socket is in
+the SP1 worker's private temporary directory, not in `/tmp`). This needs Linux with Landlock ABI 6, and ABI 8
 (`TSYNC`) for the SP1 worker and GPU workers that start threads before their first guest; a worker
 that cannot confine itself refuses to run guests. Workers (and the witness sandboxes) also refuse
 to run guests while **any network or remote-capable FUSE filesystem, or an automount map, is

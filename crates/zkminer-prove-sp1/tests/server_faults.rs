@@ -59,7 +59,12 @@ fn fake_server(mode: &str) {
     let name = std::env::var("SP1_GPU_SERVER_NAME").unwrap_or_default();
     let base = if name.is_empty() { "sp1-cuda" } else { &name };
     let device = std::env::var("CUDA_VISIBLE_DEVICES").expect("the SDK sets this");
-    let path = format!("/tmp/{base}-{device}.sock");
+    // Where a real server listens: in the directory its worker names for it, else in `/tmp`.
+    let dir = std::env::var("SP1_GPU_SERVER_SOCKET_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or_else(|| "/tmp".to_string());
+    let path = format!("{dir}/{base}-{device}.sock");
     // About as long as a real one takes, which is what lets a client beat it to the socket.
     std::thread::sleep(Duration::from_millis(450));
     let _ = std::fs::remove_file(&path);
@@ -707,8 +712,9 @@ fn benchmark_by_hand_reports_and_cleans_up() -> Result<(), String> {
 fn an_orphan_is_waited_for(elf: &[u8]) -> Result<(), String> {
     for server in [CUDA_SERVER, HIP_SERVER] {
         let rig = Rig::new(&format!("orphan-{server}"), server, "err:boom");
-        // The socket the worker's SDK connects to: its server runs confined, through the shim it
-        // names `zkminer-confined-<server>` (and the socket after it).
+        // Where a worker's server listened before it had a directory of its own (through the shim
+        // it names `zkminer-confined-<server>`, and the socket after it): an orphan there is still
+        // ended and waited for, before this worker's server takes the card.
         let socket = format!("/tmp/zkminer-confined-{server}-{DEVICE}.sock");
         orphan(&rig.dir, server, DEVICE, &socket, 8);
         let started = Instant::now();
@@ -782,6 +788,32 @@ fn only_an_orphans_socket_is_removed() -> Result<(), String> {
     let _ = std::fs::remove_file(&bystander);
     expect(removed, "the orphan's socket is still there")?;
     expect(spared, "another card's socket was removed")
+}
+
+/// The path the server's socket had in `/tmp`, held by something this user cannot remove (here a
+/// directory; on a shared host, anything another user put there first). The server listens in its
+/// worker's private directory, so it starts and answers all the same.
+fn a_taken_path_in_tmp_does_not_stop_the_server(elf: &[u8]) -> Result<(), String> {
+    let rig = Rig::new("taken", CUDA_SERVER, "err:boom");
+    let taken = format!("/tmp/zkminer-confined-{CUDA_SERVER}-{DEVICE}.sock");
+    // (One an earlier run left, too.)
+    let _ = std::fs::remove_file(&taken);
+    let _ = std::fs::remove_dir(&taken);
+    std::fs::create_dir(&taken).map_err(|e| format!("{taken}: {e}"))?;
+    let mut worker = rig.start();
+    let answered = worker.prove(elf, 10, None);
+    let code = worker.shutdown();
+    let still_there = Path::new(&taken).is_dir();
+    let _ = std::fs::remove_dir(&taken);
+    match answered {
+        Some(WorkerResponse::Error { message, .. }) if message.contains("boom") => {}
+        other => return Err(format!("answered {other:?}")),
+    }
+    expect(rig.server_was_reached(), "the server was never reached")?;
+    expect(still_there, "what held the old path was removed")?;
+    expect(code == 0, format!("exit {code}"))?;
+    rig.no_panic()?;
+    no_server_left()
 }
 
 // ---- On a real server ----
@@ -925,6 +957,10 @@ fn main() {
         (
             "only an orphan's socket is removed",
             Box::new(only_an_orphans_socket_is_removed),
+        ),
+        (
+            "a path taken in /tmp does not stop the server",
+            Box::new(|| a_taken_path_in_tmp_does_not_stop_the_server(&elf)),
         ),
         (
             "a confined server reaches nothing in /dev/shm, and its worker needs nothing there",

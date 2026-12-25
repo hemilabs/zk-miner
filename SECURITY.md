@@ -646,14 +646,23 @@ executor:
   server accepts its first connection (the first moment a requester's bytes can reach it) and
   refuses `socket`, `bind` and `listen` from then on; `connect` and every socket but a Unix stream
   or seqpacket one are refused outright. The decision rests on the syscall and that moment, never
-  on an argument in the server's memory. Landlock as for the worker, plus creating its socket under
-  `/tmp` and executing itself (its Groth16 CPU helper), and writing the servers' host-wide Groth16
+  on an argument in the server's memory. Landlock as for the worker, plus creating its socket in
+  its worker's private temporary directory (and nowhere else) and executing itself (its Groth16
+  CPU helper), and writing the servers' host-wide Groth16
   queue (lock files in `~/.zkminer/locks`, which the worker makes private to the user, mode 0700,
   or in `SP1_GROTH16_QUEUE_DIR`, rather than SP1's own `/run/lock` or `/dev/shm`; a queue
   directory that is, is in, or holds `/dev/shm` is refused, and SP1 is not offered); stdin is
   `/dev/null`. The supervisor kills the server when the
   worker exits, and the server dies with the supervisor. Its socket is
-  `/tmp/zkminer-confined-<name>-<device>.sock`.
+  `zkminer-confined-<name>-<device>.sock` in its worker's private temporary directory
+  (`<TMPDIR>/zkminer-sp1-<pid>-XXXXXX`, made with mode 0700 for each worker and removed after it),
+  not in `/tmp`. `/tmp` is every local user's to write to, and the socket's path there was the same
+  on every host: another user who created that path first kept the server from starting, so SP1
+  proved nothing, on jobs already claimed. No other user can reach the worker's directory, the
+  socket itself is created closed to group and others, and the worker and the server each refuse
+  a peer that runs as another user. Where `TMPDIR` is so long that the socket's path would not fit
+  a Unix socket's address (107 bytes), the worker declines SP1 at its handshake and says so: start
+  the miner with a shorter `TMPDIR`.
 - **Docker.** The CPU risc0 worker (and an Intel worker with `RISC0_GROTH16_INTEL_PROVER=docker`)
   wraps Groth16 in RISC Zero's prover image. A confined worker cannot reach the Docker daemon (its
   socket is root-equivalent, with the host's network), so a helper process started before the
@@ -1126,9 +1135,13 @@ no second one):
   neither has a network socket to pass. A confined process has no way to obtain one from an
   unconfined process: it cannot connect to one, and only its own worker connects to a server
   (another local program of the user could, but would have to choose to hand it a socket).
-- **The server's socket.** Before its first connection the server may create Unix sockets and
-  bind them anywhere below `/tmp`; it runs only its own code then. Other local processes of the
-  user can connect to its socket, as before.
+- **The server's socket.** Before its first connection the server may create Unix sockets in
+  its worker's private temporary directory (no longer anywhere below `/tmp`); it runs only its
+  own code then. Other local processes of the same user can connect to its socket, as before;
+  another user's cannot (on Linux the directory is the worker's alone, and both ends refuse a
+  peer of another uid). On macOS the socket is still in `/tmp`: both ends refuse another user's
+  peer there too, but another user who creates the socket's path first keeps the server from
+  starting (see `docs/macos-beta.md`).
 - **What an escaped builder can still learn about the host.** The builder runner and the
   execute worker open no files (Landlock), start in `/`, and may not call `uname`, `sysinfo`,
   `readlink*`, `access`/`faccessat*`, `statfs`/`fstatfs`, the `*getxattr`/`*listxattr` family or
