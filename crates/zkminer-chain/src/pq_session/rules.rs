@@ -25,6 +25,15 @@ pub const STALE_BLOCKS: u64 = 5;
 pub const ROOM_BLOCKS: u32 = 2;
 /// Session transactions whose inclusion latency the p95 is taken over.
 pub const LATENCY_SAMPLES: usize = 20;
+/// Below this many samples there is no p95 (the rules' defaults apply): a few transactions, one of
+/// them an outlier, are not a distribution.
+pub const LATENCY_MIN_SAMPLES: usize = 5;
+/// The most one latency sample counts for: five of trigger (iii)'s stale periods, by when the
+/// ladder has answered a slow chain with five rungs.
+pub const LATENCY_CLAMP_SECS: f64 = (5 * STALE_BLOCKS * BLOCK_SECS) as f64;
+/// How long a latency sample counts (chain seconds): the chain of six hours ago is not now's, and
+/// samples that hold back the claims whose sessions would bring new ones must not stand for good.
+pub const LATENCY_MAX_AGE_SECS: u64 = 6 * 3600;
 /// Looks in a row at a nonce the chain is past, with no receipt for any transaction sent at it,
 /// before it counts as taken by another transaction (a receipt can show a little after the count).
 pub const NONCE_TAKEN_ROUNDS: u32 = 2;
@@ -329,15 +338,34 @@ pub fn send_fits(now: u64, exit_point: u64, remaining: u32, fulfil_floor_secs: u
     now.saturating_add(need) <= exit_point
 }
 
-/// The p95 of `samples` (seconds), if any.
+/// The p95 of `samples` (seconds) as the margins use it: none below [`LATENCY_MIN_SAMPLES`], and
+/// never the largest sample (the nearest rank, one below the top at most), so that one outlier
+/// never decides: with fewer than 20 samples the plain p95 is the largest.
 pub fn p95(samples: &[f64]) -> Option<f64> {
-    if samples.is_empty() {
+    let mut v: Vec<f64> = samples.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.len() < LATENCY_MIN_SAMPLES.max(2) {
         return None;
     }
-    let mut v = samples.to_vec();
     v.sort_by(|a, b| a.total_cmp(b));
-    let i = ((v.len() as f64 * 0.95).ceil() as usize).clamp(1, v.len()) - 1;
+    let n = v.len();
+    let i = ((n as f64 * 0.95).ceil() as usize).clamp(1, n - 1) - 1;
     Some(v[i])
+}
+
+/// A session transaction's inclusion latency as a sample: the blocks from the head read before its
+/// first broadcast (`sent_head`) to its receipt's (one at least), in chain seconds, at most
+/// [`LATENCY_CLAMP_SECS`]. Chain blocks, not the host's clock: the machine asleep, or the RPC
+/// unreachable, while it was out is not latency. `None` where it cannot be measured so: no head was
+/// read before the broadcast (0), a broadcast did not reach the node (`unreached`: the count would
+/// hold the outage), or the receipt is from before that head (a recorded transaction mined before
+/// this drive sent it again).
+pub fn latency_sample(sent_head: u64, receipt_block: Option<u64>, unreached: bool) -> Option<f64> {
+    let block = receipt_block?;
+    if sent_head == 0 || unreached || block < sent_head {
+        return None;
+    }
+    let blocks = (block - sent_head).max(1);
+    Some(((blocks * BLOCK_SECS) as f64).min(LATENCY_CLAMP_SECS))
 }
 
 /// The final chunk's margin before the exit point (App. E.2 *Final chunk*): `configured` if set
@@ -746,9 +774,40 @@ mod tests {
         assert_eq!(p95(&[]), None);
         let v: Vec<f64> = (1..=20).map(f64::from).collect();
         assert_eq!(p95(&v), Some(19.0));
-        assert_eq!(p95(&[7.0]), Some(7.0));
+        assert_eq!(p95(&[7.0]), None, "too few to be a distribution");
         // Slack: budget 396 + 4 × 60.
         assert!(slack_short(1_000, 1_000 + 635, 4, None));
         assert!(!slack_short(1_000, 1_000 + 636, 4, None));
+    }
+
+    /// A transaction in flight across a 10-minute sleep or outage used to be a 600 s sample, and
+    /// with fewer than 20 samples the p95 was it: the final chunk's margin went from 240 s to
+    /// 1,320 s and a 4-transaction budget from 396 s to 2,400 s. Measured in blocks it is the
+    /// blocks it took; one outlier among a few never decides; one sample counts for 300 s at most.
+    #[test]
+    fn one_slow_sample_does_not_move_the_margins() {
+        // Mined two blocks after the head its broadcast saw, however late it was seen.
+        assert_eq!(latency_sample(1_000, Some(1_002), false), Some(24.0));
+        assert_eq!(latency_sample(1_000, Some(1_000), false), Some(12.0));
+        assert_eq!(
+            latency_sample(1_000, Some(1_000 + 50 * 60), false),
+            Some(300.0)
+        );
+        // Not measurable in blocks: no head before the broadcast, a broadcast that did not reach
+        // the node, a receipt from before this drive, no receipt block.
+        assert_eq!(latency_sample(0, Some(1_002), false), None);
+        assert_eq!(latency_sample(1_000, Some(1_002), true), None);
+        assert_eq!(latency_sample(1_000, Some(990), false), None);
+        assert_eq!(latency_sample(1_000, None, false), None);
+        // The old figures for one 600 s sample, and now.
+        assert_eq!(final_chunk_margin(0, Some(600.0)), 1_320);
+        assert_eq!(upload_budget_secs(4, Some(600.0)), 2_400);
+        assert_eq!(p95(&[600.0]), None);
+        assert_eq!(p95(&[24.0, 24.0, 12.0, 24.0, 600.0]), Some(24.0));
+        let p = p95(&[24.0, 24.0, 12.0, 24.0, 600.0]);
+        assert_eq!(final_chunk_margin(0, p), 240);
+        assert_eq!(upload_budget_secs(4, p), 396);
+        // Two slow ones among five are the chain's state, and count, clamped.
+        assert_eq!(p95(&[24.0, 24.0, 12.0, 300.0, 300.0]), Some(300.0));
     }
 }

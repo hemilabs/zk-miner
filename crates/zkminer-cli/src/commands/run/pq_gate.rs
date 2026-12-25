@@ -254,18 +254,23 @@ pub(super) const HOLD_BYTES: u64 = 1_500_000;
 
 // ── time ─────────────────────────────────────────────────────────────────────────────────────
 
-/// The p95 of `xs` (`None` when empty).
-fn p95(xs: &VecDeque<f64>) -> Option<f64> {
-    if xs.is_empty() {
-        return None;
-    }
-    let mut v: Vec<f64> = xs.iter().copied().filter(|x| x.is_finite()).collect();
-    if v.is_empty() {
-        return None;
-    }
-    v.sort_by(f64::total_cmp);
-    let i = ((v.len() as f64 * 0.95).ceil() as usize).clamp(1, v.len()) - 1;
-    Some(v[i])
+/// How long one of this run's stage samples counts: a sample that holds back the claims whose
+/// stages would bring new ones must not stand for good.
+const SAMPLE_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
+
+/// The samples of `q` younger than [`SAMPLE_MAX_AGE`].
+fn fresh(q: &VecDeque<(Instant, f64)>) -> Vec<f64> {
+    q.iter()
+        .filter(|(at, x)| at.elapsed() <= SAMPLE_MAX_AGE && x.is_finite())
+        .map(|(_, x)| *x)
+        .collect()
+}
+
+/// The slow end of `xs` that one sample does not decide: the second largest, or the only one.
+fn second_slowest(xs: &[f64]) -> Option<f64> {
+    let mut v = xs.to_vec();
+    v.sort_by(|a, b| b.total_cmp(a));
+    v.get(1).or(v.first()).copied()
 }
 
 /// App. E.3's upload budget for `t` sequential transactions: `max(t × 24 s + 300 s, t × p95)`.
@@ -287,19 +292,25 @@ pub(super) fn key_time_secs(uploader_txs: usize, p95_latency: Option<f64>) -> u6
 }
 
 /// `pq_wrap_secs`: the stage with the CPU grinder's p99 on `cores` (a card grinds only while
-/// idle), or the slowest of this run's stages when that is longer.
+/// idle), or this run's slow end of its stages when that is longer ([`Seen::slowest_wall`]).
 pub(super) fn pq_wrap_secs(
     cores: usize,
     stage_secs: Option<f64>,
     slowest_wall: Option<f64>,
 ) -> u64 {
+    let modelled = modelled_wrap_secs(cores, stage_secs);
+    let seen = slowest_wall.filter(|s| s.is_finite()).unwrap_or(0.0);
+    modelled.max(seen).ceil() as u64
+}
+
+/// The Rewrap as modelled: the stage (at least [`STAGE_DEFAULT_SECS`]) and the CPU grinder's p99
+/// on `cores`.
+fn modelled_wrap_secs(cores: usize, stage_secs: Option<f64>) -> f64 {
     let stage = stage_secs
         .filter(|s| s.is_finite() && *s > 0.0)
         .unwrap_or(STAGE_DEFAULT_SECS)
         .max(STAGE_DEFAULT_SECS);
-    let modelled = stage + CPU_GRIND_P99_CORE_SECS / cores.max(1) as f64;
-    let seen = slowest_wall.filter(|s| s.is_finite()).unwrap_or(0.0);
-    modelled.max(seen).ceil() as u64
+    stage + CPU_GRIND_P99_CORE_SECS / cores.max(1) as f64
 }
 
 /// The post-proof reserve: this job's stage and those of the `ahead` claims before it on the CPU
@@ -475,12 +486,10 @@ pub(super) fn configure(c: GateConfig) {
 /// What this run observed.
 #[derive(Default)]
 struct Observed {
-    /// Seconds from broadcast to receipt of the last session transactions.
-    tx_secs: VecDeque<f64>,
-    /// The unit's stage seconds without the grind, and each `Rewrap`'s wall seconds, of the last
-    /// stages.
-    stage_secs: VecDeque<f64>,
-    rewrap_wall: VecDeque<f64>,
+    /// The unit's stage seconds without the grind, and the host's awake seconds, of each of the
+    /// last `Rewrap`s the machine did not sleep through, with when each was noted.
+    stage_secs: VecDeque<(Instant, f64)>,
+    rewrap_wall: VecDeque<(Instant, f64)>,
     base_fees: VecDeque<u128>,
 }
 
@@ -497,19 +506,23 @@ fn observed() -> std::sync::MutexGuard<'static, Observed> {
     OBSERVED.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Record a finished stage: its unit and wall seconds, and its session transactions' latencies.
+/// Record a finished stage: each of its `Rewrap`s' unit and awake seconds, each held to three
+/// times the modelled Rewrap (more is no Rewrap of this machine's: a stall). Its session
+/// transactions' latencies are the uploader's own record ([`super::pq::uploader_latency_p95`]).
 pub(super) fn note_stage(report: &super::pq::StageReport) {
-    let mut o = observed();
-    if report.rewraps > 0 {
-        push(
-            &mut o.stage_secs,
-            (report.unit_stage_secs - report.unit_grind_secs).max(0.0),
-            LAST_N,
-        );
-        push(&mut o.rewrap_wall, report.rewrap_wall_secs, LAST_N);
-    }
-    for t in &report.txs {
-        push(&mut o.tx_secs, t.secs, LAST_N);
+    note_rewraps(
+        &mut observed(),
+        &report.rewrap_samples,
+        cores(),
+        Instant::now(),
+    );
+}
+
+fn note_rewraps(o: &mut Observed, samples: &[(f64, f64)], cores: usize, at: Instant) {
+    let most = 3.0 * modelled_wrap_secs(cores, None);
+    for (stage, wall) in samples {
+        push(&mut o.stage_secs, (at, stage.min(most)), LAST_N);
+        push(&mut o.rewrap_wall, (at, wall.min(most)), LAST_N);
     }
 }
 
@@ -518,7 +531,9 @@ pub(super) fn note_stage(report: &super::pq::StageReport) {
 pub(super) struct Seen {
     /// The p95 latency of the last session transactions.
     pub p95_tx: Option<f64>,
-    /// The p95 of the last stages without their grind, and the slowest `Rewrap`.
+    /// The p95 of the last stages without their grind (`rules::p95`: none until there are a few),
+    /// and the second-slowest of the last `Rewrap`s (the slowest while there is one): the slow end
+    /// that one stage does not decide. Each from the last six hours.
     pub stage: Option<f64>,
     pub slowest_wall: Option<f64>,
     /// The base-fee hold's level.
@@ -540,15 +555,10 @@ impl Default for Seen {
 pub(super) fn seen() -> Seen {
     let o = observed();
     Seen {
-        // The uploader's own record of its transactions, or this gate's of the stages' reports.
-        p95_tx: super::pq::uploader_latency_p95().or_else(|| p95(&o.tx_secs)),
-        stage: p95(&o.stage_secs),
-        slowest_wall: o
-            .rewrap_wall
-            .iter()
-            .copied()
-            .filter(|x| x.is_finite())
-            .reduce(f64::max),
+        // The uploader's own record of its transactions: chain blocks, aged, and robust.
+        p95_tx: super::pq::uploader_latency_p95(),
+        stage: zkminer_chain::pq_session::rules::p95(&fresh(&o.stage_secs)),
+        slowest_wall: second_slowest(&fresh(&o.rewrap_wall)),
         max_base_fee: max_base_fee(&o.base_fees),
     }
 }
@@ -1428,6 +1438,36 @@ mod tests {
             ahead: 0,
             own_claim_in_flight: false,
             callback_gas: callback_gas(0),
+        }
+    }
+
+    /// The Rewrap's slow end is the second-slowest of the last six hours' (the slowest while there
+    /// is one), each held to three times the model: one stage, or a stall or sleep the measure
+    /// missed, does not set the reserve for good, as the slowest of the run used to.
+    #[test]
+    fn one_slow_rewrap_does_not_decide_the_reserve() {
+        let mut o = Observed::default();
+        let now = Instant::now();
+        let model = modelled_wrap_secs(16, None);
+        let slow_end = |o: &Observed| second_slowest(&fresh(&o.rewrap_wall));
+        note_rewraps(&mut o, &[(5.0, 36_000.0)], 16, now);
+        assert_eq!(slow_end(&o), Some(3.0 * model), "alone it counts, held");
+        note_rewraps(&mut o, &[(5.0, 200.0)], 16, now);
+        assert_eq!(slow_end(&o), Some(200.0));
+        assert_eq!(pq_wrap_secs(16, None, slow_end(&o)), model.ceil() as u64);
+        // Two slow ones are this machine's, and count.
+        note_rewraps(&mut o, &[(5.0, 400.0), (5.0, 450.0)], 16, now);
+        assert_eq!(slow_end(&o), Some(450.0));
+        // The stage time without the grind: no figure from four.
+        assert_eq!(
+            zkminer_chain::pq_session::rules::p95(&fresh(&o.stage_secs)),
+            None
+        );
+        // Over six hours old, a sample no longer counts.
+        if let Some(then) = now.checked_sub(SAMPLE_MAX_AGE + Duration::from_secs(1)) {
+            let mut old = Observed::default();
+            note_rewraps(&mut old, &[(5.0, 600.0)], 16, then);
+            assert_eq!(slow_end(&old), None);
         }
     }
 

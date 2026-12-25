@@ -375,7 +375,9 @@ struct Lease {
 
 #[derive(Default)]
 struct Stats {
-    latencies: VecDeque<f64>,
+    /// The last session transactions' inclusion latencies ([`rules::latency_sample`]), each with
+    /// the chain time it was taken at.
+    latencies: VecDeque<(u64, f64)>,
     streak: FloorStreak,
     escalated_until: Option<Instant>,
 }
@@ -512,6 +514,17 @@ fn calldata_chunk(sid: B256, mask: u64, data: &[u8]) -> Vec<u8> {
         data: Bytes::from(data.to_vec()),
     }
     .abi_encode()
+}
+
+/// How a drive's transaction first went out, for its latency.
+#[derive(Debug, Clone, Copy)]
+struct FirstSend {
+    /// Host time (the log's seconds).
+    at: Instant,
+    /// The head read before its first broadcast (0: not read).
+    head: u64,
+    /// A broadcast of it did not reach the node.
+    unreached: bool,
 }
 
 /// A session transaction's estimated DA bytes, from above (no RPC).
@@ -652,10 +665,18 @@ impl UploaderPool {
         &self.policy
     }
 
-    /// The p95 inclusion latency of the last session transactions (seconds).
+    /// The p95 inclusion latency of the last session transactions (seconds), over those of the last
+    /// [`rules::LATENCY_MAX_AGE_SECS`] ([`rules::p95`]: none until there are a few).
     pub fn latency_p95(&self) -> Option<f64> {
         let s = self.stats.lock().unwrap_or_else(|p| p.into_inner());
-        rules::p95(&s.latencies.iter().copied().collect::<Vec<_>>())
+        let now = chain_now();
+        rules::p95(
+            &s.latencies
+                .iter()
+                .filter(|(at, _)| now.saturating_sub(*at) <= rules::LATENCY_MAX_AGE_SECS)
+                .map(|(_, secs)| *secs)
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// Whether every key starts at the fixed rung (a floor escalation).
@@ -2504,6 +2525,14 @@ impl UploaderPool {
         let head0 = self.client.provider.get_block_number().await.unwrap_or(0);
         let mut watch = RungWatch::new(head0);
         let broadcast_head = head0;
+        // A broadcast that did not reach the node: counted from the head above, the latency would
+        // hold the outage.
+        let mut unreached = false;
+        let first_send = |unreached: bool| FirstSend {
+            at: first,
+            head: broadcast_head,
+            unreached,
+        };
         let mut last_head = head0;
         let mut idle_polls = 0u64;
         let mut send_now = true;
@@ -2537,11 +2566,14 @@ impl UploaderPool {
                     Broadcast::Funds(e) => {
                         bail!("{}: uploader {key} cannot pay for it: {e}", o.what)
                     }
-                    Broadcast::Failed(e) => tracing::warn!(
-                        "{}: Keccak STARK {}: the broadcast failed ({e}); watching its nonce",
-                        short(o.job),
-                        o.what
-                    ),
+                    Broadcast::Failed(e) => {
+                        unreached = true;
+                        tracing::warn!(
+                            "{}: Keccak STARK {}: the broadcast failed ({e}); watching its nonce",
+                            short(o.job),
+                            o.what
+                        )
+                    }
                 }
             }
             if trigger.is_none() {
@@ -2555,7 +2587,7 @@ impl UploaderPool {
                             key,
                             nonce,
                             r,
-                            first,
+                            first_send(unreached),
                             bumps,
                             resends,
                             floor_signal,
@@ -2581,7 +2613,7 @@ impl UploaderPool {
                             key,
                             nonce,
                             r,
-                            first,
+                            first_send(unreached),
                             bumps,
                             resends,
                             floor_signal,
@@ -2624,7 +2656,7 @@ impl UploaderPool {
                                 key,
                                 nonce,
                                 r,
-                                first,
+                                first_send(unreached),
                                 bumps,
                                 resends,
                                 floor_signal,
@@ -2722,6 +2754,9 @@ impl UploaderPool {
             .retain(|(k, n), _| *k != key || *n > nonce);
     }
 
+    /// A drive's transaction, mined: the latency sample its first send makes
+    /// ([`rules::latency_sample`]: in blocks from the head before it), and its seconds as the host
+    /// counted them for the log and [`SentTx::secs`].
     #[allow(clippy::too_many_arguments)]
     fn mined(
         &self,
@@ -2729,12 +2764,12 @@ impl UploaderPool {
         key: Address,
         nonce: u64,
         r: TransactionReceipt,
-        first: Instant,
+        first: FirstSend,
         bumps: u32,
         resends: u32,
         floor_signal: bool,
     ) -> Drove {
-        let secs = first.elapsed().as_secs_f64();
+        let secs = first.at.elapsed().as_secs_f64();
         self.forget_through(key, nonce);
         tracing::info!(
             "{}: Keccak STARK {}: {} in block {} ({} gas, {secs:.1}s)",
@@ -2746,9 +2781,12 @@ impl UploaderPool {
         );
         if o.kind != TxKind::Fill {
             let mut s = self.stats.lock().unwrap_or_else(|p| p.into_inner());
-            s.latencies.push_back(secs);
-            while s.latencies.len() > rules::LATENCY_SAMPLES {
-                s.latencies.pop_front();
+            // In chain blocks, not `secs`: a sleep or an outage while it was out is not latency.
+            if let Some(x) = rules::latency_sample(first.head, r.block_number, first.unreached) {
+                s.latencies.push_back((chain_now(), x));
+                while s.latencies.len() > rules::LATENCY_SAMPLES {
+                    s.latencies.pop_front();
+                }
             }
             if s.streak.note(floor_signal) {
                 s.escalated_until = Some(Instant::now() + rules::TIP_FLOOR_ESCALATION);
@@ -4214,6 +4252,35 @@ mod stub_chain_tests {
         drop(c);
         assert!(record::scan(&root).is_empty(), "nothing could be written");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The uploader's latency counts chain blocks from the head its first broadcast saw: whole
+    /// blocks, whatever the host's clock did meanwhile (it was host seconds, a sleep or an outage
+    /// while a transaction was out included, and with fewer than 20 samples the p95 was the
+    /// largest). One session's samples give no figure yet; samples over six hours old drop out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_latency_counts_blocks_and_ages_out() {
+        let w = world(|c, key| {
+            c.counts.insert(key, 0);
+        })
+        .await;
+        w.pool.upload(&session("latency-1")).await.unwrap();
+        let n = w.pool.stats.lock().unwrap().latencies.len();
+        assert!(n > 0 && n < rules::LATENCY_MIN_SAMPLES, "{n}");
+        assert_eq!(w.pool.latency_p95(), None, "too few for a figure");
+        w.pool.upload(&session("latency-2")).await.unwrap();
+        let p = w.pool.latency_p95().expect("two sessions' samples");
+        let block = rules::BLOCK_SECS as f64;
+        assert!(p >= block && p % block == 0.0, "{p}");
+        assert!(p <= rules::LATENCY_CLAMP_SECS, "{p}");
+        {
+            let mut s = w.pool.stats.lock().unwrap();
+            let old = chain_now() - rules::LATENCY_MAX_AGE_SECS - 1;
+            for (at, _) in s.latencies.iter_mut() {
+                *at = old;
+            }
+        }
+        assert_eq!(w.pool.latency_p95(), None, "aged out");
     }
 
     /// Records another chain's run left under the same home (the uploader keys are the same on

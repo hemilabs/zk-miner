@@ -177,7 +177,8 @@ pub struct SentTx {
     pub gas_limit: u64,
     /// Signed bytes.
     pub bytes: usize,
-    /// From the first broadcast to the receipt.
+    /// From the first broadcast to the receipt, as the host counted it (a sleep or an outage in
+    /// between included): for the log. The uploader's latency figures count blocks instead.
     pub secs: f64,
     /// Replacements at its nonce and broadcasts of the same bytes.
     pub bumps: u32,

@@ -89,9 +89,12 @@ pub struct Rewrapped {
     /// The unit's own figures: the stage's seconds, the grind's share of them.
     pub stage_secs: f64,
     pub grind_secs: f64,
-    /// The host's wall-clock seconds for the `Rewrap`, a unit start included (its wait for the
-    /// unit and for its host charge not).
+    /// The host's seconds awake for the `Rewrap`, a unit start included (its wait for the unit and
+    /// for its host charge not): a sleep of the machine is left out ([`crate::slept::AwakeMark`]).
     pub wall_secs: f64,
+    /// Seconds the machine slept while it ran (Windows; zero elsewhere, where `Instant` and the
+    /// unit's own clock stop during a sleep). The unit's `stage_secs` and `grind_secs` hold them.
+    pub slept_secs: f64,
     /// The card whose nonce the unit used, if one did.
     pub grind_card: Option<String>,
 }
@@ -345,7 +348,8 @@ impl PqUnit {
         let _turn = self.take_turn(&stage)?;
         // Taken once the unit is this job's: a Rewrap waiting in line holds no host memory.
         let _charge = charge(&stage)?;
-        let started = Instant::now();
+        // Awake time: what the claim gate learns of this machine's Rewrap must not hold a sleep.
+        let started = crate::slept::AwakeMark::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let handle = self.live(&mut st, expected)?;
         // A unit start may have taken what was left.
@@ -395,6 +399,7 @@ impl PqUnit {
                 stage_secs,
                 grind_secs,
                 wall_secs: started.elapsed().as_secs_f64(),
+                slept_secs: started.slept().as_secs_f64(),
                 grind_card: grind_card.filter(|_| grind_on_gpu),
             }),
             Ok(WorkerResponse::Error { kind, message, .. }) => {

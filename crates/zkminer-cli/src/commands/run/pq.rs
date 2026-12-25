@@ -818,12 +818,22 @@ pub(super) async fn recorded_keccak_proof(
     Some((journal, seal))
 }
 
+/// What the claim gate learns from one `Rewrap` of this machine ([`StageReport::rewrap_samples`]):
+/// the unit's stage seconds without the grind, and the host's awake seconds. None from a `Rewrap`
+/// the machine slept through: the unit's own seconds hold the sleep.
+fn rewrap_sample(r: &zkminer_prover::pq_unit::Rewrapped) -> Option<(f64, f64)> {
+    (r.slept_secs < 1.0).then(|| ((r.stage_secs - r.grind_secs).max(0.0), r.wall_secs))
+}
+
 /// Timings and evidence of one job's Keccak STARK stage, for the log.
 #[derive(Debug, Default, Clone)]
 pub(super) struct StageReport {
     pub rewrap_wall_secs: f64,
     pub unit_stage_secs: f64,
     pub unit_grind_secs: f64,
+    /// Each `Rewrap` the machine did not sleep through: the unit's stage seconds without the grind,
+    /// and the host's awake seconds (what the claim gate learns this machine's Rewrap takes).
+    pub rewrap_samples: Vec<(f64, f64)>,
     pub check_secs: f64,
     pub upload_secs: f64,
     pub rewraps: u32,
@@ -972,6 +982,7 @@ pub(super) async fn keccak_stark_stage(
         report.rewrap_wall_secs += rewrapped.wall_secs;
         report.unit_stage_secs += rewrapped.stage_secs;
         report.unit_grind_secs += rewrapped.grind_secs;
+        report.rewrap_samples.extend(rewrap_sample(&rewrapped));
         report.grind_card = rewrapped.grind_card.clone();
         let t = Instant::now();
         let t2 = table.clone();
@@ -1198,6 +1209,22 @@ mod tests {
         record_for_resume(job, &[(blocked.join("seal.bin"), vec![1])]).await;
         assert!(started.elapsed() >= Duration::from_secs(2), "tried again");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `Rewrap` the machine slept through teaches the claim gate nothing: its unit's seconds hold
+    /// the sleep (it used to be the slowest Rewrap ever, and the reserve for every one after it).
+    #[test]
+    fn a_rewrap_slept_through_is_no_sample() {
+        let r = |slept_secs: f64| zkminer_prover::pq_unit::Rewrapped {
+            stark_receipt: Vec::new(),
+            stage_secs: 200.0,
+            grind_secs: 195.0,
+            wall_secs: 210.0,
+            slept_secs,
+            grind_card: None,
+        };
+        assert_eq!(rewrap_sample(&r(0.0)), Some((5.0, 210.0)));
+        assert_eq!(rewrap_sample(&r(600.0)), None);
     }
 
     /// A single-leg job's Groth16 seal (on the inline path the worker's own, unchecked) is not
