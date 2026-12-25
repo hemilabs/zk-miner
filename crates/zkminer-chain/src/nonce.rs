@@ -722,6 +722,36 @@ impl NonceManager {
         g.sent.get(&nonce).cloned()
     }
 
+    /// What the node counts against the balance for our other pending transactions: the sum of
+    /// `gas limit x max fee + value` over the live sends recorded at nonces other than `except` (a
+    /// node admits a send only while the max costs of all of the sender's pooled transactions fit
+    /// the balance). Sends whose bytes were not kept, or do not decode, count nothing; a send that
+    /// mined but is not yet seen consumed still counts (the sum errs high).
+    pub fn pending_max_cost(&self, except: u64) -> u128 {
+        use alloy::consensus::Transaction as _;
+        use alloy::eips::eip2718::Decodable2718 as _;
+        let g = self.lock();
+        g.sent
+            .range(g.consumed_below..)
+            .filter(|(n, _)| {
+                **n != except
+                    && !g.freed.contains(n)
+                    && !g.unresolved.contains(n)
+                    && !g.aborted_at.contains_key(n)
+            })
+            .filter_map(|(_, s)| {
+                let raw = s.raw.as_ref()?;
+                let env = alloy::consensus::TxEnvelope::decode_2718(&mut raw.as_ref()).ok()?;
+                let value = u128::try_from(env.value()).unwrap_or(u128::MAX);
+                Some(
+                    u128::from(env.gas_limit())
+                        .saturating_mul(env.max_fee_per_gas())
+                        .saturating_add(value),
+                )
+            })
+            .fold(0u128, u128::saturating_add)
+    }
+
     /// Forget the transaction recorded at `nonce`: the node refused it outright, so nothing of ours
     /// is held there on its account.
     pub fn forget_sent(&self, nonce: u64) {
@@ -1169,6 +1199,49 @@ mod tests {
             !m.is_freed(7708),
             "note_unresolved must not hand the nonce to others"
         );
+    }
+
+    /// A signed EIP-1559 transaction at `nonce` with these fields.
+    fn signed(nonce: u64, gas_limit: u64, max_fee: u128, value: u128) -> Bytes {
+        use alloy::consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+        use alloy::eips::eip2718::Encodable2718;
+        use alloy::network::TxSignerSync;
+        let signer =
+            alloy::signers::local::PrivateKeySigner::from_bytes(&B256::repeat_byte(0x22)).unwrap();
+        let mut tx = TxEip1559 {
+            chain_id: 1,
+            nonce,
+            gas_limit,
+            max_fee_per_gas: max_fee,
+            max_priority_fee_per_gas: 1,
+            to: alloy::primitives::TxKind::Call(alloy::primitives::Address::repeat_byte(0xCC)),
+            value: alloy::primitives::U256::from(value),
+            access_list: Default::default(),
+            input: Bytes::new(),
+        };
+        let sig = signer.sign_transaction_sync(&mut tx).unwrap();
+        TxEnvelope::from(tx.into_signed(sig)).encoded_2718().into()
+    }
+
+    /// The node counts every pooled transaction of the sender against the balance: the max cost
+    /// of our other live sends is their gas limit x max fee plus value, the one asked about, given-up
+    /// nonces, consumed ones and sends without kept bytes left out.
+    #[test]
+    fn the_max_cost_of_our_other_pending_sends_is_summed() {
+        let m = NonceManager::new();
+        assert_eq!(m.anchor_if_unsynced(10), Some(10));
+        for n in 11..=13 {
+            assert_eq!(m.try_reserve(), Some(n));
+        }
+        m.note_signed(10, B256::repeat_byte(1), Some(signed(10, 1_000_000, 5, 0)));
+        m.note_signed(11, B256::repeat_byte(2), Some(signed(11, 21_000, 7, 100)));
+        m.note_signed(12, B256::repeat_byte(3), None);
+        m.note_signed(13, B256::repeat_byte(4), Some(signed(13, 300_000, 9, 0)));
+        assert_eq!(m.pending_max_cost(13), 5_000_000 + 147_000 + 100);
+        assert_eq!(m.pending_max_cost(99), 5_000_000 + 147_100 + 2_700_000);
+        // Given up at 11: nothing of ours is counted there.
+        m.abort(11);
+        assert_eq!(m.pending_max_cost(13), 5_000_000);
     }
 
     /// The ratchet cap must never invert the EIP-1559 pair. A node REJECTS a tx with

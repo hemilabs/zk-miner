@@ -263,15 +263,29 @@ fn fulfil_tip_limit(ceiling: u128) -> u128 {
     limit
 }
 
+/// What a held fulfil's raise may be sized from, as a max fee for its `gas`: the room the node
+/// admits for the key (nine tenths of `balance`, at most the RPC's fee cap), less `others`, the max
+/// cost of our other pending transactions (the node counts every pooled transaction of the sender
+/// against the balance at once), less `reserve`, one release at the going quote, so that another
+/// lock's release can still go out at a fresh nonce. Each held fulfil then takes half of what is
+/// left, never the same half of the whole balance: two of them tied up nine tenths of it, and a
+/// third lock's fulfil, or below ~0.02 ETH another lock's release, was refused for funds.
+pub(crate) fn held_room(balance: u128, others: u128, reserve: u128, gas: u64) -> u128 {
+    (balance / 10 * 9)
+        .min(TX_FEE_CAP_WEI)
+        .saturating_sub(others)
+        .saturating_sub(reserve)
+        / u128::from(gas.max(1))
+}
+
 /// The max fee of a fulfil bid `(tip, max_fee)` that `job_path_bid` returned. On the last rung its
 /// tip can reach — the next 12.5% lift would pass the fulfil's tip limit, so from here it is only
 /// re-published as it is, and a replacement needs both fields 10% higher — its max fee is raised to
-/// half of what the balance admits for it (`affordable`, read from the balance; `None` when the
-/// balance could not be read, and then nothing is raised): a held fulfil whose max fee stayed at
-/// 2 x the base fee of its last rung was stranded by a base fee still rising (2% a block in full
-/// blocks), unminable for as long as the base fee took to come back. The fee paid is the base fee
-/// plus the tip either way; only the node's admission check counts the max fee, and half of the
-/// balance's room is left for the key's other sends (another lock's release among them). Never
+/// half of `affordable`, the max fee the balance's room left over admits for it ([`held_room`];
+/// `None` when the balance could not be read, and then nothing is raised): a held fulfil whose max
+/// fee stayed at 2 x the base fee of its last rung was stranded by a base fee still rising (2% a
+/// block in full blocks), unminable for as long as the base fee took to come back. The fee paid is
+/// the base fee plus the tip either way; only the node's admission check counts the max fee. Never
 /// lowered.
 pub(crate) fn held_max_fee(
     tip: u128,
@@ -2938,7 +2952,14 @@ impl ChainClient {
                                     t,
                                     m,
                                     self.fee_ceiling,
-                                    balance.is_some().then_some(affordable),
+                                    balance.map(|b| {
+                                        held_room(
+                                            b,
+                                            self.pending_max_cost_except(nonce),
+                                            base_max_fee.saturating_mul(RELEASE_GAS_BOUND),
+                                            gas,
+                                        )
+                                    }),
                                 );
                                 // A raise is priced from the balance, not lifted over a record:
                                 // it may anchor the nonce's ratchet cap.
@@ -5346,6 +5367,39 @@ mod job_path_bid_tests {
             ),
             JobBid::Hold(10, 1_000)
         );
+    }
+
+    /// Each held fulfil's raise is half of the room left after our other pending transactions and
+    /// one release at the quote: with two fulfils held, a release at a fresh nonce still fits what
+    /// the node admits for the balance at 0.018 ETH (where it used to be refused for funds), and at
+    /// the README's 0.05 ETH a third lock's fulfil at the quote fits beside it.
+    #[test]
+    fn held_fulfils_leave_room_for_another_fulfil_and_a_release() {
+        let ceiling = 4_000_000_000u128;
+        let limit = ceiling / 9 * 8 / 9 * 8;
+        let (gas, quote) = (1_500_000u64, 3_500_000_000u128);
+        let reserve = quote * RELEASE_GAS_BOUND;
+        for balance in [50_000_000_000_000_000u128, 18_000_000_000_000_000] {
+            let admitted = balance / 10 * 9;
+            let mut committed = 0u128;
+            for _ in 0..2 {
+                let m = held_max_fee(
+                    limit,
+                    quote,
+                    ceiling,
+                    Some(held_room(balance, committed, reserve, gas)),
+                );
+                assert!(m >= quote, "never under the quote");
+                committed += m * u128::from(gas);
+            }
+            assert!(committed + reserve <= admitted, "{balance}: a release fits");
+            if balance == 50_000_000_000_000_000 {
+                assert!(committed + quote * u128::from(gas) + reserve <= admitted);
+                // Before: each raised to half of the whole room, nine tenths of the balance gone.
+                let whole = held_max_fee(limit, quote, ceiling, Some(admitted / u128::from(gas)));
+                assert!(2 * whole * u128::from(gas) + quote * u128::from(gas) > admitted);
+            }
+        }
     }
 
     /// The fulfil's last tip rung carries half of what the balance admits as its max fee (the base

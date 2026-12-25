@@ -1198,6 +1198,12 @@ impl ChainClient {
         self.nonce_mgr.fee_floor_state(nonce)
     }
 
+    /// The max cost the node counts for our pending transactions other than the one at `nonce`
+    /// (see [`crate::nonce::NonceManager::pending_max_cost`]).
+    pub(crate) fn pending_max_cost_except(&self, nonce: u64) -> u128 {
+        self.nonce_mgr.pending_max_cost(nonce)
+    }
+
     /// Recycle a reserved nonce as a gap, so the next reservation refills it and the
     /// on-chain sequence stays gap-free.
     ///

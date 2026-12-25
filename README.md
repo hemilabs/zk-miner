@@ -1202,8 +1202,9 @@ a priority fee above it, whatever the RPC endpoint reports. A transaction that s
 re-sent with a higher tip, up to the ceiling and no further, each time with a max fee from the base
 fee of that moment, up to what the node admits for the balance. A fulfil stops two 12.5% steps
 below the ceiling (about 79%), so that its own release can still out-bid it; from there it is
-re-published as it is, with a max fee of half of what the balance admits for it, so that a base fee
-that keeps rising does not leave it unminable. Transactions of one key are mined in nonce order, so
+re-published as it is, with its max fee raised to half of what the balance still admits after the
+key's other pending transactions and one release, so that a base fee that keeps rising does not
+leave it unminable while other locks' fulfils and releases can still be sent. Transactions of one key are mined in nonce order, so
 a fulfil held there also holds every later transaction of the key: when another lock's release is
 due first (the lock nearest its deadline goes first), that release takes the held fulfil's nonce
 and the fulfil goes on at a fresh one. The self-transfers the miner sends to keep its nonces in
