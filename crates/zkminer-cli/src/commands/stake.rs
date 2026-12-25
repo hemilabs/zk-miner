@@ -293,48 +293,43 @@ pub async fn run(
     // double-stakes behind a delayed unstake. StakeUnobserved carries its own honest
     // "MAY STILL BE PENDING" wording; only genuinely terminal errors (insufficient balance,
     // a mined revert) are definitive, and those say so themselves.
-    client
+    let stake_tx = client
         .approve_and_stake_beside_locks(wei, held)
         .await
         .context("stake did not complete")?;
 
     // Read before the stake below, so the slash latch's next range starts after this transaction.
     let block = client.get_block_number().await.ok();
-    match client.get_stake_info(client.address).await {
-        Ok(after) => {
-            if let Some(b) = &before {
-                super::run::slash_latch::rebaseline_after_own_tx(
-                    client.chain_id,
-                    client.address,
-                    (b.total_staked, b.unstake_amount),
-                    (after.total_staked, after.unstake_amount),
-                    block,
-                );
-            }
-            println!();
-            println!("Staked:         {} HEMI", fmt_hemi(after.total_staked));
-            println!(
-                "Available:      {} HEMI",
-                fmt_hemi(after.available_collateral)
-            );
-            if let Some(b) = &before {
-                let delta = after.total_staked.saturating_sub(b.total_staked);
-                println!("Change:         +{} HEMI staked", fmt_hemi(delta));
-                // Catch the units mistake this command exists to prevent: a stake that lands
-                // but moves nothing measurable means the amount was mis-scaled somewhere.
-                if delta == 0 {
-                    println!(
-                        "WARNING: staked total did not change. The transaction succeeded but \
-                         moved nothing — check the amount."
-                    );
-                }
-            }
-        }
+    // The new total, read at the block the stake was mined in: what is said of the stake below
+    // comes from this read alone (`stake_report`).
+    let pinned = staked_at_receipt(&client, stake_tx).await;
+    let latest = client.get_stake_info(client.address).await;
+    if let (Some(b), Ok(after)) = (&before, &latest) {
+        super::run::slash_latch::rebaseline_after_own_tx(
+            client.chain_id,
+            client.address,
+            (b.total_staked, b.unstake_amount),
+            (after.total_staked, after.unstake_amount),
+            block,
+        );
+    }
+    println!();
+    for line in stake_report(
+        before.as_ref().map(|b| b.total_staked),
+        pinned,
+        latest
+            .as_ref()
+            .ok()
+            .map(|after| (after.total_staked, after.available_collateral)),
+    ) {
+        println!("{line}");
+    }
+    if let Err(e) = &latest {
         // The RPC's error text: no control character reaches the terminal, and no URL's key.
-        Err(e) => println!(
-            "(staked, but could not re-read stake info: {})",
+        println!(
+            "(could not re-read stake info: {})",
             zkminer_chain::programs::clean_error_text(&format!("{e:#}"))
-        ),
+        );
     }
     // Staked, but a miner on this key would hold every claim for gas: say so now, not at `run`.
     if let Some(warning) = client.eth_short_of_a_claim().await {
@@ -344,9 +339,148 @@ pub async fn run(
     Ok(())
 }
 
+/// How many times the staked total is read at the stake's block, and the wait between tries: a
+/// replica a block or two behind its own receipt catches up in a few seconds.
+const PINNED_TOTAL_TRIES: u32 = 4;
+const PINNED_TOTAL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The staked total as of the block the stake `stake_tx` was mined in; `None` when it could not be
+/// read there (no hash, no receipt from the replica that answered, or one that has not reached that
+/// block and so fails a read pinned to it). A read at whatever block the endpoint serves next is no
+/// substitute: behind a load balancer the receipt can come from a replica that has the block and
+/// the total from one that has not, which answers with the total from before the stake.
+async fn staked_at_receipt(
+    client: &ChainClient,
+    stake_tx: Option<alloy::primitives::TxHash>,
+) -> Option<u128> {
+    use alloy::providers::Provider;
+    let tx = stake_tx?;
+    for attempt in 0..PINNED_TOTAL_TRIES {
+        if attempt > 0 {
+            tokio::time::sleep(PINNED_TOTAL_WAIT).await;
+        }
+        let Ok(Some(receipt)) = client.provider.get_transaction_receipt(tx).await else {
+            continue;
+        };
+        let Some(block) = receipt.block_number else {
+            continue;
+        };
+        if let Ok(total) = client.get_total_staked_at(client.address, block).await {
+            return Some(total);
+        }
+    }
+    None
+}
+
+/// What `zkminer stake` says of a stake whose transaction is confirmed. `before`: the staked total
+/// read before it; `pinned`: the total read at the block it was mined in ([`staked_at_receipt`]);
+/// `latest`: the endpoint's latest answer, as (total staked, available collateral).
+///
+/// Only the pinned read judges the stake. It used to be the latest answer, and a lagging endpoint
+/// then showed the total from before the stake with "the transaction succeeded but moved nothing —
+/// check the amount": an invitation to stake a second time, behind a 7-day unstake. Without the
+/// pinned read the new total is unknown, and is said to be.
+fn stake_report(
+    before: Option<u128>,
+    pinned: Option<u128>,
+    latest: Option<(u128, u128)>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Some(total) = pinned else {
+        lines.push(
+            "The stake transaction is confirmed, but the new staked total could not be read at \
+             the block it was mined in (the endpoint's reads are behind its own receipts, or \
+             failed)."
+                .to_string(),
+        );
+        if let Some((latest_total, _)) = latest {
+            lines.push(format!(
+                "Staked:         {} HEMI by the endpoint's latest answer, which may be from before \
+                 the stake",
+                fmt_hemi(latest_total)
+            ));
+        }
+        lines.push(
+            "Do NOT stake again on the strength of that: the stake is in. `zkminer status` shows \
+             the new total once the endpoint has caught up."
+                .to_string(),
+        );
+        return lines;
+    };
+    lines.push(format!("Staked:         {} HEMI", fmt_hemi(total)));
+    // The latest answer's other figures only when it is of the same state.
+    if let Some((_, available)) = latest.filter(|(latest_total, _)| *latest_total == total) {
+        lines.push(format!("Available:      {} HEMI", fmt_hemi(available)));
+    }
+    if let Some(before) = before {
+        let delta = total.saturating_sub(before);
+        lines.push(format!("Change:         +{} HEMI staked", fmt_hemi(delta)));
+        // Catch the units mistake this command exists to prevent: a stake that lands but moves
+        // nothing measurable means the amount was mis-scaled somewhere.
+        if delta == 0 {
+            lines.push(
+                "WARNING: staked total did not change. The transaction succeeded but moved \
+                 nothing — check the amount."
+                    .to_string(),
+            );
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stake confirmed in a block the endpoint's next read has not reached: the old total it
+    /// answers with is neither the stake's result nor a reason to stake again.
+    #[test]
+    fn a_lagging_read_back_does_not_say_the_stake_moved_nothing() {
+        let hemi = |n: u128| n * WEI_PER_HEMI;
+        let text = |lines: Vec<String>| lines.join("\n");
+        // The total at the stake's block is read; the latest answer still shows the old state.
+        let pinned = text(stake_report(
+            Some(hemi(300)),
+            Some(hemi(400)),
+            Some((hemi(300), hemi(5))),
+        ));
+        assert!(pinned.contains(&format!("Staked:         {} HEMI", fmt_hemi(hemi(400)))));
+        assert!(pinned.contains(&format!("+{} HEMI staked", fmt_hemi(hemi(100)))));
+        assert!(!pinned.contains("moved nothing"), "{pinned}");
+        assert!(
+            !pinned.contains("Available"),
+            "figures of an older state: {pinned}"
+        );
+        // It could not be read there: unknown, said as unknown, with no change and no verdict.
+        let unknown = text(stake_report(
+            Some(hemi(300)),
+            None,
+            Some((hemi(300), hemi(5))),
+        ));
+        assert!(!unknown.contains("moved nothing"), "{unknown}");
+        assert!(!unknown.contains("Change:"), "{unknown}");
+        assert!(unknown.contains("Do NOT stake again"), "{unknown}");
+        assert!(
+            unknown.contains("may be from before the stake"),
+            "{unknown}"
+        );
+        let unread = text(stake_report(Some(hemi(300)), None, None));
+        assert!(unread.contains("Do NOT stake again") && !unread.contains("Staked:"));
+        // The endpoint has caught up: its other figures are shown with the total.
+        let fresh = text(stake_report(
+            Some(hemi(300)),
+            Some(hemi(400)),
+            Some((hemi(400), hemi(105))),
+        ));
+        assert!(fresh.contains(&format!("Available:      {} HEMI", fmt_hemi(hemi(105)))));
+        // A stake that really moved nothing, by the read at its own block, is still said.
+        let nothing = text(stake_report(
+            Some(hemi(300)),
+            Some(hemi(300)),
+            Some((hemi(300), hemi(5))),
+        ));
+        assert!(nothing.contains("moved nothing"), "{nothing}");
+    }
 
     #[test]
     fn parses_whole_and_fractional_hemi() {

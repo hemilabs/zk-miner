@@ -1381,7 +1381,7 @@ Worth knowing:
   (`PAGE: KEY-CHANGED`): start it with the old key to drive them, or pass `zkminer run
   --forget-foreign-locks` to give them up (each is slashed at its deadline unless that key
   drives it; those are the old address's losses, and do not stop the new one's claims as a slash
-  of its own does). It does not record the chain or the router: point the same home at another
+  of its own does). The journal does not record the chain or the router: point the same home at another
   deployment and its entries are kept as unknown until their recorded deadlines pass, then
   dropped with a log line, again without counting as locks lost. Use a home of its own for each
   deployment. `zkminer init --force` keeps the config's key settings unless given a key option.
