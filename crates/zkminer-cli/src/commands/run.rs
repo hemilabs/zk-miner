@@ -1160,10 +1160,8 @@ pub(crate) fn parse_stop_mode(word: &str) -> Option<zkminer_tui::state::StopMode
 fn take_stop_request_file() -> Option<Result<zkminer_tui::state::StopMode, String>> {
     let path = stop_request_path();
     let word = std::fs::read_to_string(&path).ok()?;
-    // Only one `zkminer stop` of this account wrote (`create_private`, as the stake request's): one
-    // another account could write or replace is not obeyed. The directory is this account's too
-    // (`hold_instance_lock`).
-    let private = zkminer_config::wallet::ensure_private_file(&path);
+    // Only one this account wrote is obeyed ([`stop_request_is_own`]).
+    let own = stop_request_is_own(&path);
     if let Err(e) = std::fs::remove_file(&path) {
         // Left in place it would be read again every second.
         tracing::error!(
@@ -1172,11 +1170,17 @@ fn take_stop_request_file() -> Option<Result<zkminer_tui::state::StopMode, Strin
         );
         return None;
     }
-    if let Err(e) = private {
+    if let Err(e) = own {
         tracing::error!(
-            "ignored a stop request that is not this account's alone ({}): {e:#}. `zkminer stop` \
-             writes one only this account can change; run it again",
+            "ignored a stop request that is not this account's ({}): {e}. Run `zkminer stop` \
+             again as this account",
             path.display()
+        );
+        // Answered, so a `zkminer stop` (an older one included) says it was refused rather than
+        // waiting for an exit that does not come.
+        write_stop_response(
+            word.trim(),
+            &Err(format!("the request was not this account's: {e}")),
         );
         return None;
     }
@@ -1188,6 +1192,40 @@ fn take_stop_request_file() -> Option<Result<zkminer_tui::state::StopMode, Strin
         );
         format!("unknown stop mode {:?}", word.trim())
     }))
+}
+
+/// Whether the stop request at `path` was written by this account, as the one `zkminer stop`
+/// writes is. Unix: owned by this user (`~/.zkminer` is 0700, `hold_instance_lock`, so only this
+/// user or root could make it; its mode bits are not judged: an older `zkminer stop` wrote it 0644,
+/// and ignoring that one left a rollback unable to stop this build). Windows: owned by this account
+/// or Administrators with no entry for anyone else (`wallet::windows_key_file_exposure`; an
+/// inherited DACL from the private `~/.zkminer` is this account's too, as an older `zkminer stop`'s
+/// file has).
+fn stop_request_is_own(path: &Path) -> std::result::Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("it could not be examined: {e}"))?
+            .uid();
+        // SAFETY: geteuid cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if uid != me {
+            return Err(format!("owned by uid {uid}, not {me}"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if zkminer_config::wallet::file_owner_sid(path).is_none() {
+            return Err("its owner could not be read".into());
+        }
+        if let Some(exposure) = zkminer_config::wallet::windows_key_file_exposure(path) {
+            return Err(exposure.why);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = path;
+    Ok(())
 }
 
 /// Answer a `zkminer stop` request (tmp + rename, so it never reads half an answer).
@@ -1481,6 +1519,34 @@ mod stop_ladder_tests {
         ]
         .join("\n                ");
         assert!(src.contains(&needle));
+    }
+
+    /// A stop request is this account's when it owns it: one written as an older `zkminer stop`
+    /// wrote it (a plain file, 0644 on Unix, inheriting its folder's ACL on Windows) is obeyed, not
+    /// ignored; on Windows one with an entry for another account is not.
+    #[test]
+    fn a_stop_request_this_account_wrote_is_its_own_whatever_its_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("stop-request");
+        std::fs::write(&plain, "keep-locks").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(stop_request_is_own(&plain), Ok(()));
+        assert!(stop_request_is_own(&dir.path().join("none")).is_err() || cfg!(windows));
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("icacls")
+                .arg(&plain)
+                .args(["/grant", "*S-1-1-0:(M)"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let why = stop_request_is_own(&plain).unwrap_err();
+            assert!(why.contains("S-1-1-0"), "{why}");
+        }
     }
 
     /// The only test touching the ladder's process-wide phase: stop requests move it forward only,

@@ -2243,6 +2243,11 @@ Check these before restarting a miner (or a script) on this version:
 - A config written by this build's `zkminer init --import-env-key` has an `imported_key_env_var`
   line in its `[wallet]` table, which an older build refuses as a key it does not know: to go back
   to one, delete that line.
+- To go back to an older build, stop this one with its own `zkminer stop --keep-locks --wait`
+  (under systemd, then `sudo systemctl stop zkminer`) before the older binaries go back, then
+  start the old one. This build obeys only a stop request this account wrote (owned by it; on
+  Windows with no entry for another account) and answers one it ignores, so an older `zkminer
+  stop` is told it was refused rather than waiting.
 
 ## Upgrading from a version without `zkminer stop`
 
