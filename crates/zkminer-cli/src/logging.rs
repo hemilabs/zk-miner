@@ -172,6 +172,12 @@ pub fn event_id(code: &str) -> u32 {
         "WORKER-REPLACEABLE" => 187,
         "AMD-DEVDRIVER-PIPE" => 188,
         "KFD-TREE-PLANTED" => 189,
+        // The workers' start and end, and the outage recycle's port probe.
+        "PORTS-EXHAUSTED" => 191,
+        "APP-CONTROL-BLOCKED" => 192,
+        "WORKER-JOB-REFUSED" => 193,
+        "WORKER-UNKILLABLE" => 194,
+        "THREAD-REFUSED" => 195,
         _ => 199,
     }
 }
@@ -981,6 +987,15 @@ mod tests {
         assert_eq!(event_id("WORKER-REPLACEABLE"), 187);
         assert_eq!(event_id("AMD-DEVDRIVER-PIPE"), 188);
         assert_eq!(event_id("KFD-TREE-PLANTED"), 189);
+        for (code, id) in [
+            ("PORTS-EXHAUSTED", 191),
+            ("APP-CONTROL-BLOCKED", 192),
+            ("WORKER-JOB-REFUSED", 193),
+            ("WORKER-UNKILLABLE", 194),
+            ("THREAD-REFUSED", 195),
+        ] {
+            assert_eq!(event_id(code), id, "{code}");
+        }
         assert_eq!(event_id("PAGE"), 199);
         assert_eq!(event_id("SOMETHING-NEW"), 199);
     }
