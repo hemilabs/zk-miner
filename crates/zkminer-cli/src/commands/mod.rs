@@ -34,7 +34,8 @@ mod tests {
     /// The commands that start other processes (prover workers, their probes and install steps,
     /// sandboxes, `nvidia-smi`, PowerShell), each with the function it starts from.
     const STARTERS: &[(&str, &str, &str)] = &[
-        ("run.rs", include_str!("run.rs"), "pub async fn run("),
+        // From a line start: run.rs's own source-scan tests quote this signature too.
+        ("run.rs", include_str!("run.rs"), "\npub async fn run("),
         (
             "benchmark.rs",
             include_str!("benchmark.rs"),
