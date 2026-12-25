@@ -48,6 +48,9 @@ pub struct BundleWriter {
     /// `w.bin` is read-only and fsynced; no more writes.
     sealed: bool,
     published: bool,
+    /// A held lock's re-version ([`Store::begin_version_from`]): like a pin, never refused for the
+    /// store's quota or free-space floor, only by a full filesystem.
+    exempt: bool,
 }
 
 impl std::fmt::Debug for BundleWriter {
@@ -62,18 +65,22 @@ impl std::fmt::Debug for BundleWriter {
 }
 
 impl Inner {
-    /// Reserves a version and creates the writer's directory under `tmp/`.
+    /// Reserves a version and creates the writer's directory under `tmp/`, first admitting `add`
+    /// and the bundle's entries against the quota and the floor (`None`: an exempt writer, which
+    /// only a full filesystem refuses).
     fn new_writer(
         self: &Arc<Self>,
         key: BundleKey,
-        add: Usage,
+        add: Option<Usage>,
         max_w_bytes: u64,
     ) -> Result<BundleWriter, StoreError> {
         let tmp = self.tmp()?;
         let name = random_name().map_err(|e| StoreError::io(e, tmp.path()))?;
         let (version, dir) = {
             let mut st = self.state();
-            self.admit(&st, add.plus(Usage::new(0, BUNDLE_MAX_INODES)))?;
+            if let Some(add) = add {
+                self.admit(&st, add.plus(Usage::new(0, BUNDLE_MAX_INODES)))?;
+            }
             let version = self.reserve_version(&mut st)?;
             tmp.mkdir(&name)
                 .map_err(|e| self.failed(e, &tmp.child(&name), false))?;
@@ -105,6 +112,7 @@ impl Inner {
             failed: false,
             sealed: false,
             published: false,
+            exempt: add.is_none(),
         })
     }
 }
@@ -127,7 +135,7 @@ impl Store {
         inner.check_usable()?;
         let mut wr = inner.new_writer(
             BundleKey::new(job_id, descriptor_hash, prover),
-            Usage::default(),
+            Some(Usage::default()),
             max_w_bytes,
         )?;
         let p = wr.dir.child(W_BIN);
@@ -160,18 +168,23 @@ impl Store {
     }
 
     /// Starts a new version of `from`'s key whose `W` is `from`'s, shared by a hard link (never
-    /// copied, never rewritten): for executing at a po2 the bundle lacks, or re-versioning after a
-    /// journal divergence (plan §15.2, §15.3), always from the retained `W`. `from` is read as
-    /// [`Store::read`] reads it, and the linked file is hashed against its record, so the new
-    /// version starts from a verified `W`. The writer is sealed: [`BundleWriter::seal_w`] hands out
-    /// `W` for execution, and [`BundleWriter::finish`] takes the new record (same `W` fields, the
-    /// writer's version). The linked bytes count against the quota once per version.
+    /// copied, never rewritten): for re-versioning a held lock after a journal divergence (plan
+    /// §15.2, §15.3), always from the retained `W`. `from` is read as [`Store::read`] reads it, and
+    /// the linked file is hashed against its record, so the new version starts from a verified `W`.
+    /// The writer is sealed: [`BundleWriter::seal_w`] hands out `W` for execution, and
+    /// [`BundleWriter::finish`] takes the new record (same `W` fields, the writer's version).
+    ///
+    /// The link writes no data and the version protects a held lock's stake, so, like a pin, the
+    /// writer is never refused for the store's quota or free-space floor, here or at `finish` (only
+    /// a full filesystem refuses it): a refusal would re-drive the old version into the same
+    /// divergence until the lock is released at the penalty. The linked bytes still count in the
+    /// store's usage once per version (the quota can be passed by them; eviction makes room again).
     pub fn begin_version_from(&self, from: &BundleRef) -> Result<BundleWriter, StoreError> {
         let inner = &self.inner;
         inner.check_usable()?;
         let (src, b) = inner.read_version(from)?;
         inner.check_w_in(&src, from, b.w_len)?;
-        let mut wr = inner.new_writer(from.key(), Usage::new(b.w_len, 0), b.w_len)?;
+        let mut wr = inner.new_writer(from.key(), None, b.w_len)?;
         if let Err(e) = src.link_to(W_BIN, &wr.dir, W_BIN) {
             let p = src.child(W_BIN);
             return Err(if is_enoent(&e) {
@@ -381,7 +394,9 @@ impl BundleWriter {
         let json_usage = Usage::new(json.len() as u64, 1);
         {
             let mut st = inner.state();
-            inner.admit(&st, json_usage)?;
+            if !self.exempt {
+                inner.admit(&st, json_usage)?;
+            }
             st.transient.add(json_usage);
             st.pending_bytes += json_usage.bytes;
             self.reserved.add(json_usage);
@@ -410,9 +425,10 @@ impl BundleWriter {
             Err(e) => return Err(StoreError::io(e, &elfs.child(&elf))),
         }
         let bundles = inner.bundles()?;
-        let job = inner.ensure_sub(&mut st, &bundles, &b256_name(&self.key.job_id))?;
-        let desc = inner.ensure_sub(&mut st, &job, &b256_name(&self.key.descriptor_hash))?;
-        let key_dir = inner.ensure_sub(&mut st, &desc, &addr_name(&self.key.prover))?;
+        let admit = !self.exempt;
+        let job = inner.ensure_sub(&mut st, &bundles, &b256_name(&self.key.job_id), admit)?;
+        let desc = inner.ensure_sub(&mut st, &job, &b256_name(&self.key.descriptor_hash), admit)?;
+        let key_dir = inner.ensure_sub(&mut st, &desc, &addr_name(&self.key.prover), admit)?;
         let vname = version_name(self.version);
         let vpath = key_dir.child(&vname);
         self.tmp

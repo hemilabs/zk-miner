@@ -838,13 +838,14 @@ impl Inner {
         res.map_err(|s| self.staged(s))
     }
 
-    /// Opens `parent/name`, creating it if absent; a new directory's entry is fsynced into its
-    /// parent before it is used.
+    /// Opens `parent/name`, creating it if absent (with `admit`, only within the quota and the
+    /// floor); a new directory's entry is fsynced into its parent before it is used.
     pub(crate) fn ensure_sub(
         &self,
         st: &mut State,
         parent: &Dir,
         name: &str,
+        admit: bool,
     ) -> Result<Dir, StoreError> {
         let path = parent.child(name);
         match parent.sub(name) {
@@ -852,7 +853,9 @@ impl Inner {
             Err(e) if is_enoent(&e) => {}
             Err(e) => return Err(dir_error(e, &path)),
         }
-        self.admit(st, Usage::new(0, 1))?;
+        if admit {
+            self.admit(st, Usage::new(0, 1))?;
+        }
         parent
             .mkdir(name)
             .map_err(|e| self.failed(e, &path, false))?;

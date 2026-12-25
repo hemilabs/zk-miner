@@ -736,6 +736,50 @@ fn begin_version_from_reuses_the_retained_witness() {
     assert_accounting(&s);
 }
 
+/// A held lock's re-version (its prove found a journal divergence) shares the retained `W` by a
+/// hard link: no new data. Like a pin or a post-lock verdict it protects stake, so it is never
+/// refused for the store's quota or free-space floor (a refusal re-drives the old version into the
+/// same divergence until the lock is released at the penalty, and a floor that could not be read
+/// refuses every admission for good), while a new bundle still is. Its bytes still count.
+#[test]
+fn a_re_version_is_never_refused_for_the_quota_or_the_floor() {
+    let d = tmpdir();
+    let s = open(d.path());
+    let w = witness(21, 40_000);
+    let spec = Spec::new(job(21));
+    let r1 = put_and_publish(&s, &spec, &w);
+    s.pin(&pin_rec(&s, &r1)).unwrap();
+    let b1 = s.read(&r1, &desc_hash).unwrap();
+    let used = s.usage();
+    drop(s);
+    for o in [
+        // The quota reached: no room for another |W|, nor for another entry.
+        StoreOptions {
+            quota_bytes: used.bytes,
+            quota_inodes: used.inodes,
+            ..opts()
+        },
+        // A floor above the volume's free space (an unreadable volume size sets it to the maximum).
+        StoreOptions {
+            free_space_floor_bytes: u64::MAX,
+            ..opts()
+        },
+    ] {
+        let s = open_with(d.path(), o);
+        let b = spec.bundle(&w);
+        let new_bundle = s
+            .begin_bundle(b.job_id, b.descriptor_hash, b.prover, 1 << 20)
+            .and_then(|mut wr| wr.write_w(&w));
+        assert!(new_bundle.unwrap_err().is_full(), "{o:?}");
+        let wr = s.begin_version_from(&r1).unwrap();
+        let v = wr.version();
+        let r2 = wr.finish(&at(&b1, v), &desc_hash).unwrap();
+        s.pin(&pin_rec(&s, &r2)).unwrap();
+        assert_eq!(read_all(s.open_w(&r2).unwrap()), w);
+        assert_accounting(&s);
+    }
+}
+
 /// Admission: unpinned versions count against the quota until evicted; `begin_bundle_evicting`
 /// evicts them (lowest value first) once eviction is enabled.
 #[test]

@@ -88,7 +88,10 @@
 //! Quotas cover bytes and inodes of everything under the root, unpinned versions included: they
 //! are a cache, evicted lowest-value-first, but only when asked. Call [`Store::evict_to`] before
 //! [`Store::begin_bundle`], or use [`Store::begin_bundle_evicting`]. The free-space floor also
-//! counts bytes admitted to concurrent writers but not yet written.
+//! counts bytes admitted to concurrent writers but not yet written. What protects a held lock's
+//! stake (a pin, a post-lock failure's verdicts, a held lock's re-version by
+//! [`Store::begin_version_from`]) is never refused for the quota or the floor: only a full
+//! filesystem refuses it.
 //!
 //! # Concurrency
 //!

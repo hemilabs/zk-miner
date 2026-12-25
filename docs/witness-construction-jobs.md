@@ -2003,8 +2003,10 @@ Witness serving stays disabled in code until the steps of its phase are in place
   size, gas) on the new journal. If all pass, it writes a new bundle version, fsyncs it, and
   re-dispatches with the new hash (budgeting a second execution); if the cycles exceed the planned
   budget it hands back; otherwise it releases. After a lock the DA check is the operator cap alone (the
-  DA nonce rule handles the backlog); a store that cannot write the new version keeps the lock; the
-  new version is proven on the slot that diverged.
+  DA nonce rule handles the backlog); a store that cannot write the new version keeps the lock (the
+  new version shares the retained `W` by a hard link and, like a pin, is never refused for the
+  store's quota or free-space floor: only a full filesystem refuses it); the new version is proven on
+  the slot that diverged.
 - `WorkerCommand::Prove` gains `expect_journal_sha256` (it already carries the po2) and a file-backed
   input: the worker receives `W` as a read-only fd and hashes it, so host RAM is not charged per
   copy. `PROTOCOL_VERSION` is bumped.
