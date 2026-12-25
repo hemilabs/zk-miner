@@ -735,7 +735,8 @@ Copy or write `~/.zkminer/config.toml`:
 [chain]
 # The endpoint's own https:// URL, or a node on this machine. The miner follows no redirect, and it
 # warns at start when the URL is plain http to another host (anyone on the path can read it, key
-# included, and answer in the endpoint's place) or when a proxy variable carries the requests.
+# included, and answer in the endpoint's place) or when a proxy carries the requests (a proxy
+# variable, or on Windows the system's "Use a proxy server" setting, which it reads at start only).
 # `localhost` is 127.0.0.1 to the miner, never ::1; for a node on this machine see "A node on this
 # machine" below.
 rpc_url  = "https://testnet.rpc.hemi.network/rpc"
@@ -843,6 +844,11 @@ address it does not listen on.
   your node is down may be any account's.
 - The safest set-up: the node runs as the miner's own account, starts before the miner, and no
   other account logs on to the mining PC. On Linux and macOS nothing checks who listens.
+- A node on this machine is never reached through a proxy: neither a proxy variable nor Windows'
+  proxy setting is followed for it (Windows' own programs bypass a proxy for loopback too).
+  `zkminer doctor`'s `proxy` line says which proxy, if any, carries each endpoint's requests, and
+  `PAGE: CHAIN-UNREACHABLE` names Windows' proxy when the chain requests go through it, or when the
+  setting changed after the miner started (restart it to use the new one).
 
 ### ELFs stored on Hemi: `[artifacts]`
 

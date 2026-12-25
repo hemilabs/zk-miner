@@ -489,7 +489,15 @@ pub(crate) fn spawn(
                 .unwrap_or_else(|p| p.into_inner())
                 .step(now, age, &held, chain_now, margin);
             for a in actions {
-                let text = describe(&a, margin);
+                let mut text = describe(&a, margin);
+                // Windows' proxy setting, when it carries the chain requests or has changed since
+                // the miner started (the HTTP client keeps the one it read then).
+                if matches!(a, Action::Unreachable { .. }) {
+                    if let Some(note) = zkminer_chain::rpc_path::proxy::chain_unreachable_note() {
+                        text.push_str(". ");
+                        text.push_str(&note);
+                    }
+                }
                 match a {
                     Action::Restored { .. } => tracing::warn!("{text}"),
                     _ => tracing::error!("{text}"),

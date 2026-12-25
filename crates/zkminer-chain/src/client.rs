@@ -462,9 +462,10 @@ fn warn_of_fixed_price_flat_ladder(gas_price_gwei: Option<f64>, fee_ceiling_gwei
 }
 
 /// Say, once per process, what about the configured endpoint lets someone other than its operator
-/// read or answer the miner's chain requests: a plain-http URL to another host, and a proxy
-/// setting that carries the requests. Neither is refused (a node on the LAN over http and a proxy
-/// are ordinary setups), but neither should be news.
+/// read or answer the miner's chain requests: a plain-http URL to another host, and a proxy (a
+/// variable, or Windows' own setting) that carries the requests. Neither is refused (a node on the
+/// LAN over http and a proxy are ordinary setups), but neither should be news. A node on this
+/// machine is never proxied (`crate::rpc_path::proxy`).
 fn warn_of_rpc_exposure(rpc_url: &str) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
@@ -476,23 +477,19 @@ fn warn_of_rpc_exposure(rpc_url: &str) {
                  or a node on this machine."
             );
         }
-        let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-        if let Some(variable) = proxy_variable_for(rpc_url, set) {
-            tracing::warn!(
-                "chain RPC requests go through the proxy set in {variable} (unless NO_PROXY \
-                 exempts the endpoint's host): the proxy sees them, and for an http:// endpoint \
-                 can read and answer them. Unset it for the miner if that is not intended."
-            );
-        }
+        crate::rpc_path::proxy::warn_at_start("[chain] rpc_url", rpc_url);
     });
 }
 
 /// The environment variable whose proxy the HTTP client uses for `rpc_url`, if one is set
 /// (`set(name)`): `HTTP_PROXY` for an http URL, `HTTPS_PROXY` for an https one (either also in
 /// lower case), else `ALL_PROXY`. The name only: a proxy URL may carry a password. `NO_PROXY` may
-/// still exempt the host; on Windows and macOS the client also follows the system's own proxy
-/// setting, which this does not read.
-fn proxy_variable_for(rpc_url: &str, set: impl Fn(&str) -> bool) -> Option<&'static str> {
+/// still exempt the host; Windows' own setting is read in `crate::rpc_path::proxy` (macOS's is
+/// followed by the client too, and not read).
+pub(crate) fn proxy_variable_for(
+    rpc_url: &str,
+    set: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
     let url = rpc_url.trim_start().to_ascii_lowercase();
     let names: [&'static str; 4] = if url.starts_with("https://") {
         ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
@@ -647,6 +644,8 @@ impl ChainClient {
         // First: a config that would let requesters reach this host's private network on a
         // production chain is refused before anything connects anywhere.
         config.validate_network()?;
+        // The system proxy setting the HTTP client is built with, for the outage page.
+        crate::rpc_path::proxy::note_start(&config.chain.rpc_url);
         warn_of_rpc_exposure(&config.chain.rpc_url);
         let elf_fetcher = crate::programs::ElfFetcher::from_config(config)?;
         // The chain every signature of this key is for is the CONFIGURED one, which the endpoint

@@ -368,6 +368,10 @@ impl HemiCodeReader {
             return Ok(None);
         };
         config.validate_artifacts()?;
+        // A proxy that carries its requests is said once, as for the chain RPC (never one for an
+        // endpoint on this machine: `crate::rpc_path::proxy`).
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| crate::rpc_path::proxy::warn_at_start("[artifacts] rpc_url", url));
         Self::with_listener_accounts(
             url,
             config.chain.chain_id,

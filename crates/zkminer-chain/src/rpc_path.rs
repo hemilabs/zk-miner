@@ -12,8 +12,11 @@
 //!
 //! **Who listens there** ([`listener`], Windows): before each request to an endpoint on this
 //! machine, the process listening at its address must be one the miner trusts.
+//!
+//! **Proxies** ([`proxy`]): an endpoint on this machine is never sent through one.
 
 pub mod listener;
+pub mod proxy;
 
 use std::net::{Ipv4Addr, SocketAddr};
 
@@ -31,6 +34,11 @@ pub(crate) fn client_builder(url: &str) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder();
     if let Some((host, addr)) = localhost_pin(url) {
         builder = builder.resolve(&host, addr);
+    }
+    // Neither a proxy variable nor the system setting is followed for a node on this machine
+    // (`proxy`).
+    if zkminer_config::rpc_on_loopback(url) {
+        builder = builder.no_proxy();
     }
     builder
 }
@@ -180,5 +188,63 @@ mod tests {
         if let Err(e) = connected {
             panic!("{e:#}");
         }
+    }
+
+    /// Set in the environment of [`proxied_environment_child`]'s process.
+    const PROXY_CHILD_ENV: &str = "ZKMINER_TEST_RPC_PROXY_CHILD";
+
+    /// Run as a child by the test below, with every proxy variable naming a port nobody listens
+    /// on (a no-op otherwise): both RPC clients read a node on `127.0.0.1` directly.
+    #[tokio::test]
+    async fn proxied_environment_child() {
+        if std::env::var_os(PROXY_CHILD_ENV).is_none() {
+            return;
+        }
+        let node = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", node.local_addr().unwrap());
+        chain_id_stub(node, 743111);
+        if let Err(e) =
+            crate::client::ChainClient::new_watch_only(&config(&url), Address::ZERO).await
+        {
+            panic!("the chain client: {e:#}");
+        }
+        let reader = crate::hemi_code::HemiCodeReader::new(&url, 743111, 100, 1 << 20).unwrap();
+        assert_eq!(
+            reader.chain_id_for_tests().await,
+            Ok(Some("0xb56c7".to_string())),
+            "the artifact reader"
+        );
+    }
+
+    /// An endpoint on this machine is never sent through a proxy (the HTTP client has no loopback
+    /// rule of its own): with HTTP_PROXY and ALL_PROXY naming a closed port, both clients still
+    /// read the node. Run in a child process, so the variables reach no other test.
+    #[test]
+    fn an_endpoint_on_this_machine_is_never_proxied() {
+        let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let proxy = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rpc_path::tests::proxied_environment_child",
+                "--test-threads=1",
+            ])
+            .env(PROXY_CHILD_ENV, "1")
+            .env("HTTP_PROXY", &proxy)
+            .env("ALL_PROXY", &proxy)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env_remove("REQUEST_METHOD")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

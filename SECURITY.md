@@ -445,7 +445,7 @@ job there could then reach this host's private network.
 |---|---|---|
 | Program ELF downloads (measure, claim, prove, recovery; `simulate`) and their redirects | **the requester** (ProgramRegistry storage URIs) | the network guard, as above |
 | IPFS / Arweave gateways for those downloads | fixed in the build; path from the requester | content ids syntax-checked; then the network guard |
-| Chain JSON-RPC (`[chain] rpc_url`) | the operator | none needed: requesters cannot change it. It may be a local node: `localhost` is connected to as `127.0.0.1`, and on Windows the process listening there is checked before each request ("Known limits", "A node on this host") |
+| Chain JSON-RPC (`[chain] rpc_url`) | the operator | none needed: requesters cannot change it. It may be a local node: `localhost` is connected to as `127.0.0.1`, no proxy is used for it, and on Windows the process listening there is checked before each request ("Known limits", "A node on this host"). A proxy that carries another endpoint's requests (a variable, or Windows' proxy setting) is said at start and by `zkminer doctor` |
 | risc0 Groth16 component download (worker warm-up) | fixed in the build (RISC Zero's artifact store), SHA-256 pinned | none needed |
 | SP1 Groth16 circuit artifacts download and size probe (SP1 worker warm-up) | fixed in the build (the SP1 SDK's artifact URL) | none needed |
 | `sp1-gpu-server` | local IPC between the SP1 worker and its server | not a network destination; both ends confined (below) |
