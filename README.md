@@ -1436,9 +1436,26 @@ Worth knowing:
   what is left. Set Sleep and Hibernate to Never while it mines, keep a laptop open and on mains,
   and do not mine on battery. Nothing starts an interactive miner again after a restart, a
   sign-out or a power cut: run it as the service below (it starts at boot, before anyone signs
-  in), or as a logon task for the signed-in user (`schtasks /create /tn zkminer /sc onlogon /rl
-  limited /tr "\"C:\Program Files\zkminer\zkminer.exe\" run --headless"`, then in Task Scheduler
-  tick "If the task fails, restart every 1 minute"). A start made before the network is up waits
+  in), or as a logon task for the signed-in user. Make it in Windows PowerShell without Task
+  Scheduler's defaults, which end a task after 72 hours and when a laptop goes onto battery, in a
+  task folder of your own name (any account can make a task or folder in the root first, so not
+  `\zkminer`):
+
+  ```powershell
+  $me = "$env:USERDOMAIN\$env:USERNAME"
+  $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+  Register-ScheduledTask -TaskPath "\zkminer-$env:USERNAME\" -TaskName miner -Settings $s `
+    -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $me) `
+    -Principal (New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited) `
+    -Action (New-ScheduledTaskAction -Execute 'C:\Program Files\zkminer\zkminer.exe' -Argument 'run --headless')
+  $t = Get-ScheduledTask -TaskPath "\zkminer-$env:USERNAME\" -TaskName miner
+  $t.Principal.UserId; $t.Settings.ExecutionTimeLimit   # your account; PT0S
+  ```
+
+  If registering says "Access is denied", another account took that name: pick another. Task
+  Scheduler is believed to restart a task only when it cannot be started, not when the miner
+  exits: schedule `zkminer status` as below to be told. A start made before the network is up waits
   for the chain while it holds locks, and pages `CHAIN-UNREACHABLE` after a minute. A PC clock
   that jumps ahead by more than a job's remaining time makes the miner release the job at the
   penalty; a clock more than 15 hours off is not corrected by Windows itself (a dual-boot PC, a
