@@ -408,6 +408,8 @@ pub(crate) fn spawn(
         // When a look that could not read the workers' sockets was last paged.
         let mut unread_noted: Option<Instant> = None;
         let mut tick = tokio::time::interval(TICK);
+        // One look after a stall (a sleep of the PC), then every TICK from it.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             let age = state

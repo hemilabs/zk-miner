@@ -152,6 +152,9 @@ impl JobMonitor {
     /// Runs until the sender is dropped or an unrecoverable error occurs.
     pub async fn run(self, tx: mpsc::Sender<MonitorEvent>) -> Result<()> {
         let mut poll_timer = interval(self.poll_interval);
+        // One poll after a stall (a sleep of the PC, which Windows' clock counts), not one per
+        // poll missed back to back.
+        poll_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Do NOT seed last_block from a failed head fetch. `unwrap_or(0)` would
         // make last_block ≈ 0, so the first get_logs queries a genesis..head range that
         // every provider rejects on size — immediate, permanent blindness. Retry the

@@ -319,6 +319,8 @@ pub async fn run(config_path: Option<&std::path::Path>, headless: bool) -> Resul
 /// Increments block_number every ~2 seconds (Hemi block time).
 async fn block_ticker(state: SharedState) {
     let mut interval = tokio::time::interval(Duration::from_secs(2));
+    // After a stall (a sleep of the PC) the next tick, not every missed one.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
         let mut s = state.write().await;
@@ -438,6 +440,8 @@ async fn miner_brain(state: SharedState) {
     tokio::time::sleep(Duration::from_secs(5)).await;
 
     let mut interval = tokio::time::interval(Duration::from_secs(3));
+    // After a stall (a sleep of the PC) the next tick, not every missed one.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
 

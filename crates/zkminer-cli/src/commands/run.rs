@@ -1090,6 +1090,8 @@ fn spawn_spill_publisher(state: zkminer_tui::state::SharedState) {
     }
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        // After a stall (a sleep of the PC) the next publish, not every missed one.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             let Some(pool) = zkminer_prover::engine::worker_pool() else {
@@ -1134,6 +1136,8 @@ fn spawn_stop_watcher(
 ) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        // After a stall (a sleep of the PC) the next look, not every missed one.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             let from_dashboard = state.write().await.stop_request.take();
@@ -6486,6 +6490,9 @@ pub async fn run(
             tokio::time::Instant::now() + std::time::Duration::from_secs(7),
             std::time::Duration::from_secs(15),
         );
+        // After a stall (a sleep of the PC, which Windows' clock counts) one refresh, then every
+        // 15 s from it: in Burst mode every refresh missed went out back to back, a 429 storm.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let meter = refresh_client.rpc_meter();
         let mut cycle: u64 = 0;
         // Circuit-breaker state: the wall-clock instant of the last get_refresh_batch
@@ -9034,6 +9041,8 @@ fn stake_to_lift_stake_share(held: u128, required: u128, total_staked: u128) -> 
 fn spawn_status_line(state: SharedState, every: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
+        // One line after a stall (a sleep of the PC), not one per line missed.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // The first tick is immediate; the first line after one period, once there is something.
         tick.tick().await;
         loop {
@@ -10435,6 +10444,8 @@ async fn miner_brain(
         let (w, st) = (w.clone(), state.clone());
         tokio::spawn(async move {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(15));
+            // One renewal after a stall (a sleep of the PC), then every 15 s from it.
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 every.tick().await;
                 let (open, predicate) = {
@@ -10712,6 +10723,9 @@ async fn miner_brain(
     }
 
     let mut interval = tokio::time::interval(Duration::from_secs(5));
+    // One pass after a stall (a sleep of the PC, a pass that ran long), then every 5 s from it: in
+    // Burst mode every pass missed ran back to back.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The proving cards, read ONCE. Static after `init_worker_pool`, and reading them per tick
     // used to take a slot mutex that `prove_on_slot` holds for the whole proof.
     // `(device id, bus id)` per card, addressed the way the Settings toggles and `slots_disabled_by`

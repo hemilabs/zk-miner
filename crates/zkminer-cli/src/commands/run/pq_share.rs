@@ -346,6 +346,8 @@ pub(super) async fn keccak_stark_stage(
                 );
                 let mut poll =
                     tokio::time::interval_at(tokio::time::Instant::now() + FACT_POLL, FACT_POLL);
+                // One read after a stall (a sleep of the PC), not one per read missed.
+                poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let next = loop {
                     tokio::select! {
                         n = wait.next() => break n,

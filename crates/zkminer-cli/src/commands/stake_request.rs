@@ -406,6 +406,8 @@ pub(crate) fn spawn_watcher(
     tokio::spawn(async move {
         let home = zkminer_home();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        // After a stall (a sleep of the PC) the next look, not every missed one.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             let h = home.clone();
