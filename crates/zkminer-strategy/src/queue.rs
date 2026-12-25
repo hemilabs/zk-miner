@@ -78,6 +78,9 @@ pub struct Admission {
 pub enum Rejection {
     /// No device has room inside the horizon. Normal when saturated.
     HorizonFull,
+    /// No device has room, and at least one is still proving a job that has run past its margin
+    /// (`QueueModel::tick`): busy for a time nothing bounds, and not the healthy saturation above.
+    Overrunning,
     /// Some device had room, but the job could not finish in time from any start it could get.
     DeadlineInfeasible,
     /// No devices at all, or none with a usable throughput estimate.
@@ -134,6 +137,7 @@ pub fn plan_admission(
 
     let mut saw_usable_device = false;
     let mut had_room = false;
+    let mut saw_held_device = false;
     let mut best: Option<Admission> = None;
 
     for slot in slots {
@@ -147,11 +151,15 @@ pub fn plan_admission(
         }
         saw_usable_device = true;
 
-        // Room to queue? A device whose backlog already reaches the horizon is full, and so is one
-        // whose job has outrun its margin: it is busy for a time nothing bounds
-        // (`QueueModel::tick`). With `horizon == ZERO` this admits only a device that is idle
-        // right now, which is the pre-existing one-job-per-GPU behaviour.
-        if slot.backlog > horizon || slot.margin_backlog == Duration::MAX {
+        // Room to queue? Not on a device still proving a job that has outrun its margin: it is
+        // busy for a time nothing bounds (`QueueModel::tick`). And a device whose backlog already
+        // reaches the horizon is full. With `horizon == ZERO` this admits only a device that is
+        // idle right now, which is the pre-existing one-job-per-GPU behaviour.
+        if slot.margin_backlog == Duration::MAX {
+            saw_held_device = true;
+            continue;
+        }
+        if slot.backlog > horizon {
             continue;
         }
         had_room = true;
@@ -186,6 +194,7 @@ pub fn plan_admission(
     match best {
         Some(a) => Ok(a),
         None if !saw_usable_device => Err(Rejection::NoUsableDevice),
+        None if !had_room && saw_held_device => Err(Rejection::Overrunning),
         None if !had_room => Err(Rejection::HorizonFull),
         None => Err(Rejection::DeadlineInfeasible),
     }
@@ -389,8 +398,8 @@ mod tests {
 // Deadlines read a second count of the same work, which runs down at the slowest pace the
 // deadline margin covers (`QueueModel::tick`): a slow card has done less of the work ahead than
 // the clock says, and a deadline must not take what it has not done as done. A job that outruns
-// even that pace holds its card for deadlines until it is dropped: it is still running, and
-// nothing the model knows says when it ends.
+// even that pace holds the card it is proving on for deadlines until it is dropped: it is still
+// running, and nothing the model knows says when it ends. While it waits it holds none.
 // ─────────────────────────────────────────────────────────────────────────────
 
 use std::collections::HashMap;
@@ -417,6 +426,31 @@ struct Assigned {
     margin_left: Duration,
     /// `margin_left` ran out while the job was still outstanding: it has outrun its margin.
     outrun: bool,
+    /// Where its proof is, as the caller last said (`QueueModel::proving_on`).
+    at: Where,
+}
+
+/// Where a modelled job's proof is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Where {
+    /// Nothing said: taken to be on the device it was planned on.
+    Planned,
+    /// Proving on this device.
+    On(String),
+    /// On no device: it waits (for its claim to land, a card, memory, its backend's turn, a retry).
+    Waiting,
+}
+
+impl Assigned {
+    /// The device this job holds once it has outrun its margin: the one its proof runs on, none
+    /// while it waits.
+    fn holds(&self) -> Option<&str> {
+        match &self.at {
+            Where::Planned => Some(&self.device),
+            Where::On(device) => Some(device),
+            Where::Waiting => None,
+        }
+    }
 }
 
 impl QueueModel {
@@ -437,10 +471,12 @@ impl QueueModel {
     /// about 1.25x at margin 1.5: the 400 s spent were taken as the work they were estimated to do.
     /// A card's count moves no further than the end of its head job (the one with the least left),
     /// since the rest wait behind it. A job whose margin count runs out while it is still
-    /// outstanding has outrun its margin: until it settles, its card reads busy for a time nothing
-    /// bounds (`Duration::MAX`) and the work queued behind it stops counting down. Counted down to
+    /// outstanding has outrun its margin: until it settles, the card its proof is running on
+    /// ([`Self::proving_on`]; its planned one if nothing was said) reads busy for a time nothing
+    /// bounds (`Duration::MAX`), and the work queued there stops counting down. Counted down to
     /// zero, as the time at the estimates is, a card still proving read free for a job's deadline,
-    /// and a job queued behind it was taken to start at once.
+    /// and a job queued behind it was taken to start at once. While it waits (its backend's turn,
+    /// a retry) it holds no card: held where it was planned, it kept an idle card from every job.
     ///
     /// The caller ticks with `Instant`, which on Windows counts time asleep (on Linux and macOS it
     /// does not): there a sleep reads as time the cards proved, though no proof moved. One long
@@ -463,17 +499,24 @@ impl QueueModel {
             return;
         }
         // How far each card's count moves: `worked`, but no further than the end of its head job,
-        // and not at all while a job there has outrun its margin.
+        // and not at all while a job past its margin is proving there.
         let mut moves: HashMap<String, Option<Duration>> = HashMap::new();
         for a in self.assigned.values() {
-            let step = moves.entry(a.device.clone()).or_insert(Some(worked));
-            *step = if a.outrun {
-                None
+            if a.outrun {
+                if let Some(device) = a.holds() {
+                    moves.insert(device.to_string(), None);
+                }
             } else {
-                step.map(|s| s.min(a.margin_left))
-            };
+                let step = moves.entry(a.device.clone()).or_insert(Some(worked));
+                *step = step.map(|s| s.min(a.margin_left));
+            }
         }
         for a in self.assigned.values_mut() {
+            // Past its margin is for good, until it settles; the card it was planned on may move
+            // on without it.
+            if a.outrun {
+                continue;
+            }
             if let Some(&Some(step)) = moves.get(&a.device) {
                 // Its count ran out before this tick's time did: outstanding past its margin.
                 a.outrun = step < worked && a.margin_left == step;
@@ -506,8 +549,24 @@ impl QueueModel {
                 left: finish_offset,
                 margin_left: margin_ahead.saturating_add(finish_offset.saturating_sub(ahead)),
                 outrun: false,
+                at: Where::Planned,
             },
         );
+    }
+
+    /// Where `job`'s proof is now: proving on `device` (a device id, as the slots are keyed), or on
+    /// none (`None`: it waits). What a job past its margin holds (see `tick`); a job never said of
+    /// is taken to be on the device it was planned on. Nothing for a job not modelled.
+    pub fn proving_on(&mut self, job: &[u8; 32], device: Option<&str>) {
+        if let Some(a) = self.assigned.get_mut(job) {
+            a.at = device.map_or(Where::Waiting, |d| Where::On(d.to_string()));
+        }
+    }
+
+    /// `job`'s margin count, for tests that look behind a held card.
+    #[cfg(test)]
+    fn margin_left(&self, job: &[u8; 32]) -> Option<Duration> {
+        self.assigned.get(job).map(|a| a.margin_left)
     }
 
     /// Drop a finished (or abandoned) job. Idempotent — the brain settles jobs from several
@@ -529,26 +588,29 @@ impl QueueModel {
     /// Build the slot list for `plan_admission`: one entry per device, carrying the time
     /// until that device is FREE — i.e. the max finish offset over its jobs, not the sum.
     /// Summing finish offsets would double-count the queue wait each job already includes.
-    /// Both counts of it (see [`DeviceSlot`]): a device holding a job that has outrun its margin
-    /// reads `Duration::MAX` in the margin's.
+    /// Both counts of it (see [`DeviceSlot`]): a device a job past its margin is proving on reads
+    /// `Duration::MAX` in the margin's.
     pub fn slots(&self, devices: &[(String, f64)]) -> Vec<DeviceSlot> {
         devices
             .iter()
             .map(|(id, tput)| {
                 let mut backlog = Duration::ZERO;
                 let mut margin_backlog = Duration::ZERO;
-                for a in self.assigned.values().filter(|a| a.device == *id) {
-                    backlog = backlog.max(a.left);
-                    margin_backlog = if a.outrun {
-                        Duration::MAX
-                    } else {
-                        margin_backlog.max(a.margin_left)
-                    };
+                let mut held = false;
+                for a in self.assigned.values() {
+                    if a.outrun {
+                        held |= a.holds() == Some(id.as_str());
+                    } else if a.device == *id {
+                        margin_backlog = margin_backlog.max(a.margin_left);
+                    }
+                    if a.device == *id {
+                        backlog = backlog.max(a.left);
+                    }
                 }
                 DeviceSlot {
                     device_id: id.clone(),
                     backlog,
-                    margin_backlog,
+                    margin_backlog: if held { Duration::MAX } else { margin_backlog },
                     throughput: *tput,
                 }
             })
@@ -662,7 +724,8 @@ mod model_tests {
             Duration::MAX,
             "busy for a time nothing bounds"
         );
-        assert_eq!(admit(&m), Err(Rejection::HorizonFull));
+        // Said as such, not as the healthy "horizon full" it was first reported as.
+        assert_eq!(admit(&m), Err(Rejection::Overrunning));
         // ...until it settles: then the card is free at once.
         m.settle(&job(1));
         assert_eq!(m.slots(&devs)[0].margin_backlog, Duration::ZERO);
@@ -952,14 +1015,15 @@ mod margin_tests {
     /// when that one ends, not now. 600 s committed and 610 s gone: a 200 s job with a 310 s window
     /// (1.5 x 200 = 300 < 310) used to be admitted to start at once. At margin 1.5 the running job
     /// may take up to 900 s, so 193 s of it are still ahead of the new one; at margin 1 it has
-    /// outrun its margin, and its card takes no queued job until it settles.
+    /// outrun its margin, and its card takes no queued job until it settles (said as such: it was
+    /// reported as the healthy "horizon full" at first).
     #[test]
     fn a_card_still_proving_past_its_estimate_is_not_read_as_free() {
         let devs = vec![("a".to_string(), T)];
         let job_200s = 200_000_000_000;
         for (margin, refused) in [
             (1.5, Rejection::DeadlineInfeasible),
-            (1.0, Rejection::HorizonFull),
+            (1.0, Rejection::Overrunning),
         ] {
             let mut m = QueueModel::new();
             m.commit(job(1), "a", SEC(600));
@@ -1090,6 +1154,85 @@ mod margin_tests {
         let job_100s = 100_000_000_000;
         assert!(plan_admission(&m.slots(&devs), SEC(1800), job_100s, SEC(435), 1.5, T).is_err());
         assert!(plan_admission(&m.slots(&devs), SEC(1800), job_100s, SEC(436), 1.5, T).is_ok());
+    }
+
+    /// A job past its margin holds the card its proof is running on, and no card while it waits:
+    /// counted against the card it was planned on, it held an idle card for every job, RISC Zero
+    /// ones included, while an SP1 job planned there waited for its backend's turn behind the
+    /// SP1 proof on the other card, or while its retry ran on another card. The work planned on
+    /// the card it does hold waits behind it there; the work on the card it left moves on. A job
+    /// nothing has been said of is taken to be where it was planned, as before.
+    #[test]
+    fn a_job_past_its_margin_holds_the_card_it_proves_on_and_none_while_it_waits() {
+        let devs = vec![("a".to_string(), T), ("b".to_string(), T)];
+        let held = |m: &QueueModel| -> Vec<bool> {
+            m.slots(&devs)
+                .iter()
+                .map(|s| s.margin_backlog == Duration::MAX)
+                .collect()
+        };
+        let job_100s = 100_000_000_000;
+        let mut m = QueueModel::new();
+        m.commit(job(1), "a", SEC(100));
+        m.commit(job(2), "a", SEC(250)); // 150 s behind it on a
+        m.commit(job(3), "b", SEC(300));
+        m.tick(SEC(200), 1.5); // 133.3 s at the margin's pace: job 1 is past its margin
+        assert_eq!(
+            held(&m),
+            [true, false],
+            "nothing said: it is where it was planned"
+        );
+        // Waiting for its turn: no card held, and `a` takes the next job.
+        m.proving_on(&job(1), None);
+        assert_eq!(held(&m), [false, false]);
+        assert!(
+            plan_admission(&m.slots(&devs)[..1], SEC(1800), job_100s, SEC(9999), 1.5, T).is_ok()
+        );
+        // Its retry runs on `b`: `b` is held and its own work waits; `a`'s moves on.
+        m.proving_on(&job(1), Some("b"));
+        assert_eq!(held(&m), [false, true]);
+        let b_before = m.margin_left(&job(3));
+        m.tick(SEC(30), 1.5); // 20 s at the margin's pace
+        assert_eq!(m.margin_left(&job(3)), b_before, "waits behind it on b");
+        assert_eq!(m.slots(&devs)[0].margin_backlog, SEC(130), "a moved on");
+        assert_eq!(
+            plan_admission(&m.slots(&devs)[1..], SEC(1800), job_100s, SEC(9999), 1.5, T),
+            Err(Rejection::Overrunning),
+            "the only card it could take is held: not the healthy 'horizon full'"
+        );
+        m.settle(&job(1));
+        assert_eq!(held(&m), [false, false]);
+        assert_eq!(Some(m.slots(&devs)[1].margin_backlog), b_before);
+    }
+
+    /// The planner says why it has no room: a card full to the horizon is the healthy steady
+    /// state; one held by a job past its margin is a proof running long, and wins when both.
+    #[test]
+    fn no_room_says_whether_a_card_is_held_by_a_job_past_its_margin() {
+        let full = DeviceSlot {
+            device_id: "a".into(),
+            backlog: SEC(400),
+            margin_backlog: SEC(400),
+            throughput: T,
+        };
+        let held = DeviceSlot {
+            device_id: "b".into(),
+            backlog: Duration::ZERO,
+            margin_backlog: Duration::MAX,
+            throughput: T,
+        };
+        let job_100s = 100_000_000_000;
+        let plan =
+            |slots: &[DeviceSlot]| plan_admission(slots, SEC(300), job_100s, SEC(9999), 1.5, T);
+        assert_eq!(
+            plan(std::slice::from_ref(&full)),
+            Err(Rejection::HorizonFull)
+        );
+        assert_eq!(
+            plan(std::slice::from_ref(&held)),
+            Err(Rejection::Overrunning)
+        );
+        assert_eq!(plan(&[full, held]), Err(Rejection::Overrunning));
     }
 
     /// The margin is held to 1..=100 before it gets here; a margin that is no margin counts the

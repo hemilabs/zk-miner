@@ -616,11 +616,12 @@ pub struct ProverConfig {
     /// This does NOT override deadline safety. A queued job is admitted only if it can finish
     /// from the start time it would actually get, with `deadline_safety_margin` over the whole
     /// of it: the work queued ahead of it on its GPU as well as its own proof (both are
-    /// estimates, and a GPU that runs slow is slow on both). A GPU whose job has run past even
-    /// that margin takes no more queued work until the job ends. `max_concurrent_proofs` still
-    /// caps how many proofs run at once, and collateral still gates every claim. Raising it past
-    /// a few minutes mostly locks more collateral for little gain, since the idle window it
-    /// removes is bounded by the claim round-trip.
+    /// estimates, and a GPU that runs slow is slow on both). A GPU still proving a job that has
+    /// run past even that margin takes no more queued work until that proof ends; a job waiting
+    /// for its turn or a retry holds no GPU. `max_concurrent_proofs` still caps how many proofs
+    /// run at once, and collateral still gates every claim. Raising it past a few minutes mostly
+    /// locks more collateral for little gain, since the idle window it removes is bounded by the
+    /// claim round-trip.
     #[serde(default)]
     pub queue_horizon_secs: u64,
     /// Minimum acceptable profit rate in HEMI/day.

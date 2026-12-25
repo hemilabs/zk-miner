@@ -9221,6 +9221,8 @@ struct AdmissionTally {
     /// so it is not asked, and without it nothing may be claimed either.
     model_incomplete: usize,
     horizon_full: usize,
+    /// No card had room, one of them still proving a job past its margin.
+    overrunning: usize,
     deadline: usize,
     no_device: usize,
     /// Planner off, and every card has its job.
@@ -9242,6 +9244,7 @@ impl AdmissionTally {
         } else if c.planner_active {
             match c.rejection {
                 Some(Rejection::HorizonFull) => &mut self.horizon_full,
+                Some(Rejection::Overrunning) => &mut self.overrunning,
                 Some(Rejection::DeadlineInfeasible) => &mut self.deadline,
                 Some(Rejection::NoUsableDevice) | None => &mut self.no_device,
             }
@@ -9264,6 +9267,7 @@ impl std::fmt::Display for AdmissionTally {
             (self.not_measured, "not measured"),
             (self.model_incomplete, "planner skipped (model incomplete)"),
             (self.horizon_full, "horizon full"),
+            (self.overrunning, "held by a proof past its estimate"),
             (self.deadline, "deadline infeasible"),
             (self.no_device, "no usable device"),
             (self.no_room, "no free card"),
@@ -11504,7 +11508,28 @@ async fn miner_brain(
             // count-based decay would leave stale work blocking a device that is long idle.
             // At the deadline margin in force, the pace its deadlines count the cards' work at
             // (`QueueModel::tick`, which also says what a Windows sleep does to this clock).
-            let margin = state.read().await.runtime_settings.deadline_safety_margin;
+            // And where each job's proof is now, which is what a job past its margin holds: the
+            // card its current attempt started on, none before its first or between attempts.
+            // Held where it was planned, a job waiting for its SP1 turn, or retried on another
+            // card, kept an idle card from every job. Witness proofs record no attempt there and
+            // stay where they were planned.
+            let (margin, proving) = {
+                let s = state.read().await;
+                let proving: HashMap<B256, String> = s
+                    .proving
+                    .iter()
+                    .map(|(jid, attempt)| {
+                        let device = zkminer_prover::dispatcher::WorkerPool::slot_benchmark_device(
+                            &attempt.slot,
+                        );
+                        (*jid, device)
+                    })
+                    .collect();
+                (s.runtime_settings.deadline_safety_margin, proving)
+            };
+            for jid in in_flight.keys().filter(|j| !witness_held.contains(*j)) {
+                queue_model.proving_on(&jid.0, proving.get(jid).map(String::as_str));
+            }
             let now = std::time::Instant::now();
             queue_model.tick(now.duration_since(queue_last_tick), margin);
             queue_last_tick = now;
@@ -15025,6 +15050,9 @@ async fn miner_brain(
                 } else if let Some(r) = plan_rejection.as_ref() {
                     match r {
                         Rejection::HorizonFull => "the look-ahead queue is full",
+                        // Not "full": a card it could take is still proving a job long past what
+                        // that job was planned to take, and takes no queued work until it ends.
+                        Rejection::Overrunning => "waiting for a proof running past its estimate",
                         Rejection::DeadlineInfeasible => "would miss its deadline in the queue",
                         Rejection::NoUsableDevice => "no card can take it",
                     }
@@ -30848,6 +30876,30 @@ mod r2_sizing_tests {
             "7 at admission, 1 planned, 1 claimed without the planner, 1 not recommended, \
              1 planner skipped (model incomplete), 1 horizon full, 1 deadline infeasible, \
              1 no free card"
+        );
+    }
+
+    /// A card held by a proof past its margin is counted apart from a full look-ahead queue: the
+    /// one is a proof running long, the other the healthy steady state.
+    #[test]
+    fn the_admission_tally_tells_a_held_card_from_a_full_queue() {
+        use zkminer_strategy::queue::Rejection;
+        let mut t = AdmissionTally::default();
+        for r in [Rejection::Overrunning, Rejection::HorizonFull] {
+            t.note(Candidate {
+                recommended: true,
+                measurable: true,
+                planner_active: true,
+                model_complete: true,
+                planned: false,
+                rejection: Some(&r),
+                bypass_room: false,
+            });
+        }
+        assert_eq!((t.overrunning, t.horizon_full), (1, 1));
+        assert_eq!(
+            t.to_string(),
+            "2 at admission, 1 horizon full, 1 held by a proof past its estimate"
         );
     }
 
