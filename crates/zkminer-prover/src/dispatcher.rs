@@ -2765,13 +2765,16 @@ fn rocm_scratch_limit(vram: Option<u64>, max_scratch: Option<u64>) -> u64 {
 /// An AMD card's total VRAM in bytes, from the amdgpu driver's sysfs entry for its PCI bus id.
 fn amd_vram_bytes(pci_bus_id: &str) -> Option<u64> {
     // Windows has no amdgpu sysfs: the size the HIP runtime reported at discovery.
-    if cfg!(windows) {
-        return crate::discovery::amd_hip_vram_bytes(pci_bus_id);
-    }
+    #[cfg(windows)]
+    return crate::discovery::amd_hip_vram_bytes(pci_bus_id);
+    #[cfg(not(windows))]
     amd_mem_info(pci_bus_id, "vram_total").filter(|v| *v > 0)
 }
 
-/// One of the amdgpu driver's `mem_info_<what>` sysfs figures for a card, in bytes.
+/// One of the amdgpu driver's `mem_info_<what>` sysfs figures for a card, in bytes. Not built for
+/// Windows, which has no sysfs: there a path rooted at `/` is relative to the current drive, whose
+/// root any local account may create folders in.
+#[cfg(any(not(windows), test))]
 fn amd_mem_info(pci_bus_id: &str, what: &str) -> Option<u64> {
     let path = format!(
         "/sys/bus/pci/devices/{}/mem_info_{what}",
@@ -2932,6 +2935,7 @@ fn boot_ticks_now() -> Option<u64> {
 }
 
 /// Process group of `pid` from `/proc`, or `None` when it is gone or there is no `/proc`.
+#[cfg(not(windows))]
 fn proc_group(pid: u32) -> Option<u32> {
     // As bytes: the line carries the process's name, which need not be UTF-8
     // (`memory::identity_of_stat`).
@@ -2940,6 +2944,15 @@ fn proc_group(pid: u32) -> Option<u32> {
         pgid if pgid > 0 => Some(pgid as u32),
         _ => None,
     }
+}
+
+/// Windows has no process groups and no `/proc`: `None`, and a retired worker's processes are
+/// recognised by `in_retired_tree` alone. Not read: there `/proc/<pid>/stat` is a file at the
+/// current drive's root, which any local account may create, naming a retired worker's group
+/// for a process of its own.
+#[cfg(windows)]
+fn proc_group(_pid: u32) -> Option<u32> {
+    None
 }
 
 /// Whose a process holding VRAM is, as far as making room on a card goes.
@@ -15501,8 +15514,13 @@ impl WorkerPool {
         // the SP1 SDK forks `sp1-gpu-server` into our group, and it is the grandchild that holds the
         // memory. Less accurate than the cgroup counter — high-water marks do not necessarily
         // coincide, so the sum can overstate — and overstating is the safe direction.
-        let live =
-            crate::memory::process_group_peak_bytes(std::path::Path::new("/proc"), pid as i32)?;
+        // Not on Windows, which has no `/proc`: there a path rooted at `/` is relative to the
+        // current drive, whose root any local account may create folders in.
+        #[cfg(not(windows))]
+        let proc_root = Some(std::path::Path::new("/proc"));
+        #[cfg(windows)]
+        let proc_root: Option<&std::path::Path> = None;
+        let live = crate::memory::process_group_peak_bytes(proc_root?, pid as i32)?;
         // SP1 on a Mac (SP1 Metal port ZS11, ZS4's hand-off): the helper's peak is not the CUDA-era
         // 16 GiB stand-in added on top, which counted it twice against ZS3's table (whose group
         // figure contains the helper's Groth16 phase, measured beside the server): the live group's

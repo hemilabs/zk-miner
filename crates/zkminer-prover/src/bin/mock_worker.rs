@@ -815,6 +815,7 @@ fn hold_shm(name: &str) {
 }
 
 /// Lower `memory.max` of the cgroup this process is in, and read it back.
+#[cfg(not(windows))]
 fn limit_own_cgroup_memory(bytes: u64) -> io::Result<()> {
     let own = std::fs::read_to_string("/proc/self/cgroup")?;
     let relative = own
@@ -827,6 +828,12 @@ fn limit_own_cgroup_memory(bytes: u64) -> io::Result<()> {
         return Err(io::ErrorKind::Other.into());
     }
     Ok(())
+}
+
+/// Windows has no cgroups (and a path rooted at `/` there is a file at the current drive's root).
+#[cfg(windows)]
+fn limit_own_cgroup_memory(_bytes: u64) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// The bytes of a hex environment variable (an optional `0x` prefix allowed); empty when unset.

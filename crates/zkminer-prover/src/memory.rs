@@ -767,6 +767,7 @@ pub(crate) fn parse_oom_kill(text: &str) -> Option<u64> {
 ///
 /// Our own cgroup is not enough: an adopted worker lives in a SIBLING scope under `app.slice`, not
 /// under us. We walk up to a level that contains both.
+#[cfg(not(windows))]
 fn oom_events_path() -> Option<std::path::PathBuf> {
     let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     // cgroup v2: a single line, "0::/path".
@@ -788,6 +789,13 @@ fn oom_events_path() -> Option<std::path::PathBuf> {
             return Some(candidate);
         }
     }
+    None
+}
+
+/// Windows has no cgroups (a path rooted at `/` there names a folder at the current drive's root,
+/// which any local account may create): no counter, so a kill is not attributed to the host.
+#[cfg(windows)]
+fn oom_events_path() -> Option<std::path::PathBuf> {
     None
 }
 
@@ -935,6 +943,7 @@ pub(crate) fn sanitize_unit(s: &str) -> String {
 ///   allocated after the move. Workers are adopted within milliseconds of `spawn`, having allocated
 ///   almost nothing, so the undercount is negligible — but it is also why `cap_process_memory`'s
 ///   ceiling is not retroactive.
+#[cfg(not(windows))]
 pub fn peak_memory_of_pid(pid: u32, expected_unit: Option<&str>) -> Option<u64> {
     let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     let rel = cg.lines().next()?.rsplit_once("::").map(|(_, p)| p)?.trim();
@@ -962,6 +971,13 @@ pub fn peak_memory_of_pid(pid: u32, expected_unit: Option<&str>) -> Option<u64> 
         .join(rel.trim_start_matches('/'))
         .join("memory.peak");
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Windows has no cgroups: not measured. (A path rooted at `/` there names a folder at the current
+/// drive's root, which any local account may create.)
+#[cfg(windows)]
+pub fn peak_memory_of_pid(_pid: u32, _expected_unit: Option<&str>) -> Option<u64> {
+    None
 }
 
 /// Bytes this worker's cgroup holds in ANONYMOUS memory right now.
