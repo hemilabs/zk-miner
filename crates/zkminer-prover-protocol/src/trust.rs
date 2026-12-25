@@ -204,12 +204,20 @@ mod windows {
     /// it is in, which is held to [`Place::Above`] (or stricter) itself.
     pub const LINK_RIGHTS: u32 = REPLACE_RIGHTS | WRITE_ATTRIBUTES;
 
+    /// The rights in the ACE of the program, or of the directory it is in, that let its holder
+    /// change what runs: [`REPLACE_RIGHTS`] and `FILE_WRITE_ATTRIBUTES`, with which alone a handle
+    /// turns a program file into a reparse point (an app execution alias, a third party's tag) and
+    /// back again, no privilege needed (measured): every start of it then fails, and where an
+    /// alias names a package that is installed, it may start something else.
+    pub const TARGET_RIGHTS: u32 = REPLACE_RIGHTS | WRITE_ATTRIBUTES;
+
     /// Where a path stands to the program that is checked.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Place {
-        /// The program itself, or the directory it is in: no one else may write or delete it, or
-        /// put something new there ([`REPLACE_RIGHTS`]). The directory's label must not give what
-        /// is made in it a Low one either: the libraries beside the program are loaded from it.
+        /// The program itself, or the directory it is in: no one else may write or delete it, put
+        /// something new there or change its attributes ([`TARGET_RIGHTS`]). The directory's label
+        /// must not give what is made in it a Low one either: the libraries beside the program are
+        /// loaded from it.
         Target,
         /// A directory above: no one else may rename or delete it or what is in it.
         Above,
@@ -643,7 +651,7 @@ mod windows {
         place: Place,
     ) -> Result<Replacers, &'static str> {
         let rights = match place {
-            Place::Target => REPLACE_RIGHTS,
+            Place::Target => TARGET_RIGHTS,
             Place::Above => MOVE_RIGHTS,
             Place::Root => MOVE_RIGHTS & !DELETE,
             Place::Link => LINK_RIGHTS,
@@ -915,6 +923,17 @@ mod windows {
         program: &Path,
         look: impl Fn(&Path, Place) -> io::Result<Replacers>,
     ) -> Option<Refusal> {
+        // One that is there but whose real location cannot be read (a reparse point of a kind the
+        // system cannot follow, put on the file itself) could only be checked as named: refused.
+        if std::fs::symlink_metadata(program).is_ok() {
+            if let Err(e) = std::fs::canonicalize(program) {
+                let named = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
+                return Some(Refusal {
+                    path: shown(&named),
+                    found: Err(format!("where it really is could not be read: {e}")),
+                });
+            }
+        }
         let checked: Vec<(PathBuf, io::Result<Replacers>)> = chain(program)
             .into_iter()
             .map(|(path, place)| {
@@ -1009,15 +1028,52 @@ mod windows {
         {
             return answer.clone();
         }
-        let answer = match refusal(program) {
-            Ok(found) => found.map(|refusal| refusal.to_string()),
-            Err(why) => Some(why),
+        let answer = match crate::logon::own_user_sid() {
+            Err(e) => Some(format!("this account could not be read ({e})")),
+            Ok(own) => refusal_with(program, |path, place| replacers_of(path, &own, place))
+                .or_else(|| library_refusal(program, &own))
+                .map(|refusal| refusal.to_string()),
         };
         CHECKED
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push((key, answer.clone()));
         answer
+    }
+
+    /// The first library directly beside `program` (each `.dll` in its directory; for a directory,
+    /// in it), which it loads from there, that someone else or a Low-integrity process of this
+    /// account could change, held as the program is ([`Place::Target`] on its own descriptor): the
+    /// directory's rule keeps others from adding or removing one, not from writing one whose own
+    /// access list or label lets them. One that is a link is held to the whole rule.
+    fn library_refusal(program: &Path, own: &str) -> Option<Refusal> {
+        let dir = if std::fs::symlink_metadata(program).is_ok_and(|m| m.is_dir()) {
+            program.to_path_buf()
+        } else {
+            program.parent()?.to_path_buf()
+        };
+        let mut libraries: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            })
+            .collect();
+        libraries.sort();
+        libraries.into_iter().find_map(|library| {
+            if is_link(&library) {
+                return refusal_with(&library, |path, place| replacers_of(path, own, place));
+            }
+            match replacers_of(&library, own, Place::Target) {
+                Ok(found) if found.is_empty() => None,
+                found => Some(Refusal {
+                    path: shown(&library),
+                    found: found.map_err(|e| e.to_string()),
+                }),
+            }
+        })
     }
 
     /// For `zkminer doctor`: each of `targets` (what the miner runs or reads its settings from),
@@ -1562,12 +1618,14 @@ mod tests {
             }
             // A link, wherever it stands: also what points it somewhere else (add a file, add a
             // folder, write its attributes), so what a junction made in `C:\ProgramData`
-            // inherits for Users. Writing attributes is nothing on a directory that is no link.
+            // inherits for Users. The program and its directory: writing attributes too (it can
+            // make the program a reparse point); above, not.
             assert_eq!(of("(A;CI;0x116;;;BU)", Place::Link), ["S-1-5-32-545"]);
             for ace in ["(A;;0x100;;;AU)", "(A;;0x2;;;AU)", "(A;;0x4;;;AU)"] {
                 assert_eq!(of(ace, Place::Link), au, "{ace}");
             }
-            for place in [Place::Target, Place::Above, Place::Root] {
+            assert_eq!(of("(A;;0x100;;;AU)", Place::Target), au);
+            for place in [Place::Above, Place::Root] {
                 assert!(of("(A;;0x100;;;AU)", place).is_empty(), "{place:?}");
             }
             // Read and run: nowhere. For what is made inside only: not the directory's own.
@@ -1834,6 +1892,132 @@ mod tests {
             let _ = std::fs::remove_dir(&above);
             assert!(named(&why, &above), "{why:?}");
             assert!(why.unwrap().contains("Users (S-1-5-32-545)"));
+        }
+
+        /// Put a third party's reparse tag on the file `path` (`on`), or take it off, through a
+        /// handle with `FILE_WRITE_ATTRIBUTES` alone, as anyone holding that right can.
+        fn third_party_tag(path: &Path, on: bool) {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateFileW(
+                    name: *const u16,
+                    access: u32,
+                    share: u32,
+                    security: *const c_void,
+                    disposition: u32,
+                    flags: u32,
+                    template: *mut c_void,
+                ) -> *mut c_void;
+                fn DeviceIoControl(
+                    handle: *mut c_void,
+                    code: u32,
+                    input: *const c_void,
+                    input_len: u32,
+                    output: *mut c_void,
+                    output_len: u32,
+                    returned: *mut u32,
+                    overlapped: *mut c_void,
+                ) -> i32;
+                fn CloseHandle(handle: *mut c_void) -> i32;
+            }
+            const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+            const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00AC;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const SYNCHRONIZE: u32 = 0x10_0000;
+            const OPEN_EXISTING: u32 = 3;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            // REPARSE_GUID_DATA_BUFFER: a tag without Microsoft's bit, a GUID, the data.
+            let data: &[u8] = if on { b"zk-test" } else { b"" };
+            let mut buffer = 0x0000_1234u32.to_le_bytes().to_vec();
+            buffer.extend((data.len() as u16).to_le_bytes());
+            buffer.extend([0, 0]);
+            buffer.extend([0x5a; 16]);
+            buffer.extend(data);
+            let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: a NUL-terminated name; a buffer of the length given; the handle is closed.
+            unsafe {
+                let handle = CreateFileW(
+                    name.as_ptr(),
+                    FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                    7,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                );
+                assert!(
+                    !handle.is_null() && handle as isize != -1,
+                    "{}",
+                    io::Error::last_os_error()
+                );
+                let mut returned = 0u32;
+                let done = DeviceIoControl(
+                    handle,
+                    if on {
+                        FSCTL_SET_REPARSE_POINT
+                    } else {
+                        FSCTL_DELETE_REPARSE_POINT
+                    },
+                    buffer.as_ptr().cast(),
+                    buffer.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                let error = io::Error::last_os_error();
+                CloseHandle(handle);
+                assert!(done != 0, "{error}");
+            }
+        }
+
+        /// On this host's file system: another principal's right to write a program's attributes
+        /// (with which alone a handle makes the program a reparse point) refuses it; a program made
+        /// such a reparse point, whose real location then cannot be read, is refused; and a library
+        /// beside a program that others can write refuses the program before it starts.
+        #[test]
+        fn attributes_tags_and_libraries_beside_a_program_count() {
+            let base = Scratch::new("attributes");
+            let program = base.path().join("tool.exe");
+            std::fs::write(&program, b"MZ program").unwrap();
+            // Whatever stands above the temporary directory on this host is not this test's.
+            let before = replace_refusal(&program);
+            let open = base.path().join("open.exe");
+            std::fs::write(&open, b"MZ").unwrap();
+            icacls(&open, &["/grant", "*S-1-5-11:(WA)"]);
+            let why = replace_refusal(&open);
+            assert!(
+                before.is_some()
+                    || why
+                        .as_deref()
+                        .is_some_and(|why| why.contains("Authenticated Users (S-1-5-11)")),
+                "{why:?}"
+            );
+            third_party_tag(&program, true);
+            let tagged = refusal(&program).unwrap();
+            third_party_tag(&program, false);
+            let tagged = tagged.unwrap();
+            assert!(
+                tagged
+                    .what()
+                    .contains("where it really is could not be read"),
+                "{tagged}"
+            );
+            assert_eq!(replace_refusal(&program), before);
+            let bin = base.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::write(bin.join("worker.exe"), b"MZ").unwrap();
+            std::fs::write(bin.join("helper.dll"), b"MZ").unwrap();
+            icacls(&bin.join("helper.dll"), &["/grant", "*S-1-5-11:(M)"]);
+            let why = start_refusal(&bin.join("worker.exe"));
+            assert!(
+                before.is_some()
+                    || why.as_deref().is_some_and(|why| why.starts_with(&format!(
+                        "{} can be written by Authenticated Users",
+                        bin.join("helper.dll").display()
+                    ))),
+                "{why:?}"
+            );
         }
 
         /// On this host's file system: a program below a directory with a Low label (what builds
