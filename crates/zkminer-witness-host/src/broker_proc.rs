@@ -724,6 +724,13 @@ fn fresh_work_dir(work: &Path) -> Result<Option<std::path::PathBuf>> {
     Ok(aside)
 }
 
+/// Windows: takes the grant of the broker capability `sid` back from the directory `aside` (one
+/// [`fresh_work_dir`] moved aside) and from everything below that inherited it.
+#[cfg(windows)]
+fn close_aside(aside: &Path, sid: windows_sys::Win32::Security::PSID) -> std::io::Result<()> {
+    revoke_own_grant(aside, sid).map(drop)
+}
+
 /// Windows: renames the directory `dir` to a name beside it that nothing has yet,
 /// `<name>.left-<unix seconds>` (then `-1`, `-2`, …), and returns it. Nothing is overwritten: a
 /// name taken meanwhile is skipped.
@@ -1082,6 +1089,14 @@ impl BrokerProcess {
         let aside = fresh_work_dir(&work)
             .with_context(|| format!("the broker's own directory {}", work.display()))?;
         if let Some(aside) = aside {
+            // Renamed, it keeps the broker capability's grant, which every later broker holds:
+            // taken back, so what one broker left is out of every later one's reach.
+            if let Err(e) = close_aside(&aside, sid.as_psid()) {
+                tracing::warn!(
+                    "the broker's sandbox could still reach {} ({e}): remove it",
+                    aside.display()
+                );
+            }
             tracing::error!(
                 "PAGE: WITNESS-BROKER-LEFTOVERS the witness broker's own directory {} held what an \
                  earlier broker left there, and was moved to {} so that this one could start: a \
@@ -2075,6 +2090,23 @@ mod spool_dir_tests {
             b"y"
         );
         assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+        // Granted to the broker capability as the miner grants it, then closed to it once moved
+        // aside: the capability is every broker's.
+        {
+            use zkminer_witness_winsandbox as ws;
+            let sid = ws::container_sid(ws::Role::Broker).unwrap();
+            let name = sid.to_string_sid();
+            std::fs::write(work.join("stray"), b"w").unwrap();
+            ws::grant(&work, &sid, ws::Access::ReadWriteTree).unwrap();
+            let moved = fresh_work_dir(&work).unwrap().expect("moved aside");
+            assert!(sddl(&moved).contains(&name));
+            close_aside(&moved, sid.as_psid()).unwrap();
+            for p in [moved.clone(), moved.join("stray")] {
+                let now = sddl(&p);
+                assert!(!now.contains(&name), "{}: {now}", p.display());
+            }
+            assert_eq!(std::fs::read(moved.join("stray")).unwrap(), b"w");
+        }
         // Again within the same second: a name of its own, the first one left as it is.
         std::fs::write(work.join("stray"), b"z").unwrap();
         let again = fresh_work_dir(&work).unwrap().expect("moved aside");
