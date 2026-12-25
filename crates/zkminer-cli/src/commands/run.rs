@@ -4015,6 +4015,18 @@ impl AwakeForClaim {
     }
 }
 
+impl AwakeForClaim {
+    /// The claim took: the machine stays awake for its lock from here on. The brain counts the lock
+    /// only at its next pass; until then its last count (nothing held, on a miner that held
+    /// nothing) would have withdrawn the request at the end of the send.
+    pub(crate) fn landed(self) {
+        #[cfg(windows)]
+        AWAKE.set_holding(true);
+        #[cfg(not(windows))]
+        keep_awake(true);
+    }
+}
+
 impl Drop for AwakeForClaim {
     fn drop(&mut self) {
         #[cfg(windows)]
@@ -4188,10 +4200,12 @@ mod keep_awake_tests {
         let job = &src[src.find("\nasync fn process_job_lifecycle(").unwrap()..];
         let crumb = job.find("j.record_claim_intent(job_id").unwrap();
         let ask = job
-            .find("let _awake = AwakeForClaim::ask();")
+            .find("let awake = AwakeForClaim::ask();")
             .expect("the lifecycle asks");
         let claim = job.find(".claim_job_idempotent(job_id").unwrap();
         assert!(crumb < ask && ask < claim);
+        // A lock won keeps the request from the claim itself, not from the next brain pass.
+        assert!(job[claim..].find("awake.landed();").is_some());
         let witness = include_str!("run/witness/runtime.rs");
         let ask = witness
             .find("let awake = run::AwakeForClaim::ask();")
@@ -4200,7 +4214,21 @@ mod keep_awake_tests {
             .find("self.client.claim_job_idempotent(jid, gate.reservation)")
             .unwrap();
         assert!(ask < claim);
-        assert!(witness[claim..].find("drop(awake);").is_some());
+        assert!(witness[claim..].find("awake.landed();").is_some());
+    }
+
+    /// A claim that took leaves the request standing when its send ends, though the brain's last
+    /// count (from before the lock) said nothing is held.
+    #[test]
+    fn a_lock_won_stays_awake_after_its_send() {
+        static CTL: AwakeCtl = AwakeCtl::new();
+        assert!(!CTL.lock().holding);
+        CTL.claim_started(Duration::ZERO);
+        // What `landed` does on Windows, then the guard's drop.
+        CTL.set_holding(true);
+        CTL.claim_ended();
+        let s = CTL.lock();
+        assert!(s.holding || s.claims > 0, "still wanted");
     }
 }
 
@@ -16769,10 +16797,16 @@ async fn process_job_lifecycle(
         );
         // Awake before the claim goes out, not from the next brain pass: an idle sleep in between
         // would leave a fresh lock to run past its deadline.
-        let _awake = AwakeForClaim::ask();
+        let awake = AwakeForClaim::ask();
         let claimed = client
             .claim_job_idempotent(job_id, snapshot.current_price)
             .await;
+        // A lock won stays awake from here, not from the brain's next count of it.
+        if matches!(claimed, Ok(ClaimOutcome::Claimed(_))) {
+            awake.landed();
+        } else {
+            drop(awake);
+        }
         // Still being claimed until its row moves to the claimed list (it reads the lock's deadline
         // first, seconds under a rate limit): cleared there, or when the lifecycle ends.
         state.write().await.set_job_note(

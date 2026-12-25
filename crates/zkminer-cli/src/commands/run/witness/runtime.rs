@@ -4988,7 +4988,12 @@ impl WitnessRuntime {
             self.client.claim_job_idempotent(jid, gate.reservation),
         )
         .await;
-        drop(awake);
+        // A lock won stays awake from here, not from the brain's next count of it.
+        if matches!(outcome, Ok(ClaimOutcome::Claimed(_))) {
+            awake.landed();
+        } else {
+            drop(awake);
+        }
         let lock_block = match outcome {
             Ok(ClaimOutcome::Claimed(r)) => {
                 // The claim landed: its submitter's stretch of reservations ends without a cool-off.
