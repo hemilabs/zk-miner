@@ -1997,6 +1997,25 @@ pub async fn run(config_path: Option<&Path>) -> Result<()> {
     // Before its probes start anything: no copy of the key in what they inherit (an `env` key's
     // value is kept for the key check below).
     super::run::take_key_env(&config.clone().unwrap_or_default());
+    // A witness broker key file that is one of the miner's own secrets: the broker would send it to
+    // its endpoint, so the miner starts no broker (`broker_proc::check_key_files`).
+    if let Some((c, broker)) = config
+        .as_ref()
+        .and_then(|c| c.broker.as_ref().map(|b| (c, b)))
+    {
+        if let Ok(keys) = zkminer_witness_host::broker_proc::broker_key_files(&broker.config) {
+            if let Some(why) = zkminer_witness_host::broker_proc::miner_secret_named(&keys, c) {
+                report.say(
+                    Level::Fail,
+                    "broker keys",
+                    format!(
+                        "the broker config {}: {why}; until then the miner serves no witness job",
+                        broker.config.display()
+                    ),
+                );
+            }
+        }
+    }
     dangerous_overrides_check(&mut report, |name| std::env::var(name).ok());
     if let Some(c) = &config {
         match c.validate_for_chain() {

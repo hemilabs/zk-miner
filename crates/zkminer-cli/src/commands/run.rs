@@ -5635,7 +5635,9 @@ pub(crate) fn take_key_env(config: &ZkMinerConfig) {
 
 /// Windows: the witness broker's config file (`[broker] config`) and every key file it names
 /// (`broker_proc::broker_key_files`), where `config` has a `[broker]` section. A config the miner
-/// cannot read or parse yields itself only: the broker then does not start either.
+/// cannot read or parse yields itself only: the broker then does not start either. A key file that
+/// is one of the miner's own secrets is left out: it is never given the DACL that lets the broker
+/// read it (and the broker does not start: `broker_proc::check_key_files`).
 #[cfg(windows)]
 pub(crate) fn broker_files(config: &ZkMinerConfig) -> Vec<PathBuf> {
     let Some(broker) = &config.broker else {
@@ -5643,7 +5645,10 @@ pub(crate) fn broker_files(config: &ZkMinerConfig) -> Vec<PathBuf> {
     };
     let mut files = vec![broker.config.clone()];
     if let Ok(keys) = zkminer_witness_host::broker_proc::broker_key_files(&broker.config) {
-        files.extend(keys);
+        files.extend(
+            keys.into_iter()
+                .filter(|k| !zkminer_witness_host::broker_proc::is_miner_secret(k, config)),
+        );
     }
     files
 }

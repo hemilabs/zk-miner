@@ -1261,7 +1261,12 @@ no second one):
   it: `PAGE: WITNESS-DISABLED` says to install the `zkminer-witness-broker` the miner came with.
 - **Keys** (`key_file`) travel only over `https` in public mode. In developer mode they may also
   go over `http` to an IP literal that is **not global** and is loopback or inside the endpoint's
-  own `cidrs` (a global literal is never "the operator's own wire", whatever its `cidrs`).
+  own `cidrs` (a global literal is never "the operator's own wire", whatever its `cidrs`). A
+  `key_file` may not be one of the miner's own secrets (its key file, `~/.zkminer/key`,
+  `~/.zkminer/.env`, its configuration file, the job journal), compared as the same file whatever
+  the spelling (a link, a hard link, `..`, case, `\\?\`): the broker would send it to its endpoint
+  as the provider's key. The miner then starts no broker (witness serving off), never gives that
+  file to the broker, and `zkminer doctor` fails.
 - **TLS** is rustls with the compiled-in webpki roots, in the broker (over the sockets the
   connector hands it) and in every other HTTP client of the workspace; nothing links OpenSSL
   (inside the sandbox OpenSSL could not read a CA store). The chain RPC client therefore trusts

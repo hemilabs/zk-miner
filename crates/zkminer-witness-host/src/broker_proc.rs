@@ -687,6 +687,8 @@ impl BrokerProcess {
             .with_context(|| format!("the broker config {}", config.display()))?;
         check_chain_rpc_host(&broker_cfg, miner)
             .with_context(|| format!("the broker config {}", config.display()))?;
+        // Before a key file of it is opened to the broker: none may be the miner's own secret.
+        check_key_files(config, miner)?;
         let connector = Connector::for_miner(&broker_cfg, &miner_deny, facts_options.clone())
             .context("the broker's connector")?;
         let artifact_fetch = broker_cfg.timeouts.artifact_fetch();
@@ -905,6 +907,8 @@ impl BrokerProcess {
             .with_context(|| format!("the broker config {}", config.display()))?;
         check_chain_rpc_host(&broker_cfg, miner)
             .with_context(|| format!("the broker config {}", config.display()))?;
+        // Before a key file of it is opened to the broker: none may be the miner's own secret.
+        check_key_files(config, miner)?;
         let connector = Connector::for_miner(&broker_cfg, &miner_deny, facts_options.clone())
             .context("the broker's connector")?;
         let artifact_fetch = broker_cfg.timeouts.artifact_fetch();
@@ -1097,34 +1101,164 @@ async fn still_running_windows(
         .unwrap_or(true)
 }
 
-/// Windows: every `key_file` the broker config at `config` names (`[[evm_rpc]]` and `[artifacts]`;
-/// a relative one from the config's directory, as the broker reads it), to grant to its
-/// AppContainer. The broker reads its keys itself; the miner never does.
+/// The miner's own secret files, which no broker key file may be: the key file the miner's config
+/// names, `~/.zkminer/key` (where `zkminer init` makes one), `~/.zkminer/.env`, the miner's config
+/// file (its RPC URLs may carry a provider's key; `miner.source`, and the default one) and the job
+/// journal. Each with what it is, for the refusal.
+fn miner_secret_files(miner: &ZkMinerConfig) -> Vec<(&'static str, std::path::PathBuf)> {
+    let state = ZkMinerConfig::default_dir();
+    let mut files = Vec::new();
+    if let Some(key) = miner.wallet.key_file_path.as_deref() {
+        files.push(("the miner's key file", std::path::PathBuf::from(key)));
+    }
+    files.push(("the miner's key file", state.join("key")));
+    files.push(("the miner's .env file", state.join(".env")));
+    if let Some(config) = &miner.source {
+        files.push(("the miner's configuration file", config.clone()));
+    }
+    files.push((
+        "the miner's configuration file",
+        ZkMinerConfig::default_path(),
+    ));
+    files.push(("the miner's job journal", state.join("job_journal.json")));
+    files
+}
+
+/// Whether `a` and `b` name one file: the same file object (its volume and index on Windows, its
+/// device and inode elsewhere: a link, a hard link, another spelling of the path all lead to it)
+/// when both can be opened, else the same path once made absolute, with what of it exists resolved
+/// (links, `..`, Windows' short names and `\\?\`) and, on Windows, case ignored.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (file_identity(a), file_identity(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => comparable_path(a) == comparable_path(b),
+    }
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
 #[cfg(windows)]
-pub fn broker_key_files(config: &Path) -> Result<Vec<std::path::PathBuf>> {
-    let text =
-        std::fs::read_to_string(config).with_context(|| format!("reading {}", config.display()))?;
-    let v: toml::Value =
-        toml::from_str(&text).with_context(|| format!("parsing {}", config.display()))?;
-    let base = config.parent().unwrap_or(Path::new("."));
-    let mut out = Vec::new();
-    let mut take = |t: &toml::Value| {
-        if let Some(k) = t.get("key_file").and_then(toml::Value::as_str) {
-            let p = Path::new(k);
-            out.push(if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                base.join(p)
-            });
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+    // No access asked: a secret labelled against Low processes opens all the same.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(0x7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value of it.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: an open handle and an out-pointer to a struct of the size the call writes.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return None;
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// `path` absolute, its longest existing ancestor resolved (`canonicalize`), and on Windows without
+/// the `\\?\` prefix and lowercased: how two spellings of one path compare.
+fn comparable_path(path: &Path) -> std::path::PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut rest = Vec::new();
+    let mut base = path.as_path();
+    let mut out = loop {
+        if let Ok(real) = std::fs::canonicalize(base) {
+            break real;
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                base = parent;
+            }
+            _ => break base.to_path_buf(),
         }
     };
-    if let Some(eps) = v.get("evm_rpc").and_then(toml::Value::as_array) {
-        eps.iter().for_each(&mut take);
+    for name in rest.iter().rev() {
+        out.push(name);
     }
-    if let Some(a) = v.get("artifacts") {
-        take(a);
+    if cfg!(windows) {
+        let text = out.to_string_lossy();
+        let text = match text.strip_prefix(r"\\?\UNC\") {
+            Some(unc) => format!(r"\\{unc}"),
+            None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
+        };
+        std::path::PathBuf::from(text.to_lowercase())
+    } else {
+        out
     }
-    Ok(out)
+}
+
+/// Why the broker's key files `key_files` may not be used: the first that is one of the miner's
+/// own secrets (`secrets`: [`miner_secret_files`]; [`same_file`]), in the operator's words; `None`
+/// when none is. The broker sends a key file's content to its endpoint as a provider's key, so a
+/// typo there would send the prover key (or `.env`, or the config) away.
+fn key_file_refusal(
+    key_files: &[std::path::PathBuf],
+    secrets: &[(&str, std::path::PathBuf)],
+) -> Option<String> {
+    key_files.iter().find_map(|key| {
+        let (what, secret) = secrets.iter().find(|(_, s)| same_file(key, s))?;
+        Some(format!(
+            "its key_file {} is {what} ({}): the witness broker sends a key file's content to its \
+             endpoint as the provider's key, so it would send that file away. Name the provider's \
+             own key file there (a file of its own beside the broker's configuration)",
+            key.display(),
+            secret.display()
+        ))
+    })
+}
+
+/// What the miner refuses of the broker config at `broker_config` before it starts the broker or
+/// opens a key file of it to the broker: a `key_file` that is one of the miner's own secrets
+/// ([`key_file_refusal`]). Witness jobs are then not served; doctor says the same.
+pub fn check_key_files(broker_config: &Path, miner: &ZkMinerConfig) -> Result<()> {
+    let key_files = broker_key_files(broker_config)?;
+    match miner_secret_named(&key_files, miner) {
+        Some(why) => anyhow::bail!("the broker config {}: {why}", broker_config.display()),
+        None => Ok(()),
+    }
+}
+
+/// [`key_file_refusal`] of the broker key files `key_files` against the secrets of the miner whose
+/// configuration is `miner`.
+pub fn miner_secret_named(
+    key_files: &[std::path::PathBuf],
+    miner: &ZkMinerConfig,
+) -> Option<String> {
+    key_file_refusal(key_files, &miner_secret_files(miner))
+}
+
+/// Whether `file` is one of the miner's own secrets ([`miner_secret_files`]): never given to the
+/// broker, whatever its config says.
+pub fn is_miner_secret(file: &Path, miner: &ZkMinerConfig) -> bool {
+    miner_secret_files(miner)
+        .iter()
+        .any(|(_, secret)| same_file(file, secret))
+}
+
+/// Every `key_file` the broker config at `config` names (`[[evm_rpc]]` and `[artifacts]`; a
+/// relative one from the config's directory, as the broker reads it): on Windows to grant to its
+/// AppContainer, everywhere to keep apart from the miner's own secrets ([`check_key_files`]). The
+/// broker reads its keys itself; the miner never does.
+pub fn broker_key_files(config: &Path) -> Result<Vec<std::path::PathBuf>> {
+    zkminer_witness_broker::config::key_file_paths(config)
+        .with_context(|| format!("the broker config {}", config.display()))
 }
 
 /// How long a broker whose connector session closed may take to exit before it counts as cut off
@@ -1386,6 +1520,67 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(e.contains("chain_rpc_host"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod key_file_tests {
+    use super::*;
+
+    /// A broker key file that is one of the miner's own secrets is refused however it is spelled:
+    /// its own path, through `..`, a hard link, a link to its directory, and on Windows in another
+    /// case or with `\\?\`; a secret not there yet (no `.env`) by its path. Another file is not.
+    #[test]
+    fn a_broker_key_file_that_is_a_miner_secret_is_refused_however_it_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("prover.key");
+        std::fs::write(&key, b"0x00").unwrap();
+        let provider = dir.path().join("rpc.key");
+        std::fs::write(&provider, b"provider").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let linked = dir.path().join("linked.key");
+        std::fs::hard_link(&key, &linked).unwrap();
+        let mut spellings = vec![
+            key.clone(),
+            dir.path().join("sub").join("..").join("prover.key"),
+            linked,
+        ];
+        let link = dir.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .arg("/c")
+                .arg("mklink")
+                .arg("/J")
+                .arg(&link)
+                .arg(dir.path())
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(made.success());
+            spellings.push(std::path::PathBuf::from(
+                key.to_string_lossy().to_uppercase(),
+            ));
+            spellings.push(std::path::PathBuf::from(format!(r"\\?\{}", key.display())));
+        }
+        spellings.push(link.join("prover.key"));
+        let secrets = [("the miner's key file", key.clone())];
+        for spelling in &spellings {
+            let why = key_file_refusal(std::slice::from_ref(spelling), &secrets);
+            assert!(
+                why.as_ref()
+                    .is_some_and(|w| w.contains("the miner's key file") && w.contains("send")),
+                "{}: {why:?}",
+                spelling.display()
+            );
+        }
+        assert_eq!(key_file_refusal(&[provider.clone()], &secrets), None);
+        let env = dir.path().join(".env");
+        let not_yet = [("the miner's .env file", env.clone())];
+        assert!(key_file_refusal(std::slice::from_ref(&env), &not_yet).is_some());
+        assert!(key_file_refusal(&[provider], &not_yet).is_none());
     }
 }
 

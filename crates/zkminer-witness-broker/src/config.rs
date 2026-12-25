@@ -784,6 +784,23 @@ enum Keys {
     Skip,
 }
 
+/// The key files the config file at `path` names (`key_file` of `[[evm_rpc]]` and `[artifacts]`; a
+/// relative one from the file's directory, as [`BrokerConfig::load`] takes it), without reading any
+/// of them or validating the rest: for the miner, which keeps them apart from its own secrets and,
+/// on Windows, grants them to the broker.
+pub fn key_file_paths(path: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+    let (text, base) = read_file(path)?;
+    let file: FileConfig =
+        toml::from_str(&text).map_err(|e| ConfigError::Parse(e.message().to_string()))?;
+    Ok(file
+        .evm_rpc
+        .iter()
+        .filter_map(|e| e.key_file.as_ref())
+        .chain(file.artifacts.iter().filter_map(|a| a.key_file.as_ref()))
+        .map(|f| base.join(f))
+        .collect())
+}
+
 fn read_file(path: &Path) -> Result<(String, &Path), ConfigError> {
     let io = |source| ConfigError::Io {
         path: path.to_path_buf(),
