@@ -1462,8 +1462,11 @@ no second one):
   account other than its own, SYSTEM, LOCAL SERVICE, NETWORK SERVICE and those named in `[chain]
   rpc_listener_accounts` (`PAGE: RPC-LISTENER-UNTRUSTED`; the endpoint then counts as
   unreachable). Windows does not let a standard account read another account's processes, a
-  service's usually included: naming any account there also trusts a listener the miner cannot
-  read, which while the node is down may be any account's. A look is made a moment before the
+  service's included, so a listener that is a running service's process is judged as the account
+  the service manager starts that service as (which only an administrator can change): a node run
+  as a LocalSystem, LocalService or NetworkService service needs no entry. For any other listener
+  the miner cannot read, naming any account there trusts it, and while the node is down it may be
+  any account's. A look is made a moment before the
   connection, so a process that ended the node and took its port in that moment would get the one
   connection. On Linux and macOS nothing checks who listens (Linux workers have no sockets): there
   another account of the host can take the port while the node is not on it. The safest set-up is

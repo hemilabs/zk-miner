@@ -861,13 +861,18 @@ address it does not listen on.
   account other than its own, SYSTEM, LOCAL SERVICE and NETWORK SERVICE. The chain then counts as
   unreachable, and `PAGE: RPC-LISTENER-UNTRUSTED` says who listens. `zkminer doctor` shows it on
   its `RPC listener` line.
-- A node run as another account (a user of its own, or a Windows service, SYSTEM's included) is
-  named in `[chain] rpc_listener_accounts = ['NT SERVICE\geth']` (account names as Windows writes
-  them, or SIDs; `'*'` for any account). Windows does not show a standard account another account's
-  processes, a service's usually included, so the miner cannot see who such a listener is: with any
-  name in that list it trusts a listener it cannot read, which while your node is down may be any
-  account's. (SYSTEM, LOCAL SERVICE and NETWORK SERVICE need no entry when the miner can read the
-  listener's process: `zkminer doctor`'s `RPC listener` line says whether it can.)
+- A node run as a Windows service that runs as LocalSystem, LocalService or NetworkService (NSSM's
+  default is LocalSystem) needs no configuration: Windows does not let the miner read a service's
+  process, but its service manager says which service a process is and the account the service
+  starts as, which only an administrator can change.
+- A node run as any other account is named in `[chain] rpc_listener_accounts =
+  ['NT SERVICE\geth']` (account names as Windows writes them, or SIDs; `'*'` for any account): a
+  service with an account of its own (`NT SERVICE\geth`, a user), a node under a second user, or
+  under your own account while the miner runs as the `zkminer` service. `PAGE:
+  RPC-LISTENER-UNTRUSTED` and `zkminer doctor` give the line to add. For a node that is no service
+  the miner cannot see the account (Windows shows a standard account no other account's
+  processes): with any name in that list it trusts a listener it cannot read, which while your
+  node is down may be any account's.
 - The safest set-up: the node runs as the miner's own account, starts before the miner, and no
   other account logs on to the mining PC. On Linux and macOS nothing checks who listens.
 - A node on this machine is never reached through a proxy: neither a proxy variable nor Windows'
@@ -2117,6 +2122,14 @@ also `[prover] refuse_nonactive_programs = true`, and the variable, when set, wi
 
 Check these before restarting a miner (or a script) on this version:
 
+- Windows, an `rpc_url` on this machine whose node runs as another account than the miner (a
+  service with an account of its own such as `NT SERVICE\geth`, a second user, or your own account
+  while the miner is the `zkminer` service): this version sends that node nothing until the account
+  is named in `[chain] rpc_listener_accounts` ("A node on this machine"; a node run as a
+  LocalSystem, LocalService or NetworkService service needs nothing). Add it BEFORE you stop the
+  old miner keeping its locks, and run this version's `zkminer doctor` first, as the miner's
+  account and with its `--config`: its `RPC listener` line must pass. A start whose node is refused
+  proves, fulfils and releases nothing, and its kept locks are slashed in full at their cutoffs.
 - The commands that touch the chain (`run`, `stake`, `unstake`, `withdraw`, `status`, `sp1-demo`,
   `artifact publish`) need a config file: with no `--config` and no `~/.zkminer/config.toml` they
   stop with an error instead of running on mainnet defaults. Run `zkminer init` to write one (or

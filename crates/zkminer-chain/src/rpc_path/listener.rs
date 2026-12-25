@@ -17,9 +17,16 @@
 //! - never one below Medium integrity (the workers are Low, as are other programs' sandboxes);
 //! - one of this account, of SYSTEM, LOCAL SERVICE or NETWORK SERVICE (a node run as a service),
 //!   or of an account named in `[chain] rpc_listener_accounts` (`"*"`: any account);
-//! - one whose token this account cannot read only when that list names an account: Windows lets a
-//!   standard account read neither another account's processes nor, usually, a service's, so the
-//!   miner cannot tell the account named there from any other.
+//! - one whose token this account cannot read is judged as the account the service manager runs it
+//!   as, when it is a running service's process: Windows shows a standard account no service's
+//!   token (none of this PC's LocalSystem, LocalService or NetworkService listeners could be read
+//!   from a Medium process), but it does show which service a process is and the account that
+//!   service is configured to start as, which no other account can change without administrator
+//!   rights. So a node run as a service of those three is trusted with no configuration, and one
+//!   run as any other service account (`NT SERVICE\geth`, a user) when that account is named;
+//! - one whose token this account cannot read and that is no service's only when that list names
+//!   an account: Windows lets a standard account read no other account's processes, so the miner
+//!   cannot tell the account named there from any other.
 //!
 //! Anything else gets nothing: the request fails as a transport error, so the endpoint counts as
 //! unreachable (its answers are never read), and the refusal is paged (`PAGE:
@@ -229,6 +236,10 @@ pub struct Listener {
     pub worker: bool,
     /// Its account and integrity level, when this account may read its token.
     pub token: Option<(Sid, u32)>,
+    /// When its token cannot be read: the running service whose process it is, and the account the
+    /// service manager starts that service as (Windows shows a standard account both, where it does
+    /// not show a service's token). A Low process or a worker is never one.
+    pub service: Option<(String, Sid)>,
 }
 
 /// Why a [`Listener`] is not trusted.
@@ -249,20 +260,37 @@ pub fn judge(l: &Listener, me: &Sid, policy: &ListenerPolicy) -> Result<(), Untr
     if l.worker {
         return Err(Untrusted::Worker);
     }
-    match &l.token {
-        Some((_, level)) if *level < MEDIUM_INTEGRITY => Err(Untrusted::LowIntegrity(*level)),
-        Some((sid, _))
-            if sid == me
-                || policy.any_account
-                || service_account(sid).is_some()
-                || policy.accounts.contains(sid) =>
+    let account = |sid: &Sid| {
+        if sid == me
+            || policy.any_account
+            || service_account(sid).is_some()
+            || policy.accounts.contains(sid)
         {
             Ok(())
+        } else {
+            Err(Untrusted::OtherAccount(sid.clone()))
         }
-        Some((sid, _)) => Err(Untrusted::OtherAccount(sid.clone())),
-        None if policy.names_any() => Ok(()),
-        None => Err(Untrusted::Unidentified),
+    };
+    match (&l.token, &l.service) {
+        (Some((_, level)), _) if *level < MEDIUM_INTEGRITY => Err(Untrusted::LowIntegrity(*level)),
+        (Some((sid, _)), _) => account(sid),
+        // The service manager names its account: judged as that account, as a token would be.
+        (None, Some((_, sid))) => account(sid),
+        (None, None) if policy.names_any() => Ok(()),
+        (None, None) => Err(Untrusted::Unidentified),
     }
+}
+
+/// The SID of the account a service runs as, from its configured start name (`account`) as the
+/// service manager gives it: none or `LocalSystem` is SYSTEM; `.\name` a local account; any other
+/// name as Windows names it, through `lookup`. `None` when that is no account of this PC.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn service_start_sid(account: &str, lookup: impl Fn(&str) -> Option<Sid>) -> Option<Sid> {
+    let account = account.trim();
+    if account.is_empty() || account.eq_ignore_ascii_case("LocalSystem") {
+        return Sid::parse("S-1-5-18");
+    }
+    lookup(account.strip_prefix(".\\").unwrap_or(account))
 }
 
 /// The address connections to `url` go to when it is on this machine: its loopback literal (an
@@ -454,7 +482,12 @@ impl ListenerGuard {
     pub fn look(&self) -> Look {
         #[cfg(windows)]
         {
-            self.look_with(sys::listening(), &worker_pids(), sys::token_of)
+            let service_of = |pid| {
+                let (name, account) = sys::service_of(pid)?;
+                let sid = service_start_sid(&account, |a| sys::account_sid(a).ok())?;
+                Some((name, sid))
+            };
+            self.look_with(sys::listening(), &worker_pids(), sys::token_of, service_of)
         }
         #[cfg(not(windows))]
         {
@@ -463,14 +496,16 @@ impl ListenerGuard {
         }
     }
 
-    /// [`Self::look`] on what was read: the listening sockets, the workers' pids, and the token of
-    /// a pid as `token_of` reads it.
+    /// [`Self::look`] on what was read: the listening sockets, the workers' pids, the token of a pid
+    /// as `token_of` reads it, and the running service whose process a pid is, with its account, as
+    /// `service_of` reads it from the service manager.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn look_with(
         &self,
         listening: std::io::Result<Vec<(SocketAddr, u32)>>,
         workers: &[u32],
         token_of: impl Fn(u32) -> Option<(Sid, u32)>,
+        service_of: impl Fn(u32) -> Option<(String, Sid)>,
     ) -> Look {
         let listening = match listening {
             Ok(l) => l,
@@ -493,6 +528,16 @@ impl ListenerGuard {
                 local,
                 worker,
                 token: if worker { None } else { token_of(pid) },
+                service: None,
+            };
+            // Asked only of a listener whose token cannot be read, and never of a worker.
+            let l = Listener {
+                service: if l.worker || l.token.is_some() {
+                    None
+                } else {
+                    service_of(pid)
+                },
+                ..l
             };
             match judge(&l, &self.me, &self.policy) {
                 Ok(()) => trusted.push(l),
@@ -559,7 +604,7 @@ impl ListenerGuard {
                  unreachable while it listens there. {}",
                 l.local,
                 l.pid,
-                self.why(why),
+                self.why(l, why),
                 advice(why, what)
             ),
             Look::Unread(e) => format!(
@@ -587,15 +632,26 @@ impl ListenerGuard {
                     level_name(*level)
                 )
             }
-            None => format!(
-                "pid {} on {}, an account this one cannot read (trusted because [chain] \
-                 rpc_listener_accounts names an account)",
-                l.pid, l.local
-            ),
+            None => match &l.service {
+                Some((name, sid)) => format!(
+                    "pid {} on {}, the service {name} run as {} (as the service manager starts \
+                     it)",
+                    l.pid,
+                    l.local,
+                    service_account(sid)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| account_label(sid))
+                ),
+                None => format!(
+                    "pid {} on {}, an account this one cannot read (trusted because [chain] \
+                     rpc_listener_accounts names an account)",
+                    l.pid, l.local
+                ),
+            },
         }
     }
 
-    fn why(&self, why: &Untrusted) -> String {
+    fn why(&self, l: &Listener, why: &Untrusted) -> String {
         match why {
             Untrusted::Worker => "one of this miner's workers (a process in a worker's job)".into(),
             Untrusted::LowIntegrity(level) => format!(
@@ -603,9 +659,13 @@ impl ListenerGuard {
                  are",
                 level_name(*level)
             ),
-            Untrusted::OtherAccount(sid) => {
-                format!("a process of another account ({})", account_label(sid))
-            }
+            Untrusted::OtherAccount(sid) => match (&l.token, &l.service) {
+                (None, Some((name, _))) => format!(
+                    "the service {name}, which the service manager runs as another account ({})",
+                    account_label(sid)
+                ),
+                _ => format!("a process of another account ({})", account_label(sid)),
+            },
             Untrusted::Unidentified => "a process whose account this one cannot read: another \
                                         account's, a service's, or one that keeps its token from \
                                         this account"
@@ -624,12 +684,39 @@ fn advice(why: &Untrusted, what: &str) -> String {
              machine\""
                 .to_string()
         }
-        Untrusted::OtherAccount(_) | Untrusted::Unidentified => format!(
-            "If that is your node, run it as this account, or name its account in [chain] \
-             rpc_listener_accounts (README: \"A node on this machine\"); otherwise another account \
-             of this PC is answering for {what}"
+        Untrusted::OtherAccount(sid) => format!(
+            "If that is your node, add `{}` to the config and restart the miner, or run the node \
+             as this account (README: \"A node on this machine\"); otherwise another account of \
+             this PC is answering for {what}. {HELD}",
+            config_line(&account_entry(sid))
+        ),
+        Untrusted::Unidentified => format!(
+            "If that is your node, add `{}` with the account it runs as (as Windows writes it, \
+             MYPC\\name) and restart the miner, or run the node as this account (README: \"A node \
+             on this machine\"); `'*'` there trusts any account, and any listener this account \
+             cannot read. Otherwise another account of this PC is answering for {what}. {HELD}",
+            config_line("<its account>")
         ),
     }
+}
+
+/// What a refusal of the operator's own node costs while it lasts.
+const HELD: &str = "While it lasts, no lock is proven, fulfilled or released: a lock held at its \
+                    cutoff is slashed in full, so fix it before the earliest one";
+
+/// The config line that names `entry` in `[chain] rpc_listener_accounts`.
+fn config_line(entry: &str) -> String {
+    format!("rpc_listener_accounts = ['{entry}'] under [chain]")
+}
+
+/// How `sid` is written in that list: its account name where Windows knows it (and a TOML literal
+/// string can hold it), else the SID.
+fn account_entry(sid: &Sid) -> String {
+    #[cfg(windows)]
+    if let Some(name) = sys::account_name(sid).filter(|n| !n.contains('\'') && !n.is_empty()) {
+        return name;
+    }
+    sid.to_string()
 }
 
 /// `DOMAIN\name (SID)`, or the SID alone where Windows does not know it.
@@ -896,6 +983,194 @@ mod sys {
         Some((user, level))
     }
 
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SC_MANAGER_ENUMERATE_SERVICE: u32 = 0x0004;
+    const SERVICE_QUERY_CONFIG: u32 = 0x0001;
+    const SC_ENUM_PROCESS_INFO: i32 = 0;
+    const SERVICE_WIN32: u32 = 0x30;
+    const SERVICE_ACTIVE: u32 = 0x1;
+    const ERROR_MORE_DATA: u32 = 234;
+
+    #[repr(C)]
+    struct ServiceStatusProcess {
+        service_type: u32,
+        current_state: u32,
+        controls_accepted: u32,
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+        check_point: u32,
+        wait_hint: u32,
+        process_id: u32,
+        service_flags: u32,
+    }
+
+    #[repr(C)]
+    struct EnumServiceStatusProcess {
+        service_name: *const u16,
+        display_name: *const u16,
+        status: ServiceStatusProcess,
+    }
+
+    #[repr(C)]
+    struct QueryServiceConfig {
+        service_type: u32,
+        start_type: u32,
+        error_control: u32,
+        binary_path_name: *const u16,
+        load_order_group: *const u16,
+        tag_id: u32,
+        dependencies: *const u16,
+        service_start_name: *const u16,
+        display_name: *const u16,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> *mut c_void;
+        fn OpenServiceW(manager: *mut c_void, name: *const u16, access: u32) -> *mut c_void;
+        fn CloseServiceHandle(handle: *mut c_void) -> i32;
+        fn EnumServicesStatusExW(
+            manager: *mut c_void,
+            level: i32,
+            service_type: u32,
+            state: u32,
+            services: *mut u8,
+            size: u32,
+            needed: *mut u32,
+            returned: *mut u32,
+            resume: *mut u32,
+            group: *const u16,
+        ) -> i32;
+        fn QueryServiceConfigW(
+            service: *mut c_void,
+            config: *mut c_void,
+            size: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+
+    /// A service manager or service handle, closed on drop.
+    struct ScHandle(*mut c_void);
+
+    impl Drop for ScHandle {
+        fn drop(&mut self) {
+            // SAFETY: a handle this module opened, closed once.
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+
+    /// The text at `p`, a NUL-terminated wide string inside a buffer Windows filled (bounded).
+    fn wide_at(p: *const u16) -> Option<String> {
+        if p.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        // SAFETY: Windows wrote a NUL-terminated string there; at most 1024 units are read.
+        while len < 1024 && unsafe { *p.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: the `len` units just read.
+        Some(String::from_utf16_lossy(unsafe {
+            std::slice::from_raw_parts(p, len)
+        }))
+    }
+
+    /// The running Win32 service whose process is `pid`, and the account the service manager
+    /// starts it as (`lpServiceStartName`): `None` when `pid` is no running service's process, or
+    /// the manager cannot say. A standard account may ask both (`SC_MANAGER_ENUMERATE_SERVICE`,
+    /// `SERVICE_QUERY_CONFIG`), where it may not read the service's own token.
+    pub(super) fn service_of(pid: u32) -> Option<(String, String)> {
+        // SAFETY: plain call; the handle is owned at once.
+        let manager = unsafe {
+            OpenSCManagerW(
+                std::ptr::null(),
+                std::ptr::null(),
+                SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE,
+            )
+        };
+        if manager.is_null() {
+            return None;
+        }
+        let manager = ScHandle(manager);
+        let name = service_name_of(&manager, pid)?;
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated name; the handle is owned at once.
+        let service = unsafe { OpenServiceW(manager.0, wide.as_ptr(), SERVICE_QUERY_CONFIG) };
+        if service.is_null() {
+            return None;
+        }
+        let service = ScHandle(service);
+        let mut need = 0u32;
+        // SAFETY: a size query: no buffer, `need` written.
+        unsafe { QueryServiceConfigW(service.0, std::ptr::null_mut(), 0, &mut need) };
+        if need == 0 || need > 64 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+        let size = (buf.len() * 8) as u32;
+        // SAFETY: a buffer of `size` bytes, aligned for the structure, owned here.
+        if unsafe { QueryServiceConfigW(service.0, buf.as_mut_ptr().cast(), size, &mut need) } == 0
+        {
+            return None;
+        }
+        // SAFETY: Windows wrote the structure at the buffer's start; its strings point inside it.
+        let config = unsafe { &*buf.as_ptr().cast::<QueryServiceConfig>() };
+        // No start name is LocalSystem, as the service manager reads it.
+        let account = wide_at(config.service_start_name).unwrap_or_default();
+        Some((name, account))
+    }
+
+    /// The name of a running Win32 service whose process is `pid` (one of a shared process's).
+    fn service_name_of(manager: &ScHandle, pid: u32) -> Option<String> {
+        let mut resume = 0u32;
+        let mut buf: Vec<u64> = vec![0; 8 * 1024];
+        // A few rounds: the list may need more room, or come in parts (`resume`).
+        for _ in 0..16 {
+            let (mut need, mut returned) = (0u32, 0u32);
+            let size = (buf.len() * 8) as u32;
+            // SAFETY: a buffer of `size` bytes, aligned for the entries, owned here.
+            let ok = unsafe {
+                EnumServicesStatusExW(
+                    manager.0,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32,
+                    SERVICE_ACTIVE,
+                    buf.as_mut_ptr().cast(),
+                    size,
+                    &mut need,
+                    &mut returned,
+                    &mut resume,
+                    std::ptr::null(),
+                )
+            };
+            let more = ok == 0
+                && io::Error::last_os_error().raw_os_error() == Some(ERROR_MORE_DATA as i32);
+            if ok == 0 && !more {
+                return None;
+            }
+            let entries = (returned as usize)
+                .min(buf.len() * 8 / std::mem::size_of::<EnumServiceStatusProcess>());
+            // SAFETY: Windows wrote `returned` entries at the buffer's start.
+            let list = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().cast::<EnumServiceStatusProcess>(), entries)
+            };
+            if let Some(e) = list.iter().find(|e| e.status.process_id == pid) {
+                return wide_at(e.service_name);
+            }
+            if !more {
+                return None;
+            }
+            if returned == 0 {
+                // Not one entry fitted: room for what it asked, within bounds.
+                if need as usize > 4 * 1024 * 1024 {
+                    return None;
+                }
+                buf = vec![0; (need as usize).div_ceil(8) + 64];
+            }
+        }
+        None
+    }
+
     /// This process's account.
     pub(super) fn own_sid() -> io::Result<Sid> {
         // SAFETY: this process's pseudo-handle, which needs no closing.
@@ -1020,6 +1295,7 @@ mod tests {
             local: "127.0.0.1:8545".parse().unwrap(),
             worker: false,
             token: token.map(|(s, l)| (sid(s), l)),
+            service: None,
         }
     }
 
@@ -1123,6 +1399,142 @@ mod tests {
         assert_eq!(judge(&unread, &me, &none), Err(Untrusted::Unidentified));
         assert_eq!(judge(&unread, &me, &named), Ok(()));
         assert_eq!(judge(&unread, &me, &any), Ok(()));
+    }
+
+    /// A listener whose token cannot be read but which the service manager names as a running
+    /// service's process is judged as the account that service runs as: SYSTEM, LOCAL SERVICE and
+    /// NETWORK SERVICE with no configuration (a node run as a service), any other account only
+    /// when named. Its token, when readable, still decides.
+    #[test]
+    fn a_service_is_judged_as_the_account_the_service_manager_runs_it_as() {
+        let me = sid(ME);
+        let none = ListenerPolicy::default();
+        let any = ListenerPolicy::from_names(&["*".into()]).unwrap();
+        let virtual_account = "S-1-5-80-1-2-3-4-5";
+        let service = |account: &str| Listener {
+            service: Some(("geth".into(), sid(account))),
+            ..listener(10, None)
+        };
+        for account in ["S-1-5-18", "S-1-5-19", "S-1-5-20", ME] {
+            assert_eq!(judge(&service(account), &me, &none), Ok(()), "{account}");
+        }
+        for account in [virtual_account, OTHER] {
+            assert_eq!(
+                judge(&service(account), &me, &none),
+                Err(Untrusted::OtherAccount(sid(account)))
+            );
+            let named = ListenerPolicy::from_names(&[account.into()]).unwrap();
+            assert_eq!(judge(&service(account), &me, &named), Ok(()));
+            assert_eq!(judge(&service(account), &me, &any), Ok(()));
+        }
+        // An account named that is not the one the service runs as: the service's account
+        // decides, where an unread listener with no service would pass.
+        let third = ListenerPolicy::from_names(&["S-1-5-21-1-2-3-500".into()]).unwrap();
+        assert_eq!(
+            judge(&service(OTHER), &me, &third),
+            Err(Untrusted::OtherAccount(sid(OTHER)))
+        );
+        assert_eq!(judge(&listener(10, None), &me, &third), Ok(()));
+        // A worker never, whatever the service manager says; a readable Low token never.
+        let mut worker = service("S-1-5-18");
+        worker.worker = true;
+        assert_eq!(judge(&worker, &me, &any), Err(Untrusted::Worker));
+        let low = Listener {
+            token: Some((sid(ME), 0x1000)),
+            ..service("S-1-5-18")
+        };
+        assert_eq!(judge(&low, &me, &any), Err(Untrusted::LowIntegrity(0x1000)));
+    }
+
+    /// The service manager's start names: none or LocalSystem is SYSTEM, `.\name` the local
+    /// account `name`, anything else as Windows names it.
+    #[test]
+    fn a_services_start_name_is_read_as_the_service_manager_writes_it() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let lookup = |name: &str| {
+            asked.borrow_mut().push(name.to_string());
+            (name != "nobody").then(|| sid(OTHER))
+        };
+        for system in ["", "LocalSystem", " localsystem "] {
+            assert_eq!(service_start_sid(system, lookup), Some(sid("S-1-5-18")));
+        }
+        assert!(asked.borrow().is_empty());
+        assert_eq!(service_start_sid(".\\node", lookup), Some(sid(OTHER)));
+        assert_eq!(
+            service_start_sid("NT AUTHORITY\\LocalService", lookup),
+            Some(sid(OTHER))
+        );
+        assert_eq!(service_start_sid("nobody", lookup), None);
+        assert_eq!(
+            *asked.borrow(),
+            ["node", "NT AUTHORITY\\LocalService", "nobody"]
+        );
+    }
+
+    /// The service manager is asked about a listener only when its token cannot be read, and
+    /// never about a worker.
+    #[test]
+    fn a_look_asks_the_service_manager_only_about_an_unread_listener() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let g = guard("127.0.0.1:8545", false, ListenerPolicy::default());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let service_of = |pid| {
+            asked.borrow_mut().push(pid);
+            Some(("node".to_string(), sid("S-1-5-18")))
+        };
+        let token_of = |pid| (pid == 1).then(|| (sid(ME), 0x2000));
+        let three = Ok(vec![
+            (a("127.0.0.1:8545"), 1),
+            (a("0.0.0.0:8545"), 2),
+            (a("[::]:8545"), 3),
+        ]);
+        match g.look_with(three, &[], token_of, service_of) {
+            Look::Trusted(l) => {
+                assert_eq!(l.len(), 3);
+                assert_eq!(l[1].service, Some(("node".into(), sid("S-1-5-18"))));
+                assert_eq!(l[0].service, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(*asked.borrow(), [2, 3]);
+        asked.borrow_mut().clear();
+        let one = Ok(vec![(a("127.0.0.1:8545"), 7)]);
+        assert!(matches!(
+            g.look_with(one, &[7], token_of, service_of),
+            Look::Untrusted(_, Untrusted::Worker)
+        ));
+        assert!(asked.borrow().is_empty());
+    }
+
+    /// A refusal of what may be the operator's own node gives the line to add, and says what it
+    /// costs a held lock meanwhile.
+    #[test]
+    fn a_refused_account_gets_the_config_line_to_add() {
+        let g = guard("127.0.0.1:8545", false, ListenerPolicy::default());
+        let other = Listener {
+            service: Some(("geth".into(), sid(OTHER))),
+            ..listener(10, None)
+        };
+        let text = g.describe(&Look::Untrusted(other, Untrusted::OtherAccount(sid(OTHER))));
+        assert!(text.contains("the service geth"), "{text}");
+        assert!(text.contains("rpc_listener_accounts = ['"), "{text}");
+        assert!(text.contains("slashed in full"), "{text}");
+        let unread = g.describe(&Look::Untrusted(
+            listener(11, None),
+            Untrusted::Unidentified,
+        ));
+        assert!(
+            unread.contains("rpc_listener_accounts = ['<its account>']") && unread.contains("'*'"),
+            "{unread}"
+        );
+        assert!(unread.contains("slashed in full"), "{unread}");
+        // A worker's refusal is no configuration matter.
+        let worker = Listener {
+            worker: true,
+            ..listener(12, None)
+        };
+        let w = g.describe(&Look::Untrusted(worker, Untrusted::Worker));
+        assert!(!w.contains("rpc_listener_accounts ="), "{w}");
     }
 
     #[test]
@@ -1236,9 +1648,10 @@ mod tests {
         let a = |s: &str| s.parse::<SocketAddr>().unwrap();
         let g = guard("127.0.0.1:8545", false, ListenerPolicy::default());
         let me = |_| Some((sid(ME), 0x2000));
+        let no_service = |_| None;
         // The node, and an IPv6 wildcard of this account's at the port: both trusted.
         let both = Ok(vec![(a("127.0.0.1:8545"), 1), (a("[::]:8545"), 2)]);
-        match g.look_with(both, &[], me) {
+        match g.look_with(both, &[], me, no_service) {
             Look::Trusted(l) => assert_eq!(l.iter().map(|l| l.pid).collect::<Vec<_>>(), [1, 2]),
             other => panic!("{other:?}"),
         }
@@ -1246,27 +1659,33 @@ mod tests {
         let low = |pid| Some((sid(ME), if pid == 2 { 0x1000 } else { 0x2000 }));
         let both = Ok(vec![(a("127.0.0.1:8545"), 1), (a("[::]:8545"), 2)]);
         assert!(matches!(
-            g.look_with(both, &[], low),
+            g.look_with(both, &[], low, no_service),
             Look::Untrusted(l, Untrusted::LowIntegrity(0x1000)) if l.pid == 2
         ));
         // A worker's, whatever its token says.
         let one = || Ok(vec![(a("127.0.0.1:8545"), 1)]);
         assert!(matches!(
-            g.look_with(one(), &[7, 1], me),
+            g.look_with(one(), &[7, 1], me, no_service),
             Look::Untrusted(l, Untrusted::Worker) if l.pid == 1
         ));
         // Nothing at the address (a listener elsewhere does not count).
         let elsewhere = Ok(vec![(a("127.0.0.1:8546"), 1), (a("[::1]:8545"), 2)]);
-        assert_eq!(g.look_with(elsewhere, &[], me), Look::Nobody { v6: false });
+        assert_eq!(
+            g.look_with(elsewhere, &[], me, no_service),
+            Look::Nobody { v6: false }
+        );
         // For `localhost`, a listener on [::1] at the port is named.
         let lh = guard("127.0.0.1:8545", true, ListenerPolicy::default());
         let v6_only = Ok(vec![(a("[::1]:8545"), 2)]);
-        let look = lh.look_with(v6_only, &[], me);
+        let look = lh.look_with(v6_only, &[], me, no_service);
         assert_eq!(look, Look::Nobody { v6: true });
         assert!(lh.describe(&look).contains("http://[::1]:8545"));
         // An unreadable table: not known, so not trusted.
         let unread = Err(std::io::Error::other("no table"));
-        assert!(matches!(g.look_with(unread, &[], me), Look::Unread(_)));
+        assert!(matches!(
+            g.look_with(unread, &[], me, no_service),
+            Look::Unread(_)
+        ));
     }
 
     /// A refusal is paged once while it lasts and names what it refused; the request fails each
@@ -1601,5 +2020,44 @@ mod windows_tests {
             drop(l);
             assert_eq!(guard.look(), Look::Nobody { v6: false }, "{target}");
         }
+    }
+
+    /// Live: this test process is no service's, and of the host's listeners whose token this
+    /// account cannot read, each one the service manager names runs as an account this PC knows.
+    /// Counts only are printed.
+    #[test]
+    fn the_service_manager_names_unread_service_listeners() {
+        assert_eq!(sys::service_of(std::process::id()), None);
+        let listening = sys::listening().unwrap();
+        let mut pids: Vec<u32> = listening.iter().map(|(_, p)| *p).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        let (mut unread, mut named, mut trusted) = (0, 0, 0);
+        let me = sys::own_sid().unwrap();
+        for pid in pids {
+            if sys::token_of(pid).is_some() {
+                continue;
+            }
+            unread += 1;
+            if let Some((name, account)) = sys::service_of(pid) {
+                named += 1;
+                let sid = service_start_sid(&account, |a| sys::account_sid(a).ok())
+                    .unwrap_or_else(|| panic!("service {name}: start name {account:?} unknown"));
+                let l = Listener {
+                    pid,
+                    local: listening.iter().find(|(_, p)| *p == pid).unwrap().0,
+                    worker: false,
+                    token: None,
+                    service: Some((name, sid)),
+                };
+                if judge(&l, &me, &ListenerPolicy::default()).is_ok() {
+                    trusted += 1;
+                }
+            }
+        }
+        eprintln!(
+            "listening processes whose token this account cannot read: {unread}; named by the \
+             service manager: {named}; of those trusted with no configuration: {trusted}"
+        );
     }
 }
