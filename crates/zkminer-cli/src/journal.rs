@@ -401,6 +401,72 @@ pub struct JobJournal {
     /// and every save writes them back in `entries` as they were, for a miner of that deployment.
     #[serde(skip)]
     pub other_deployment: HashMap<B256, JournalEntry>,
+    /// The machine whose miner wrote it (`run::machine::this_machine`), kept as first written: a
+    /// copy of the home on another machine (a cloned VM or disk) keeps the stamp of the one it came
+    /// from, and takes up no lock the journal does not record ([`Self::written_elsewhere`]), until a
+    /// start with `--adopt` restamps it. `None` in a journal written before it was recorded, or where
+    /// the machine cannot be told. An older build ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// This machine, stamped into a journal that has no stamp yet ([`JobJournal::machine`]), and over
+/// another machine's only when [`ADOPTING`].
+static MACHINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The machine stamp a save writes: the one there, unless there is none or the run adopts
+/// (`--adopt`), when it is `this` machine's.
+fn stamp_machine(current: Option<String>, this: Option<&str>, adopting: bool) -> Option<String> {
+    match (current, this) {
+        (Some(m), Some(t)) if adopting && m != t => Some(t.to_string()),
+        (None, Some(t)) => Some(t.to_string()),
+        (current, _) => current,
+    }
+}
+
+/// The run was started with `--adopt`: the operator says no other miner uses this key.
+static ADOPTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record this machine (once per process) and whether this run adopts ([`MACHINE`], [`ADOPTING`]).
+pub fn set_machine(machine: Option<String>, adopting: bool) {
+    if let Some(m) = machine {
+        let _ = MACHINE.set(m);
+    }
+    ADOPTING.store(adopting, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether this run was started with `--adopt`.
+pub fn adopting() -> bool {
+    ADOPTING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The jobs this process wrote a claim intent for ([`JobJournal::record_claim_intent`]) or took up
+/// as its own: a lock of one of them is this miner's even once its entry is gone (a replica behind
+/// its release).
+static CLAIMED_HERE: std::sync::Mutex<Option<std::collections::HashSet<B256>>> =
+    std::sync::Mutex::new(None);
+
+/// The most ids [`CLAIMED_HERE`] keeps (cleared when full: a missing id is then judged like a claim
+/// of another miner only if it is also newer than this run, see `run`'s recovery).
+const CLAIMED_HERE_MAX: usize = 100_000;
+
+/// Note `job_id` as claimed (or taken up) by this process ([`CLAIMED_HERE`]).
+pub fn note_claimed_here(job_id: B256) {
+    let mut g = CLAIMED_HERE.lock().unwrap_or_else(|p| p.into_inner());
+    let set = g.get_or_insert_with(Default::default);
+    if set.len() >= CLAIMED_HERE_MAX {
+        set.clear();
+    }
+    set.insert(job_id);
+}
+
+/// Whether this process claimed (or took up) `job_id` ([`note_claimed_here`]).
+pub fn claimed_here(job_id: B256) -> bool {
+    CLAIMED_HERE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.contains(&job_id))
 }
 
 /// The signer of this process's miner, stamped into every journal it saves ([`JobJournal::prover`]).
@@ -482,6 +548,7 @@ impl Default for JobJournal {
             prover: None,
             other_deployment: HashMap::new(),
             extra: Unknown::new(),
+            machine: None,
         }
     }
 }
@@ -715,6 +782,13 @@ fn parse_journal(content: &str) -> std::result::Result<(JobJournal, Vec<String>)
     j.prover = obj
         .get("prover")
         .and_then(|p| serde_json::from_value::<Address>(p.clone()).ok());
+    // A machine stamp that is not a string is another machine's (fail closed: no lock the journal
+    // does not record is taken up on its word).
+    j.machine = obj.get("machine").and_then(|m| match m {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        other => Some(format!("unreadable:{other}")),
+    });
     let unparsed = j.unparsed.keys().cloned().collect();
     Ok((j, unparsed))
 }
@@ -943,6 +1017,11 @@ impl JobJournal {
         if owner.is_some() {
             out.prover = owner;
         }
+        out.machine = stamp_machine(
+            out.machine.take(),
+            MACHINE.get().map(String::as_str),
+            adopting(),
+        );
         // Another deployment's entries, set aside for this run, go back as they were.
         for (id, e) in &self.other_deployment {
             out.entries.entry(*id).or_insert_with(|| e.clone());
@@ -974,6 +1053,15 @@ impl JobJournal {
              deployment's config before its cutoff",
             parts.join("; ")
         ))
+    }
+
+    /// The machine this journal was written on, when that is not `this` one (a copy of the home on
+    /// another machine). `None` when it is this machine's, or either is not known.
+    pub fn written_elsewhere(&self, this: Option<&str>) -> Option<&str> {
+        match (self.machine.as_deref(), this) {
+            (Some(m), Some(t)) if m != t => Some(m),
+            _ => None,
+        }
     }
 
     /// Take the entries recorded for another deployment than `chain_id` and `router` out of
@@ -1073,6 +1161,7 @@ impl JobJournal {
         lock_deadline: u64,
         submit_tx: Option<B256>,
     ) {
+        note_claimed_here(job_id);
         let now = chrono::Utc::now().timestamp();
         let e = self.entries.entry(job_id).or_insert(JournalEntry {
             job_id,
@@ -1387,6 +1476,58 @@ impl JobJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A journal keeps the stamp of the machine that first wrote it: a copy on another machine is
+    /// told by it, until a start with `--adopt` makes it this machine's; an unreadable stamp is
+    /// another machine's.
+    #[test]
+    fn a_journal_keeps_its_machine_stamp_and_a_copy_is_told_by_it() {
+        assert_eq!(
+            stamp_machine(None, Some("smbios:a"), false).as_deref(),
+            Some("smbios:a")
+        );
+        assert_eq!(
+            stamp_machine(Some("smbios:b".into()), Some("smbios:a"), false).as_deref(),
+            Some("smbios:b"),
+            "a copy keeps the stamp it came with"
+        );
+        assert_eq!(
+            stamp_machine(Some("smbios:b".into()), Some("smbios:a"), true).as_deref(),
+            Some("smbios:a")
+        );
+        assert_eq!(stamp_machine(None, None, false), None);
+        let mut j = JobJournal::default();
+        assert_eq!(
+            j.written_elsewhere(Some("smbios:a")),
+            None,
+            "no stamp: not known"
+        );
+        j.machine = Some("smbios:a".into());
+        assert_eq!(
+            j.written_elsewhere(Some("smbios:a")),
+            None,
+            "a restore of this machine"
+        );
+        assert_eq!(
+            j.written_elsewhere(Some("smbios:c")),
+            Some("smbios:a"),
+            "a clone"
+        );
+        assert_eq!(j.written_elsewhere(None), None);
+        let (parsed, _) = parse_journal(r#"{"entries":{},"machine":"smbios:a"}"#).unwrap();
+        assert_eq!(parsed.machine.as_deref(), Some("smbios:a"));
+        let (parsed, _) = parse_journal(r#"{"entries":{},"machine":7}"#).unwrap();
+        assert!(
+            parsed.written_elsewhere(Some("smbios:a")).is_some(),
+            "fail closed"
+        );
+        let (parsed, _) = parse_journal(r#"{"entries":{}}"#).unwrap();
+        assert_eq!(parsed.machine, None);
+        let id = B256::repeat_byte(0x5c);
+        assert!(!claimed_here(id));
+        JobJournal::default().record_claim_intent(id, 0, None);
+        assert!(claimed_here(id));
+    }
 
     fn tmp_path(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();

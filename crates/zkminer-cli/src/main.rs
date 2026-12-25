@@ -212,6 +212,13 @@ enum Commands {
         /// with that key drives it. Without it such a start is refused (PAGE: KEY-CHANGED)
         #[arg(long, conflicts_with_all = ["mock", "watch_only"])]
         forget_foreign_locks: bool,
+        /// Take up every lock of this key that recovery finds, also those the job journal does not
+        /// record. Without it such locks are left alone (PAGE: SECOND-SENDER) when they were claimed
+        /// while this miner ran, when another miner was seen on the key, or when the journal was
+        /// written on another machine (a cloned VM or disk). Use it only when no other miner uses
+        /// this key: two miners on one key release and prove each other's locks
+        #[arg(long, conflicts_with_all = ["mock", "watch_only"])]
+        adopt: bool,
     },
     /// Measure jobs as the miner sizes them before a claim, whatever their state, and print one JSON
     /// line per job: cycles, or why not. Signs and sends nothing; starts measure workers only.
@@ -1173,10 +1180,12 @@ async fn run(cli: Cli, early: Early) -> Result<()> {
             watch_only,
             address,
             forget_foreign_locks,
+            adopt,
             ..
         } => {
             commands::run::FORGET_FOREIGN_LOCKS
                 .store(forget_foreign_locks, std::sync::atomic::Ordering::SeqCst);
+            commands::run::ADOPT_UNRECORDED.store(adopt, std::sync::atomic::Ordering::SeqCst);
             let watch = watch_only.then_some(commands::run::WatchOnly { address });
             commands::run::run(config_path, headless || watch_only || no_terminal, watch).await
         }

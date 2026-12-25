@@ -1105,7 +1105,7 @@ fn no_record_event(n: u64) -> Event {
 
 /// An event a trip kept in its `later` list (`"<kind>: <detail>"`), for a trip made again.
 fn event_of(later: &str) -> Event {
-    for kind in ["SLASHED", "STAKE-DROP"] {
+    for kind in ["SLASHED", "STAKE-DROP", SECOND_SENDER] {
         if let Some(detail) = later.strip_prefix(kind).and_then(|r| r.strip_prefix(": ")) {
             return Event {
                 kind,
@@ -1467,7 +1467,7 @@ pub(crate) fn init(chain_id: u64, prover: Address, persist: bool) {
     let mut live = Live::open(path(), key(chain_id, prover), persist);
     if let Some(t) = live.latch.tripped.clone() {
         let e = Event {
-            kind: "SLASHED",
+            kind: page_kind(&t),
             detail: format!("tripped since {}", t.summary()),
         };
         live.page(&e);
@@ -1526,6 +1526,37 @@ fn lock_lost(job_id: B256, how: &str) -> Event {
         kind: "SLASHED",
         detail: format!("lock {} {how}", super::short_id(job_id)),
     }
+}
+
+/// The kind of a trip for another miner seen using this key.
+pub(crate) const SECOND_SENDER: &str = "SECOND-SENDER";
+
+/// Another miner is using this key (a lock of it that this miner did not claim, or a copy of this
+/// home): trip at once, page `SECOND-SENDER` with `detail`, persisted until `resume-claims`. Two
+/// miners on one key release and re-prove each other's locks.
+pub(crate) fn note_second_sender(detail: String) {
+    let e = Event {
+        kind: SECOND_SENDER,
+        detail,
+    };
+    with_live(|live| live.trip_now(&e));
+}
+
+/// The page code a standing trip repeats under: `SECOND-SENDER` for another miner on the key,
+/// `SLASHED` for the rest.
+fn page_kind(t: &Trip) -> &'static str {
+    if t.kind == SECOND_SENDER {
+        SECOND_SENDER
+    } else {
+        "SLASHED"
+    }
+}
+
+/// Whether the latch holds a trip for another miner on this key (the first trip or a later one).
+pub(crate) fn second_sender_seen() -> bool {
+    tripped().is_some_and(|t| {
+        t.kind == SECOND_SENDER || t.later.iter().any(|l| l.starts_with(SECOND_SENDER))
+    })
 }
 
 /// A lock of ours ended past its deadline, or this miner slashed it itself: trip at once (the next
@@ -1826,6 +1857,13 @@ pub(crate) fn fall_pending() -> bool {
 
 /// The claim hold's reason while tripped, or while a stake fall is being checked.
 pub(crate) fn hold_reason() -> Option<String> {
+    if let Some(t) = tripped().filter(|t| t.kind == SECOND_SENDER) {
+        return Some(format!(
+            "another miner was seen using this key ({}): claims stop until `{RESUME_COMMAND}`; \
+             held locks continue",
+            t.summary()
+        ));
+    }
     if let Some(t) = tripped() {
         return Some(format!(
             "a lock of this prover was slashed ({}): claims stop until `{RESUME_COMMAND}`; held \
@@ -1849,6 +1887,10 @@ pub(crate) fn hold_reason() -> Option<String> {
     fall_pending().then(|| PENDING_SHORT.to_string())
 }
 
+/// The hold for another miner on this key, in a word ([`hold_short`]).
+pub(crate) const SECOND_SENDER_SHORT: &str =
+    "another miner was seen using this key: claims stop until `zkminer resume-claims`";
+
 /// The budget's hold in a word ([`hold_short`]).
 pub(crate) const BUDGET_SHORT: &str =
     "release penalties of the last 24 h reached the daily budget: \
@@ -1864,8 +1906,12 @@ pub(crate) const PENDING_SHORT: &str =
 
 /// [`hold_reason`] for callers that take a static string: tripped, or a fall being checked.
 pub(crate) fn hold_short() -> Option<&'static str> {
-    if tripped().is_some() {
-        Some(HOLD_SHORT)
+    if let Some(t) = tripped() {
+        Some(if t.kind == SECOND_SENDER {
+            SECOND_SENDER_SHORT
+        } else {
+            HOLD_SHORT
+        })
     } else if budget_holds().is_some() {
         Some(BUDGET_SHORT)
     } else if fall_pending() {
@@ -1896,7 +1942,7 @@ pub(crate) fn page_again_if_due() {
         };
         if live.last_page.is_none_or(|p| p.elapsed() >= PAGE_REPEAT) {
             let e = Event {
-                kind: "SLASHED",
+                kind: page_kind(&t),
                 detail: format!("still tripped: {}", t.summary()),
             };
             live.page(&e);
@@ -2767,6 +2813,32 @@ mod tests {
         assert!(run.contains(
             "slash_latch::set_budget_fraction(config.prover.daily_penalty_budget_fraction);"
         ));
+    }
+
+    /// Another miner seen on the key trips the latch as SECOND-SENDER: persisted, paged under its
+    /// own code, held with its own reason, cleared by `resume-claims` like a slash.
+    #[test]
+    fn a_second_miner_on_the_key_trips_the_latch_under_its_own_code() {
+        let dir = std::env::temp_dir().join(format!("zkminer-latch-second-{}", std::process::id()));
+        let p = dir.join(FILE_NAME);
+        let k = key(743111, Address::repeat_byte(0x55));
+        let mut live = Live::open(p.clone(), k.clone(), true);
+        live.trip_now(&Event {
+            kind: SECOND_SENDER,
+            detail: "lock 0x12 was claimed while this miner ran".into(),
+        });
+        let t = Live::open(p.clone(), k.clone(), true)
+            .latch
+            .tripped
+            .unwrap();
+        assert_eq!(t.kind, SECOND_SENDER);
+        assert_eq!(page_kind(&t), SECOND_SENDER);
+        assert_eq!(event_of(&format!("{SECOND_SENDER}: x")).kind, SECOND_SENDER);
+        assert!(SECOND_SENDER_SHORT.contains(RESUME_COMMAND));
+        assert_eq!(crate::logging::event_id(SECOND_SENDER), 146);
+        resume_at(&p, true).unwrap();
+        assert!(Live::open(p.clone(), k, true).latch.tripped.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The latch holds every way to a NEW lock (the brain's pass, the per-job last-moment checks,

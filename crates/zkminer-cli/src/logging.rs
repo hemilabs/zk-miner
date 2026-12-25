@@ -136,6 +136,7 @@ pub fn event_id(code: &str) -> u32 {
         // The daily penalty budget, and a second miner on the key.
         "PENALTY-BUDGET" => 144,
         "RELEASE-PENALTY" => 145,
+        "SECOND-SENDER" => 146,
         // Chain watch, workers and the host.
         "LOCK-AT-RISK" => 150,
         "WORKERS-RECYCLED" => 151,

@@ -80,6 +80,11 @@ pub(super) struct RecoveryScan {
     pub(super) backlog: Option<ScanBacklog>,
     /// Jobs this miner locked in the part read so far whose state no pass has read yet.
     pub(super) unread: VecDeque<B256>,
+    /// The head when this run started: claims in later blocks were made while it ran.
+    pub(super) start_head: u64,
+    /// Jobs whose claim is in a block after [`Self::start_head`]: every one this miner made then has
+    /// a journal entry from before its send, so one with none was claimed by another miner.
+    pub(super) since_start: HashSet<B256>,
 }
 
 impl RecoveryScan {
@@ -96,7 +101,17 @@ impl RecoveryScan {
                 head,
             }),
             unread: VecDeque::new(),
+            start_head: head,
+            since_start: HashSet::new(),
         }
+    }
+
+    /// The incremental scan's range `from..=to` split at the start head: the part at or before it
+    /// (`None` when there is none) and the part after it (`None` likewise).
+    pub(super) fn split_at_start(&self, from: u64, to: u64) -> [Option<(u64, u64)>; 2] {
+        let before = (from <= self.start_head).then(|| (from, to.min(self.start_head)));
+        let after = (to > self.start_head).then(|| (from.max(self.start_head + 1), to));
+        [before, after]
     }
 
     /// Note the jobs a part of the window held (`ids`), and that the part is read.
@@ -161,6 +176,25 @@ pub(super) fn forget(journal: &super::SharedJournal, ids: &[B256]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The incremental scan is read in two parts around the start head, so that a claim made while
+    /// this run ran is told from an earlier one.
+    #[test]
+    fn the_incremental_scan_splits_at_the_start_head() {
+        let scan = RecoveryScan::at_start(1_000, 5_000);
+        assert_eq!(
+            scan.split_at_start(4_937, 5_100),
+            [Some((4_937, 5_000)), Some((5_001, 5_100))]
+        );
+        assert_eq!(
+            scan.split_at_start(5_001, 5_100),
+            [None, Some((5_001, 5_100))]
+        );
+        assert_eq!(
+            scan.split_at_start(4_900, 5_000),
+            [Some((4_900, 5_000)), None]
+        );
+    }
 
     /// A start whose journal names locks decides them before it reads any of the window; one with
     /// none, and every later pass, reads its part of it.

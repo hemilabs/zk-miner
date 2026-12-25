@@ -86,6 +86,9 @@ pub(crate) mod privilege;
 pub(crate) mod file_access;
 /// A laptop on battery: no new claims (Windows).
 pub(crate) mod power_source;
+/// Which machine this is, stamped into the job journal: a copy of the home on another machine takes
+/// up no lock its journal does not record.
+pub(crate) mod machine;
 /// Windows: a refused account's held locks, each released at its keep horizon (review 6 CR6-1).
 #[cfg(windows)]
 mod refused;
@@ -1912,6 +1915,11 @@ fn held_locks_only() -> bool {
 /// `zkminer run --forget-foreign-locks`: start although the job journal's locks belong to another
 /// address than this config's key (`JobJournal::key_changed_refusal`), accepting that they will be
 /// slashed unless that key drives them. Set once by `main`, before `run`.
+/// `run --adopt`: no other miner uses this key, so recovery takes up every lock of it, recorded in
+/// the journal or not, and a journal written on another machine becomes this one's.
+pub static ADOPT_UNRECORDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub static FORGET_FOREIGN_LOCKS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -4096,6 +4104,66 @@ fn note_post_claim_divergence_for(
     let record = divergence_record(st, std::time::Instant::now(), unix_now_secs());
     drop(g);
     slash_latch::save_breaker(record);
+}
+
+/// The job journal this run loaded was written on another machine (`JobJournal::written_elsewhere`):
+/// a copy of the home, whose locks it does not record are another miner's.
+pub(crate) static JOURNAL_FROM_ELSEWHERE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Why recovery must not take up a lock of this key that the journal does not record (`None`: take
+/// it up, as a lock the journal lost: a snapshot of this machine restored, a cleared journal).
+/// `after_start`: its claim is newer than this run, which writes an entry before each claim it sends;
+/// `claimed_here`: this run sent it (a replica behind its release); `journal_elsewhere`: the journal
+/// came from another machine; `second_sender`: another miner was seen on this key; `adopting`: the
+/// operator started with `--adopt` (no other miner uses the key).
+fn unrecorded_lock_refusal(
+    after_start: bool,
+    claimed_here: bool,
+    journal_elsewhere: bool,
+    second_sender: bool,
+    adopting: bool,
+) -> Option<&'static str> {
+    if adopting || claimed_here {
+        None
+    } else if after_start {
+        Some("it was claimed while this miner ran, by a claim it did not send")
+    } else if second_sender {
+        Some("another miner was already seen using this key")
+    } else if journal_elsewhere {
+        Some(
+            "this home's job journal was written on another machine (a copy of the home: a cloned \
+             virtual machine or disk, or a home copied from another PC), whose miner holds the locks \
+             it does not record",
+        )
+    } else {
+        None
+    }
+}
+
+/// Locks recovery found and did not take up ([`unrecorded_lock_refusal`]): paged once each.
+static REFUSED_UNRECORDED: std::sync::Mutex<Option<std::collections::HashSet<B256>>> =
+    std::sync::Mutex::new(None);
+
+/// A lock of this key that the journal does not record is not taken up (`why`): neither proven nor
+/// released here, for it may be another miner's live lock. Paged as SECOND-SENDER once per lock; the
+/// slash latch then holds new claims until `resume-claims`.
+fn refuse_unrecorded_lock(job_id: B256, why: &str) {
+    {
+        let mut g = REFUSED_UNRECORDED.lock().unwrap_or_else(|p| p.into_inner());
+        let set = g.get_or_insert_with(Default::default);
+        if set.len() >= MEASURED_CYCLES_CAP || !set.insert(job_id) {
+            return;
+        }
+    }
+    slash_latch::note_second_sender(format!(
+        "lock {} of this key is not in this home's job journal and {why}: it is not proven or \
+         released here. Two miners on one key release and prove each other's locks: stop the other \
+         one. If no other miner uses this key (the home was moved or restored from a copy), restart \
+         with `zkminer run --adopt` to take such locks up, then `{}`",
+        short_id(job_id),
+        slash_latch::RESUME_COMMAND,
+    ));
 }
 
 /// How often [`ReleasePointWatch`] reads the chain's clock.
@@ -7568,6 +7636,29 @@ pub async fn run(
             }
         }
         crate::journal::set_owner(client.address);
+        // A journal written on another machine (a copy of the home) takes up no lock it does not
+        // record, and keeps that machine's stamp, until a start with `--adopt`.
+        let this_machine = machine::this_machine();
+        let adopting = ADOPT_UNRECORDED.load(std::sync::atomic::Ordering::SeqCst);
+        crate::journal::set_machine(this_machine.clone(), adopting);
+        if let Some(other) = loaded_journal.written_elsewhere(this_machine.as_deref()) {
+            if adopting {
+                tracing::warn!(
+                    "the job journal was written on another machine ({other}); --adopt: locks of \
+                     this key that it does not record are taken up, and it is this machine's from now"
+                );
+            } else {
+                JOURNAL_FROM_ELSEWHERE.store(true, std::sync::atomic::Ordering::SeqCst);
+                tracing::warn!(
+                    "the job journal was written on another machine ({other}, this one is {}): \
+                     a copy of this home (a cloned virtual machine or disk). The locks it records \
+                     are driven; a lock of this key that it does not record is not taken up (it is \
+                     the other miner's) and is paged (SECOND-SENDER). If this home was moved here \
+                     and no other miner uses the key, start once with `zkminer run --adopt`",
+                    this_machine.as_deref().unwrap_or("not known")
+                );
+            }
+        }
         // Kept as the last config that started, for a later start whose config is refused while
         // it holds locks (`start_config`). Not one this run clamped or fell back to.
         if config_text.is_some() {
@@ -27099,21 +27190,33 @@ async fn recover_claimed_jobs(
             // The blocks since the last pass, overlapping the last RECOVERY_SCAN_OVERLAP: the cursor
             // moves to the head we asked for, and a lagging replica can answer for less without an
             // error.
+            // Read in two parts around the start head: a claim in a block after it was made while
+            // this run ran, and this run writes a journal entry before each claim it sends.
             if head > sc.cursor {
-                match client
-                    .find_locked_jobs_in(
-                        (sc.cursor + 1).saturating_sub(RECOVERY_SCAN_OVERLAP),
-                        head,
-                    )
-                    .await
-                {
-                    Ok((ids, to)) => {
-                        sc.cursor = to;
-                        sc.known.extend(ids);
+                let from = (sc.cursor + 1).saturating_sub(RECOVERY_SCAN_OVERLAP);
+                let mut reached = None;
+                for (part, after) in sc.split_at_start(from, head).into_iter().zip([false, true]) {
+                    let Some((a, b)) = part else {
+                        continue;
+                    };
+                    match client.find_locked_jobs_in(a, b).await {
+                        Ok((ids, to)) => {
+                            if after {
+                                sc.since_start.extend(ids.iter().copied());
+                            }
+                            sc.known.extend(ids);
+                            reached = Some(to);
+                        }
+                        Err(e) => {
+                            tracing::warn!("recover: on-chain locked-job scan failed: {e:#}");
+                            scan_failed = true;
+                            break;
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!("recover: on-chain locked-job scan failed: {e:#}");
-                        scan_failed = true;
+                }
+                if !scan_failed {
+                    if let Some(to) = reached {
+                        sc.cursor = to;
                     }
                 }
             }
@@ -27189,6 +27292,11 @@ async fn recover_claimed_jobs(
     }
     // One pause read per pass (a failed read counts as not paused: the per-job paths re-check).
     let paused = matches!(client.protocol_paused().await, Ok(true));
+    // Locks claimed while this run ran (see `RecoveryScan::since_start`).
+    let since_start: std::collections::HashSet<B256> = next_scan
+        .as_ref()
+        .map(|sc| sc.since_start.clone())
+        .unwrap_or_default();
 
     // Fetch EVERY candidate's view in ONE (chunked) batch and FILTER to jobs we
     // currently hold Locked, up front. Terminal/not-ours jobs are dropped from the journal here
@@ -27271,6 +27379,17 @@ async fn recover_claimed_jobs(
         Some(v) if v.prover == client.address && v.status == JOB_STATUS_LOCKED => {
             let d = effective_cutoff(v);
             if !journal_has(journal, *jid) {
+                if let Some(why) = unrecorded_lock_refusal(
+                    since_start.contains(jid),
+                    crate::journal::claimed_here(*jid),
+                    JOURNAL_FROM_ELSEWHERE.load(std::sync::atomic::Ordering::SeqCst),
+                    slash_latch::second_sender_seen(),
+                    crate::journal::adopting(),
+                ) {
+                    refuse_unrecorded_lock(*jid, why);
+                    return false;
+                }
+                crate::journal::note_claimed_here(*jid);
                 tracing::warn!(
                     "recover: {} is locked to us with no journal entry — recording breadcrumb \
                      so the shutdown drain/abandon can see it",
@@ -27529,6 +27648,17 @@ async fn recover_claimed_jobs(
         // Ownership is PROVEN by the read above. An id that reached the loop via the `None => true`
         // arm may have NO journal entry: write one so the shutdown paths can see the lock.
         if !journal_has(journal, jid) {
+            if let Some(why) = unrecorded_lock_refusal(
+                since_start.contains(&jid),
+                crate::journal::claimed_here(jid),
+                JOURNAL_FROM_ELSEWHERE.load(std::sync::atomic::Ordering::SeqCst),
+                slash_latch::second_sender_seen(),
+                crate::journal::adopting(),
+            ) {
+                refuse_unrecorded_lock(jid, why);
+                continue;
+            }
+            crate::journal::note_claimed_here(jid);
             tracing::warn!(
                 "recover: {} is locked to us with no journal entry — recording breadcrumb so \
                  the shutdown drain/abandon can see it",
@@ -31788,6 +31918,44 @@ mod r2_sizing_tests {
             .unwrap();
         let ends = src.find("            drop(release_point);").unwrap();
         assert!(at < scope && scope < ends);
+    }
+
+    /// A lock of this key that the journal does not record is taken up only as a lock the journal
+    /// lost: never one claimed while this run ran (it wrote an entry before each claim it sent),
+    /// nor while another miner was seen on the key, nor from a copy of the home; `--adopt` and this
+    /// run's own claims always are. Both places recovery takes one up ask, and a refusal is paged.
+    #[test]
+    fn recovery_takes_up_no_lock_of_another_miner_on_the_key() {
+        let r = unrecorded_lock_refusal;
+        assert_eq!(
+            r(false, false, false, false, false),
+            None,
+            "a restore, a cleared journal"
+        );
+        assert!(
+            r(true, false, false, false, false).is_some(),
+            "claimed while we ran"
+        );
+        assert!(
+            r(false, false, false, true, false).is_some(),
+            "a second miner seen"
+        );
+        assert!(
+            r(false, false, true, false, false).is_some(),
+            "a copy of the home"
+        );
+        assert_eq!(r(true, true, true, true, false), None, "our own claim");
+        assert_eq!(r(true, false, true, true, true), None, "--adopt");
+        let src = include_str!("run.rs");
+        let rec = &src[src.find("\nasync fn recover_claimed_jobs(").unwrap()..];
+        let rec = &rec[..rec.find("\n}\n").unwrap()];
+        assert_eq!(
+            rec.matches("if let Some(why) = unrecorded_lock_refusal(")
+                .count(),
+            2
+        );
+        assert_eq!(rec.matches("refuse_unrecorded_lock(").count(), 2);
+        assert_eq!(rec.matches("j.mark_claimed(").count(), 2, "no other way in");
     }
 
     /// The breaker's marks, its failures and its hold come back after a restart (kept in the slash

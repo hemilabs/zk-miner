@@ -1883,6 +1883,16 @@ Worth knowing:
   Windows it cannot be deleted or renamed while a miner holds it (the file is in use by
   zkminer.exe). An account with no home directory (no user profile) is refused at start rather
   than given the current folder for its lock, journal and stop requests.
+  A miner in another home or on another host (a second PC, a cloned virtual machine or disk) is
+  noticed when recovery finds a lock of the key that this home's journal does not record and
+  that this miner cannot have claimed: one claimed while it ran (it records every claim before
+  sending it), or any while its journal is a copy from another machine (the journal is stamped
+  with the firmware's system UUID on Windows, `/etc/machine-id` on Linux: a snapshot of the same
+  machine restored keeps it, a clone does not; macOS has no stamp). Such a lock is neither proven
+  nor released here, and `PAGE: SECOND-SENDER` stops new claims until `zkminer resume-claims`;
+  locks the journal records are still driven. Stop the other miner. If none runs (the home was
+  moved, or restored from a copy), start once with `zkminer run --adopt`: every lock of the key
+  is then taken up, and the journal becomes this machine's.
 - **`PAGE:` lines need a human.** They say claiming has stopped (the deployment or proof
   system failed its check, the protocol is paused, the clock is off, funds are short) or a
   lock is at risk. The dashboard shows them; headless, they go to stderr. Either way `zkminer

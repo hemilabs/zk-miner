@@ -1627,6 +1627,13 @@ no second one):
   releases at the largest lock through per day and stops a day of forced releases (which, without
   it, could take most of the stake) at that; an honest bad day (a failing card) stops claiming too.
   A lower share stops sooner, a share of 1 turns the bound off.
+- **Two miners on one key are noticed late.** `miner.lock` stops a second miner of the same home
+  only. One elsewhere (another PC, a cloned VM) is seen when this miner's recovery finds a lock of
+  the key that it did not claim (within one recovery pass, about 5 minutes): `PAGE: SECOND-SENDER`,
+  new claims stop, and such locks are left alone; until then both miners drive the locks each
+  journal records, and a clone's copy of the journal names the original's locks, which the clone
+  drives too. Transactions sent from elsewhere that claim nothing (a wallet using the key) are not
+  noticed this way.
 - **The chain endpoint is trusted for everything it says.** The miner reads each job's terms (its
   price, collateral rate, deadline and program), its own stake and locks, every receipt, and what
   the slash latch watches (`jobsSlashed`, the stake, the staking contract's events) from the one
