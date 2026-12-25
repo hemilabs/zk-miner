@@ -9570,14 +9570,20 @@ fn fixed_proving_allowance_secs(backend: &str) -> u64 {
     }
 }
 
-/// Seconds of a risc0 proof's budget for executing its guest, from how long the measuring execute
-/// took. A proof executes the guest again before proving it and replays each segment's execution in
-/// its preflight: about twice the measurement, and half again for a busier host. A guest can make
-/// execution slow out of all proportion to its cycles (a bigint2 ecall's verify arithmetic, its
-/// nondet program), which sizing on cycles alone misses: its proof was killed by the watchdog, or
-/// claimed into a window it could not fit. 0 without a measurement, and for other backends.
+/// Seconds of a proof's budget for executing its guest, from how long the measuring execute took:
+/// three times it. A risc0 proof executes the guest again before proving it and replays each
+/// segment's execution in its preflight: about twice the measurement, and half again for a busier
+/// host. An SP1 proof decodes the ELF at least twice (its key's set-up, then the prover's own) where
+/// the measurement decoded it once, and how long a decode takes follows the ELF's bytes, not its
+/// cycles. A guest can make execution slow out of all proportion to its cycles (a bigint2 ecall's
+/// verify arithmetic, its nondet program), and an ELF its decoding, which sizing on cycles alone
+/// misses: its proof was killed by the watchdog on every attempt, or claimed into a window it could
+/// not fit. A witness proof is given the same (`witness::policy::estimate_prove_secs`). 0 without a
+/// measurement, and for other backends.
 fn execute_allowance_secs(backend: &str, measured_execute_secs: Option<u64>) -> u64 {
-    if backend == zkminer_prover_protocol::BACKEND_RISC0 {
+    if backend == zkminer_prover_protocol::BACKEND_RISC0
+        || backend == zkminer_prover_protocol::BACKEND_SP1
+    {
         measured_execute_secs.unwrap_or(0).saturating_mul(3)
     } else {
         0
@@ -29151,14 +29157,57 @@ mod r2_sizing_tests {
         );
     }
 
-    // A risc0 proof executes its guest again: its budget allows three times the measurement for it,
-    // whatever the guest's cycles say. Other backends, and a job with no measurement, get none.
+    // A risc0 proof executes its guest again, and an SP1 proof decodes its ELF twice where the
+    // measurement did once: its budget allows three times the measurement, whatever the guest's
+    // cycles say. Other backends, and a job with no measurement, get none.
     #[test]
-    fn the_execute_allowance_is_three_measurements_for_risc0_only() {
+    fn the_execute_allowance_is_three_measurements_for_risc0_and_sp1() {
         assert_eq!(execute_allowance_secs("risc0", Some(40)), 120);
         assert_eq!(execute_allowance_secs("risc0", None), 0);
-        assert_eq!(execute_allowance_secs("sp1", Some(40)), 0);
+        assert_eq!(execute_allowance_secs("sp1", Some(40)), 120);
+        assert_eq!(execute_allowance_secs("sp1", None), 0);
+        assert_eq!(execute_allowance_secs("openvm", Some(40)), 0);
         assert_eq!(execute_allowance_secs("risc0", Some(u64::MAX)), u64::MAX);
+    }
+
+    /// A small SP1 job whose measurement took 100 s (its ELF decodes that slowly: each proof
+    /// decodes it twice before proving) gets a watchdog that holds both decodes and the proof, not
+    /// the 210 s floor that killed every attempt; and it is not claimed into a window that holds
+    /// only the floor.
+    #[test]
+    fn a_slow_sp1_measurement_lengthens_its_watchdog_and_its_window() {
+        let cap = std::time::Duration::from_secs(4 * 3600);
+        let fixed = |execute: Option<u64>| {
+            fixed_proving_allowance_secs("sp1") + execute_allowance_secs("sp1", execute)
+        };
+        assert_eq!(
+            prove_watchdog(10_000, None, fixed(None), cap).as_secs(),
+            210
+        );
+        let watchdog = prove_watchdog(10_000, None, fixed(Some(100)), cap).as_secs();
+        assert_eq!(watchdog, 510);
+        // 10k cycles at 1M/s, with `time_remaining` before the deadline: the prove window is what
+        // the claim gate leaves of it (the fulfil margin, the fixed allowance, then the execute
+        // allowance off). 400 s more than the fulfil margin held the fixed allowance, but not three
+        // times a 100 s measurement as well.
+        let fits = |execute: Option<u64>, time_remaining: u64| {
+            let window = time_remaining
+                .saturating_sub(DEADLINE_FULFILL_MARGIN_SECS + fixed_proving_allowance_secs("sp1"))
+                .saturating_sub(execute_allowance_secs("sp1", execute));
+            card_finishes_in_time(
+                10_000,
+                1e6,
+                1.5,
+                fixed(execute) as f64,
+                prove_watchdog(10_000, None, fixed(execute), cap).as_secs_f64(),
+                window,
+            )
+        };
+        let margin = DEADLINE_FULFILL_MARGIN_SECS;
+        assert!(fits(None, margin + 400));
+        assert!(fits(Some(1), margin + 400));
+        assert!(!fits(Some(100), margin + 400));
+        assert!(fits(Some(100), margin + 1_200));
     }
 
     // Journals of up to 32 KiB in 100k entries would hold ~3 GiB: the cache evicts other entries past

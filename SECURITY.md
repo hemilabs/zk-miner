@@ -885,6 +885,11 @@ those of any ELF that cannot be fetched, and are neither measured nor claimed.
   segments over one range cost 256 times one segment, for the same image and image id. An ELF
   (SP1's, or either ELF of a risc0 program) with two loadable segments that overlap is refused. A
   linker's never do; SP1's decoder refuses them too.
+- **An SP1 proof is given three times its measured execute**, in its watchdog and in the window it
+  is claimed into, as a risc0 proof and a witness proof are: the measurement decodes the ELF once,
+  a proof at least twice, so whatever else makes a decode slow shows in the measurement and is
+  allowed for. Before, a small SP1 job whose ELF decoded in about 100 s could measure clean, be
+  claimed, and have every proof attempt killed by its 210 s watchdog.
 
 ## Windows workers: Low integrity
 

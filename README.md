@@ -1956,7 +1956,10 @@ file that its program id does not cover: an SP1 ELF whose symbol lookup would re
 256 MiB (a padded symbol table, which SP1's decoder would spend minutes on at every decode), or an
 ELF with loadable segments that overlap (which risc0 maps over and over), is refused, and the
 program's jobs are not measured or claimed. The log says `the program's ELF is refused before any
-worker reads it` and why. An ordinary guest reads its string table once, tens of KB.
+worker reads it` and why. An ordinary guest reads its string table once, tens of KB. An SP1 job's
+proof is also allowed three times its measured execute, as a risc0 job's is (a proof decodes the
+ELF at least twice where the measurement did once), so its window has to hold that too: seconds for
+an ordinary guest.
 
 ### Choosing devices and backends
 
