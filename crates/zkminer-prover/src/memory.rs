@@ -864,8 +864,8 @@ pub struct WindowsMemoryStatus {
 /// What a process tree holds, in bytes (`tree_memory`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TreeMemory {
-    /// Committed now (private commit charge, `PagefileUsage`), which on Windows includes the VRAM
-    /// the processes allocated.
+    /// Committed now (private commit charge, `PagefileUsage`, which on Windows includes the VRAM
+    /// the processes allocated, and the kernel pool charged to them).
     pub commit: u64,
     /// In RAM now: the private working set (pinned memory included), not the pages shared with
     /// other processes.
@@ -2159,9 +2159,9 @@ mod win32 {
             unsafe { TerminateProcess(self.0, 1) != 0 }
         }
 
-        /// What the process holds now (`super::TreeMemory`): its private commit charge and its
-        /// private working set, in bytes. Needs `PROCESS_QUERY_LIMITED_INFORMATION |
-        /// PROCESS_VM_READ`.
+        /// What the process holds now (`super::TreeMemory`): its private commit charge with the
+        /// kernel pool charged to it, and its private working set, in bytes. Needs
+        /// `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`.
         pub fn memory(&self) -> Option<super::TreeMemory> {
             let mut counters = ProcessMemoryCountersEx2 {
                 cb: std::mem::size_of::<ProcessMemoryCountersEx2>() as u32,
@@ -2174,8 +2174,13 @@ mod win32 {
                 0 => counters.working_set_size,
                 private => private,
             };
+            // Kernel pool takes system commit as private commit does (unread pipe writes hold it,
+            // for one), and no private figure shows it.
+            let pools = counters
+                .quota_paged_pool_usage
+                .saturating_add(counters.quota_non_paged_pool_usage);
             (ok != 0).then_some(super::TreeMemory {
-                commit: counters.pagefile_usage as u64,
+                commit: (counters.pagefile_usage as u64).saturating_add(pools as u64),
                 ram: ram as u64,
             })
         }
@@ -5619,6 +5624,155 @@ mod windows_commit_tests {
         assert!(p <= mem_available_bytes().unwrap() + GIB);
         let with_idle = pressure_available_bytes(5 * GIB, 0).unwrap();
         assert!(with_idle <= p + 6 * GIB && with_idle + GIB >= p + 5 * GIB.min(c.available));
+    }
+
+    /// Kernel pool a process holds (here: writes queued on a pipe nobody reads) is read as its
+    /// commit: it takes system commit as private commit does, and no private figure shows it. In a
+    /// process of its own (`pool_holding_helper`), whose commit nothing else moves.
+    #[cfg(windows)]
+    #[test]
+    fn kernel_pool_a_process_holds_is_read_as_its_commit() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "memory::windows_commit_tests::pool_holding_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("ZKMINER_TEST_POOL_HELPER", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let figures: Vec<u64> = text
+            .lines()
+            .find_map(|l| l.split_once("POOL ").map(|(_, rest)| rest.to_string()))
+            .unwrap_or_else(|| panic!("no reading: {text}"))
+            .split_whitespace()
+            .take(3)
+            .map(|v| v.parse().unwrap())
+            .collect();
+        let (before, with, queued) = (figures[0], figures[1], figures[2]);
+        assert!(queued >= 32 << 20, "{text}");
+        assert!(with >= before + queued / 2, "{text}");
+    }
+
+    /// The other half of `kernel_pool_a_process_holds_is_read_as_its_commit`: queues 64 MiB of
+    /// writes on a pipe of its own that it never reads, and prints its commit before and with them.
+    /// Leaves them queued: the process ends right after, which takes them back.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "run by kernel_pool_a_process_holds_is_read_as_its_commit in a process of its own"]
+    fn pool_holding_helper() {
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+        if std::env::var_os("ZKMINER_TEST_POOL_HELPER").is_none() {
+            return;
+        }
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            event: *mut c_void,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open_mode: u32,
+                pipe_mode: u32,
+                instances: u32,
+                out_size: u32,
+                in_size: u32,
+                timeout: u32,
+                security: *mut c_void,
+            ) -> *mut c_void;
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *mut c_void,
+                disposition: u32,
+                flags: u32,
+                template: *mut c_void,
+            ) -> *mut c_void;
+            fn WriteFile(
+                file: *mut c_void,
+                buffer: *const c_void,
+                length: u32,
+                written: *mut u32,
+                overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+        const PIPE_ACCESS_OUTBOUND: u32 = 0x2;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const OPEN_EXISTING: u32 = 3;
+        const ERROR_IO_PENDING: i32 = 997;
+        const CHUNK: usize = 64 * 1024;
+        let me = std::process::id();
+        let started = pid_starttime(me).unwrap();
+        let commit = || tree_memory(me, Some(started)).unwrap().commit;
+        let name: Vec<u16> = format!(r"\\.\pipe\zkminer-pool-test-{me}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: a NUL-terminated name; no security attributes.
+        let server = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
+                0,
+                1,
+                4096,
+                4096,
+                0,
+                null_mut(),
+            )
+        };
+        assert!(server as isize != -1);
+        // SAFETY: as above; the reader is never read from.
+        let client = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ,
+                0,
+                null_mut(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        assert!(client as isize != -1);
+        // Kept until the process ends: the kernel writes each write's status into its own.
+        let chunk: &'static [u8] = Box::leak(vec![7u8; CHUNK].into_boxed_slice());
+        let ops: &'static mut [Overlapped] = Box::leak(
+            (0..1024)
+                .map(|_| Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    event: null_mut(),
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let before = commit();
+        let mut queued = 0usize;
+        for op in ops.iter_mut() {
+            // SAFETY: a valid pipe handle; buffer and OVERLAPPED live until the process ends.
+            let done =
+                unsafe { WriteFile(server, chunk.as_ptr().cast(), CHUNK as u32, null_mut(), op) };
+            if done != 0 || std::io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING)
+            {
+                queued += CHUNK;
+            }
+        }
+        let with = commit();
+        println!("POOL {before} {with} {queued}");
     }
 
     /// The host part of a proof starts now when free commit holds it, after the page file grows
