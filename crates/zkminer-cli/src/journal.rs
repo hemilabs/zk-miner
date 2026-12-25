@@ -33,6 +33,10 @@
 //! The reports (`zkminer stop`, a forced exit, `doctor`, `status`) read the side file a run that
 //! could not load the journal writes, and never take a journal that cannot be used for an empty
 //! one ([`JobJournal::report`]).
+//!
+//! A field or top-level key a later build adds, and this one does not read, is kept as read and
+//! written back at every save (`extra`): a later build's new field survives a rollback to this one.
+//! (Not inside `witness`, whose few fields name a store record.)
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -132,7 +136,14 @@ pub struct JournalEntry {
     pub chain_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub router: Option<Address>,
+    /// Fields of a later build this one does not read, written back as they were.
+    #[serde(flatten)]
+    pub extra: Unknown,
 }
+
+/// Fields (or top-level keys) a later build added that this one does not read: kept as read and
+/// written back at every save, so a field a later build adds survives a rollback to this one.
+pub type Unknown = BTreeMap<String, serde_json::Value>;
 
 fn is_zero(n: &u8) -> bool {
     *n == 0
@@ -157,6 +168,7 @@ impl Default for JournalEntry {
             prove_starts: 0,
             chain_id: None,
             router: None,
+            extra: Unknown::new(),
         }
     }
 }
@@ -229,6 +241,9 @@ pub struct JobJournal {
     /// entries ([`JobJournal::key_changed_refusal`]). An older build ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prover: Option<Address>,
+    /// Top-level keys of a later build this one does not read, written back as they were.
+    #[serde(flatten)]
+    pub extra: Unknown,
     /// Entries recorded for another deployment than this run's, taken out of `entries` at its start
     /// ([`Self::set_aside_other_deployments`]): nothing of this run drives, releases or drops them,
     /// and every save writes them back in `entries` as they were, for a miner of that deployment.
@@ -286,12 +301,14 @@ pub fn taken_over(job_id: B256) -> bool {
 }
 
 /// A job released as a crash loop ([`JobJournal::crash_looped`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrashLoopMark {
     pub program_id: B256,
     pub submitter: Address,
     /// Unix seconds.
     pub at: i64,
+    #[serde(flatten)]
+    pub extra: Unknown,
 }
 
 /// How long a crash-looped job id is not claimed again (a job's window is at most 7 days).
@@ -312,6 +329,7 @@ impl Default for JobJournal {
             crash_looped: BTreeMap::new(),
             prover: None,
             other_deployment: HashMap::new(),
+            extra: Unknown::new(),
         }
     }
 }
@@ -529,6 +547,19 @@ fn parse_journal(content: &str) -> std::result::Result<(JobJournal, Vec<String>)
         }
     }
     // An owner that does not parse is as none: the journal is stamped again at its next save.
+    for (k, v) in obj {
+        if ![
+            "format_version",
+            "entries",
+            "unparsed",
+            "crash_looped",
+            "prover",
+        ]
+        .contains(&k.as_str())
+        {
+            j.extra.insert(k.clone(), v.clone());
+        }
+    }
     j.prover = obj
         .get("prover")
         .and_then(|p| serde_json::from_value::<Address>(p.clone()).ok());
@@ -908,6 +939,7 @@ impl JobJournal {
             prove_starts: 0,
             chain_id: DEPLOYMENT.get().map(|d| d.0),
             router: DEPLOYMENT.get().map(|d| d.1),
+            extra: Unknown::new(),
         });
         // A new claim: whatever was seen of an earlier lock on this job says nothing about it (a
         // read showing the new claim pending, at a higher reopen count, would look like proof that
@@ -958,6 +990,7 @@ impl JobJournal {
             prove_starts: 0,
             chain_id: DEPLOYMENT.get().map(|d| d.0),
             router: DEPLOYMENT.get().map(|d| d.1),
+            extra: Unknown::new(),
         });
         if claim_tx.is_some() {
             e.claim_tx = claim_tx;
@@ -1084,6 +1117,7 @@ impl JobJournal {
                 program_id,
                 submitter,
                 at: now,
+                extra: Unknown::new(),
             },
         );
         self.crash_looped
@@ -1543,6 +1577,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(JobJournal::report_at(&path, None).live(0), vec![0]);
+    }
+
+    /// W10-CF-4: a field, a top-level key and a crash-mark field this build does not read survive
+    /// a load and a save unchanged.
+    #[test]
+    fn fields_a_later_build_added_survive_a_save() {
+        let path = tmp_path("extra");
+        let jid = B256::repeat_byte(0x71);
+        let text = format!(
+            r#"{{"format_version":2,"future":{{"x":1}},"entries":{{"{jid}":{{"job_id":"{jid}","state":"Claimed","proof":{{"seal":"ab"}}}}}},"crash_looped":{{"{jid}":{{"program_id":"{jid}","submitter":"0x0000000000000000000000000000000000000001","at":5,"why":"w"}}}}}}"#
+        );
+        std::fs::write(&path, &text).unwrap();
+        let j = JobJournal::load_checked_from(&path).unwrap();
+        assert_eq!(j.entries.len(), 1, "the entry still parses");
+        j.save_to(&path).unwrap();
+        let back: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back["future"]["x"], 1);
+        assert_eq!(back["entries"][jid.to_string()]["proof"]["seal"], "ab");
+        assert_eq!(back["crash_looped"][jid.to_string()]["why"], "w");
     }
 
     /// W5-OP-3: entries recorded for another deployment are taken out of the run's view (so not
