@@ -412,6 +412,20 @@ fn worker_pids() -> Vec<u32> {
     WORKER_PIDS.get().map(|f| f()).unwrap_or_default()
 }
 
+/// How long a look waits for a connection to an endpoint where no socket is listed.
+#[cfg_attr(not(windows), allow(dead_code))]
+const UNSEEN_PROBE: Duration = Duration::from_millis(300);
+
+/// `look`, made [`Look::Unseen`] when it found nothing listening but `accepted` (a connection to
+/// the endpoint, closed at once) says something answers there.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn unseen(look: Look, accepted: impl FnOnce() -> bool) -> Look {
+    match look {
+        Look::Nobody { .. } if accepted() => Look::Unseen,
+        other => other,
+    }
+}
+
 /// What a look at who listens where the endpoint's connections go found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Look {
@@ -420,6 +434,11 @@ pub enum Look {
     /// Nothing listens there. `v6`: for an endpoint named `localhost`, something listens on IPv6
     /// loopback (or its wildcard) at the port.
     Nobody { v6: bool },
+    /// No socket is listed there, yet a connection to it is accepted: something Windows lists no
+    /// listener for answers, as a WSL2 distro or container in mirrored networking mode does (it
+    /// reserves the port in the host's network service, not with a socket). Its owner cannot be
+    /// known, so it is refused, and paged with what to change.
+    Unseen,
     /// A process a connection can reach is not trusted.
     Untrusted(Listener, Untrusted),
     /// The system's socket table could not be read (why).
@@ -502,7 +521,10 @@ impl ListenerGuard {
                 let sid = service_start_sid(&account, |a| sys::account_sid(a).ok())?;
                 Some((name, sid))
             };
-            self.look_with(sys::listening(), &worker_pids(), sys::token_of, service_of)
+            let look = self.look_with(sys::listening(), &worker_pids(), sys::token_of, service_of);
+            unseen(look, || {
+                std::net::TcpStream::connect_timeout(&self.target, UNSEEN_PROBE).is_ok()
+            })
         }
         #[cfg(not(windows))]
         {
@@ -595,6 +617,7 @@ impl ListenerGuard {
             }
             Look::Nobody { .. } => return Err(self.describe(&look)),
             Look::Untrusted(l, why) => format!("{}/{why:?}", l.pid),
+            Look::Unseen => "unseen".to_string(),
             Look::Unread(_) => "unread".to_string(),
         };
         let now = Instant::now();
@@ -604,7 +627,12 @@ impl ListenerGuard {
             }
             _ => {
                 let text = self.describe(&look);
-                tracing::error!("PAGE: RPC-LISTENER-UNTRUSTED — {text}");
+                let code = if look == Look::Unseen {
+                    "RPC-LISTENER-UNSEEN"
+                } else {
+                    "RPC-LISTENER-UNTRUSTED"
+                };
+                tracing::error!("PAGE: {code} — {text}");
                 *paged = Some((now, key, text.clone()));
                 Err(text)
             }
@@ -634,6 +662,15 @@ impl ListenerGuard {
                 l.pid,
                 self.why(l, why),
                 advice(why, what)
+            ),
+            Look::Unseen => format!(
+                "something answers at {target} ({what}) that Windows lists no listener for, so who \
+                 it is cannot be known and nothing is sent there. A WSL2 distro or container in \
+                 mirrored networking mode does this. Switch it to NAT networking \
+                 (`networkingMode=nat` under [wsl2] in %USERPROFILE%\\.wslconfig, then `wsl \
+                 --shutdown`): its localhost relay then listens in Windows as the account that \
+                 runs WSL, which the miner can judge; or set {what} to the distro's own address \
+                 in NAT mode (`hostname -I` in it), which the miner reaches as another host. {HELD}"
             ),
             Look::Unread(e) => format!(
                 "the system's table of listening sockets could not be read ({e}), so who listens \
@@ -1754,6 +1791,34 @@ mod tests {
             g.look_with(unread, &[], me, no_service),
             Look::Unread(_)
         ));
+    }
+
+    /// Nothing listed, yet a connection is accepted (WSL2's mirrored networking): refused, paged
+    /// on its own, with what to change; a port that accepts nothing stays an outage.
+    #[test]
+    fn something_answering_where_nothing_is_listed_is_named() {
+        assert_eq!(unseen(Look::Nobody { v6: false }, || true), Look::Unseen);
+        assert_eq!(
+            unseen(Look::Nobody { v6: false }, || false),
+            Look::Nobody { v6: false }
+        );
+        // Asked only when nothing is listed.
+        let trusted = Look::Trusted(vec![listener(1, Some((ME, 0x2000)))]);
+        assert_eq!(
+            unseen(trusted.clone(), || panic!("asked beside a listed socket")),
+            trusted
+        );
+        let any = ListenerPolicy::from_names(&["*".into()]).unwrap();
+        let g = guard("127.0.0.1:8545", false, any);
+        let text = g.describe(&Look::Unseen);
+        assert!(
+            text.contains("mirrored") && text.contains("networkingMode=nat"),
+            "{text}"
+        );
+        assert!(text.contains("slashed in full"), "{text}");
+        // Refused whatever the list says; the text is kept while it lasts.
+        let first = g.decide(Look::Unseen).unwrap_err();
+        assert_eq!(g.decide(Look::Unseen).unwrap_err(), first);
     }
 
     /// Two processes at the same address and port: refused whatever the list says, for either may

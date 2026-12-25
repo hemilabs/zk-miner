@@ -873,6 +873,12 @@ address it does not listen on.
   the miner cannot see the account (Windows shows a standard account no other account's
   processes): with any name in that list it trusts a listener it cannot read, which while your
   node is down may be any account's.
+- A node in WSL2 with mirrored networking holds its port without a socket Windows lists, so the
+  miner cannot see who answers there and refuses it (`PAGE: RPC-LISTENER-UNSEEN`). Use NAT
+  networking for that distro (`networkingMode=nat` under `[wsl2]` in `%USERPROFILE%\.wslconfig`,
+  then `wsl --shutdown`): its localhost relay then listens as the account that runs WSL, so name
+  that account in `rpc_listener_accounts` if it is not the miner's; or set `rpc_url` to the
+  distro's own address (`hostname -I` in it).
 - The safest set-up: the node runs as the miner's own account, starts before the miner, and no
   other account logs on to the mining PC. On Linux and macOS nothing checks who listens.
 - A node on this machine is never reached through a proxy: neither a proxy variable nor Windows'
