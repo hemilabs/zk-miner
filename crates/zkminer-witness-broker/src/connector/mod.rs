@@ -41,7 +41,8 @@
 //! Open to another address fails on a connected socket) and every `setsockopt` but
 //! `IPPROTO_TCP`/`TCP_NODELAY` (no IPv6 routing header, IPv4 source route, interface binding, next
 //! hop or mark), TCP ignores IP-level control messages on `sendmsg`, and the sandbox holds no
-//! capability (a per-packet `SO_MARK` needs `CAP_NET_ADMIN`).
+//! capability (a per-packet `SO_MARK` needs `CAP_NET_ADMIN`). On Windows, which has no such
+//! filter, it is handed no socket at all (see "Windows" below).
 //!
 //! # Limits and cut-off
 //!
@@ -70,30 +71,30 @@
 //! # Windows
 //!
 //! The socket is a pipe ([`crate::winpipe::pair`]), and the broker, in an AppContainer with no
-//! network capability, can connect nothing itself. A connected socket is handed over with
-//! `WSADuplicateSocketW` for the broker's process id: every answer is [`WIRE_RESPONSE_LEN`] bytes,
-//! the 40-byte [`Response`] followed by the `WSAPROTOCOL_INFOW` the broker makes its socket from
-//! (`WSASocketW(FROM_PROTOCOL_INFO)`), all zero exactly when the status is not
-//! [`Status::Connected`]. The connector therefore needs the broker's process
-//! ([`crate::fdpass::BrokerPeer`]) for each session. Nothing travels the other way but requests.
-//! Without `seccomp` there is no filter on the broker's socket options (see the self-test's
-//! Windows notes).
+//! network capability, can connect nothing itself. Nor is it handed a socket: Windows has no
+//! filter like the Linux one, and a socket the miner made can be disconnected and connected again
+//! to any address by whoever holds it (`DisconnectEx(TF_REUSE_SOCKET)` and `ConnectEx`, which the
+//! AppContainer does not stop for a socket it did not create). So the connector keeps each
+//! connection it makes and relays its bytes over a pipe pair of its own (`relay`): the broker gets
+//! the pipe's client end, duplicated into its process ([`crate::fdpass::duplicate_into`]), and the
+//! connector therefore needs the broker's process ([`crate::fdpass::BrokerPeer`]) for each session.
+//! Every answer is [`WIRE_RESPONSE_LEN`] bytes, the 40-byte [`Response`] followed by that handle's
+//! value in the broker (big-endian), zero exactly when the status is not [`Status::Connected`].
+//! Nothing travels the other way but requests. The broker speaks HTTP and TLS over the pipe as it
+//! would over the socket; the miner copies ciphertext, sets the socket's options itself (the broker
+//! can set none), and the connection ends when either side ends it.
 //!
-//! **Connections the broker holds.** The duplicate is a handle in the broker's process from the
-//! moment it is made, and keeps the connection open, used or not, until the broker closes it or
-//! ends; Windows caps no process's handles. So the connector keeps its own handle to every socket
-//! it hands over and reads from it whether the broker still holds one (`handed`): a broker may
-//! hold [`held_bound`] connections to an endpoint at once (twice its `max_concurrency` and
-//! [`HELD_SLACK`]: an honest broker's requests in progress and its idle pool), and at the bound
-//! its requests for that endpoint are answered [`Status::RateLimited`] until it closes some. A
-//! connection the broker closed closes for its peer when the connector next looks (every
-//! [`HELD_SWEEP_EVERY`]) and closes its own handle. When a session ends, the connector ends every
-//! connection its broker still holds (`shutdown`, which acts under the broker's handle too), so
-//! none outlives the session whatever becomes of the broker's process.
+//! **Connections the broker holds.** A relayed connection stays open, used or not, until the broker
+//! closes its end of the pipe (or exits), the endpoint closes it, or the session ends. A broker may
+//! have [`held_bound`] connections to an endpoint relayed at once (twice its `max_concurrency` and
+//! [`HELD_SLACK`]: an honest broker's requests in progress and its idle pool) and [`MAX_RELAYS`] in
+//! all; past either, its requests for that endpoint are answered [`Status::RateLimited`], with
+//! nothing connected, until one of its relays ends. When a session ends, every relay ends with it
+//! (the socket closed, the pipe disconnected), whatever becomes of the broker's process.
 
 pub mod client;
 #[cfg(windows)]
-mod handed;
+mod relay;
 pub mod server;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -101,18 +102,19 @@ use std::time::Duration;
 
 use crate::egress::Role;
 
-pub use client::{ConnectError, ConnectorClient};
+pub use client::{ConnectError, Connection, ConnectorClient};
 #[cfg(windows)]
-pub use handed::{held_bound, HELD_SLACK, HELD_SWEEP_EVERY};
+pub use relay::{held_bound, RelayedStream, HELD_SLACK, MAX_RELAYS, RELAY_CHUNK};
 pub use server::{Connector, CutOff, SessionEnd};
 
 /// Bytes in a request frame.
 pub const REQUEST_LEN: usize = 32;
 /// Bytes in a response frame.
 pub const RESPONSE_LEN: usize = 40;
-/// Windows: bytes in an answer on the wire, the response and the handed socket's protocol info.
+/// Windows: bytes in an answer on the wire, the response and the value of the broker's end of the
+/// pipe the connection is relayed over.
 #[cfg(windows)]
-pub const WIRE_RESPONSE_LEN: usize = RESPONSE_LEN + crate::fdpass::PROTOCOL_INFO_LEN;
+pub const WIRE_RESPONSE_LEN: usize = RESPONSE_LEN + crate::fdpass::HANDLE_VALUE_BYTES;
 const REQUEST_MAGIC: [u8; 4] = *b"zkcq";
 const RESPONSE_MAGIC: [u8; 4] = *b"zkcr";
 /// The protocol version both sides speak.

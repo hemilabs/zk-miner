@@ -1,6 +1,6 @@
-//! Windows: frames that carry a handle, artifact sections, and sockets handed over by
-//! `WSADuplicateSocketW` — the counterparts of `SCM_RIGHTS`, sealed memfds and passed TCP fds
-//! (`fdpass.rs` on Linux).
+//! Windows: frames that carry a handle and artifact sections — the counterparts of `SCM_RIGHTS`
+//! and sealed memfds (`fdpass.rs` on Linux). Where Linux passes a connected TCP fd, Windows passes
+//! no socket at all: see "Connections" below.
 //!
 //! # Handles in frames
 //!
@@ -30,37 +30,22 @@
 //! later can change them (the guarantee the seals give on Linux). A section whose view is shorter
 //! than the announced length fails the pull.
 //!
-//! # Sockets
+//! # Connections
 //!
-//! The connector duplicates a connected socket for the broker's process id with
-//! `WSADuplicateSocketW` and sends the `WSAPROTOCOL_INFOW` bytes ([`share_socket`]); the broker
-//! makes its socket from them with `WSASocketW(FROM_PROTOCOL_INFO)` ([`socket_from_protocol_info`]).
-//! The broker, in an AppContainer with no network capability, can use a connection it was given
-//! but connect nothing itself.
-//!
-//! `WSADuplicateSocketW` sends nothing: it opens a handle to the socket **in the broker's
-//! process** as it is called, and the bytes only name that handle (measured: each call adds one
-//! handle to the target process and none to the caller; the socket then has two). Whether the
-//! broker ever makes its socket from them or not, that handle keeps the connection open until the
-//! broker closes it or ends; the connector's own close changes nothing. So the connector keeps its
-//! handle and reads from it whether the broker still holds one ([`socket_handles`]), and can end
-//! the connection under the broker ([`end_connection`]): see `connector::handed`.
+//! A socket handed to the broker (`WSADuplicateSocketW`) would be a full socket in its process,
+//! which it could disconnect and connect again to any address (`DisconnectEx(TF_REUSE_SOCKET)`,
+//! `ConnectEx`): its AppContainer stops only the sockets it creates. So the connector keeps every
+//! connection it makes and relays its bytes over a pipe pair; the broker gets the pipe's client
+//! end, put into its process with [`duplicate_into`] like a job channel's (`connector::relay`).
 #![cfg(windows)]
 
 use std::ffi::CStr;
 use std::io;
-use std::os::windows::io::{
-    AsRawHandle, AsRawSocket, BorrowedHandle, FromRawHandle, FromRawSocket, OwnedHandle, RawHandle,
-};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
-};
-use windows_sys::Win32::Networking::WinSock::{
-    shutdown, WSADuplicateSocketW, WSAGetLastError, WSASocketW, WSAStartup, AF_INET, AF_INET6,
-    FROM_PROTOCOL_INFO, INVALID_SOCKET, IPPROTO_TCP, SD_BOTH, SOCKET, SOCK_STREAM, WSADATA,
-    WSAPROTOCOL_INFOW, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
@@ -74,10 +59,8 @@ use crate::winpipe::Pipe;
 
 /// The kind bit of a frame that carries a handle value (see the module doc).
 pub const HANDLE_KIND_FLAG: u8 = 0x80;
-/// The bytes of the handle value in such a frame.
+/// The bytes of the handle value in such a frame (and in a connector answer).
 pub const HANDLE_VALUE_BYTES: usize = 8;
-/// The bytes of a `WSAPROTOCOL_INFOW` (a handed socket in a connector answer).
-pub const PROTOCOL_INFO_LEN: usize = std::mem::size_of::<WSAPROTOCOL_INFOW>();
 
 /// One received frame and the handle value attached to it, if any (see the module doc for which
 /// process the value names).
@@ -631,133 +614,6 @@ pub fn is_section(h: RawHandle) -> io::Result<bool> {
     Ok(String::from_utf16_lossy(name) == "Section")
 }
 
-/// Winsock initialized for this process (std does it lazily; a socket made from protocol info
-/// needs it first).
-pub fn wsa_startup() -> io::Result<()> {
-    static DONE: OnceLock<i32> = OnceLock::new();
-    let r = *DONE.get_or_init(|| {
-        // SAFETY: an out-parameter of the right type; WSACleanup is never called.
-        let mut data: WSADATA = unsafe { std::mem::zeroed() };
-        unsafe { WSAStartup(0x202, &mut data) }
-    });
-    if r != 0 {
-        return Err(io::Error::from_raw_os_error(r));
-    }
-    Ok(())
-}
-
-/// The protocol info of a duplicate of `sock` for process `pid` (`WSADuplicateSocketW`): the
-/// bytes the broker makes its socket from. The caller's socket stays open.
-pub fn share_socket(sock: &impl AsRawSocket, pid: u32) -> io::Result<[u8; PROTOCOL_INFO_LEN]> {
-    wsa_startup()?;
-    // SAFETY: an out-parameter of the right type.
-    let mut info: WSAPROTOCOL_INFOW = unsafe { std::mem::zeroed() };
-    // SAFETY: plain FFI on a socket the caller holds.
-    if unsafe { WSADuplicateSocketW(sock.as_raw_socket() as SOCKET, pid, &mut info) } != 0 {
-        // SAFETY: plain FFI.
-        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-    }
-    let mut out = [0u8; PROTOCOL_INFO_LEN];
-    // SAFETY: WSAPROTOCOL_INFOW is plain data of exactly PROTOCOL_INFO_LEN bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            (&info as *const WSAPROTOCOL_INFOW).cast::<u8>(),
-            out.as_mut_ptr(),
-            PROTOCOL_INFO_LEN,
-        )
-    };
-    Ok(out)
-}
-
-/// How many handles are open to the socket `sock`, in every process (`NtQueryObject`,
-/// ObjectBasicInformation): the caller's is one of them. A socket duplicated for another process
-/// ([`share_socket`]) has one more for as long as that process holds it, made into a socket there
-/// or not, and one more for each copy it makes of it.
-pub fn socket_handles(sock: &impl AsRawSocket) -> io::Result<u32> {
-    /// `PUBLIC_OBJECT_BASIC_INFORMATION` (winternl.h).
-    #[repr(C)]
-    #[derive(Default)]
-    struct ObjectBasicInformation {
-        attributes: u32,
-        granted_access: u32,
-        handle_count: u32,
-        pointer_count: u32,
-        reserved: [u32; 10],
-    }
-    #[link(name = "ntdll")]
-    extern "system" {
-        fn NtQueryObject(
-            handle: HANDLE,
-            class: i32,
-            info: *mut core::ffi::c_void,
-            len: u32,
-            returned: *mut u32,
-        ) -> i32;
-    }
-    const OBJECT_BASIC_INFORMATION: i32 = 0;
-    let mut info = ObjectBasicInformation::default();
-    // SAFETY: plain FFI with a structure of the size passed; a socket is a kernel handle.
-    let status = unsafe {
-        NtQueryObject(
-            sock.as_raw_socket() as usize as HANDLE,
-            OBJECT_BASIC_INFORMATION,
-            (&mut info as *mut ObjectBasicInformation).cast(),
-            std::mem::size_of::<ObjectBasicInformation>() as u32,
-            std::ptr::null_mut(),
-        )
-    };
-    if status < 0 {
-        return Err(io::Error::other(format!(
-            "NtQueryObject: NTSTATUS {status:#x}"
-        )));
-    }
-    Ok(info.handle_count)
-}
-
-/// Ends the connection of `sock` in both directions (`shutdown(SD_BOTH)`). It acts on the socket,
-/// not on the caller's handle: a process the socket was duplicated for holds a dead connection
-/// from then on (measured: the peer sees the end at once, the other handle still open).
-pub fn end_connection(sock: &impl AsRawSocket) {
-    // SAFETY: plain FFI on a socket the caller holds; a socket that is not connected any more
-    // fails the call, which changes nothing.
-    unsafe { shutdown(sock.as_raw_socket() as SOCKET, SD_BOTH) };
-}
-
-/// The broker's side: a TCP stream socket from the connector's protocol info. Anything but an
-/// IPv4 or IPv6 TCP stream socket is refused before a socket is made.
-pub fn socket_from_protocol_info(
-    bytes: &[u8; PROTOCOL_INFO_LEN],
-) -> io::Result<std::net::TcpStream> {
-    wsa_startup()?;
-    // SAFETY: WSAPROTOCOL_INFOW is plain data (integers and arrays) of exactly these bytes; any
-    // bit pattern is a valid value.
-    let info: WSAPROTOCOL_INFOW = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
-    let family_ok = info.iAddressFamily == AF_INET as i32 || info.iAddressFamily == AF_INET6 as i32;
-    if !family_ok || info.iSocketType != SOCK_STREAM || info.iProtocol != IPPROTO_TCP {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the handed socket is not a TCP stream socket",
-        ));
-    }
-    // SAFETY: plain FFI; the protocol info is the connector's, for this process.
-    let s = unsafe {
-        WSASocketW(
-            FROM_PROTOCOL_INFO,
-            FROM_PROTOCOL_INFO,
-            FROM_PROTOCOL_INFO,
-            &info,
-            0,
-            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
-        )
-    };
-    if s == INVALID_SOCKET {
-        // SAFETY: plain FFI.
-        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-    }
-    // SAFETY: a new socket owned here.
-    Ok(unsafe { std::net::TcpStream::from_raw_socket(s as u64) })
-}
-
 /// Whether this process runs in an AppContainer (`GetTokenInformation(TokenIsAppContainer)` on
 /// its own token); `false` if that cannot be read.
 pub fn in_app_container() -> bool {
@@ -788,7 +644,7 @@ pub fn in_app_container() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::windows::io::{AsHandle, IntoRawHandle};
 
     use zkminer_witness::ipc::KIND_CONTROL;
@@ -979,27 +835,5 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(n, 0);
-    }
-
-    #[test]
-    fn a_socket_round_trips_through_protocol_info() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let conn = std::net::TcpStream::connect(addr).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        // SAFETY: plain FFI.
-        let info = share_socket(&conn, unsafe { GetCurrentProcessId() }).unwrap();
-        drop(conn);
-        let mut s = socket_from_protocol_info(&info).unwrap();
-        assert_eq!(s.peer_addr().unwrap(), addr);
-        s.write_all(b"ping").unwrap();
-        let mut b = [0u8; 4];
-        server.read_exact(&mut b).unwrap();
-        assert_eq!(&b, b"ping");
-        // Protocol info of a UDP socket is refused before any socket is made.
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let info = share_socket(&udp, unsafe { GetCurrentProcessId() }).unwrap();
-        assert!(socket_from_protocol_info(&info).is_err());
-        assert!(socket_from_protocol_info(&[0u8; PROTOCOL_INFO_LEN]).is_err());
     }
 }

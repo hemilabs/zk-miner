@@ -40,9 +40,10 @@
 //! with `WSAEACCES` (an AppContainer may create a socket, so there is no
 //! [`SelfTestCheck::InetSocketDenied`]; what it cannot do is connect it; loopback isolation is
 //! the winsandbox probe's check, see [`no_network_checks`]). There is no
-//! socket-option filter: [`SelfTestCheck::SocketOptionsDenied`] is not reported (a handed socket is
-//! connected already and cannot be connected elsewhere; IPv4 source routing is dropped by the
-//! Windows stack by default). The connector's `ConnectorRefusesBadIndex` is checked as on Linux.
+//! socket-option filter, and [`SelfTestCheck::SocketOptionsDenied`] is not reported: the broker
+//! holds no socket to set an option on, or to disconnect and connect elsewhere. Each of its
+//! connections stays in the miner, which relays its bytes over a pipe (`connector::relay`). The
+//! connector's `ConnectorRefusesBadIndex` is checked as on Linux.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};

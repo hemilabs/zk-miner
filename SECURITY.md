@@ -1003,15 +1003,20 @@ job object's cap refuses private memory only; memory in pagefile-backed sections
 charges to no job, is measured by the miner every 20 ms, and a process whose two together are past
 its cap is ended (a moment after the fact, where a cgroup's `memory.max` refuses it: §10.5). An
 AppContainer without a network capability has no outbound connection and no loopback: the broker may
-create a socket, but its `connect` fails (`WSAEACCES`). The connector hands it connected sockets
-with `WSADuplicateSocketW` over named pipes the miner created, in place of `SCM_RIGHTS` over a
-Unix socket pair. A socket handed over that way is a handle in the broker's process from that
-moment and stays open for as long as the broker keeps it, used or not, and Windows caps no
-process's handles; so the connector keeps a handle of its own to each, sees from it whether the
-broker still holds one, hands over no more than twice an endpoint's `max_concurrency` plus eight at
-once, and ends every connection the broker still holds when its session ends. There is no socket-option filter: a handed socket is connected already and
-cannot be connected elsewhere, but the broker can still set options on it (`IP_OPTIONS` among
-them), which the Linux filter refuses. That is a weaker point of the Windows broker. See
+create a socket, but its `connect` fails (`WSAEACCES`). That block covers the sockets the broker
+creates, not one the miner made: a socket handed to it could be disconnected and connected again to
+any address (`DisconnectEx(TF_REUSE_SOCKET)`, then `ConnectEx`; measured), and Windows has no filter
+like seccomp to refuse that. So on Windows the broker is handed **no socket**. The connector keeps
+every connection it makes and relays its bytes over a pipe pair of its own, made for that
+connection like the miner's other channels to the broker (first instance only, one instance,
+connected by the miner before the broker gets its end), and puts only the pipe's client end into
+the broker's process. A pipe end cannot be pointed anywhere. TLS stays in the broker (the miner
+copies ciphertext), and the miner sets the socket's options: the broker can set none. A relayed
+connection ends when either side ends it, the other side getting everything sent before the end,
+and every one ends with the broker's session. A broker may have at most twice an endpoint's
+`max_concurrency` plus eight connections to it relayed at once, and 1024 in all; further requests
+are answered `RateLimited` until one ends. Each relay holds two 8 KiB buffers and a few KiB in the
+pipe driver, so this costs the miner about 44 MiB at the very most. See
 [docs/witness-construction-jobs.md](docs/witness-construction-jobs.md) §10.5 for the whole mapping
 and what is weaker.
 
@@ -1019,7 +1024,8 @@ Every connection the broker uses is made by the **connector**, in the miner
 (`crates/zkminer-witness-broker/src/connector`, run by `zkminer-witness-host`): the broker sends a
 fixed 32-byte request naming an operator endpoint **by index** (with the role and port it expects,
 which must match) over a Unix socket pair the miner created before starting it, and gets back the
-connected TCP socket (`SCM_RIGHTS`) or a refusal. The connector:
+connected TCP socket (`SCM_RIGHTS`) or a refusal (on Windows, over a pipe pair, the end of the pipe
+the connection is relayed over: above). The connector:
 
 - uses the broker's config file **as the miner loaded it** (in the miner's network mode, without
   reading the provider keys), never anything the broker says; the broker can name an endpoint,
@@ -1070,7 +1076,8 @@ connected TCP socket (`SCM_RIGHTS`) or a refusal. The connector:
 So a broker an attacker controls can reach only the operator's configured endpoints, at addresses
 the miner's floor admits — the same set an honest broker reaches. The broker still checks every
 socket it is handed against its own floor (the endpoint's port and role entry; the public floor
-for a DNS-named endpoint) as a second layer.
+for a DNS-named endpoint) as a second layer; on Windows it checks the peer the connector reports
+for a relayed connection.
 
 The configured endpoints themselves are held to the same rule, with netguard's predicate (there is
 no second one):
@@ -1459,8 +1466,10 @@ no second one):
   connections to the operator's configured endpoints only (at the paced rate), and send them
   anything — including requests its method sets would refuse, with the provider keys it holds.
   It can keep them open: on Windows at most twice an endpoint's `max_concurrency` plus eight at
-  once (the connector counts what the broker still holds), on Linux as many as its process may
-  hold descriptors (the limit the miner was started with).
+  once and 1024 in all (the connector relays them and counts them), on Linux as many as its
+  process may hold descriptors (the limit the miner was started with). On Windows the miner copies
+  every byte of them, so a compromised broker can make it copy as fast as those endpoints send
+  and take bytes (asynchronous I/O on the miner's runtime; no thread waits on it).
   So an endpoint's own exposure (an operator node with admin APIs, a provider account's quota)
   is reachable by a broker compromise; keep endpoint nodes minimal (§11.1 of the design: `eth`,
   `net`, `web3` only) and keys scoped. It can lie to the miner about fetch results (the guest
@@ -1474,4 +1483,6 @@ no second one):
   port, or address, private or public, nor resolve a name: every socket it holds was connected
   by the miner to an admitted address, and it can neither reconnect one (no `connect`) nor
   re-route one (no socket option but `TCP_NODELAY`, IP-level control messages ignored by TCP, no
-  capability). Bytes it writes go to the peer the connector chose and nowhere else.
+  capability). On Windows it holds no socket at all: each of its connections stays in the miner,
+  which relays the bytes over a pipe, and a pipe end cannot be connected anywhere. Bytes it writes
+  go to the peer the connector chose and nowhere else.

@@ -1,12 +1,11 @@
-//! Windows: a broker that keeps every connection it is handed, without ever making a socket from
-//! one.
+//! Windows: a broker that keeps every connection it is given, without ever using one.
 //!
-//! `WSADuplicateSocketW` opens a handle to the socket in the broker's process as the connector
-//! calls it; the broker need do nothing for the connection to stay open, and nothing in Windows
-//! caps how many such handles a process holds. Here the "broker" is a process that does nothing at
-//! all (the sockets are duplicated for its pid, and it never reads a byte), while this test speaks
-//! the broker's side of the connector protocol and asks for far more connections than the
-//! endpoint's bound.
+//! The connector relays each connection over a pipe whose client end it puts into the broker's
+//! process as it answers; the broker need do nothing for the connection to stay open, and nothing
+//! in Windows caps how many handles a process holds. Here the "broker" is a process that does
+//! nothing at all (the pipe ends are duplicated into it, and it never reads a byte), while this
+//! test speaks the broker's side of the connector protocol and asks for far more connections than
+//! the endpoint's bound.
 //!
 //! The one test of this file runs in a process of its own, so this process's handle count is the
 //! connector's (and the endpoint's accepted connections', which are counted out; the runtime's
@@ -54,7 +53,7 @@ fn own_handles() -> i64 {
     handles_of(unsafe { GetCurrentProcess() })
 }
 
-/// A process that does nothing for ten minutes: what the sockets are duplicated for.
+/// A process that does nothing for ten minutes: what the pipe ends are duplicated into.
 struct Idle(Child);
 
 impl Idle {
@@ -152,7 +151,7 @@ fn connector_for(dir: &std::path::Path, port: u16) -> Arc<Connector> {
     Connector::with_floor(&cfg, Vec::new(), floor).unwrap()
 }
 
-/// One answer off the pipe: its response, and whether it carries a socket's protocol info.
+/// One answer off the pipe: its response, and whether it carries a relayed connection's pipe end.
 async fn answer(broker: &Pipe) -> (Response, bool) {
     let mut buf = [0u8; WIRE_RESPONSE_LEN];
     broker.recv_exact(&mut buf).await.unwrap();
@@ -201,8 +200,8 @@ async fn claims_nothing() {
         );
         let broker = Pipe::from_handle(theirs).unwrap();
         broker.send_all(&request(1, port)).await.unwrap();
-        let (resp, has_socket) = answer(&broker).await;
-        assert_eq!((resp.status, has_socket), (Status::Connected, true));
+        let (resp, has_pipe) = answer(&broker).await;
+        assert_eq!((resp.status, has_pipe), (Status::Connected, true));
         drop(broker);
         assert_eq!(session.await.unwrap(), SessionEnd::Closed);
     }
@@ -221,7 +220,7 @@ async fn claims_nothing() {
     let (own_before, idle_before) = (own(), idle.handles());
     let session = tokio::spawn(connector.clone().serve(ours, peer));
 
-    // The broker asks, reads its answers, and makes no socket from any of them.
+    // The broker asks, reads its answers, and uses none of the connections.
     let mut frames = Vec::new();
     for id in 0..REQUESTS as u64 {
         frames.extend_from_slice(&request(100 + id, port));
@@ -232,46 +231,46 @@ async fn claims_nothing() {
         match answer(&broker).await {
             (r, true) if r.status == Status::Connected => connected += 1,
             (r, false) if r.status == Status::RateLimited => limited += 1,
-            (r, has_socket) => panic!("an answer {r:?} (a socket: {has_socket})"),
+            (r, has_pipe) => panic!("an answer {r:?} (a pipe end: {has_pipe})"),
         }
     }
 
-    // It holds its bound, in its own process: one handle each there, though it claimed nothing.
+    // It holds its bound, in its own process: one pipe end each there, though it used none.
     assert_eq!(
         (connected, limited),
         (BOUND, REQUESTS - BOUND),
-        "handed its bound and refused the rest"
+        "relayed its bound and refused the rest"
     );
     assert_eq!(
         idle.handles() - idle_before,
         BOUND as i64,
-        "one handle in the broker's process for each socket handed over"
+        "one handle in the broker's process for each connection: its end of the pipe"
     );
-    eventually("only the handed connections stay open", || {
+    eventually("only the relayed connections stay open", || {
         endpoint.connections().1 == BOUND
     });
-    // The connector keeps its own handle to each (it is how it knows the broker still holds
-    // them), and no more than that.
+    // The connector keeps the socket and its end of the pipe for each, and no more than that.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let held = own() - own_before;
     assert!(
-        (BOUND as i64 - NOISE..=BOUND as i64 + NOISE).contains(&held),
+        (2 * BOUND as i64 - NOISE..=2 * BOUND as i64 + NOISE).contains(&held),
         "this process holds {held} more handles than before the session"
     );
     // Asking again changes nothing: the bound is of what it holds, not of a rate.
     broker.send_all(&request(900, port)).await.unwrap();
-    let (again, has_socket) = answer(&broker).await;
-    assert_eq!((again.status, has_socket), (Status::RateLimited, false));
+    let (again, has_pipe) = answer(&broker).await;
+    assert_eq!((again.status, has_pipe), (Status::RateLimited, false));
     assert_eq!(idle.handles() - idle_before, BOUND as i64);
 
-    // The session ends (the broker's end of the pipe closes) while the process the sockets were
-    // duplicated for lives on, still holding every handle: the connector ends the connections
-    // under it, and keeps none of its own.
+    // The session ends (the broker's end of the connector pipe closes) while the process the pipe
+    // ends went to lives on, still holding every one: the connector ends the connections and the
+    // pipes, and keeps none of its handles.
     drop(broker);
     assert_eq!(session.await.unwrap(), SessionEnd::Closed);
-    eventually("every handed connection is closed for the endpoint", || {
-        endpoint.connections().1 == 0
-    });
+    eventually(
+        "every relayed connection is closed for the endpoint",
+        || endpoint.connections().1 == 0,
+    );
     assert_eq!(
         idle.handles() - idle_before,
         BOUND as i64,

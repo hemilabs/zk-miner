@@ -1630,11 +1630,9 @@ pub fn spawn_with_stderr(
 /// would grant this user every right and carry the child's Low label: any Low-integrity process of
 /// the user (a GPU worker running a hostile guest) could open it, inject code, forge an execute's
 /// journal or read the broker's key files. So: SYSTEM all; the owner (this user, at Medium: the
-/// miner) only what it needs past the handles it already holds (see it, wait for it, end it, and
-/// duplicate a handle into it: `WSADuplicateSocketW` opens the broker by its pid for the sockets
-/// the miner hands it); and a
-/// Medium label refusing read, write and execute up, so a Low process gets no right at all (as the
-/// prover's Low workers are locked down, `zkminer_prover::windows_sandbox`).
+/// miner) only to see it, wait for it, end it, and duplicate a handle into it; and a Medium label
+/// refusing read, write and execute up, so a Low process gets no right at all (as the prover's Low
+/// workers are locked down, `zkminer_prover::windows_sandbox`).
 const PROCESS_SDDL: &str = "D:P(A;;0x1FFFFF;;;SY)(A;;0x101041;;;OW)S:(ML;;NWNRNX;;;ME)";
 /// What a sandboxed process and its thread are created with, until [`lock_down`]: SYSTEM, the marker
 /// SID (`zkminer_prover_protocol::logon::marker_sid`) and the process's own AppContainer SID every right, the

@@ -3,12 +3,12 @@
 //! its control and connector pipe ends inherited (`--handles`), the real connector served here
 //! with the broker's process as the peer. It passes its own self-test — in an AppContainer, a
 //! `connect` to a public address and to loopback refused, the endpoints' chain ids read over
-//! sockets the connector handed it with `WSADuplicateSocketW` — serves a job whose pipe the client
-//! duplicated into it (a blob spooled in the spool directory granted to it), and exits 0 when the
-//! control pipe closes.
+//! connections the connector made and relays over pipes whose ends it duplicated into the broker —
+//! serves a job whose pipe the client duplicated into it (a blob spooled in the spool directory
+//! granted to it), and exits 0 when the control pipe closes.
 //!
-//! The public-endpoint test reads Hemi testnet's chain id over HTTPS through a handed socket; it is
-//! skipped when this host cannot reach it directly.
+//! The public-endpoint test reads Hemi testnet's chain id over HTTPS through a relayed connection;
+//! it is skipped when this host cannot reach it directly.
 #![cfg(windows)]
 
 mod common;
@@ -191,7 +191,7 @@ fn serving(content: Vec<u8>) -> impl Fn(TestRequest) -> TestResponse + Send + Sy
 }
 
 /// Developer mode, endpoints on loopback: the miner connects them, the AppContainer broker (which
-/// cannot reach loopback itself) uses the sockets it is handed.
+/// cannot reach loopback itself) uses the connections the miner relays for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_broker_binary_serves_in_its_app_container() {
     let dir = tempfile::tempdir().unwrap();
@@ -219,13 +219,13 @@ async fn the_broker_binary_serves_in_its_app_container() {
     assert!(
         r.checks
             .contains(&(SelfTestCheck::EndpointsReachable, true)),
-        "chain id over a handed socket: {r:?}"
+        "chain id over a relayed connection: {r:?}"
     );
     assert!(r.ok, "{r:?}");
     assert!(node.hits() >= 1);
 
-    // A job: its pipe duplicated into the broker; a blob fetched over a handed socket, spooled in
-    // the granted spool directory, and returned whole.
+    // A job: its pipe duplicated into the broker; a blob fetched over a relayed connection,
+    // spooled in the granted spool directory, and returned whole.
     let mut b = register(
         &s.client,
         1,
@@ -257,8 +257,8 @@ async fn the_broker_binary_serves_in_its_app_container() {
     stop(s).await;
 }
 
-/// Public mode against Hemi testnet over HTTPS: the TLS connection runs over a socket the miner
-/// connected and handed to the AppContainer broker.
+/// Public mode against Hemi testnet over HTTPS: the TLS connection runs, end to end in the
+/// AppContainer broker, over a socket the miner connected and relays.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_handed_socket_reaches_a_public_https_endpoint() {
     const HOST: &str = "testnet.rpc.hemi.network:443";
@@ -301,7 +301,7 @@ async fn a_handed_socket_reaches_a_public_https_endpoint() {
     assert!(
         r.checks
             .contains(&(SelfTestCheck::EndpointsReachable, true)),
-        "chain id over TLS on a handed socket: {r:?}"
+        "chain id over TLS on a relayed connection: {r:?}"
     );
     stop(s).await;
 }

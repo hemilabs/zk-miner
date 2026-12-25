@@ -931,7 +931,7 @@ struct BuilderContextV1 {        // the input, as abi.encode(ctx) with its 0x20 
 | Process | Holds | Network | Talks to |
 |---|---|---|---|
 | **Miner** (today's) | signing keys, the chain client, the lock journal | `chain.rpc_url` | spawns everything below; persists `W` from the builder's pipe into the retention store; writes bundles and verdicts |
-| **Broker** (one per host) | provider keys (by file or fd, never env or argv); the endpoint file | none of its own: every TCP connection is made by the miner's connector and handed over connected (`SCM_RIGHTS`, §14.2) | builders over per-job sockets; the miner (control fd, connector fd); endpoints and the artifact endpoint (`hemi-code` reads) only over sockets the connector made |
+| **Broker** (one per host) | provider keys (by file or fd, never env or argv); the endpoint file | none of its own: every TCP connection is made by the miner's connector and handed over connected (`SCM_RIGHTS`, §14.2; on Windows the miner keeps it and relays it over a pipe, §10.5) | builders over per-job sockets; the miner (control fd, connector fd); endpoints and the artifact endpoint (`hemi-code` reads) only over sockets the connector made |
 | **Builder runner** (one per job) | nothing | none (an empty network namespace) | its socket to the broker; a write-only pipe for `W` to the miner |
 | **Execute worker** (one per job) | the seed for this (image, input), by the public rule | none | reads `W` from the retention store through a read-only fd; returns journals, cycles, exit codes, segment bytes |
 | **Measure and prove workers** (today's, GPU) and `sp1-gpu-server` | nothing secret (a witness job's seed is the public rule's, derived from the input it reads) | none: confined before their first guest (§10.3) | the miner over their command pipes; a proving SP1 worker also its own server over one Unix connection; read `W` from the retention store |
@@ -1153,7 +1153,7 @@ resumed.
 | A cgroup per job: `memory.max`, `pids.max`, `cpu.weight` | A job object per process, assigned at creation: a cap on committed memory (the runner's `maxBuilderMemoryBytes` + 768 MiB, `[witness] execute_memory_bytes`, `[broker] memory_bytes`), one active process, a CPU weight (2 for the runner and execute worker, on the job object's 1–9 scale where 5 is a normal process's), crash on an unhandled exception, no desktop, clipboard or other windows. A memory-limit notification stands in for `oom_kill`; the cap refuses the commit rather than killing. The job object counts **private** commit only, so the miner also measures each process itself every 20 ms (its private commit plus the pagefile-backed sections it holds or has mapped, `PROCESS_MEMORY_COUNTERS_EX2`) and ends its job once the two together are past the cap, reported as the cap's own hit (see "The memory cap" below) |
 | `cgroup.kill`; `PR_SET_PDEATHSIG`, the reaper | `TerminateJobObject`; the job is kill-on-close, so the process dies with the miner's handle however the miner ends |
 | User, mount, pid, network and ipc namespaces; a uid of its own; Landlock with no filesystem rights | An AppContainer **of its own for every process** (a profile `zkminer.<role>.<miner pid>.<n>.<random>`, made for it and deleted with it; a miner that ended without deleting them has them deleted at its next start), holding one capability, its role's (`zkminer.witness.runner`, `.worker`, `.broker`, derived from the name) and no other; its token is Low integrity and filtered of privileges. It reaches only objects whose ACL names its SID, its role's capability or ALL APPLICATION PACKAGES: not the user's profile, `~/.zkminer`, the key or the journal, nor any other job's process. The miner grants each role's capability read and execute on its own program file only; the broker's also reads its config and key files and reads and writes its own directory inside `spool_dir` (`<spool_dir>\zkminer-witness-broker`, which the miner makes anew at each broker start with an ACL of its account alone; nothing else in `spool_dir`) |
-| Empty network namespace; seccomp: no `socket`, `connect` | No network: an AppContainer with no capability has no outbound connection and no loopback (nothing exempts it). The broker may create a socket but `connect` fails (`WSAEACCES`); it fetches only on connections the miner's connector made and handed over with `WSADuplicateSocketW`. That call opens a handle to the socket in the broker's process at once, and the connection stays open while the broker keeps one, used or not (Windows caps no process's handles, as a descriptor limit does); so the connector keeps its own handle to every socket it hands over, reads from it whether the broker still holds one, lets a broker hold at most 2 × `max_concurrency` + 8 connections to an endpoint at once (further requests for it are answered `RateLimited`), closes its handle within 50 ms of the broker closing its own (the connection closes then), and ends every connection still held when the broker's session ends |
+| Empty network namespace; seccomp: no `socket`, `connect` | No network: an AppContainer with no capability has no outbound connection and no loopback (nothing exempts it). The broker may create a socket but `connect` fails (`WSAEACCES`); it fetches only on connections the miner's connector made, and it is handed **no socket**: the AppContainer's block covers the sockets the broker creates, and a socket the miner made could be disconnected and connected again to any address by whoever holds it (`DisconnectEx(TF_REUSE_SOCKET)`, then `ConnectEx`; measured). So the connector keeps every connection and relays its bytes over a pipe pair of its own, made like the other channels below, giving the broker only the pipe's client end (duplicated into its process). TLS stays in the broker; the miner copies ciphertext and sets the socket's options. The endpoint's bytes reach the broker in chunks of at most 8 KiB, each after its length, and the endpoint's end as an empty chunk (a pipe has no half-close); a pipe that ends without one is a connection that broke or was cut. A relayed connection ends when either side ends it, after everything sent before; a broker may have at most 2 × `max_concurrency` + 8 connections to an endpoint relayed at once and 1024 in all (further requests are answered `RateLimited`), one whose endpoint has ended is cut when the broker has not taken the end within the connector's answer bound, and every one ends with the broker's session |
 | `close_range`, cleared environment | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: only the listed handles are inherited; the environment is `SystemRoot` and `LOCALAPPDATA` (the miner's, which AppContainer creation requires; the process cannot write there) |
 | seccomp's system-call filter, `NO_NEW_PRIVS` | Process mitigations: no child processes (child-process policy and the one-process job), win32k system calls disabled, extension points (AppInit DLLs, hooks, IMEs) disabled, non-system fonts refused, no image loads from a remote share or with a Low label, strict handle checks, heap termination on corruption, high-entropy bottom-up ASLR, DEP, SEHOP. Dynamic code is allowed (wasmtime compiles the builder at run time, as on Linux) |
 | `AF_UNIX` socketpairs; `SCM_RIGHTS` | Connected pairs of duplex byte-mode named pipes (first instance only, remote clients rejected, one instance, nobody opens them by name), overlapped so each read and write keeps its timeout; a handle crosses as a value after `DuplicateHandle`. The runner gets its six channels as inherited handles named by `--handles` |
@@ -1161,11 +1161,11 @@ resumed.
 | Retention store: `openat` relative walks, `O_NOFOLLOW`, ext4/xfs/btrfs/zfs/f2fs | `NtCreateFile` relative to the parent's handle, one component at a time, opening every reparse point as itself and refusing it (symlinks, junctions, mount points); NTFS or ReFS on a local volume (a remote or DFS volume is refused whatever name it reports; `allow_any_filesystem` lifts the check, as on Linux); `require_dedicated_mount` means the root of a volume |
 
 Each sandboxed process and its thread get their own descriptor before they run: SYSTEM all, the
-miner's user only to see, wait for, end and duplicate a handle into them (`WSADuplicateSocketW`
-needs that to hand the broker its sockets), and a Medium label refusing read, write and execute up,
-so no Low-integrity process of the user (a GPU worker running a hostile guest) can open one, as the
-prover's own Low workers are locked down. Every thread a sandboxed process starts locks itself the
-same way first thing (`zkminer_prover_protocol::threads`, as the prover's workers do), so neither a
+miner's user only to see, wait for, end and duplicate a handle into them, and a Medium label
+refusing read, write and execute up, so no Low-integrity process of the user (a GPU worker running
+a hostile guest) can open one, as the prover's own Low workers are locked down. Every thread a
+sandboxed process starts locks itself the same way first thing (`zkminer_prover_protocol::threads`,
+as the prover's workers do), so neither a
 Low process nor another job's sandboxed process (of the same role or not) can open one; the self-test checks
 it. The named pipes take only SYSTEM and the miner's user, at Medium (the default lets every process
 connect first and fail the pair), and the module and context files live in a directory labelled
@@ -1245,11 +1245,13 @@ counted silent for its limit at most, so the box sleeping with a call waiting is
 - **No kernel egress floor** for the miner's own connections, as in rootless mode: the connector's
   in-app floor is the only one. `[witness] sandbox_mode` and §10.3's system install do not apply;
   there is no cgroup to delegate.
+- **The miner copies every byte of the broker's connections** (the relay above): one copy each
+  way on its runtime, asynchronous, about 8 KiB at a time. A compromised broker can make it copy
+  as fast as its endpoints send and take bytes, within the relay bounds above.
 - The broker's self-test reports the AppContainer in place of Landlock and a refused `connect`; it
-  has no socket-option check: a handed socket is connected already and cannot be connected
-  elsewhere, but the broker can still set options on it (`IP_OPTIONS` among them), which the Linux
-  filter refuses. The non-local-filesystem watch of §10.3 has no counterpart beyond the store's own
-  volume check and the no-remote-image mitigation.
+  has no socket-option check, as there is no socket in the broker to set an option on or to
+  connect elsewhere (its connections are relayed, above). The non-local-filesystem watch of §10.3
+  has no counterpart beyond the store's own volume check and the no-remote-image mitigation.
 
 **Requirements:**
 
@@ -1800,7 +1802,7 @@ rules, NAT64 prefixes, the DNS servers and the deny CIDRs, on a family whose pub
 known, confirmed by a per-destination kernel route query (with the destination port and, for IPv4,
 the source the kernel picks) — then, right before connecting, refuses an address that answers the
 near-hop probes or that they cannot show to be farther (no "time exceeded" from a router past the
-limit), connects from the probes' source address and interface (a new port), and returns the connected socket (`SCM_RIGHTS`). A malformed frame, a
+limit), connects from the probes' source address and interface (a new port), and returns the connected socket (`SCM_RIGHTS`; on Windows it keeps the socket and returns the end of a pipe it relays the connection over, §10.5). A malformed frame, a
 descriptor sent to the connector, more than 64 requests in flight (a request is in flight until its
 answer is handed to the socket, so unread answers count), a reused request id, more than 8 requests
 for missing endpoints within a minute (counted before the refusal is answered), an answer left
@@ -1812,14 +1814,16 @@ ends, every builder runner registered with the broker is killed with it, and one
 at once: the broker can pass a runner any descriptor over its job socket, and such a socket must not
 outlive it. The connector's socket has the kernel's minimum send buffer, so a broker that stops
 reading leaves at most 64 sockets with the miner and about six in its own receive queue before it is
-cut off. The broker cannot point a handed socket anywhere else (§10.2).
+cut off. The broker cannot point a handed socket anywhere else (§10.2). On Windows, where nothing
+like that filter exists, it is handed no socket at all: the miner relays each connection over a
+pipe (§10.5), and a pipe end cannot be connected anywhere.
 
 Role entries are held to the same rule: outside dev mode a role entry whose address or CIDR is not
 global, or overlaps the host's own addresses or connected prefixes, is refused when the configuration
 loads — by the miner, before it starts the broker, and by the broker. The broker checks every socket
 it is handed against its own copy of the floor as a second layer (by flattened prefixes: its sandbox
-denies netlink). Where the operator has root, an nftables floor around the miner's connections is a
-further layer.
+denies netlink; on Windows, the peer the connector reports for a relayed connection). Where the
+operator has root, an nftables floor around the miner's connections is a further layer.
 
 In cloud deployments, block the metadata service inside the instance with nftables as well, and set
 metadata options (IMDSv2 required, hop limit 1, or the endpoint disabled): security groups and NACLs

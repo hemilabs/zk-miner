@@ -44,7 +44,7 @@ libc = "0.2"
 zeroize = { workspace = true }
 
 # Windows: named-pipe channels, handle passing by duplication, pagefile-backed artifact sections,
-# sockets handed over with WSADuplicateSocketW, delete-on-close spool files, the AppContainer check.
+# connections relayed over pipes, delete-on-close spool files, the AppContainer check.
 [target.'cfg(windows)'.dependencies]
 # Its pipes' descriptor (`pipe::PipeSecurity`).
 zkminer-witness-winsandbox = { path = "../zkminer-witness-winsandbox" }
@@ -63,7 +63,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-# The AppContainer hand-off test (a socket handed to a process in the broker's sandbox).
+# The AppContainer test (the broker binary in its sandbox, its connections relayed by the miner).
 zkminer-witness-winsandbox = { path = "../zkminer-witness-winsandbox" }
 
 [dev-dependencies]

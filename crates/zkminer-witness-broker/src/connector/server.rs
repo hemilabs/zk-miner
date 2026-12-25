@@ -30,7 +30,7 @@ use zkminer_netguard::{canonical_ip, NetMode, NetPolicy, Prefix};
 use zkminer_witness::ipc::SelfTestCheck;
 
 #[cfg(windows)]
-use super::handed::{held_bound, Handed, HELD_SWEEP_EVERY};
+use super::relay::{held_bound, relay, Relays, MAX_RELAYS};
 use super::{
     request_budget, Malformed, Request, Response, Status, MAX_INFLIGHT, MAX_MISUSE, MISUSE_WINDOW,
     RATE_BURST, RATE_PER_SEC, REQUEST_LEN, RESOLVE_BUDGET, RESPONSE_LEN,
@@ -177,8 +177,8 @@ pub struct ConnectorStats {
     /// Sessions whose answer writer failed (the broker shut its reading side, or exited): nothing
     /// more is connected for them.
     pub answer_writes_failed: AtomicU64,
-    /// Windows: requests answered `RateLimited` because the broker still held as many connections
-    /// to their endpoint as it may at once (`connector::handed`).
+    /// Windows: requests answered `RateLimited` because the broker already had as many connections
+    /// relayed to their endpoint, or in all, as it may at once (`connector::relay`).
     pub held_limited: AtomicU64,
 }
 
@@ -726,8 +726,9 @@ impl Connector {
     }
 
     /// Windows: serves one broker session on the miner's (first, server) end `sock` of the
-    /// connector pipe ([`crate::winpipe::pair`]); every connected socket is handed to the process
-    /// `peer` (`WSADuplicateSocketW` for its pid). A cut-off disconnects the pipe at once.
+    /// connector pipe ([`crate::winpipe::pair`]); every connection is kept here and relayed over a
+    /// pipe whose other end is duplicated into the process `peer` (`connector::relay`). A cut-off
+    /// disconnects the pipe at once.
     #[cfg(windows)]
     pub async fn serve(self: Arc<Self>, sock: OwnedHandle, peer: BrokerPeer) -> SessionEnd {
         self.serve_session(sock, peer, true).await
@@ -770,15 +771,15 @@ impl Connector {
         let stall = request_budget(self.connect_timeout);
         #[cfg(unix)]
         let mut writer = tokio::spawn(write_answers(sock.clone(), rx, in_flight.clone(), stall));
-        // Windows: the sockets handed over in this session that the broker still holds, counted
-        // against each endpoint's bound (`connector::handed`). Ended with the session.
+        // Windows: the connections this session relays for the broker, counted against each
+        // endpoint's bound and the session's (`connector::relay`). Ended with the session.
         #[cfg(windows)]
-        let handed = Arc::new(Mutex::new(Handed::new(
+        let relays = Arc::new(Mutex::new(Relays::new(
             self.endpoints
                 .iter()
                 .map(|e| held_bound(e.ep.max_concurrency))
                 .collect(),
-            Instant::now(),
+            MAX_RELAYS,
         )));
         #[cfg(windows)]
         let mut held_limit_logged = false;
@@ -788,8 +789,8 @@ impl Connector {
             rx,
             in_flight.clone(),
             stall,
-            peer.pid(),
-            handed.clone(),
+            peer,
+            relays.clone(),
             self.clone(),
         ));
         let mut writer_end: Option<Result<WriterEnd, tokio::task::JoinError>> = None;
@@ -800,20 +801,6 @@ impl Connector {
         // The requests being served: aborted when the session ends, so nothing is connected for
         // a broker that is gone or cut off.
         let mut tasks = JoinSet::new();
-        // Windows: what the broker let go of is closed here (until then this end keeps its
-        // connection open), every HELD_SWEEP_EVERY. Ends with the session, as the requests do.
-        #[cfg(windows)]
-        tasks.spawn({
-            let handed = handed.clone();
-            async move {
-                let mut every = tokio::time::interval(HELD_SWEEP_EVERY);
-                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    every.tick().await;
-                    lock(&handed).sweep(Instant::now());
-                }
-            }
-        });
         let mut misuse: VecDeque<Instant> = VecDeque::new();
         let mut frames = FrameReader::default();
         let end = loop {
@@ -929,17 +916,19 @@ impl Connector {
             let Some(slot) = slot else { continue };
             let me = self.clone();
             let index = index.unwrap_or_default();
-            // Windows: no further connection to an endpoint the broker already holds its bound of
-            // (nothing is connected for the request; the answer's own check is the exact one).
+            // Windows: no further connection to an endpoint the broker already has its bound of
+            // relayed, or when it has the session's (nothing is connected for the request; the
+            // answer's own check is the exact one).
             #[cfg(windows)]
-            if !lock(&handed).has_room(index, Instant::now()) {
+            if !lock(&relays).has_room(index) {
                 self.stats.held_limited.fetch_add(1, Ordering::Relaxed);
                 self.stats.refused.fetch_add(1, Ordering::Relaxed);
                 if !std::mem::replace(&mut held_limit_logged, true) {
                     tracing::warn!(
                         endpoint = %self.endpoints[index].ep.alias,
                         bound = held_bound(self.endpoints[index].ep.max_concurrency),
-                        "connector: the broker holds as many connections to this endpoint as it may at once; \
+                        total = MAX_RELAYS,
+                        "connector: the broker holds as many connections to this endpoint (or in all) as it may at once; \
                          it gets no more until it closes some (said once a session)"
                     );
                 }
@@ -995,18 +984,20 @@ impl Connector {
                 }
             }
         }
-        // Windows: every connection the broker still holds is ended under it, however the session
-        // ended and whatever becomes of the broker (a socket an answer hands over from here on is
-        // ended as it is kept).
+        // Windows: every connection relayed for the broker ends here (its socket closed, its pipe
+        // disconnected), however the session ended and whatever becomes of the broker; one an
+        // answer would start from here on is closed instead.
         #[cfg(windows)]
         {
-            let mut handed = lock(&handed);
-            let held = handed.len();
-            handed.end_all();
+            let (held, mut running) = {
+                let mut relays = lock(&relays);
+                (relays.len(), relays.end())
+            };
+            running.shutdown().await;
             if held > 0 {
                 tracing::debug!(
                     held,
-                    "connector: ended the connections the broker still held"
+                    "connector: ended the connections it relayed for the broker"
                 );
             }
         }
@@ -1217,8 +1208,8 @@ async fn write_answers(
     mut rx: mpsc::Receiver<Answer>,
     in_flight: Arc<Mutex<HashSet<u64>>>,
     stall: Duration,
-    #[cfg(windows)] pid: u32,
-    #[cfg(windows)] handed: Arc<Mutex<Handed<OwnedFd>>>,
+    #[cfg(windows)] peer: BrokerPeer,
+    #[cfg(windows)] relays: Arc<Mutex<Relays>>,
     #[cfg(windows)] connector: Arc<Connector>,
 ) -> WriterEnd {
     while let Some((resp, fd)) = rx.recv().await {
@@ -1229,9 +1220,11 @@ async fn write_answers(
             tokio::time::timeout(stall, write_response(&sock, &resp.encode(), fd)).await
         };
         // `fd` closes here: the broker's copy travels in the kernel's queue.
+        // Windows: the socket stays here, relayed; the broker's pipe end is in its process. An
+        // honest broker reads what it is relayed within the bound its answers have.
         #[cfg(windows)]
         let written = {
-            let frame = hand_over(&resp, fd, pid, &handed, &connector.stats);
+            let frame = relay_over(&resp, fd, &peer, &relays, stall, &connector.stats);
             tokio::time::timeout(stall, sock.send_all(&frame)).await
         };
         match written {
@@ -1247,8 +1240,8 @@ async fn write_answers(
 const EXITED_WITHIN: Duration = Duration::from_secs(1);
 
 /// Windows: a pipe's buffer is fixed when it is made ([`crate::winpipe::BUFFER_BYTES`]); there is
-/// nothing to shrink. Sockets are not parked in it either: each is duplicated into the broker as
-/// its answer is written.
+/// nothing to shrink. No socket is parked in it either: an answer carries only the value of a pipe
+/// end, which is in the broker's process from the moment its answer is written.
 #[cfg(windows)]
 fn shrink_send_buffer(_sock: &Sock) -> io::Result<()> {
     Ok(())
@@ -1346,48 +1339,79 @@ impl FrameReader {
 }
 
 /// Windows: one answer as it is written, [`super::WIRE_RESPONSE_LEN`] bytes: the response and, when
-/// it carries a socket, a duplicate of it for process `pid` (`WSADuplicateSocketW`). The duplicate
-/// is a handle in that process from this call on, so the socket is kept in `handed` from here,
-/// whatever becomes of the write: counted against its endpoint's bound while the broker holds it,
-/// closed once it does not, ended with the session. A socket for an endpoint the broker already
-/// holds its bound of is not handed over (the answer becomes `RateLimited`, the connection is
-/// closed); one that cannot be duplicated turns the answer into `Internal`.
+/// it carries a connection, the value of the broker's end of the pipe it is relayed over, which is a
+/// handle in `peer`'s process from this call on. The socket never leaves this process: its relay
+/// runs from here, whatever becomes of the write, counted against its endpoint's bound and the
+/// session's until it ends, and ended with the session (`connector::relay`). A connection past
+/// either bound is not relayed (the answer becomes `RateLimited`, the connection is closed); one
+/// whose relay cannot be set up turns the answer into `Internal`.
 #[cfg(windows)]
-fn hand_over(
+fn relay_over(
     resp: &Response,
     fd: Option<(OwnedFd, usize)>,
-    pid: u32,
-    handed: &Mutex<Handed<OwnedFd>>,
+    peer: &BrokerPeer,
+    relays: &Mutex<Relays>,
+    drain_within: Duration,
     stats: &ConnectorStats,
 ) -> [u8; super::WIRE_RESPONSE_LEN] {
     let mut frame = [0u8; super::WIRE_RESPONSE_LEN];
     let resp = match fd {
         None => *resp,
-        Some((socket, index)) => {
-            let mut handed = lock(handed);
-            if !handed.has_room(index, Instant::now()) {
+        Some((socket, index)) => match reserve(relays, index) {
+            None => {
                 // Counted as connected when it was made: it is a refusal after all.
                 stats.connected.fetch_sub(1, Ordering::Relaxed);
                 stats.refused.fetch_add(1, Ordering::Relaxed);
                 stats.held_limited.fetch_add(1, Ordering::Relaxed);
                 Response::refused(resp.id, Status::RateLimited)
-            } else {
-                match crate::fdpass::share_socket(&socket, pid) {
-                    Ok(info) => {
-                        frame[RESPONSE_LEN..].copy_from_slice(&info);
-                        handed.keep(index, socket);
-                        *resp
-                    }
-                    Err(e) => {
-                        tracing::error!(id = resp.id, error = %e, "connector: duplicating a socket for the broker failed");
-                        Response::refused(resp.id, Status::Internal)
-                    }
-                }
             }
-        }
+            Some(slot) => match start_relay(socket, slot, peer, relays, drain_within) {
+                Ok(value) => {
+                    frame[RESPONSE_LEN..].copy_from_slice(&value.to_be_bytes());
+                    *resp
+                }
+                Err(e) => {
+                    tracing::error!(id = resp.id, error = %e, "connector: relaying a connection for the broker failed");
+                    Response::refused(resp.id, Status::Internal)
+                }
+            },
+        },
     };
     frame[..RESPONSE_LEN].copy_from_slice(&resp.encode());
     frame
+}
+
+/// Windows: a place for one more relay to endpoint `index` (the lock is released before the relay
+/// is set up, which takes it again to start it).
+#[cfg(windows)]
+fn reserve(relays: &Mutex<Relays>, index: usize) -> Option<super::relay::Slot> {
+    lock(relays).reserve(index)
+}
+
+/// Windows: starts relaying `socket` (in its endpoint's `slot`) over a new pipe pair, and puts the
+/// pipe's client end into `peer`'s process: the value of that handle there. The miner keeps the
+/// socket and the server end; its own copy of the client end is closed, so the broker's is the only
+/// one. Everything that can fail is done before the handle is put into the broker's process.
+#[cfg(windows)]
+fn start_relay(
+    socket: OwnedFd,
+    slot: super::relay::Slot,
+    peer: &BrokerPeer,
+    relays: &Mutex<Relays>,
+    drain_within: Duration,
+) -> io::Result<u64> {
+    use std::os::windows::io::AsHandle;
+    let (server, client) = crate::winpipe::pair()?;
+    let server = crate::winpipe::Pipe::from_handle(server)?;
+    let tcp = std::net::TcpStream::from(socket);
+    tcp.set_nonblocking(true)?;
+    // The broker's requests leave as it writes them, as they would from a socket of its own.
+    tcp.set_nodelay(true)?;
+    let tcp = tokio::net::TcpStream::from_std(tcp)?;
+    let value = crate::fdpass::duplicate_into(peer, client.as_handle())?;
+    drop(client);
+    lock(relays).start(relay(tcp, server, drain_within, slot));
+    Ok(value)
 }
 
 /// Writes one response frame, with `fd` attached to its first byte.

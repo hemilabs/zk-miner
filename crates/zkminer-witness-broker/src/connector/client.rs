@@ -1,5 +1,6 @@
 //! The broker's side of the connector (see the module doc of [`crate::connector`]): asks for a
-//! connection to an endpoint by index and receives the connected socket.
+//! connection to an endpoint by index and receives the connected socket (on Windows, the pipe the
+//! miner relays the connection over).
 //!
 //! The client keeps the connector's in-flight bound itself: at most [`MAX_INFLIGHT`] requests are
 //! outstanding, and a request's slot is released only when its answer arrives (also when the
@@ -23,16 +24,23 @@ use crate::egress::Role;
 #[cfg(unix)]
 use crate::fdpass::{recvmsg_once, retry_eintr, sendmsg_once};
 
-/// What a connected answer carries: the fd (Linux); the socket made from the answer's protocol
-/// info (Windows).
+/// What a connected answer carries: the fd (Linux); the broker's end of the pipe the miner relays
+/// the connection over (Windows).
 #[cfg(unix)]
 type Attached = OwnedFd;
 #[cfg(windows)]
-type Attached = std::net::TcpStream;
+type Attached = crate::winpipe::Pipe;
 #[cfg(unix)]
 type Sock = tokio::net::UnixStream;
 #[cfg(windows)]
 type Sock = crate::winpipe::Pipe;
+
+/// A connection from the connector: the connected socket (Linux); the pipe the miner relays the
+/// connection over, which the broker cannot connect anywhere (Windows: `connector::relay`).
+#[cfg(unix)]
+pub type Connection = std::net::TcpStream;
+#[cfg(windows)]
+pub type Connection = super::relay::RelayedStream;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -144,14 +152,14 @@ impl ConnectorClient {
     }
 
     /// A connection to endpoint `endpoint` (its index in the configuration), which this broker
-    /// knows as a `role` on `port`: the connected socket and its peer, as the connector reported
-    /// it. The caller checks the peer itself.
+    /// knows as a `role` on `port`: the connection and its peer, as the connector reported it. The
+    /// caller checks the peer itself.
     pub async fn connect(
         &self,
         endpoint: u32,
         role: Role,
         port: u16,
-    ) -> Result<(std::net::TcpStream, SocketAddr), ConnectError> {
+    ) -> Result<(Connection, SocketAddr), ConnectError> {
         if self.is_closed() {
             return Err(ConnectError::Closed);
         }
@@ -194,9 +202,11 @@ impl ConnectorClient {
                 }
                 Ok((std::net::TcpStream::from(fd), peer))
             }
-            // Made from protocol info that names a TCP stream socket (checked by the reader).
+            // The pipe end the miner put into this process (checked by the reader).
             #[cfg(windows)]
-            (Status::Connected, Some(stream), Some(peer)) => Ok((stream, peer)),
+            (Status::Connected, Some(pipe), Some(peer)) => {
+                Ok((super::relay::RelayedStream::new(pipe), peer))
+            }
             (Status::Connected, _, _) => {
                 Err(ConnectError::Protocol("connected without a socket".into()))
             }
@@ -279,10 +289,13 @@ async fn read_loop(sock: Arc<Sock>, pending: PendingMap, closed: Arc<AtomicBool>
     lock(&pending).clear();
 }
 
-/// Windows: one answer frame, [`super::WIRE_RESPONSE_LEN`] bytes: the response, then the protocol
-/// info of the handed socket (all zero unless connected; see [`super::Response`]).
+/// Windows: one answer frame, [`super::WIRE_RESPONSE_LEN`] bytes: the response, then the value of
+/// this process's end of the pipe the connection is relayed over (zero unless connected; see
+/// [`super::Response`]), which the miner duplicated into this process and which is owned here from
+/// now on.
 #[cfg(windows)]
 async fn read_response(sock: &Sock) -> io::Result<Option<(Response, Option<Attached>)>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
     let mut buf = [0u8; super::WIRE_RESPONSE_LEN];
     let mut off = 0;
     while off < buf.len() {
@@ -293,26 +306,29 @@ async fn read_response(sock: &Sock) -> io::Result<Option<(Response, Option<Attac
         }
     }
     let head: &[u8; RESPONSE_LEN] = buf[..RESPONSE_LEN].try_into().expect("RESPONSE_LEN bytes");
-    let info: &[u8; crate::fdpass::PROTOCOL_INFO_LEN] =
-        buf[RESPONSE_LEN..].try_into().expect("protocol info bytes");
+    let value = u64::from_be_bytes(buf[RESPONSE_LEN..].try_into().expect("a handle value"));
     let resp = Response::decode(head)
         .map_err(|Malformed(m)| io::Error::new(io::ErrorKind::InvalidData, m))?;
-    let attached = info.iter().any(|&b| b != 0);
-    if attached != (resp.status == Status::Connected) {
+    if (value != 0) != (resp.status == Status::Connected) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "a socket exactly when connected",
+            "a pipe exactly when connected",
         ));
     }
-    if !attached {
+    if value == 0 {
         return Ok(Some((resp, None)));
     }
-    // A socket that cannot be made (or is not a TCP stream socket) fails this request only:
-    // "connected without a socket".
-    match crate::fdpass::socket_from_protocol_info(info) {
-        Ok(stream) => Ok(Some((resp, Some(stream)))),
+    let raw = usize::try_from(value)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a handle value out of range"))?
+        as RawHandle;
+    // SAFETY: the value names the pipe end the miner (trusted: the connector is its code)
+    // duplicated into this process for this answer alone; nothing else here owns it.
+    let owned = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // One that cannot be used fails this request only: "connected without a socket".
+    match crate::winpipe::Pipe::from_handle(owned) {
+        Ok(pipe) => Ok(Some((resp, Some(pipe)))),
         Err(e) => {
-            tracing::warn!(id = resp.id, error = %e, "connector: the handed socket could not be made");
+            tracing::warn!(id = resp.id, error = %e, "connector: the relayed connection's pipe could not be used");
             Ok(Some((resp, None)))
         }
     }
