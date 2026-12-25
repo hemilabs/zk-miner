@@ -928,10 +928,11 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         // Execution failure is NOT proof failure: the guest may simply panic
                         // on this input, which is a property of the job, not of this worker.
                         // Report InvalidInput so the dispatcher does not kill and respawn a
-                        // perfectly healthy worker over a bad job.
+                        // perfectly healthy worker over a bad job. Unless the host refused the
+                        // memory guard its thread: then nothing ran, and it is the host's.
                         let resp = WorkerResponse::Error {
                             request_id,
-                            kind: ErrorKind::InvalidInput,
+                            kind: kind_unless_host(&e, ErrorKind::InvalidInput),
                             message: msg,
                         };
                         write_message(&mut stdout, &resp)?;
@@ -993,6 +994,8 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     with_rss_self_guard(execute_max_rss_bytes(), || {
                         pq::rewrap(&succinct, pow_start, grinder)
                     })
+                    .map_err(anyhow::Error::new)
+                    .and_then(|done| done)
                 }));
                 let resp = match outcome {
                     Ok(Ok(done)) => {
@@ -1015,7 +1018,7 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         kind: if e.downcast_ref::<pq::BadSuccinct>().is_some() {
                             ErrorKind::InvalidInput
                         } else {
-                            ErrorKind::ProofFailed
+                            kind_unless_host(&e, ErrorKind::ProofFailed)
                         },
                         message: zkminer_prover_protocol::bounded_error_message(format_args!(
                             "{e:#}"
@@ -1133,22 +1136,29 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                     }))
                 });
                 let resp = match outcome {
-                    Ok(Ok(program_id)) => WorkerResponse::ProgramIdResult {
+                    Err(guard) => WorkerResponse::Error {
                         request_id,
-                        program_id,
-                        duration_secs: started.elapsed().as_secs_f64(),
+                        kind: ErrorKind::ResourceExhausted,
+                        message: guard.to_string(),
                     },
-                    Ok(Err(e)) => WorkerResponse::Error {
-                        request_id,
-                        kind: ErrorKind::InvalidInput,
-                        message: zkminer_prover_protocol::bounded_error_message(format_args!(
-                            "{e:#}"
-                        )),
-                    },
-                    Err(_) => WorkerResponse::Error {
-                        request_id,
-                        kind: ErrorKind::InvalidInput,
-                        message: "deriving the image id panicked on this ELF".to_string(),
+                    Ok(outcome) => match outcome {
+                        Ok(Ok(program_id)) => WorkerResponse::ProgramIdResult {
+                            request_id,
+                            program_id,
+                            duration_secs: started.elapsed().as_secs_f64(),
+                        },
+                        Ok(Err(e)) => WorkerResponse::Error {
+                            request_id,
+                            kind: ErrorKind::InvalidInput,
+                            message: zkminer_prover_protocol::bounded_error_message(format_args!(
+                                "{e:#}"
+                            )),
+                        },
+                        Err(_) => WorkerResponse::Error {
+                            request_id,
+                            kind: ErrorKind::InvalidInput,
+                            message: "deriving the image id panicked on this ELF".to_string(),
+                        },
                     },
                 };
                 write_message(&mut stdout, &resp)?;
@@ -1744,12 +1754,46 @@ fn self_execute_bytes(start: Option<u64>) -> Option<u64> {
     }
 }
 
+/// The memory guard's thread could not be started (`with_rss_self_guard`): the host refused a
+/// thread, as Windows does at its commit limit while small allocations still succeed. Nothing of
+/// the request ran, and it says nothing of the program: answered as the host's
+/// (`ErrorKind::ResourceExhausted`), never as a malformed or hostile ELF.
+#[derive(Debug)]
+struct GuardUnavailable(std::io::Error);
+
+impl std::fmt::Display for GuardUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this host refused the worker a thread for its memory guard ({}): out of commit or \
+             threads, not the program's fault",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for GuardUnavailable {}
+
+/// The answer's kind for a failed request `e`: the host's when its memory guard could not start
+/// (`GuardUnavailable`), else `otherwise`.
+fn kind_unless_host(e: &anyhow::Error, otherwise: ErrorKind) -> ErrorKind {
+    if e.downcast_ref::<GuardUnavailable>().is_some() {
+        ErrorKind::ResourceExhausted
+    } else {
+        otherwise
+    }
+}
+
 /// Run `f` while a background thread watches this process's resident set; if it crosses
 /// `limit_bytes`, abort the worker to contain the in-process execute balloon (finding H4). Returns
-/// `f`'s result on the normal path. `limit_bytes == None` → no guard.
-fn with_rss_self_guard<T>(limit_bytes: Option<u64>, f: impl FnOnce() -> T) -> T {
+/// `f`'s result on the normal path. `limit_bytes == None` → no guard. A guard thread the host
+/// refuses is `GuardUnavailable`, and `f` does not run: unguarded, it could take the host down.
+fn with_rss_self_guard<T>(
+    limit_bytes: Option<u64>,
+    f: impl FnOnce() -> T,
+) -> Result<T, GuardUnavailable> {
     let Some(limit) = limit_bytes else {
-        return f();
+        return Ok(f());
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -1761,7 +1805,12 @@ fn with_rss_self_guard<T>(limit_bytes: Option<u64>, f: impl FnOnce() -> T) -> T 
     let start = None;
     let handle = {
         let stop = stop.clone();
-        std::thread::spawn(move || {
+        let spawned = if guard_spawn_refused_for_test() {
+            Err(std::io::Error::other("refused for a test"))
+        } else {
+            std::thread::Builder::new()
+                .name("rss-guard".into())
+                .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 if let Some(rss) = self_execute_bytes(start) {
                     if rss > limit {
@@ -1778,7 +1827,9 @@ fn with_rss_self_guard<T>(limit_bytes: Option<u64>, f: impl FnOnce() -> T) -> T 
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-        })
+                })
+        };
+        spawned.map_err(GuardUnavailable)?
     };
     // Stop + join via Drop so a PANIC out of `f` (the executor is `catch_unwind`-wrapped at the call
     // site) still tears the guard thread down, rather than leaking one looping thread per panicking
@@ -1804,7 +1855,24 @@ fn with_rss_self_guard<T>(limit_bytes: Option<u64>, f: impl FnOnce() -> T) -> T 
     if let Some(h) = guard.handle.take() {
         let _ = h.join();
     }
-    out
+    Ok(out)
+}
+
+/// Tests: make the next guard threads on this thread fail to start (`with_rss_self_guard`).
+#[cfg(test)]
+thread_local! {
+    static REFUSE_GUARD_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn guard_spawn_refused_for_test() -> bool {
+    #[cfg(test)]
+    {
+        REFUSE_GUARD_SPAWN.with(|r| r.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// The seed for the guest's `sys_rand` on one (program, input): the public rule
@@ -2082,7 +2150,7 @@ fn run_execute(
     // the execute's own guard below would start; nothing else bounds it on Windows or macOS.
     let image_id = with_rss_self_guard(execute_max_rss_bytes(), || {
         verify_program_id(elf, program_id)
-    })?;
+    })??;
     let started = Instant::now();
 
     let mut env_builder = job_env_builder(input_data, sys_rand_seed(&image_id, input_data));
@@ -2104,7 +2172,7 @@ fn run_execute(
     let session = with_rss_self_guard(execute_max_rss_bytes(), || {
         // The in-process executor, never one chosen by RISC0_EXECUTOR (an external r0vm).
         risc0_zkvm::local_executor().execute(env, elf)
-    })
+    })?
     // Bounded (`bounded_error_message`): the executor quotes a syscall name the guest chose whole.
     .map_err(|e| {
         anyhow::anyhow!(
@@ -4825,6 +4893,28 @@ mod storage_tests {
             WorkerResponse::Error { kind, message, .. } => (kind, message),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A memory guard whose thread the host refuses runs nothing and is the host's failure, not
+    /// the program's (`GuardUnavailable`): an execute so refused answers `ResourceExhausted`.
+    #[test]
+    fn a_refused_guard_thread_is_the_hosts_not_the_programs() {
+        super::REFUSE_GUARD_SPAWN.with(|r| r.set(true));
+        let ran = std::cell::Cell::new(false);
+        let out = super::with_rss_self_guard(Some(1 << 40), || ran.set(true));
+        super::REFUSE_GUARD_SPAWN.with(|r| r.set(false));
+        let refused = anyhow::Error::new(out.expect_err("refused"));
+        assert!(!ran.get(), "an unguarded execute ran");
+        assert!(matches!(
+            super::kind_unless_host(&refused, ErrorKind::InvalidInput),
+            ErrorKind::ResourceExhausted
+        ));
+        assert!(matches!(
+            super::kind_unless_host(&anyhow::anyhow!("guest panicked"), ErrorKind::InvalidInput),
+            ErrorKind::InvalidInput
+        ));
+        // Guarded, it runs.
+        assert_eq!(super::with_rss_self_guard(Some(1 << 40), || 7).unwrap(), 7);
     }
 
     /// A failed proof's message is sent at most `MAX_ERROR_MESSAGE_BYTES` long, its start and end

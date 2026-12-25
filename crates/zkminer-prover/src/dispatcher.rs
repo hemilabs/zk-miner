@@ -12113,7 +12113,45 @@ impl WorkerPool {
             } => Err(anyhow::Error::new(
                 zkminer_prover_protocol::types::ProgramIdRefused { message },
             )),
-            WorkerResponse::Error { message, .. } => {
+            WorkerResponse::Error { kind, message, .. } => {
+                // Windows: a worker that says the host refused it a resource (its memory guard's
+                // thread, at the commit limit) is the host's only by the miner's own reading: free
+                // commit at the low-water mark while the measurement ran, its job never past what
+                // it held at the start plus its charge (`memory::measure_answer_is_the_hosts`).
+                // Then it is struck with the verdict that ends, as such a death is; the worker's
+                // word alone changes nothing.
+                #[cfg(windows)]
+                if let Some((held_at_start, low_water)) = &low_water {
+                    low_water.sample();
+                    if matches!(
+                        kind,
+                        zkminer_prover_protocol::types::ErrorKind::ResourceExhausted
+                    ) && crate::memory::measure_answer_is_the_hosts(
+                        low_water.lowest(),
+                        *held_at_start,
+                        low_water.tree_peak(),
+                        low_water.tree_complete(),
+                        measure_commit,
+                    ) {
+                        tracing::warn!(
+                            "measure worker {key} could not run its measurement while the host was \
+                             out of commit (least free {} MiB): the host's shortage, not the job's",
+                            low_water.lowest().unwrap_or(0) >> 20
+                        );
+                        return Err(anyhow::Error::new(
+                            zkminer_prover_protocol::types::HostMemoryShortage {
+                                kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
+                                attempted: true,
+                                slot_key: key.to_string(),
+                                needed: measure_commit,
+                                reserved: self.reserved_host_memory(),
+                                available: crate::memory::mem_available_bytes().unwrap_or(0),
+                            },
+                        ));
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = kind;
                 anyhow::bail!("program id derivation failed: {message}")
             }
             other => anyhow::bail!("unexpected response to ProgramId: {}", other.describe()),

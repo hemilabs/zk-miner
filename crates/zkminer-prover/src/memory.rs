@@ -3562,6 +3562,29 @@ mod tests {
             );
             l
         };
+/// Windows: did a measurement whose worker ANSWERED that the host refused it a resource (a thread
+/// at the commit limit) fail for the host's state? Only if free commit was at the low-water mark
+/// while it ran (`lowest`, `HOST_SHORT_LOW_WATER_BYTES`: at the limit a thread is refused while
+/// small allocations still succeed, so no fall need precede it) and its job, read whole, never held
+/// more than at the start (`held_at_start`) plus its `charge`: as
+/// [`measure_death_is_the_hosts`], the miner's reading decides, not the worker's word.
+pub fn measure_answer_is_the_hosts(
+    lowest: Option<u64>,
+    held_at_start: Option<CommitHeld>,
+    job_peak: Option<u64>,
+    job_complete: bool,
+    charge: u64,
+) -> bool {
+    let Some(held) = held_at_start.filter(|h| h.complete) else {
+        return false;
+    };
+    let Some(peak) = job_peak.filter(|_| job_complete) else {
+        return false;
+    };
+    peak <= held.commit().saturating_add(charge)
+        && lowest.is_some_and(|l| l <= HOST_SHORT_LOW_WATER_BYTES)
+}
+
         let names: [&[u8]; 5] = [
             b"zkminer-prove",
             b"\xff",
