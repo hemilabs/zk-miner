@@ -1501,8 +1501,14 @@ Worth knowing:
   Low-integrity process of this one, could replace, or one below such a directory, a link others
   can re-point or a Low label (`PAGE: CONFIG-REPLACEABLE`, naming the file and the command that
   mends it): whoever can replace the configuration chooses the RPC endpoint and the programs the
-  miner runs. Locks it holds stay in the journal for the next start: mend it and start again
-  before their deadlines. NSSM grants the account "Log on as a service". Its home is `C:\Users\zkminer`, so the
+  miner runs. With locks in the journal it does not end there: as with any refused config, it
+  drives them and claims nothing until it is mended and started again. It does so on the last
+  config that started (`~/.zkminer/last-good-config.toml`) where the configuration file itself is
+  the one refused and that copy passes the check, otherwise on the configuration as read at that
+  start with its fee ceiling and gas price held to the built-in 4 gwei; and it signs only with a
+  key from the environment, a key file that passes, or the key the locks belong to (otherwise it
+  ends the start, and the locks wait for one that can drive them). NSSM grants the account "Log on
+  as a service". Its home is `C:\Users\zkminer`, so the
   miner keeps its `.zkminer` there; run `zkminer` commands for it as that account (`runas
   /user:zkminer cmd`, then `zkminer init`, `zkminer doctor`, `zkminer stop`). Give it its key in
   a key file (`key_source = "file"`), never in its environment: NSSM keeps `AppEnvironmentExtra`

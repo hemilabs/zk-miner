@@ -5549,6 +5549,128 @@ mod config_replace_tests {
             "{why}"
         );
     }
+
+    /// With locks on record a replaceable configuration does not end the start: it goes on
+    /// held-locks-only, on the last config that started where its own file is the one refused and
+    /// one is kept, else on itself with its fees held to the built-in ceiling; never with a key that
+    /// cannot be trusted to be the locks'. With nothing on record it ends the start.
+    #[test]
+    fn a_replaceable_configuration_with_locks_runs_held_locks_only() {
+        let refusal =
+            || "refusing to start with the configuration file C:\\zk\\config.toml".to_string();
+        let held = start_config::LocksOnRecord {
+            count: 2,
+            unknown: false,
+            cutoffs: vec![1_900_000_000],
+        };
+        let mut planted = ZkMinerConfig::default();
+        planted.chain.fee_ceiling_gwei = Some(10_000.0);
+        planted.chain.rpc_url = "https://planted.example".to_string();
+        let mut kept = ZkMinerConfig::default();
+        kept.chain.rpc_url = "https://kept.example".to_string();
+        let no_last = || -> Result<ZkMinerConfig> { anyhow::bail!("none kept") };
+        let trusted = |_: &ZkMinerConfig| true;
+        // Nothing on record: the start ends, with the refusal.
+        let none = start_config::LocksOnRecord::default();
+        let ended =
+            replaceable_config_held(refusal(), planted.clone(), &none, true, no_last, trusted);
+        assert_eq!(ended.unwrap_err(), refusal());
+        // Its own file refused, the last config that started kept: that one, as it is.
+        let (config, page) = replaceable_config_held(
+            refusal(),
+            planted.clone(),
+            &held,
+            true,
+            || Ok(kept.clone()),
+            trusted,
+        )
+        .unwrap();
+        assert_eq!(config.chain.rpc_url, "https://kept.example");
+        assert!(
+            page.starts_with("PAGE: CONFIG-REPLACEABLE — refusing to start")
+                && page
+                    .contains("With 2 lock(s) on record this run drives them and claims nothing")
+                && page.contains("the last config that started"),
+            "{page}"
+        );
+        // None kept: this one, its fees held to the built-in ceiling.
+        let (config, page) =
+            replaceable_config_held(refusal(), planted.clone(), &held, true, no_last, trusted)
+                .unwrap();
+        assert_eq!(config.chain.rpc_url, "https://planted.example");
+        assert_eq!(
+            config.chain.fee_ceiling_gwei,
+            Some(zkminer_chain::client::DEFAULT_FEE_CEILING_GWEI)
+        );
+        assert!(
+            page.contains("its fee ceiling held to the built-in one"),
+            "{page}"
+        );
+        // Only the key file refused: the configuration's own file is fine, the last one not used.
+        let (config, _) = replaceable_config_held(
+            refusal(),
+            planted.clone(),
+            &held,
+            false,
+            || Ok(kept.clone()),
+            trusted,
+        )
+        .unwrap();
+        assert_eq!(config.chain.rpc_url, "https://planted.example");
+        // A key that cannot be trusted to be the locks': the start ends, saying so.
+        let text =
+            replaceable_config_held(refusal(), planted.clone(), &held, true, no_last, |_| false)
+                .unwrap_err();
+        assert!(
+            text.starts_with(&refusal()) && text.contains("signs nothing"),
+            "{text}"
+        );
+        // An unreadable journal counts as locks on record.
+        let unknown = start_config::LocksOnRecord {
+            unknown: true,
+            ..Default::default()
+        };
+        let (_, page) =
+            replaceable_config_held(refusal(), planted, &unknown, true, no_last, trusted).unwrap();
+        assert!(page.contains("a job journal that cannot be read"), "{page}");
+    }
+
+    /// The key: from the environment it may sign; a key file that is not there, not.
+    #[test]
+    fn a_held_key_is_used_only_when_it_can_be_trusted() {
+        let env = ZkMinerConfig::default();
+        assert_eq!(env.wallet.key_source, "env");
+        assert!(held_key_usable(&env, None));
+        let mut missing = ZkMinerConfig::default();
+        missing.wallet.key_source = "file".to_string();
+        missing.wallet.key_file_path = Some(r"C:\zkminer-no-such-dir\key".to_string());
+        assert!(!held_key_usable(&missing, None));
+        assert!(!held_key_usable(
+            &missing,
+            Some(alloy::primitives::Address::repeat_byte(7))
+        ));
+    }
+
+    /// A configuration that could have been replaced pays no more than the miner's own default
+    /// ceiling; a lower setting is kept.
+    #[test]
+    fn an_untrusted_configuration_cannot_raise_the_fees() {
+        let ceiling = zkminer_chain::client::DEFAULT_FEE_CEILING_GWEI;
+        let mut chain = ZkMinerConfig::default().chain;
+        chain.fee_ceiling_gwei = Some(10_000.0);
+        chain.gas_price_gwei = Some(500.0);
+        cap_untrusted_fees(&mut chain);
+        assert_eq!(chain.fee_ceiling_gwei, Some(ceiling));
+        assert_eq!(chain.gas_price_gwei, Some(ceiling));
+        chain.fee_ceiling_gwei = Some(1.0);
+        chain.gas_price_gwei = None;
+        cap_untrusted_fees(&mut chain);
+        assert_eq!(chain.fee_ceiling_gwei, Some(1.0));
+        assert_eq!(chain.gas_price_gwei, None);
+        chain.fee_ceiling_gwei = None;
+        cap_untrusted_fees(&mut chain);
+        assert_eq!(chain.fee_ceiling_gwei, Some(ceiling));
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -5677,6 +5799,128 @@ pub(crate) fn take_key_env(config: &ZkMinerConfig) {
     }
 }
 
+/// Windows: why the configuration file at `path` itself could be replaced (the rule
+/// [`config_replace_refusal`] holds it to), or `None`; a file that is not there is not.
+#[cfg(windows)]
+fn config_file_replaceable(path: &Path) -> Option<String> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    match zkminer_prover_protocol::trust::refusal(path) {
+        Ok(found) => found.map(|refusal| refusal.to_string()),
+        Err(why) => Some(why),
+    }
+}
+
+/// Windows: what a start whose configuration or key file could be replaced (`refusal`,
+/// [`config_replace_refusal`]) goes on with when `locks` are on record: held-locks-only, as a
+/// refused config does (`start_config`: it drives them and claims nothing), on the configuration
+/// returned, with the `CONFIG-REPLACEABLE` page. `Err(text)`: the start ends. What of a
+/// configuration that could have been replaced is trusted:
+/// - where its own file is the one refused (`config_file_refused`) and the last configuration
+///   that started is kept and passes the rule itself (`last_good`: a copy in `~/.zkminer`, only
+///   ever saved by a start whose configuration passed), that one, and nothing of the refused file;
+/// - otherwise this configuration as this start read and checked it (nothing more is read from
+///   its file during the run but `[witness] enabled`, which can only switch serving off), with its
+///   fee ceiling and gas price held to the built-in ceiling ([`cap_untrusted_fees`]), so a planted
+///   file cannot raise what its transactions pay; its endpoint is used as it is (one that lies or
+///   withholds costs no more than ending the start would);
+/// - its key only where `key_usable` ([`held_key_usable`]: from the environment, a key file the
+///   rule passes, or the key the journal's locks belong to; a key of another address than theirs
+///   is refused later anyway, as KEY-CHANGED);
+/// - the workers it names only as every worker is: through the trust rule.
+#[cfg(windows)]
+fn replaceable_config_held(
+    refusal: String,
+    config: ZkMinerConfig,
+    locks: &start_config::LocksOnRecord,
+    config_file_refused: bool,
+    last_good: impl FnOnce() -> Result<ZkMinerConfig>,
+    key_usable: impl Fn(&ZkMinerConfig) -> bool,
+) -> std::result::Result<(ZkMinerConfig, String), String> {
+    if !locks.any() {
+        return Err(refusal);
+    }
+    let held = if locks.unknown {
+        "a job journal that cannot be read (its locks are unknown)".to_string()
+    } else {
+        format!("{} lock(s) on record", locks.count)
+    };
+    let (mut config, on) = match config_file_refused.then(last_good) {
+        Some(Ok(kept)) => (
+            kept,
+            format!(
+                "the last config that started ({})",
+                start_config::last_good_path().display()
+            ),
+        ),
+        _ => (
+            config,
+            "this config as read at this start, its fee ceiling held to the built-in one"
+                .to_string(),
+        ),
+    };
+    if !key_usable(&config) {
+        return Err(format!(
+            "{refusal}\n\nWith {held}, this start does not drive them: the key file could be \
+             replaced and its key cannot be told to be the one they belong to, so it signs \
+             nothing. Mend its access and start the miner again before their cutoffs"
+        ));
+    }
+    if !on.starts_with("the last config") {
+        cap_untrusted_fees(&mut config.chain);
+    }
+    let page = format!(
+        "PAGE: CONFIG-REPLACEABLE — {refusal}. With {held} this run drives them and claims \
+         nothing, on {on}. Mend the access, then start the miner again to claim"
+    );
+    Ok((config, page))
+}
+
+/// Windows: the last configuration that started (`start_config::last_good_path`), read and checked
+/// as `run` reads its own, if it passes the rule itself ([`config_replace_refusal`]).
+#[cfg(windows)]
+fn load_trusted_last_good() -> Result<ZkMinerConfig> {
+    let path = start_config::last_good_path();
+    let config = ZkMinerConfig::load_for(Some(&path), zkminer_config::ConfigUse::Chain)?;
+    config.validate_for_chain()?;
+    if let Some(why) = config_replace_refusal(Some(&path), &config) {
+        anyhow::bail!("{why}");
+    }
+    Ok(config)
+}
+
+/// Windows: whether the key `config` names may sign for the journal's locks while the configuration
+/// or key file could have been replaced: a key from the environment (no file anyone could swap), a
+/// key file the rule passes, or a key file whose key is the address the journal's locks belong to
+/// (`prover`: only that key's holder could have made such a file).
+#[cfg(windows)]
+fn held_key_usable(config: &ZkMinerConfig, prover: Option<alloy::primitives::Address>) -> bool {
+    if config.wallet.key_source != "file" {
+        return true;
+    }
+    let Some(path) = config.wallet.key_file_path.as_deref().map(Path::new) else {
+        return false;
+    };
+    if matches!(zkminer_prover_protocol::trust::refusal(path), Ok(None)) {
+        return true;
+    }
+    let Some(owner) = prover else {
+        return false;
+    };
+    zkminer_config::wallet::load_signer(&config.wallet).is_ok_and(|key| key.address() == owner)
+}
+
+/// Windows: the fee settings of a configuration that could have been replaced: never above the
+/// built-in fee ceiling, whatever it says (a lower one is kept), so a planted configuration and a
+/// lying endpoint cannot make the run's transactions pay more than the miner would by default.
+#[cfg(windows)]
+fn cap_untrusted_fees(chain: &mut zkminer_config::config::ChainConfig) {
+    let cap = zkminer_chain::client::DEFAULT_FEE_CEILING_GWEI;
+    chain.fee_ceiling_gwei = Some(chain.fee_ceiling_gwei.unwrap_or(cap).min(cap));
+    chain.gas_price_gwei = chain.gas_price_gwei.map(|price| price.min(cap));
+}
+
 /// Windows: the witness broker's config file (`[broker] config`) and every key file it names
 /// (`broker_proc::broker_key_files`), where `config` has a `[broker]` section. A config the miner
 /// cannot read or parse yields itself only: the broker then does not start either. A key file that
@@ -5770,11 +6014,45 @@ pub async fn run(
     }
     // Windows: nothing is started or sent with a configuration or key file that someone else, or
     // a Low-integrity process of this account, could have replaced (`config_replace_refusal`).
+    // With locks on record the start goes on held-locks-only, as for a refused config
+    // (`start_config`), on what of it may be trusted (`replaceable_config_held`).
     #[cfg(windows)]
-    if let Some(why) = config_replace_refusal(config.source.as_deref(), &config) {
-        tracing::error!("PAGE: CONFIG-REPLACEABLE — {why}");
-        anyhow::bail!("{why}");
-    }
+    let (config, config_accepted) = match config_replace_refusal(config.source.as_deref(), &config)
+    {
+        None => (config, config_accepted),
+        Some(why) => {
+            let prover = JobJournal::peek_checked().ok().and_then(|j| j.prover);
+            let config_file_refused = config
+                .source
+                .as_deref()
+                .is_some_and(|path| config_file_replaceable(path).is_some());
+            let held = replaceable_config_held(
+                why,
+                config,
+                &locks,
+                config_file_refused,
+                load_trusted_last_good,
+                |config| held_key_usable(config, prover),
+            );
+            match held {
+                Err(text) => {
+                    tracing::error!(
+                        "{}",
+                        crate::logging::clean_line(&format!("PAGE: CONFIG-REPLACEABLE — {text}"))
+                    );
+                    anyhow::bail!("{text}");
+                }
+                Ok((config, page)) => {
+                    HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let page = crate::logging::clean_line(&page);
+                    tracing::error!("{page}");
+                    note_page(page);
+                    // Not kept as the last config that started (`start_config::save_last_good`).
+                    (config, false)
+                }
+            }
+        }
+    };
     // Windows, with Low-integrity workers: the key file, `.env` and the journal unreadable to them.
     #[cfg(windows)]
     protect_secrets(&config);
