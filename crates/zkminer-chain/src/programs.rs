@@ -119,6 +119,15 @@ pub fn is_log_unsafe_format(c: char) -> bool {
         | '\u{200E}' | '\u{200F}' | '\u{061C}' // LRM / RLM / ALM
         | '\u{202A}'..='\u{202E}'             // LRE / RLE / PDF / LRO / RLO
         | '\u{2066}'..='\u{2069}'             // LRI / RLI / FSI / PDI (isolates)
+        // Invisible characters (format or filler): text in them is drawn as nothing, so a name
+        // or a refused URI could hide part of itself. Kept out at the price of an emoji joined by
+        // a zero-width joiner or a variation selector showing as its parts.
+        | '\u{00AD}' | '\u{034F}' | '\u{180E}'   // soft hyphen, grapheme joiner, Mongolian VS
+        | '\u{200B}'..='\u{200D}'             // zero-width space / non-joiner / joiner
+        | '\u{2060}'..='\u{2064}'             // word joiner, invisible operators
+        | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' // variation selectors, zero-width no-break space
+        | '\u{E0000}'..='\u{E007F}'           // tag characters
+        | '\u{E0100}'..='\u{E01EF}'           // variation selectors supplement
     )
 }
 
@@ -2016,6 +2025,10 @@ mod security_tests {
         // Bidi overrides/isolates (Cf) and line/paragraph separators (Zl/Zp) stripped.
         for bad in [
             '\u{202E}', '\u{2066}', '\u{200F}', '\u{061C}', '\u{2028}', '\u{2029}',
+            // Invisible: zero-width, joiners, the BOM, the soft hyphen, variation selectors and
+            // tag characters draw as nothing.
+            '\u{200B}', '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{00AD}', '\u{FE0F}',
+            '\u{E0041}', '\u{E007F}', '\u{E0100}',
         ] {
             let input = format!("safe{bad}text");
             let out = super::sanitize_log(&input);
