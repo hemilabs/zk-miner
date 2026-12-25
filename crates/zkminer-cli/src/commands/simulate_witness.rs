@@ -710,8 +710,21 @@ impl SimHost {
             std::process::id(),
             chrono::Utc::now().timestamp_millis()
         ));
-        std::fs::create_dir_all(work.join("store"))
+        // This account's alone from birth (Windows: every folder made with a private DACL; a
+        // `--cache-dir` outside the profile would otherwise inherit what other accounts may do
+        // there): the broker configurations written below carry endpoint keys, and the store and
+        // spool are read back as the simulation's own.
+        zkminer_config::wallet::create_private_dirs(&work.join("store"))
             .with_context(|| format!("creating {}", work.display()))?;
+        // A cache that already was, or one below a root that keeps its own ACL: refused when another
+        // account may change it (it could rewrite a broker configuration or the store this run
+        // trusts, or swap this run's directory), said when another may read it.
+        #[cfg(windows)]
+        check_cache_reach(&[
+            cache.as_path(),
+            cache.join("witness-runs").as_path(),
+            work.as_path(),
+        ])?;
         let store_dir = work.join("store");
         let chain_id = config.chain.chain_id;
         let id = Store::init(
@@ -780,7 +793,7 @@ impl SimHost {
         alias: Option<&str>,
     ) -> Result<PathBuf> {
         let dir = self.work.join(name);
-        std::fs::create_dir_all(dir.join("spool"))
+        zkminer_config::wallet::create_private_dirs(&dir.join("spool"))
             .with_context(|| format!("creating {}", dir.display()))?;
         let mut text = broker_config_for(
             &broker_config.value,
@@ -1255,6 +1268,64 @@ fn halve_endpoint_rates(v: &mut toml::Value) {
             halve(m, "max_concurrency", Some(DEFAULT_MAX_CONCURRENCY));
         }
     }
+}
+
+/// What to say of the simulation directory `dir` that accounts other than this one (`own`, a SID)
+/// may change (`writers`) or read (`readers`), by name (`windows_account::tree_access`): `Err` when
+/// one may change it (it could rewrite a broker configuration this run writes, with its endpoint
+/// keys, or the store it reads back), a warning when one may only read it, nothing otherwise. The
+/// remedy quotes every argument, so it works as typed in cmd and in PowerShell.
+#[cfg(any(windows, test))]
+fn cache_reach(
+    dir: &Path,
+    own: &str,
+    writers: &[String],
+    readers: &[String],
+) -> std::result::Result<Option<String>, String> {
+    let fix = format!(
+        "pass --cache-dir a folder of this account's, or make this one its alone: `icacls \"{}\" \
+         /inheritance:r /grant:r \"*{own}:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\" \
+         \"*S-1-5-32-544:(OI)(CI)F\"` (as an administrator if this account does not own it)",
+        dir.display()
+    );
+    if !writers.is_empty() {
+        return Err(format!(
+            "simulate does not run in {}, which {} may change: it holds the broker configurations \
+             this run writes (with their endpoint keys) and the store it reads back. To go on, {fix}",
+            dir.display(),
+            writers.join(", ")
+        ));
+    }
+    if readers.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "simulate: {} may read {}, where this run writes its broker configurations (with their \
+         endpoint keys) and its witnesses; to keep them out, {fix}",
+        readers.join(", "),
+        dir.display()
+    )))
+}
+
+/// Windows: [`cache_reach`] of each of `dirs` that exists, from its ACL
+/// (`windows_account::tree_access`); one whose ACL cannot be read is refused.
+#[cfg(windows)]
+fn check_cache_reach(dirs: &[&Path]) -> Result<()> {
+    use zkminer_prover::windows_account::{principal_name, tree_access};
+    let own =
+        zkminer_config::wallet::current_user_sid().context("this account could not be read")?;
+    let names =
+        |sids: Vec<String>| -> Vec<String> { sids.iter().map(|s| principal_name(s)).collect() };
+    for dir in dirs.iter().filter(|d| d.exists()) {
+        let (writers, readers) = tree_access(dir, &own)
+            .with_context(|| format!("simulate: the ACL of {} could not be read", dir.display()))?;
+        match cache_reach(dir, &own, &names(writers), &names(readers)) {
+            Ok(None) => {}
+            Ok(Some(warning)) => tracing::warn!("{warning}"),
+            Err(why) => anyhow::bail!("{why}"),
+        }
+    }
+    Ok(())
 }
 
 /// Writes `text` to a new file only this user can read (a broker configuration may carry endpoint
@@ -2817,6 +2888,42 @@ mod tests {
     use super::*;
     use crate::commands::witness_tools::ByteRange;
     use zkminer_witness::binding::journal_fields_for_header;
+
+    /// A simulation directory another account may change is refused, one another may only read is
+    /// warned of, each with a remedy whose every argument is quoted (cmd and PowerShell), and
+    /// neither says what the miner's store check says of witness jobs and held locks.
+    #[test]
+    fn a_simulation_cache_others_may_change_is_refused() {
+        let own = "S-1-5-21-1-2-3-1001";
+        let dir = Path::new(r"E:\sim");
+        assert_eq!(cache_reach(dir, own, &[], &[]), Ok(None));
+        let au = "Authenticated Users (S-1-5-11)".to_string();
+        let why = cache_reach(
+            dir,
+            own,
+            std::slice::from_ref(&au),
+            std::slice::from_ref(&au),
+        )
+        .unwrap_err();
+        assert!(
+            why.contains("Authenticated Users")
+                && why.contains(r#"`icacls "E:\sim" /inheritance:r"#)
+                && why.contains(&format!("\"*{own}:(OI)(CI)F\"")),
+            "{why}"
+        );
+        assert!(
+            !why.contains("witness job") && !why.contains("slash"),
+            "{why}"
+        );
+        let bu = "Users (S-1-5-32-545)".to_string();
+        let warning = cache_reach(dir, own, &[], std::slice::from_ref(&bu))
+            .unwrap()
+            .unwrap();
+        assert!(
+            warning.contains("Users (S-1-5-32-545) may read"),
+            "{warning}"
+        );
+    }
 
     fn binding(
         fields: B256,
