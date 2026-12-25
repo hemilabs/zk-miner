@@ -42,7 +42,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, B256};
-use zkminer_prover::dispatcher::WorkerPool;
+use zkminer_prover::dispatcher::{MeasureCost, WorkerPool};
 use zkminer_prover_protocol::BACKEND_SP1;
 
 /// Bound on one derivation (SP1's `setup` on a measure worker's CPU: minutes for a large guest).
@@ -378,6 +378,25 @@ impl Budget {
         if self.resting.len() < MAX_ENTRIES {
             self.resting.insert(job, now + MISSED_TURN_REST);
         }
+    }
+
+    /// The witness path's set-up of `elf` takes the one set-up slot ([`take_set_up_slot`]): false
+    /// while a set-up of either path runs.
+    fn take_external(&mut self, elf: B256) -> bool {
+        if self.in_flight.is_some() {
+            return false;
+        }
+        self.in_flight = Some(elf);
+        true
+    }
+
+    /// The witness path's set-up of `elf` is over: the slot is free, and the next in line has the
+    /// turn.
+    fn release_external(&mut self, elf: B256, now: Instant) {
+        if self.in_flight == Some(elf) {
+            self.in_flight = None;
+        }
+        self.turn = self.next_in_line(now);
     }
 
     /// `program`'s registry entry names the ELF `elf` (a measurement of one of its jobs fetched
@@ -1147,6 +1166,28 @@ pub(crate) fn turn_over(job: B256) {
     binder().budget.turn_over(job, Instant::now());
 }
 
+/// The one SP1 set-up slot, for the witness path's own set-up of the ELF `elf` (`witness::runtime`,
+/// `derive_sp1_vkey`, which keeps its own budget per caller): one set-up at a time across both
+/// paths, so the other SP1 measure worker keeps measuring. `None` while a set-up runs; given back
+/// when the [`SetUpSlot`] is dropped.
+pub(crate) fn take_set_up_slot(elf: B256) -> Option<SetUpSlot> {
+    binder()
+        .budget
+        .take_external(elf)
+        .then_some(SetUpSlot { elf })
+}
+
+/// The set-up slot [`take_set_up_slot`] gave out.
+pub(crate) struct SetUpSlot {
+    elf: B256,
+}
+
+impl Drop for SetUpSlot {
+    fn drop(&mut self) {
+        binder().budget.release_external(self.elf, Instant::now());
+    }
+}
+
 /// What is known of whether an SP1 ELF is a job's program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Binding {
@@ -1168,23 +1209,25 @@ impl Binding {
     }
 }
 
-/// One derivation on an SP1 measure worker. Nothing here waits for a worker: one that is busy,
-/// has no memory or is preempted by a claimed proof is [`Derived::NotRun`], and the job stays in
-/// line.
-fn derive(pool: &WorkerPool, elf: &[u8]) -> Derived {
-    use zkminer_prover_protocol::types as t;
+/// One derivation on an SP1 measure worker, and what its request cost the measure pool beyond its
+/// own time. Nothing here waits for a worker: one that is busy, has no memory or is preempted by a
+/// claimed proof is [`Derived::NotRun`], and the job stays in line.
+fn derive(pool: &WorkerPool, elf: &[u8]) -> (Derived, MeasureCost) {
     let stopping =
         || pool.is_closing() || super::SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst);
     if stopping() {
-        return Derived::NotRun(NotRun::Stopping);
+        return (Derived::NotRun(NotRun::Stopping), MeasureCost::default());
     }
     // What the worker would refuse from the program headers before anything else is refused here:
     // sent, it ended a measure worker (one request each) and had it set up again for nothing.
     if let Some(why) = refused_from_headers(elf) {
         tracing::warn!("SP1 program set-up: the ELF is refused from its program headers: {why}");
-        return Derived::Refused;
+        return (Derived::Refused, MeasureCost::default());
     }
-    match pool.derive_program_id(BACKEND_SP1, elf, Some(DERIVE_TIMEOUT)) {
+    let _ = zkminer_prover::dispatcher::take_measure_cost();
+    let derived = pool.derive_program_id(BACKEND_SP1, elf, Some(DERIVE_TIMEOUT));
+    let cost = zkminer_prover::dispatcher::take_measure_cost();
+    let end = match derived {
         Ok(d) => {
             tracing::info!(
                 "SP1 program set-up: the ELF's verifying key was derived in {:.0}s",
@@ -1193,26 +1236,56 @@ fn derive(pool: &WorkerPool, elf: &[u8]) -> Derived {
             Derived::Vkey(B256::from(d.program_id))
         }
         Err(e) => {
+            let end = failed_derivation(&e, cost.workers_used > 0, stopping());
             let why = zkminer_chain::programs::sanitize_log(&format!("{e:#}"));
-            if e.downcast_ref::<t::ProgramIdRefused>().is_some() {
-                tracing::warn!("SP1 program set-up: SP1 refused the ELF: {why}");
-                return Derived::Refused;
+            match end {
+                Derived::Refused => {
+                    tracing::warn!("SP1 program set-up: SP1 refused the ELF: {why}")
+                }
+                Derived::Failed => tracing::warn!("SP1 program set-up failed: {why}"),
+                _ => tracing::debug!("SP1 program set-up did not run now: {why}"),
             }
-            if stopping() {
-                return Derived::NotRun(NotRun::Stopping);
-            }
-            // The derivation is a function of the bytes alone: the wall clock (over the whole
-            // bound) or a death while deriving counts against the ELF.
-            if e.downcast_ref::<t::MeasureWallClockTimeout>().is_some()
-                || e.downcast_ref::<t::MeasureWorkerDied>().is_some()
-            {
-                tracing::warn!("SP1 program set-up failed: {why}");
-                return Derived::Failed;
-            }
-            tracing::debug!("SP1 program set-up did not run now: {why}");
-            Derived::NotRun(not_run_reason(&e))
+            end
         }
+    };
+    (end, cost)
+}
+
+/// What a derivation that ended in the error `e` counts as. `reached_worker`: its request was sent
+/// to a measure worker, which read the ELF.
+///
+/// SP1's refusal of the bytes is the ELF's verdict at once. A death or the wall clock, and any
+/// other answer from a worker the ELF was sent to (an error of another kind than SP1's refusal, an
+/// answer to something it was not asked), count against the ELF as failures: the derivation is a
+/// function of the bytes alone, and a worker the ELF took over can answer anything. Counted as
+/// not run, a worker an ELF took over could have it set up again, on a fresh worker, every 20 s.
+/// What never reached a worker (none free, no memory, the worker gone before the request), a
+/// claimed proof that took the memory, and the miner stopping are this host's: not run.
+pub(crate) fn failed_derivation(
+    e: &anyhow::Error,
+    reached_worker: bool,
+    stopping: bool,
+) -> Derived {
+    use zkminer_prover_protocol::types as t;
+    if e.downcast_ref::<t::ProgramIdRefused>().is_some() {
+        return Derived::Refused;
     }
+    if stopping {
+        return Derived::NotRun(NotRun::Stopping);
+    }
+    if e.downcast_ref::<t::MeasureWallClockTimeout>().is_some()
+        || e.downcast_ref::<t::MeasureWorkerDied>().is_some()
+    {
+        return Derived::Failed;
+    }
+    let hosts = e.downcast_ref::<t::MeasurePreempted>().is_some()
+        || e.downcast_ref::<t::HostMemoryShortage>().is_some()
+        || e.downcast_ref::<t::MeasureSlotsBusy>().is_some()
+        || e.downcast_ref::<t::MeasureWorkerGone>().is_some();
+    if reached_worker && !hosts {
+        return Derived::Failed;
+    }
+    Derived::NotRun(not_run_reason(e))
 }
 
 /// The most an SP1 ELF's loadable segments may span in memory: the SP1 worker's limit
@@ -1356,12 +1429,9 @@ pub(crate) async fn bind(
             elf: elf_keccak,
             end: Derived::NotRun(NotRun::Busy),
         };
-        let _ = zkminer_prover::dispatcher::take_measure_cost();
-        admitted.end = derive(pool, &elf);
-        (
-            admitted.end,
-            zkminer_prover::dispatcher::take_measure_cost(),
-        )
+        let (end, cost) = derive(pool, &elf);
+        admitted.end = end;
+        (end, cost)
     })
     .await
     .unwrap_or((Derived::NotRun(NotRun::Busy), Default::default()));
@@ -1870,6 +1940,72 @@ mod tests {
             again.standing(B256::repeat_byte(0xE0), who(3), now),
             Standing::Refused { why, .. } if why == SUBMITTER_VERDICT
         ));
+    }
+
+    /// The witness path's set-ups take the same one slot: while one runs, no inline set-up starts
+    /// and nobody is given the turn; when it ends, the next in line has it.
+    #[test]
+    fn one_set_up_runs_at_a_time_across_the_inline_and_the_witness_paths() {
+        let now = Instant::now();
+        let mut g = Budget::default();
+        let line = [waiting(1)];
+        assert!(g.take_external(elf(0x77)));
+        assert!(!g.take_external(elf(0x78)), "one at a time");
+        assert_eq!(pass(&mut g, &line, now), None);
+        assert!(in_line(g.admit(turn(1), who(1), elf(1), now)));
+        g.release_external(elf(0x77), now);
+        assert_eq!(g.turn, Some(line[0].job), "handed on as it ends");
+        g.admit(turn(1), who(1), elf(1), now).unwrap();
+        // And an inline set-up keeps the witness path's out.
+        assert!(!g.take_external(elf(0x77)));
+        g.finish(who(1), elf(1), Derived::Vkey(B256::ZERO), now);
+        assert!(g.take_external(elf(0x77)));
+    }
+
+    /// A worker the ELF was sent to that answers anything but a key or SP1's refusal counts
+    /// against the ELF: counted as "did not run", a worker the ELF took over had it set up again,
+    /// on a fresh worker, every 20 s. What never reached a worker, and a claimed proof that took
+    /// the memory, are this host's.
+    #[test]
+    fn an_odd_answer_from_a_worker_the_elf_reached_counts_against_the_elf() {
+        use zkminer_prover_protocol::types as t;
+        let odd = || anyhow::anyhow!("program id derivation failed: no such thing");
+        assert_eq!(failed_derivation(&odd(), true, false), Derived::Failed);
+        assert_eq!(
+            failed_derivation(&odd(), false, false),
+            Derived::NotRun(NotRun::Busy)
+        );
+        let preempted = || {
+            anyhow::Error::new(t::MeasurePreempted {
+                slot_key: "sp1:measure:0".into(),
+            })
+        };
+        assert_eq!(
+            failed_derivation(&preempted(), true, false),
+            Derived::NotRun(NotRun::Preempted)
+        );
+        let busy = anyhow::Error::new(t::MeasureSlotsBusy {
+            backend: "sp1".into(),
+            slots: 2,
+        });
+        assert_eq!(
+            failed_derivation(&busy, false, false),
+            Derived::NotRun(NotRun::Busy)
+        );
+        let died = anyhow::Error::new(t::MeasureWorkerDied {
+            slot_key: "sp1:measure:0".into(),
+            message: "gone".into(),
+        });
+        assert_eq!(failed_derivation(&died, true, false), Derived::Failed);
+        let refused = anyhow::Error::new(t::ProgramIdRefused {
+            message: "not an ELF".into(),
+        });
+        assert_eq!(failed_derivation(&refused, true, false), Derived::Refused);
+        // The miner stopping ends it on its own account.
+        assert_eq!(
+            failed_derivation(&odd(), true, true),
+            Derived::NotRun(NotRun::Stopping)
+        );
     }
 
     /// A little-endian ELF64 header with one program header at 0x40 of type `p_type` and

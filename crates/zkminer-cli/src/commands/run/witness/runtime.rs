@@ -3074,6 +3074,12 @@ impl WitnessRuntime {
             .filter(|p| p.measure_worker_count(backend).is_some_and(|n| n > 0))
             .ok_or_else(|| busy("no SP1 measure worker derives the ELF's vkey"))?;
         lock(&self.sp1_vkeys).admit(caller, hash, Instant::now())?;
+        // One SP1 set-up at a time, the inline path's included: two at once held both SP1 measure
+        // workers, for up to their bound each.
+        let Some(slot) = super::super::sp1_bind::take_set_up_slot(hash) else {
+            lock(&self.sp1_vkeys).finish(caller, hash, Sp1VkeyEnd::NotRun, Instant::now());
+            return Err(busy("another SP1 program is being set up"));
+        };
         // Everything after the admission runs on the blocking thread, its end recorded there: a
         // pipeline that drops this future (an abort) leaves a derivation running, which must keep
         // its place until it is over.
@@ -3083,6 +3089,8 @@ impl WitnessRuntime {
             token.clone(),
         );
         blocking(move || {
+            let _slot = slot;
+            let _ = zkminer_prover::dispatcher::take_measure_cost();
             let end = |e: Sp1VkeyEnd| lock(&budget).finish(caller, hash, e, Instant::now());
             let deadline = Instant::now() + SP1_VKEY_TIMEOUT;
             let e = loop {
@@ -3113,22 +3121,21 @@ impl WitnessRuntime {
                 }
             };
             tracing::warn!("witness: deriving an SP1 ELF's vkey failed: {e:#}");
-            if e.downcast_ref::<t::ProgramIdRefused>().is_some() {
-                end(Sp1VkeyEnd::Answered);
-                return Err((
-                    SkipReason::ElfImageIdMismatch,
-                    "the ELF is not one SP1 derives a vkey for".to_string(),
-                ));
-            }
-            // The derivation is a function of the bytes alone: a wall clock (over the whole bound)
-            // or a death while deriving counts against the ELF (twice and it is the ELF's verdict)
-            // and its caller.
-            if e.downcast_ref::<t::MeasureWallClockTimeout>().is_some()
-                || e.downcast_ref::<t::MeasureWorkerDied>().is_some()
-            {
-                end(Sp1VkeyEnd::Failed);
-            } else {
-                end(Sp1VkeyEnd::NotRun);
+            // As the inline path counts it (`sp1_bind::failed_derivation`): a wall clock, a death,
+            // or any other answer from a worker the ELF was sent to counts against the ELF (twice
+            // and it is the ELF's verdict) and its caller; what never reached a worker does not.
+            let reached = zkminer_prover::dispatcher::take_measure_cost().workers_used > 0;
+            use super::super::sp1_bind::{failed_derivation, Derived};
+            match failed_derivation(&e, reached, shutting_down()) {
+                Derived::Refused => {
+                    end(Sp1VkeyEnd::Answered);
+                    return Err((
+                        SkipReason::ElfImageIdMismatch,
+                        "the ELF is not one SP1 derives a vkey for".to_string(),
+                    ));
+                }
+                Derived::Failed => end(Sp1VkeyEnd::Failed),
+                _ => end(Sp1VkeyEnd::NotRun),
             }
             Err(busy("the ELF's SP1 vkey could not be derived now"))
         })
