@@ -618,6 +618,37 @@ const RESTART_ALLOWANCE_SECS: u64 = 600;
 /// release the lock in time: every "start it by" an operator reads is the cutoff less this.
 pub(crate) const RESTART_BY_SECS: u64 = DEADLINE_RELEASE_MARGIN_SECS + RESTART_ALLOWANCE_SECS;
 
+/// `PAGE: NONCE-JAMMED` for a jam at `nonce` while `held` locks (or claims on their way) are held:
+/// their fulfils and releases wait behind it. `ceiling` is the tip ceiling in wei; `by` the
+/// earliest "start it by" of the held locks.
+fn nonce_jam_page(nonce: Option<u64>, held: usize, ceiling: u128, by: Option<String>) -> String {
+    let at = nonce.map_or_else(|| "a nonce".to_string(), |n| format!("nonce {n}"));
+    let by = by.map(|t| format!(", before {t}")).unwrap_or_default();
+    format!(
+        "PAGE: NONCE-JAMMED — a transaction of this key is stuck at {at}: no replacement can be \
+         sent within the fee ceiling ([chain] fee_ceiling_gwei, {:.2} gwei of tip), or another \
+         program or miner sends from this key. The fulfils and releases of the {held} lock(s) \
+         held wait behind it, and a lock neither fulfilled nor released by its cutoff is slashed \
+         in full. If fees spiked: raise fee_ceiling_gwei and restart the miner at once{by} \
+         (`zkminer stop --keep-locks`, then start it; a start may prove held locks again). If \
+         something else sends from this key, stop it. No new job is claimed meanwhile",
+        ceiling as f64 / 1e9
+    )
+}
+
+#[cfg(test)]
+mod nonce_jam_page_tests {
+    /// The jam page names the cause, the remedy and the time to act by.
+    #[test]
+    fn a_jam_with_locks_held_says_what_to_do() {
+        let page = super::nonce_jam_page(Some(42), 2, 4_000_000_000, Some("10:00 UTC".into()));
+        assert_eq!(crate::logging::page_code(&page), "NONCE-JAMMED");
+        assert!(page.contains("nonce 42") && page.contains("4.00 gwei"), "{page}");
+        assert!(page.contains("raise fee_ceiling_gwei") && page.contains("before 10:00 UTC"));
+        assert!(page.contains("2 lock(s)") && page.contains("slashed"), "{page}");
+    }
+}
+
 /// "start it by HH:MM UTC" for the earliest of `cutoffs` (unix seconds, 0 = unknown), or `None`.
 pub(crate) fn start_by(cutoffs: impl IntoIterator<Item = u64>) -> Option<String> {
     cutoffs
@@ -13275,6 +13306,10 @@ async fn miner_brain(
     let mut last_fee_quote: Option<std::time::Instant> = None;
     // When the funds gate last paged that the locks held cannot all get their fulfils sent.
     let mut last_funds_page: Option<std::time::Instant> = None;
+    // Whether this spell of an idle miner too short of ETH to claim was paged (once a spell).
+    let mut idle_funds_paged = false;
+    // The jammed nonce whose page went out while locks were held (once a jam).
+    let mut jam_paged: Option<Option<u64>> = None;
     // Whether the clock-skew claim gate is closed (to log its opening and closing once), and when it
     // last re-read a header to confirm a large skew.
     let mut clock_skew_held = false;
@@ -14516,7 +14551,29 @@ async fn miner_brain(
         //
         // This gates only NEW work. Jobs already held keep being driven: their fulfill can
         // still land the moment the jam clears, and that is the outcome worth protecting.
+        if !client.signer_is_jammed() {
+            jam_paged = None;
+        }
         if client.signer_is_jammed() {
+            // With locks held, their fulfils and releases wait behind the stuck nonce: paged at the
+            // first sight of the jam, while raising the ceiling or stopping another sender can
+            // still help, not first as LOCK-LATE after a deadline.
+            let nonce = client.jammed_nonce();
+            if !in_flight.is_empty() && jam_paged != Some(nonce) && !watch_only() {
+                jam_paged = Some(nonce);
+                let now = zkminer_chain::client::chain_now_floor();
+                let cutoffs: Vec<u64> = journal
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .filter(|e| e.lock_deadline > now)
+                    .map(|e| e.lock_deadline)
+                    .collect();
+                tracing::error!(
+                    "{}",
+                    nonce_jam_page(nonce, in_flight.len(), client.fee_ceiling, start_by(cutoffs))
+                );
+            }
             if tick_count.is_multiple_of(WEDGE_CHECK_TICKS) {
                 tracing::warn!(
                     "signer jammed at nonce {:?} — not claiming new work until it clears; \
@@ -14564,8 +14621,10 @@ async fn miner_brain(
                         if p != pause_seen.is_some_and(|(_, was)| was) {
                             if p {
                                 tracing::warn!(
-                                    "PAUSED: the router or Registry is paused — not claiming; held \
-                                     locks are kept (their deadlines are credited)"
+                                    "PAGE: PROTOCOL-PAUSED — the router or Registry is paused: no \
+                                     job is claimed; held locks are kept (their deadlines are \
+                                     credited), and nothing is needed from you. Claiming resumes \
+                                     by itself when the pause is lifted"
                                 );
                             } else if pause_seen.is_some() {
                                 tracing::info!(
@@ -14699,8 +14758,12 @@ async fn miner_brain(
                 state.write().await.gas_need = Some(need);
             }
             let short = match funds_verdict(eth, need, client.funds_short(), watch_only()) {
-                FundsVerdict::Open => false,
+                FundsVerdict::Open => {
+                    idle_funds_paged = false;
+                    false
+                }
                 FundsVerdict::Recovered => {
+                    idle_funds_paged = false;
                     client.clear_funds_short();
                     tracing::info!(
                         "FUNDS: balance {} covers a fulfil again — claiming resumes",
@@ -14738,6 +14801,18 @@ async fn miner_brain(
                     );
                     tracing::error!("{msg}");
                     state.write().await.add_log_logged(LogLevel::Error, msg);
+                } else if !idle_funds_paged && !watch_only() && (held == 0 || have >= held_need) {
+                    // Nothing held is at risk, but the miner claims nothing until it is sent ETH:
+                    // paged once a spell (an idle miner otherwise stays idle unannounced).
+                    idle_funds_paged = true;
+                    tracing::error!(
+                        "PAGE: FUNDS-SHORT — {address} holds {}, under the {} that {held} held \
+                         fulfil(s) plus one claim need at today's fees: no new job is claimed until \
+                         it has that. Send at least {} to {address}.",
+                        fmt_eth(have, false),
+                        fmt_eth(need, true),
+                        fmt_eth(need.saturating_sub(have), true),
+                    );
                 } else if tick_count.is_multiple_of(WEDGE_CHECK_TICKS) {
                     tracing::warn!(
                         "FUNDS-SHORT: {address} holds {}, under the {} that {held} held fulfil(s) \

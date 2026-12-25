@@ -147,7 +147,6 @@ pub fn event_id(code: &str) -> u32 {
         "PROTOCOL-PAUSED" => 176,
         "CONNECTOR-SELF-TEST" => 177,
         // A held lock that needs the operator before its deadline.
-        "FEE-CEILING" => 180,
         "NONCE-JAMMED" => 181,
         "LOCKS-KEPT" => 182,
         "SYS-RAND-RULE" => 183,
