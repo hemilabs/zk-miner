@@ -923,3 +923,91 @@ async fn a_stuck_filler_climbs_its_own_fee_ladder() {
     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
     assert_eq!(c.rebid_stuck_transfers(102).await, 0);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A restart takes back the fulfils and releases the last run recorded.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A fulfil of this key to the router at `nonce`, signed as the miner signs it.
+async fn signed_fulfil(c: &ChainClient, nonce: u64) -> Vec<u8> {
+    use alloy::eips::eip2718::Encodable2718 as _;
+    use alloy::network::TransactionBuilder as _;
+    let req = alloy::rpc::types::TransactionRequest::default()
+        .with_from(c.address)
+        .with_to(address!("00000000000000000000000000000000000000CC"))
+        .with_nonce(nonce)
+        .with_gas_limit(10_000_000)
+        .with_max_priority_fee_per_gas(3_000_000_000)
+        .with_max_fee_per_gas(9_000_000_000)
+        .with_input(vec![0xde, 0xad])
+        .with_chain_id(CHAIN_ID);
+    let filled = c.provider.fill(req).await.unwrap();
+    filled.try_into_envelope().unwrap().encoded_2718()
+}
+
+/// The previous run's fulfil at 100 is pending (the count says 101) and recorded in the journal.
+/// Taken back before the first send: it is sent again, the allocator starts above it, its nonce is
+/// not marked as a stranger's (no heal is armed on it), a replica that does not show it gets it sent
+/// again rather than replaced, and the lock's next fulfil goes on at it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_takes_back_the_fulfil_its_journal_recorded() {
+    let job = alloy::primitives::B256::repeat_byte(0x0d);
+    let (c, stub) = client_and_stub(100, 100, 101, 100).await;
+    let raw = signed_fulfil(&c, 100).await;
+    assert!(c.adopt_recorded_send(job, 100, &raw, true).await.unwrap());
+    assert_eq!(
+        stub.lock().unwrap().sent,
+        vec![raw.clone()],
+        "sent again at start"
+    );
+    assert!(
+        c.has_abandoned_nonce(job),
+        "the lock's next fulfil resumes it"
+    );
+    // The first send of the run anchors above it, and marks nothing of ours inherited.
+    assert_eq!(c.reserve_nonce().await.unwrap(), 101);
+    assert_eq!(c.reserve_nonce().await.unwrap(), 102);
+    assert!(
+        c.live_send(100).is_some(),
+        "the recorded fulfil was marked a stranger's"
+    );
+    // A replica that pools nothing of ours: the fulfil is sent again, not replaced.
+    stub.lock().unwrap().pending = 100;
+    assert_eq!(c.nonce_gap_frontier().await.unwrap(), None);
+    assert_eq!(stub.lock().unwrap().sent.last(), Some(&raw));
+
+    // What is not this key's transaction to the router at that nonce is not taken back.
+    let (c2, _stub2) = client_and_stub(100, 100, 101, 100).await;
+    assert!(c2.adopt_recorded_send(job, 101, &raw, true).await.is_err());
+    let mut tampered = raw.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert!(c2
+        .adopt_recorded_send(job, 100, &tampered, true)
+        .await
+        .is_err());
+    // One that mined meanwhile: nothing to take back.
+    let (c3, stub3) = client_and_stub(100, 101, 101, 100).await;
+    stub3.lock().unwrap().send_error = Some("nonce too low");
+    assert!(!c3.adopt_recorded_send(job, 100, &raw, true).await.unwrap());
+    assert!(!c3.has_abandoned_nonce(job));
+}
+
+/// The previous run ended with a release broadcast at 101 above a nonce it had reserved and never
+/// sent (100): the release waits behind that hole. Taken back at start, the release is kept, and
+/// the hole below it is the first nonce this run hands out, so its first send fills it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hole_below_a_taken_back_transaction_is_handed_out_first() {
+    let job = alloy::primitives::B256::repeat_byte(0x0e);
+    // Mined 100, and the node counts 100 pending: its transaction at 101 is queued behind 100.
+    let (c, stub) = client_and_stub(100, 100, 100, 100).await;
+    let raw = signed_fulfil(&c, 101).await;
+    assert!(c.adopt_recorded_send(job, 101, &raw, true).await.unwrap());
+    assert_eq!(stub.lock().unwrap().sent, vec![raw]);
+    assert_eq!(c.reserve_nonce().await.unwrap(), 100, "the hole first");
+    assert_eq!(
+        c.reserve_nonce().await.unwrap(),
+        102,
+        "never the taken-back nonce"
+    );
+}

@@ -1518,6 +1518,14 @@ no second one):
   another account of the host can take the port while the node is not on it. The safest set-up is
   a node run as the miner's own account, started before the miner, on a PC no other account logs
   on to.
+- **A fee spike above the ceiling can outlast a lock.** No transaction of the key bids a tip above
+  `[chain] fee_ceiling_gwei`, and none bids a max fee above what the balance admits. While blocks
+  are full at a higher tip (or the base fee is above what the balance lets a fulfil bid), a lock's
+  fulfil and its release both wait; one that waits past its deadline and grace is slashed in full.
+  Within the ceiling the miner orders what it has: a release due first takes the nonce of a fulfil
+  held at its limit, and its own stuck self-transfers climb. The ceiling is read at start (README,
+  "ETH for gas"): raising it takes a keep-locks restart, after which the pending fulfils and
+  releases recorded in the journal are sent again and re-bid at their own nonces.
 - **A Mac has no worker confinement.** On macOS the inline workers and the SP1 server are not
   confined at all ("Inline workers: confined", its macOS paragraph): a guest that escapes its
   executor there runs as the miner's user, reads the key file or the key in the miner's starting

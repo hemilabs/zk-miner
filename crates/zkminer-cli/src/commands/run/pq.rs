@@ -719,6 +719,37 @@ fn recorded_seal(
     Some(r)
 }
 
+/// A Keccak STARK lock's finished proof as its stage recorded it before its first send: the
+/// journal (`journal.bin`) and, for the hybrid, its on-chain Groth16 seal (`groth16.bin`; empty for
+/// the single leg). Only while the recorded seal still encodes for the claim (`recorded_seal`, the
+/// check the stage itself resumes on): a restart or a hand-back then goes straight to the stage,
+/// which resumes that session, instead of proving the job again on a card. `None`: nothing (or
+/// nothing usable) is recorded, and the job is proven as before.
+pub(super) async fn recorded_keccak_proof(
+    client: &ChainClient,
+    job_id: B256,
+    ps: ProofSystem,
+    route: KeccakStarkRoute,
+    image_id: B256,
+    bound: bool,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let root = seals_root()?;
+    let dir = job_dir(job_id)?;
+    let journal = std::fs::read(dir.join("journal.bin")).ok()?;
+    let groth16 = match ps {
+        ProofSystem::Risc0Hybrid => {
+            let g = std::fs::read(dir.join("groth16.bin")).ok()?;
+            (!g.is_empty()).then_some(g)?
+        }
+        ProofSystem::Risc0KeccakStark => Vec::new(),
+        _ => return None,
+    };
+    let table = code_table(client, route.facts).await.ok()?;
+    let claim = claim_digest(image_id, &journal);
+    recorded_seal(&root, job_id, &journal, &table, claim, bound)?;
+    Some((journal, groth16))
+}
+
 /// Timings and evidence of one job's Keccak STARK stage, for the log.
 #[derive(Debug, Default, Clone)]
 pub(super) struct StageReport {
@@ -812,6 +843,16 @@ pub(super) async fn keccak_stark_stage(
                 alloy::primitives::keccak256(&r.1.fixed)
             );
             break r;
+        }
+        // No receipt: the proof was taken from the stage's record (`recorded_keccak_proof`), whose
+        // seal no longer resumes here. Handed back, not released: the next pass finds no usable
+        // record either, and proves the job again.
+        if succinct.is_empty() {
+            return Err(anyhow::Error::new(super::HandBack(format!(
+                "{}: the recorded Keccak seal no longer resumes and there is no receipt to \
+                 re-prove: proving the job again",
+                short(job_id)
+            ))));
         }
         ensure!(
             deadline.remaining() > zkminer_prover::pq_unit::MIN_REWRAP_RUN,

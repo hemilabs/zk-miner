@@ -1953,6 +1953,17 @@ fn keccak_stark_disabled_from(value: Option<&str>) -> bool {
 }
 
 /// The verified route of a Keccak STARK id, if it passed its last check.
+/// Whether a Keccak STARK id's session for the job is bound (nothing withheld, App. E.2): a
+/// journal-prefix job, whose claim names this prover, or a NONE-binding job, which only its
+/// assigned prover can lock. One rule for the claim gate's reserve, the stage, and the check that
+/// a recorded seal still resumes: a resume judged under another rule than the stage's would skip a
+/// proof the stage then cannot do without.
+fn keccak_session_bound(descriptor: &zkminer_contracts::bindings::JobDescriptor) -> bool {
+    zkminer_chain::binding::marker(descriptor.journalFields)
+        == Some(zkminer_chain::binding::JOURNAL_PREFIX_MARKER)
+        || descriptor.expectedJournalHash == alloy_primitives::B256::ZERO
+}
+
 fn keccak_stark_route(
     ps: zkminer_chain::auction::ProofSystem,
 ) -> Option<zkminer_chain::deployment::KeccakStarkRoute> {
@@ -7265,6 +7276,12 @@ pub async fn run(
         nothing_proves_paged && provers_here(&backend_sources(), &served_backends()).is_empty(),
         std::sync::atomic::Ordering::SeqCst,
     );
+    // The fulfils and releases the last run sent for its locks (to the router the deployment check
+    // just read), taken back before this run sends anything: the uploaders' top-ups below come from
+    // this key. Like the held locks themselves, they are driven whatever that check said.
+    if !client.is_watch_only() {
+        adopt_recorded_sends(&client, &loaded_journal).await;
+    }
     // The Keccak STARK CPU unit, now that the pool that holds it exists (its ids' adapters were
     // checked above).
     check_pq_unit().await;
@@ -7927,6 +7944,10 @@ pub async fn run(
     let brain_state = state.clone();
     // Read at the start (see `loaded_journal`).
     let journal: SharedJournal = Arc::new(Mutex::new(loaded_journal));
+    // Every fulfil and release this run signs is recorded in its lock's entry before it goes out.
+    if !client.is_watch_only() {
+        client.set_signed_journal(Arc::new(JournalRecorder(journal.clone())));
+    }
     // Locks on record from the last run: awake through startup and recovery, before the first tick.
     keep_awake(
         !journal
@@ -8960,9 +8981,11 @@ pub async fn run(
                 } else {
                     format!(
                         "Keep-locks stop: {held} lock(s) left for the next start. START THE MINER \
-                         AGAIN {} (a service with Restart=on-failure does that itself): it \
-                         re-proves each kept job there is still time for and releases the rest; \
-                         a lock left past its deadline is slashed. Exiting with 75.",
+                         AGAIN {} (a service with Restart=on-failure does that itself): it sends \
+                         a finished proof from the journal (a pending fulfil again, not \
+                         replaced), proves again each other kept job there is still time for and \
+                         releases the rest; a lock left past its deadline is slashed. Exiting \
+                         with 75.",
                         match start_by(earliest) {
                             Some(t) => format!("by {t} at the latest"),
                             None => "soon".to_string(),
@@ -18663,11 +18686,7 @@ async fn process_job_lifecycle(
     }
     let pq_reserve_bound = zkminer_chain::auction::ProofSystem::from_id(proof_system_id)
         .filter(|p| p.needs_keccak_stark())
-        .map(|_| {
-            zkminer_chain::binding::marker(descriptor.journalFields)
-                == Some(zkminer_chain::binding::JOURNAL_PREFIX_MARKER)
-                || descriptor.expectedJournalHash == alloy_primitives::B256::ZERO
-        });
+        .map(|_| keccak_session_bound(&descriptor));
     // A witness lock is never proven inline (its `inputData` is the envelope, not the guest's input):
     // keep it, and let recovery hand it to the witness runtime, which proves it from its bundle.
     if witness::policy::is_witness_input(&descriptor.inputData) {
@@ -18901,10 +18920,77 @@ async fn process_job_lifecycle(
     // (`fulfil::check_worker_proof`).
     let seal_kind = fulfil::WorkerSeal::of(backend, descriptor.proofSystemId);
 
+    // A proof of this lock a previous run finished (recorded before its fulfil was sent) is sent as
+    // it is, once it passes the same check as a worker's proof: proving the job again would spend
+    // the card and the window on a proof already in hand, and a window sized for one proof rarely
+    // holds two. A Keccak STARK id's is what its stage recorded before its first send (`pq-seals`:
+    // the journal and, for the hybrid, the Groth16 seal), while the recorded STARK seal still
+    // encodes for the claim: the stage then resumes that session and never asks for the succinct
+    // receipt.
+    let keccak_ps_id = zkminer_chain::auction::ProofSystem::from_id(descriptor.proofSystemId)
+        .filter(|p| p.needs_keccak_stark());
+    let recorded = match (is_recovery, keccak_ps_id) {
+        (false, _) => None,
+        (true, None) => journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recorded_proof(job_id)
+            .map(|(journal_bytes, seal)| (journal_bytes, seal, None)),
+        (true, Some(ps)) => match keccak_stark_route(ps) {
+            Some(route) => {
+                let bound = keccak_session_bound(&descriptor);
+                pq::recorded_keccak_proof(client, job_id, ps, route, descriptor.programId, bound)
+                    .await
+                    .map(|(journal_bytes, groth16)| {
+                        // The worker's form: the bare Groth16 proof (the selector goes on again
+                        // below), none for the single leg.
+                        let seal = groth16.get(4..).map(<[u8]>::to_vec).unwrap_or_default();
+                        (journal_bytes, seal, Some(Vec::new()))
+                    })
+            }
+            None => None,
+        },
+    };
+    let recorded = match recorded {
+        Some((journal_bytes, seal, succinct)) => {
+            let output = zkminer_prover::engine::ProofOutput {
+                journal: journal_bytes,
+                seal,
+                duration: Duration::ZERO,
+                cycles: 0,
+                succinct,
+            };
+            match fulfil::check_worker_proof(seal_kind, descriptor.programId, output).await {
+                Ok(p) => {
+                    tracing::info!(
+                        "{}: sending the proof a previous run finished for this lock (recorded), \
+                         not proving it again",
+                        short_id(job_id)
+                    );
+                    Some(p)
+                }
+                Err(defect) => {
+                    tracing::warn!(
+                        "{}: the proof recorded for this lock does not pass the check ({defect}); \
+                         proving the job again",
+                        short_id(job_id)
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let resumed = recorded.is_some();
+
     // Which worker slot actually produced the proof — captured on success so
     // the miner log ties a job to the physical GPU that proved it.
     let proved_on: Option<String>;
-    let proof = {
+    let proof = 'prove: {
+        if let Some(p) = recorded {
+            proved_on = None;
+            break 'prove p;
+        }
         // Free host-RAM waits used by this job. Bounded separately from `attempt`, because a wait
         // deliberately refunds the attempt it would otherwise have spent.
         let mut memory_waits = 0u32;
@@ -20281,13 +20367,20 @@ async fn process_job_lifecycle(
         }
         s.add_log_logged(
             LogLevel::Success,
-            format!(
-                "Proof done for {} on {} ({:.1}s, {} cycles)",
-                short_id(job_id),
-                proved_on.as_deref().unwrap_or(backend),
-                proof.duration.as_secs_f64(),
-                proof.cycles,
-            ),
+            if resumed {
+                format!(
+                    "Proof of {} taken from the record of the previous run (not proven again)",
+                    short_id(job_id)
+                )
+            } else {
+                format!(
+                    "Proof done for {} on {} ({:.1}s, {} cycles)",
+                    short_id(job_id),
+                    proved_on.as_deref().unwrap_or(backend),
+                    proof.duration.as_secs_f64(),
+                    proof.cycles,
+                )
+            },
         );
     }
 
@@ -20427,6 +20520,14 @@ async fn process_job_lifecycle(
         ));
     }
 
+    // The finished proof, recorded before anything of its fulfil is sent: a restart sends it rather
+    // than proving the job again (the Keccak stage keeps its own record).
+    if keccak_ps.is_none() && !resumed {
+        journal_update(journal, |j| {
+            j.record_proof(job_id, &proof.journal, &proof.seal)
+        });
+    }
+
     // The Keccak STARK stage (plan risc0-full §7.3-§7.4): the CPU unit re-proves the succinct
     // receipt, the host checks and encodes it, the session goes to the Facts registry, and the fact
     // is read back before the fulfil, whose `proofBytes` it returns. Any failure here releases the
@@ -20446,11 +20547,7 @@ async fn process_job_lifecycle(
                 short_id(job_id)
             )
         })?;
-        // Bound (nothing withheld, App. E.2): a journal-prefix job, whose claim names this
-        // prover, or a NONE-binding job, which only its assigned prover can lock.
-        let bound = zkminer_chain::binding::marker(descriptor.journalFields)
-            == Some(zkminer_chain::binding::JOURNAL_PREFIX_MARKER)
-            || descriptor.expectedJournalHash == alloy_primitives::B256::ZERO;
+        let bound = keccak_session_bound(&descriptor);
         let budget = deadline_proof_budget(lock_deadline).unwrap_or(Duration::from_secs(3600));
         // The fulfil keeps its own minimum attempt after the session.
         let reserve = Duration::from_secs(2 * MIN_ATTEMPT_BUDGET_SECS);
@@ -21299,6 +21396,41 @@ mod last_chance_tests {
             None,
             "no cutoff known"
         );
+    }
+
+    /// A recovered lock whose proof is on record (an inline one in its journal entry, a Keccak
+    /// STARK one in its stage's record) is fulfilled with it once it passes a worker proof's check,
+    /// not proven again; and a finished proof is recorded before its stage and its fulfil.
+    #[test]
+    fn a_recorded_proof_is_sent_not_proven_again() {
+        let job = include_str!("run.rs")
+            .split_once("\nasync fn process_job_lifecycle(")
+            .expect("the lifecycle")
+            .1;
+        let inline = job
+            .find(".recorded_proof(job_id)")
+            .expect("the journal's record");
+        let keccak = job
+            .find("pq::recorded_keccak_proof(")
+            .expect("the stage's record");
+        let checked = job
+            .find("fulfil::check_worker_proof(seal_kind, descriptor.programId, output).await")
+            .expect("checked as a worker's proof");
+        let skip = job
+            .find("break 'prove p;")
+            .expect("the prove loop is skipped");
+        // (Spelt in two: the lifecycle's own source tests count that statement in the file.)
+        let prove = job.find(concat!("break", " p;")).expect("the prove loop");
+        assert!(inline < checked && keccak < checked && checked < skip && skip < prove);
+        let record = job
+            .find("j.record_proof(job_id, &proof.journal, &proof.seal)")
+            .expect("a finished proof is recorded");
+        let binding = job
+            .find("zkminer_chain::binding::check_journal_binding(")
+            .expect("the binding check");
+        let stage = job.find("pq_share::keccak_stark_stage(").unwrap();
+        let send = job.find(".fulfill_job").unwrap();
+        assert!(prove < binding && binding < record && record < stage && stage < send);
     }
 }
 
@@ -24672,6 +24804,44 @@ thread_local! {
 
 /// The proving journal, shared across concurrent per-job tasks (one job per GPU).
 type SharedJournal = Arc<Mutex<JobJournal>>;
+
+/// The job journal as the chain client's record of the fulfils and releases this key signs
+/// (`zkminer_chain::client::SignedTxJournal`): each is written to its lock's entry before it is
+/// broadcast.
+struct JournalRecorder(SharedJournal);
+
+impl zkminer_chain::client::SignedTxJournal for JournalRecorder {
+    fn signed(&self, job: B256, kind: zkminer_chain::client::SignedKind, nonce: u64, raw: &[u8]) {
+        let kind = match kind {
+            zkminer_chain::client::SignedKind::Fulfil => crate::journal::RecordedKind::Fulfil,
+            zkminer_chain::client::SignedKind::Release => crate::journal::RecordedKind::Release,
+        };
+        journal_update(&self.0, |j| j.record_signed(job, kind, nonce, raw));
+    }
+}
+
+/// The fulfils and releases the journal recorded for the last run's locks, taken back before this
+/// run sends anything (`ChainClient::adopt_recorded_send`): sent again, never replaced by the nonce
+/// watchdog, and resumed by the lock's next fulfil or release at their nonce (for a lock with both,
+/// its release's: the release displaces the fulfil).
+async fn adopt_recorded_sends(client: &ChainClient, journal: &JobJournal) {
+    use crate::journal::RecordedKind;
+    let txs = journal.recorded_txs();
+    let released: std::collections::HashSet<B256> = txs
+        .iter()
+        .filter(|(_, kind, ..)| *kind == RecordedKind::Release)
+        .map(|(job, ..)| *job)
+        .collect();
+    for (job, kind, nonce, raw) in txs {
+        let resume = kind == RecordedKind::Release || !released.contains(&job);
+        if let Err(e) = client.adopt_recorded_send(job, nonce, &raw, resume).await {
+            tracing::warn!(
+                "the transaction recorded for {} at nonce {nonce} is not taken back: {e:#}",
+                short_id(job)
+            );
+        }
+    }
+}
 
 /// Apply a mutation to the shared journal and persist it, holding the lock only
 /// for the brief mutation (never across an `.await`). Recovers from a poisoned

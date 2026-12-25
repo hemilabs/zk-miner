@@ -135,6 +135,24 @@ pub struct ChainClient {
     /// Gas this key's own transactions spent in this process ([`crate::gas::SpendBook`]). Shared
     /// across clones.
     spend: Arc<std::sync::Mutex<crate::gas::SpendBook>>,
+    /// Where each fulfil and release this key signs is recorded before it is broadcast
+    /// ([`SignedTxJournal`]); unset, nothing is. Shared across clones.
+    signed_journal: Arc<std::sync::OnceLock<Arc<dyn SignedTxJournal>>>,
+}
+
+/// Which transaction of a lock this key signed (see [`SignedTxJournal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedKind {
+    Fulfil,
+    Release,
+}
+
+/// Where the fulfils and releases this key signs are recorded, each before it is broadcast (the
+/// miner's job journal). A restart takes them back ([`ChainClient::adopt_recorded_send`]): it sends
+/// them again and re-bids from them at their nonces, instead of proving the job again or letting
+/// the nonce watchdog replace them as strangers. `raw` is the signed transaction (EIP-2718).
+pub trait SignedTxJournal: Send + Sync {
+    fn signed(&self, job: alloy::primitives::B256, kind: SignedKind, nonce: u64, raw: &[u8]);
 }
 
 /// FIFO-bounded programId → ProgramInfo cache (see `ChainClient::program_info_cache`) with a TTL:
@@ -931,6 +949,7 @@ impl ChainClient {
             rpc_meter,
             throttle,
             spend: Arc::new(std::sync::Mutex::new(Default::default())),
+            signed_journal: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -1006,6 +1025,10 @@ impl ChainClient {
     fn mark_inherited(&self, mined: u64, pending: u64) {
         const MAX_INHERITED: u64 = 64;
         for n in mined..pending.min(mined.saturating_add(MAX_INHERITED)) {
+            // A fulfil or release of ours the journal recorded (taken back at start): ours, live.
+            if self.nonce_mgr.live_send(n).is_some() {
+                continue;
+            }
             tracing::warn!(
                 "nonce {n} was left pending by a previous run — displaced if it stays stuck"
             );
@@ -2210,8 +2233,106 @@ impl ChainClient {
     /// whatever it answered; the caller decides from [`SignedSend::answer`] what it means.
     pub(crate) async fn sign_and_send(
         &self,
-        mut request: alloy::rpc::types::TransactionRequest,
+        request: alloy::rpc::types::TransactionRequest,
     ) -> std::result::Result<SignedSend, alloy::contract::Error> {
+        let (hash, raw) = self.sign(request).await?;
+        let answer = self.provider.send_raw_transaction(&raw).await.map(|_| ());
+        Ok(SignedSend { hash, raw, answer })
+    }
+
+    /// Record every fulfil and release this key signs, before it is broadcast (once per process).
+    pub fn set_signed_journal(&self, journal: Arc<dyn SignedTxJournal>) {
+        let _ = self.signed_journal.set(journal);
+    }
+
+    /// [`Self::send_call`] for a lock's fulfil or release: the signed transaction is recorded
+    /// ([`SignedTxJournal`]) before it is broadcast, so that a restart finds it whatever the
+    /// broadcast came to.
+    pub(crate) async fn send_call_journaled(
+        &self,
+        nonce: u64,
+        request: alloy::rpc::types::TransactionRequest,
+        job: alloy::primitives::B256,
+        kind: SignedKind,
+    ) -> std::result::Result<alloy::primitives::B256, alloy::contract::Error> {
+        let (hash, raw) = self.sign(request).await?;
+        if let Some(journal) = self.signed_journal.get() {
+            journal.signed(job, kind, nonce, &raw);
+        }
+        self.provider.send_raw_transaction(&raw).await.map(|_| ())?;
+        self.nonce_mgr.note_signed(nonce, hash, Some(raw));
+        Ok(hash)
+    }
+
+    /// Take back, at start and before the first send, a fulfil or release of `job` a previous run
+    /// of this miner signed at `nonce` (`raw`, from the job journal). It must be this key's, for
+    /// this chain, to the router, at that nonce. It is sent again (the node may have dropped it
+    /// while the miner was down); its fees are recorded at the nonce, so a re-bid lifts over them;
+    /// it is kept as a live send of ours, so the nonce watchdog sends it again rather than replace
+    /// it as a stranger's; and the allocator starts above it. With `resume`, the lock's next fulfil
+    /// or release goes on at that nonce (it out-bids or re-publishes it there instead of queueing
+    /// behind it). `Ok(false)`: it mined, or the node refuses it: nothing to take back.
+    pub async fn adopt_recorded_send(
+        &self,
+        job: alloy::primitives::B256,
+        nonce: u64,
+        raw: &[u8],
+        resume: bool,
+    ) -> Result<bool> {
+        use alloy::consensus::transaction::SignerRecoverable as _;
+        use alloy::consensus::Transaction as _;
+        use alloy::eips::eip2718::Decodable2718 as _;
+        let envelope = alloy::consensus::TxEnvelope::decode_2718(&mut &raw[..])
+            .context("the recorded transaction does not decode")?;
+        let signer = envelope
+            .recover_signer()
+            .context("the recorded transaction's signature does not recover")?;
+        anyhow::ensure!(
+            signer == self.address
+                && envelope.nonce() == nonce
+                && envelope.to() == Some(self.hemi_prove)
+                && envelope.chain_id() == Some(self.chain_id),
+            "the recorded transaction is not this key's to the router at nonce {nonce}"
+        );
+        let raw = alloy::primitives::Bytes::copy_from_slice(raw);
+        if let Err(e) = self.provider.send_raw_transaction(&raw).await {
+            let msg = format!("{e:#}").to_ascii_lowercase();
+            let held = msg.contains("already known") || msg.contains("known transaction");
+            if !held && (msg.contains("nonce too low") || crate::staking::send_error_is_refusal(&e))
+            {
+                tracing::info!(
+                    "the transaction recorded for {job} at nonce {nonce} is not taken back: {}",
+                    crate::programs::sanitize_log(&msg)
+                );
+                return Ok(false);
+            }
+        }
+        let tip = envelope.max_priority_fee_per_gas().unwrap_or_default();
+        let max_fee = envelope.max_fee_per_gas();
+        self.nonce_mgr.note_broadcast(nonce, tip, max_fee, max_fee);
+        self.nonce_mgr
+            .note_signed(nonce, *envelope.tx_hash(), Some(raw));
+        self.nonce_mgr.raise_next(nonce.saturating_add(1));
+        self.nonce_mgr.note_adopted(nonce);
+        if resume {
+            self.stash_abandoned_nonce(job, nonce);
+        }
+        tracing::info!(
+            "took back the transaction a previous run sent for {job} at nonce {nonce} ({:?})",
+            envelope.tx_hash()
+        );
+        Ok(true)
+    }
+
+    /// Fill (a gas estimate when the request carries no limit) and sign `request` from this key:
+    /// its hash and its signed bytes. Nothing is sent.
+    async fn sign(
+        &self,
+        mut request: alloy::rpc::types::TransactionRequest,
+    ) -> std::result::Result<
+        (alloy::primitives::B256, alloy::primitives::Bytes),
+        alloy::contract::Error,
+    > {
         use alloy::eips::eip2718::Encodable2718 as _;
         use alloy::network::TransactionBuilder as _;
         if request.from.is_none() {
@@ -2225,10 +2346,10 @@ impl ChainClient {
                 )),
             )
         })?;
-        let hash = *envelope.tx_hash();
-        let raw = alloy::primitives::Bytes::from(envelope.encoded_2718());
-        let answer = self.provider.send_raw_transaction(&raw).await.map(|_| ());
-        Ok(SignedSend { hash, raw, answer })
+        Ok((
+            *envelope.tx_hash(),
+            alloy::primitives::Bytes::from(envelope.encoded_2718()),
+        ))
     }
 
     /// A job path's send at `nonce` through [`Self::sign_and_send`], answered as a contract call's

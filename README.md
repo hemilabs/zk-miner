@@ -1174,12 +1174,17 @@ limit, it is refused at start). So the miner claims only while
 the key's ETH covers the fulfil of every lock it holds plus one more claim (300k gas) and its fulfil,
 at today's fee; below that it holds new claims and logs `FUNDS-SHORT` in ETH, with the address and
 what to send (a `PAGE: FUNDS-SHORT` when even the locks already held are short of their fulfils).
-Keep about **0.05 ETH per lock held at once**: 10.3M gas at the 4 gwei fee ceiling the fulfil ladder
-may climb to (`[chain] fee_ceiling_gwei`) is 0.041 ETH. Without look-ahead the miner holds one lock
-per GPU; with `queue_horizon_secs` it may hold up to 3 x `max_concurrent_proofs`, so up to about
-0.15 ETH per GPU. What a job really spends is much less: its claim and fulfil use about 1M gas,
-about 0.00024 ETH at the fees `hemiprove-abi/INTERACTION_GUIDE.md` works with. `zkminer status`
-and `zkminer doctor` print the need at today's fees; `zkminer stake` refuses before sending anything
+Keep about **0.05 ETH per lock held at once** while the base fee is low, and more when it is
+high. The node checks the balance against each transaction's gas limit times its max fee, for every
+transaction of the key it holds at once, and the max fee is about 2 x the chain's base fee plus the
+tip (`[chain] fee_ceiling_gwei` bounds only the tip): 10.3M gas at a 4 gwei max fee is 0.041 ETH. The
+miner never bids a max fee above nine tenths of the balance over the gas limit (4.5 gwei for a fulfil
+at 0.05 ETH), and a fulfil whose max fee is under the base fee is not mined: in a base-fee spike,
+fund the key for 10M gas x (2 x the base fee + the tip) per lock held. Without look-ahead the miner
+holds one lock per GPU; with `queue_horizon_secs` it may hold up to 3 x `max_concurrent_proofs`, so
+up to about 0.15 ETH per GPU at a low base fee. What a job really spends is much less: its claim and
+fulfil use about 1M gas, about 0.00024 ETH at the fees `hemiprove-abi/INTERACTION_GUIDE.md` works
+with. `zkminer status` and `zkminer doctor` print the need at today's fees; `zkminer stake` refuses before sending anything
 when the ETH cannot pay the approve and the stake, and warns after a stake when the balance is below
 one claim's need.
 
@@ -1192,15 +1197,20 @@ once (it asks for the key and a password at a prompt), then `cast send --account
 the rest of the guide's arguments. As the guide says, stop the miner first (`zkminer stop
 --keep-locks`): one sender per key.
 
-`[chain] fee_ceiling_gwei` (default 4) is a hard limit: no transaction of the key carries a priority
-fee (tip) above it, whatever the RPC endpoint reports. A transaction that stays unmined is re-sent
-with a higher tip, up to the ceiling and no further (a fulfil stops at about 79% of it, so that the
-release replacing a stuck fulfil can still out-bid it); the max fee follows the chain's base fee, up
-to what the node admits for the balance. While the going tip is above the ceiling (a fee spike) the
-miner's transactions wait, and a lock whose fulfil and release both wait past its deadline is
-slashed: raise `fee_ceiling_gwei` if you want the miner to bid higher in a spike, and fund the key
-for it (`fulfill_gas_limit` x the ceiling per lock held). A fixed `[chain] gas_price_gwei` is
-every transaction's first tip, and a fulfil bids at most about 0.79 x the ceiling (3.16 gwei at
+`[chain] fee_ceiling_gwei` (default 4) is a hard limit on the tip: no transaction of the key carries
+a priority fee above it, whatever the RPC endpoint reports. A transaction that stays unmined is
+re-sent with a higher tip, up to the ceiling and no further, each time with a max fee from the base
+fee of that moment, up to what the node admits for the balance. A fulfil stops two 12.5% steps
+below the ceiling (about 79%), so that its own release can still out-bid it; from there it is
+re-published as it is, with a max fee of half of what the balance admits for it, so that a base fee
+that keeps rising does not leave it unminable. Transactions of one key are mined in nonce order, so
+a fulfil held there also holds every later transaction of the key: when another lock's release is
+due first (the lock nearest its deadline goes first), that release takes the held fulfil's nonce
+and the fulfil goes on at a fresh one. The self-transfers the miner sends to keep its nonces in
+order (a filler, a gap fill) are raised the same way while they stay unmined. While the going tip is
+above the ceiling (a fee spike) the miner's transactions wait, and a lock whose fulfil and release
+both wait past its deadline is slashed. A fixed `[chain] gas_price_gwei` is every
+transaction's first tip, and a fulfil bids at most about 0.79 x the ceiling (3.16 gwei at
 the default), so a fixed price from about 0.7 x the ceiling up leaves a fulfil no step: it is
 never re-sent higher, and one held out by higher tips is never out-bid by its own ladder. From
 about 0.89 x the ceiling up, claims and releases have no step either: an unmined claim is given up
@@ -1208,6 +1218,15 @@ after its first rung. A price at or above the ceiling also raises the ceiling to
 fulfil is then sent at 0.79 x the price. The miner says so at start and
 `zkminer doctor` warns of it; leave `gas_price_gwei` unset, or set `fee_ceiling_gwei` to at least
 twice it.
+
+The ceiling is read at start: to bid higher in a spike, raise `fee_ceiling_gwei`, then `zkminer stop
+--keep-locks` and start again. The journal keeps each lock's finished proof (except a witness lock's,
+which is proven again from its bundle) and the last fulfil and release signed for it. Before it sends
+anything, the next start sends a pending fulfil or release again as it was signed; the lock then goes
+on at that nonce, re-bid up to the new ceiling, and the nonce is never filled with a self-transfer.
+A keep-locks stop still releases, at the old ceiling, the locks too close to their deadline to keep
+(those releases are re-bid the same way at the next start), so stop early in a spike, and fund the
+key for the higher bids.
 
 The Keccak STARK ids send their sessions from uploader keys the miner derives from the prover key
 (one per GPU, plus one; their addresses are logged at start), and the prover key keeps them funded:
@@ -1298,10 +1317,12 @@ Worth knowing:
   - **Keep locks**: stop claiming and exit without releasing (exit status 75), after any proof
     already being submitted lands; a lock too close to its deadline for a restart to release
     it in time is released first. That takes seconds to several minutes. The next start picks
-    the locks up from `~/.zkminer/job_journal.json`, re-proves each one that still has time,
-    and releases the rest. Use it for restarts and upgrades, and start again by the time it
-    prints (the earliest kept lock's cutoff less ~15 minutes for the restart and a release): a
-    lock left past its deadline is slashed.
+    the locks up from `~/.zkminer/job_journal.json`: it fulfils a lock whose proof was finished
+    with the journal's record of that proof (a fulfil still pending is sent again and re-bid at
+    its own nonce), proves again each other lock that still has time, and releases the rest.
+    Use it for restarts and upgrades, and start again by the time it prints (the earliest kept
+    lock's cutoff less ~15 minutes for the restart and a release): a lock left past its
+    deadline is slashed.
   - **Abandon**: release everything now, then exit.
 
   In the dashboard, `q` or Ctrl+C asks which one when jobs are held: `d` drain, `k` keep

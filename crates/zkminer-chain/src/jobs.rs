@@ -2981,7 +2981,15 @@ impl ChainClient {
                         bid = Some((tip, max_fee, seed_max_fee));
                         tx = tx.max_priority_fee_per_gas(tip).max_fee_per_gas(max_fee);
                     }
-                    Some(self.send_call(nonce, tx.into_transaction_request()).await)
+                    Some(
+                        self.send_call_journaled(
+                            nonce,
+                            tx.into_transaction_request(),
+                            job_id,
+                            crate::client::SignedKind::Fulfil,
+                        )
+                        .await,
+                    )
                 }
             };
             let Some(send_result) = send_result else {
@@ -4034,7 +4042,13 @@ impl ChainClient {
                     bid = Some((tip, max_fee, seed_max_fee));
                     tx = tx.max_priority_fee_per_gas(tip).max_fee_per_gas(max_fee);
                 }
-                self.send_call(nonce, tx.into_transaction_request()).await
+                self.send_call_journaled(
+                    nonce,
+                    tx.into_transaction_request(),
+                    job_id,
+                    crate::client::SignedKind::Release,
+                )
+                .await
             };
 
             let pending = match send_result {

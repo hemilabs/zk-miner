@@ -146,6 +146,9 @@ struct Inner {
     /// worthless itself, it must still climb its own fee ladder, or every later transaction of the
     /// key waits behind it (see `ChainClient::rebid_stuck_transfers`).
     transfers: BTreeMap<u64, Instant>,
+    /// Nonces of transactions a previous run recorded and this one took back before its first
+    /// anchor (see [`NonceManager::note_adopted`]).
+    adopted: BTreeSet<u64>,
 }
 
 /// A held fulfil at a nonce: the lock it is for, and that lock's release point (chain unix
@@ -224,7 +227,31 @@ impl NonceManager {
         g.synced = true;
         g.first_anchor.get_or_insert(chain_nonce);
         g.inherited_unmarked = Some(chain_nonce);
+        // A transaction taken back above the pending count waits behind the nonces between: holes
+        // a previous run left (a release reserved and never sent before it ended), which nothing
+        // would fill once `next` starts above them. They are handed out first.
+        if let Some(&top) = g.adopted.iter().next_back() {
+            let top = top.min(chain_nonce.saturating_add(64));
+            for n in chain_nonce..top {
+                if !g.adopted.contains(&n) {
+                    g.freed.insert(n);
+                }
+            }
+        }
         true
+    }
+
+    /// Record that the transaction at `nonce` was taken back from a previous run's record (call
+    /// before the first anchor): the anchor then hands out the nonces below it first.
+    pub fn note_adopted(&self, nonce: u64) {
+        self.lock().adopted.insert(nonce);
+    }
+
+    /// Keep the next fresh nonce at or above `at`: a transaction of ours a previous run left there
+    /// (taken back from the job journal) is never handed out again, whatever the anchor reads.
+    pub fn raise_next(&self, at: u64) {
+        let mut g = self.lock();
+        g.next = g.next.max(at);
     }
 
     /// Advance `next` to account for an external nonce jump (e.g. a stake/mint tx that

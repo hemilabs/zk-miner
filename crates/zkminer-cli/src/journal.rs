@@ -139,6 +139,41 @@ pub struct JournalEntry {
     /// Fields of a later build this one does not read, written back as they were.
     #[serde(flatten)]
     pub extra: Unknown,
+    /// The lock's finished proof (the worker's journal and seal), recorded once it passed the
+    /// miner's checks and before its fulfil was sent: a restart fulfils with it instead of proving
+    /// the job again. Not for a Keccak STARK id, whose stage records its own seal (`pq-seals`). An
+    /// older build ignores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof: Option<RecordedProof>,
+    /// The last fulfil and the last release of the lock this miner signed, each recorded before it
+    /// was broadcast: a restart sends it again and re-bids from it at its nonce, and never lets the
+    /// nonce watchdog replace it. An older build ignores them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fulfil_tx: Option<RecordedTx>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_tx: Option<RecordedTx>,
+}
+
+/// A lock's finished proof (see [`JournalEntry::proof`]), hex.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedProof {
+    pub journal: String,
+    pub seal: String,
+}
+
+/// A transaction signed for a lock (see [`JournalEntry::fulfil_tx`]): its nonce and its signed
+/// bytes (EIP-2718, hex).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedTx {
+    pub nonce: u64,
+    pub raw: String,
+}
+
+/// Which transaction of a lock a [`RecordedTx`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedKind {
+    Fulfil,
+    Release,
 }
 
 /// Fields (or top-level keys) a later build added that this one does not read: kept as read and
@@ -169,6 +204,9 @@ impl Default for JournalEntry {
             chain_id: None,
             router: None,
             extra: Unknown::new(),
+            proof: None,
+            fulfil_tx: None,
+            release_tx: None,
         }
     }
 }
@@ -940,12 +978,19 @@ impl JobJournal {
             chain_id: DEPLOYMENT.get().map(|d| d.0),
             router: DEPLOYMENT.get().map(|d| d.1),
             extra: Unknown::new(),
+            proof: None,
+            fulfil_tx: None,
+            release_tx: None,
         });
         // A new claim: whatever was seen of an earlier lock on this job says nothing about it (a
         // read showing the new claim pending, at a higher reopen count, would look like proof that
         // the earlier lock is gone).
         e.lock_block = 0;
         e.lock_reopens = None;
+        // Nor its proof or the transactions sent for it: a new lock starts with none on record.
+        e.proof = None;
+        e.fulfil_tx = None;
+        e.release_tx = None;
     }
 
     /// A claim whose outcome is unknown went out: an OPEN read is taken as "may still be pending" for
@@ -991,6 +1036,9 @@ impl JobJournal {
             chain_id: DEPLOYMENT.get().map(|d| d.0),
             router: DEPLOYMENT.get().map(|d| d.1),
             extra: Unknown::new(),
+            proof: None,
+            fulfil_tx: None,
+            release_tx: None,
         });
         if claim_tx.is_some() {
             e.claim_tx = claim_tx;
@@ -1183,6 +1231,57 @@ impl JobJournal {
         }
     }
 
+    /// Record `job_id`'s finished proof (see [`JournalEntry::proof`]). Only on an existing entry: the
+    /// entry is the lock's, and goes with it.
+    pub fn record_proof(&mut self, job_id: B256, journal: &[u8], seal: &[u8]) {
+        if let Some(e) = self.entries.get_mut(&job_id) {
+            e.proof = Some(RecordedProof {
+                journal: alloy::hex::encode(journal),
+                seal: alloy::hex::encode(seal),
+            });
+        }
+    }
+
+    /// `job_id`'s recorded proof, `(journal, seal)`, if one is recorded and reads.
+    pub fn recorded_proof(&self, job_id: B256) -> Option<(Vec<u8>, Vec<u8>)> {
+        let p = self.entries.get(&job_id)?.proof.as_ref()?;
+        Some((
+            alloy::hex::decode(&p.journal).ok()?,
+            alloy::hex::decode(&p.seal).ok()?,
+        ))
+    }
+
+    /// Record a transaction signed for `job_id` at `nonce` (see [`JournalEntry::fulfil_tx`]): the
+    /// last of its kind replaces the one before (a re-bid supersedes the bid it replaced).
+    pub fn record_signed(&mut self, job_id: B256, kind: RecordedKind, nonce: u64, raw: &[u8]) {
+        if let Some(e) = self.entries.get_mut(&job_id) {
+            let rec = Some(RecordedTx {
+                nonce,
+                raw: alloy::hex::encode(raw),
+            });
+            match kind {
+                RecordedKind::Fulfil => e.fulfil_tx = rec,
+                RecordedKind::Release => e.release_tx = rec,
+            }
+        }
+    }
+
+    /// Every recorded transaction that reads, `(job, kind, nonce, raw)`.
+    pub fn recorded_txs(&self) -> Vec<(B256, RecordedKind, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in self.entries.values() {
+            for (kind, rec) in [
+                (RecordedKind::Fulfil, &e.fulfil_tx),
+                (RecordedKind::Release, &e.release_tx),
+            ] {
+                if let Some(raw) = rec.as_ref().and_then(|r| alloy::hex::decode(&r.raw).ok()) {
+                    out.push((e.job_id, kind, rec.as_ref().map_or(0, |r| r.nonce), raw));
+                }
+            }
+        }
+        out
+    }
+
     /// Record the bundle a witness lock is (about to be) proven from. Only on an existing entry:
     /// written right after the claim intent, and again when a journal divergence re-versions it.
     #[cfg(any(target_os = "linux", windows, test))]
@@ -1218,6 +1317,50 @@ mod tests {
             std::process::id()
         ));
         p
+    }
+
+    /// A lock's finished proof and the last fulfil and release signed for it are kept in its entry
+    /// (and go with it), survive a save and a load, and an entry written before them still loads.
+    #[test]
+    fn a_locks_proof_and_signed_sends_are_kept_with_its_entry() {
+        let (job, other) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        let mut j = JobJournal::default();
+        j.record_claim_intent(job, 1, None);
+        // Nothing is recorded for a job with no entry.
+        j.record_proof(other, b"journal", b"seal");
+        j.record_signed(other, RecordedKind::Fulfil, 7, b"raw");
+        assert!(!j.entries.contains_key(&other));
+
+        j.record_proof(job, b"journal", b"seal");
+        j.record_signed(job, RecordedKind::Fulfil, 100, &[1, 2]);
+        // A re-bid supersedes the bid it replaced.
+        j.record_signed(job, RecordedKind::Fulfil, 100, &[3, 4]);
+        j.record_signed(job, RecordedKind::Release, 101, &[5]);
+        let json = serde_json::to_string(&j).unwrap();
+        let back: JobJournal = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.recorded_proof(job),
+            Some((b"journal".to_vec(), b"seal".to_vec()))
+        );
+        let mut txs = back.recorded_txs();
+        txs.sort_by_key(|t| t.2);
+        assert_eq!(
+            txs,
+            vec![
+                (job, RecordedKind::Fulfil, 100, vec![3, 4]),
+                (job, RecordedKind::Release, 101, vec![5]),
+            ]
+        );
+        // An entry from before the fields: none of them.
+        let old = r#"{"job_id":"0x0101010101010101010101010101010101010101010101010101010101010101","claimed_at":0,"lock_deadline":0,"state":"Claimed"}"#;
+        let e: JournalEntry = serde_json::from_str(old).unwrap();
+        assert!(e.proof.is_none() && e.fulfil_tx.is_none() && e.release_tx.is_none());
+        // And an entry without them writes none of them.
+        assert!(!serde_json::to_string(&e).unwrap().contains("fulfil_tx"));
+        // The lock's end takes them with it.
+        j.remove(job);
+        assert_eq!(j.recorded_proof(job), None);
+        assert!(j.recorded_txs().is_empty());
     }
 
     #[test]
