@@ -18549,6 +18549,18 @@ async fn process_job_lifecycle(
         requeue_open_job(state, requeue_job.clone()).await;
         return Ok(());
     }
+    // The dashboard's pause ("no new jobs will be claimed") pressed while this job's pre-claim
+    // fetches ran: the brain checked it only up to the dispatch. Nothing is on chain yet; the job
+    // goes back to the open list, which the brain does not claim from while paused. No await
+    // follows before the breadcrumb and the claim.
+    if !is_recovery && state.read().await.paused {
+        tracing::info!(
+            "Not claiming {}: the miner was paused during its pre-claim checks — nothing locked",
+            short_id(job_id)
+        );
+        requeue_open_job(state, requeue_job.clone()).await;
+        return Ok(());
+    }
 
     // Watch-only: every check above ran as it would before a real claim. Report what the claim would
     // meet instead of sending it; no breadcrumb is written.
@@ -29557,6 +29569,24 @@ async fn release_and_clean_with_nonce(",
         assert!(!job[rebuild..next].contains("UndecodableDescriptor"));
         assert!(job[rebuild..next]
             .contains("Err(e) => return Err(HandBack(format!(\"{e:#}\")).into()),"));
+    }
+
+    /// A pause pressed during a fresh job's pre-claim fetches stops its claim: the last gate
+    /// before the breadcrumb reads it (recovered locks are still driven).
+    #[test]
+    fn a_pause_during_the_pre_claim_checks_stops_the_claim() {
+        let job = body(include_str!("run.rs"), "\nasync fn process_job_lifecycle(");
+        let gate = job
+            .find("if !is_recovery && state.read().await.paused {")
+            .expect("the pause gate");
+        let held = job
+            .rfind("if !is_recovery && claims_held_for(")
+            .expect("the last claim gate");
+        let intent = job
+            .find("// 1. Record claim intent")
+            .expect("the breadcrumb");
+        assert!(held < gate && gate < intent);
+        assert!(job[gate..intent].contains("requeue_open_job(state, requeue_job.clone()).await;"));
     }
 
     /// DISK-LOW and JOURNAL-UNWRITABLE are limited apart: a page of one does not keep the other
