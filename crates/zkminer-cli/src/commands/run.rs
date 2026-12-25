@@ -21473,12 +21473,22 @@ async fn measure_cycles(
                 let ran_for_nothing =
                     wall_clock_timeout || clean_cap_trip || ran >= MEASURE_TIMEOUT / 2;
                 if ran_for_nothing && paces_claims {
-                    let (program_hold, submitter_hold) = measure_share::holds().note_timeout(
-                        backend_tag(backend),
-                        program_id,
-                        submitter,
-                        std::time::Instant::now(),
-                    );
+                    // A run to the cap or a long failure counts against its submitter only: how
+                    // long a guest runs can depend on its input (`Holds::note_submitter_run`).
+                    let now = std::time::Instant::now();
+                    let (program_hold, submitter_hold) = if wall_clock_timeout {
+                        measure_share::holds().note_timeout(
+                            backend_tag(backend),
+                            program_id,
+                            submitter,
+                            now,
+                        )
+                    } else {
+                        (
+                            None,
+                            measure_share::holds().note_submitter_run(submitter, now),
+                        )
+                    };
                     if let Some(hold) = submitter_hold {
                         tracing::warn!(
                             "measure {} ({backend}): measurements of submitter {submitter}'s jobs \
@@ -26321,9 +26331,10 @@ mod tests {
         let counted = measure
             .find("if ran_for_nothing && paces_claims {")
             .expect("a timeout is counted");
-        assert!(measure[counted..].starts_with(
-            "if ran_for_nothing && paces_claims {\n                    let (program_hold, submitter_hold) = measure_share::holds().note_timeout("
-        ));
+        assert!(measure[counted..counted + 600]
+            .contains("let (program_hold, submitter_hold) = if wall_clock_timeout {"));
+        assert!(measure[counted..counted + 900]
+            .contains("measure_share::holds().note_submitter_run(submitter, now),"));
         // A timeout, a run to the cycle cap, and a failure after half the time limit.
         assert!(measure[..counted].contains(
             "let ran_for_nothing =\n                    wall_clock_timeout || clean_cap_trip || ran >= MEASURE_TIMEOUT / 2;"

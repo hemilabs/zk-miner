@@ -1463,10 +1463,11 @@ no second one):
   first, so an address that measured nothing in the last hour goes before one that did; only a
   submitter this miner has been paid by in this run is protected from that: while it asks, the
   others hold at most a quarter of a backend's measure workers (at least one) between them. A
-  measurement that runs out of time, runs to the cycle cap, or fails after half its time limit
-  counts against its submitter and, from several submitters, its program, which are then not
-  measured for a while (30 minutes, doubling up to a day); a requester that posts each such job from
-  a new address and a new program is not held. While it keeps that up, other new submitters' jobs
+  measurement that runs out of time counts against its submitter and, from several submitters, its
+  program; one that runs to the cycle cap or fails after half its time limit counts against its
+  submitter only (a guest's run time can depend on its input). Each is then not measured for a
+  while (30 minutes, doubling up to a day); a requester that posts each such job from a new address
+  is not held. While it keeps that up, other new submitters' jobs
   are measured slowly or not at all. What was measured, and who paid, are not kept across a
   restart.
 

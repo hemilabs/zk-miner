@@ -343,6 +343,32 @@ pub(crate) struct Holds {
 }
 
 impl Holds {
+    /// A measurement of `submitter`'s job ran to the execute's cycle cap, or failed after half
+    /// its time limit: counted against the submitter only, never its program. How long a
+    /// program's guest runs can depend on its input, and counted per program, two addresses posting
+    /// heavy inputs of an honest program held its new inputs for everyone. Returns the submitter's
+    /// hold, if this started one.
+    pub(crate) fn note_submitter_run(
+        &mut self,
+        submitter: Address,
+        now: Instant,
+    ) -> Option<Duration> {
+        if self.submitters.len() >= MAX_ENTRIES && !self.submitters.contains_key(&submitter) {
+            self.submitters
+                .retain(|_, t| !t.idle(now, SUBMITTER_WINDOW));
+        }
+        (self.submitters.len() < MAX_ENTRIES || self.submitters.contains_key(&submitter))
+            .then(|| {
+                self.submitters.entry(submitter).or_default().note(
+                    submitter,
+                    now,
+                    SUBMITTER_WINDOW,
+                    1,
+                )
+            })
+            .flatten()
+    }
+
     /// A measurement of `submitter`'s job of `program` ran out of time. Returns the holds this
     /// started: the program's and the submitter's.
     pub(crate) fn note_timeout(
@@ -725,6 +751,29 @@ mod tests {
             "as it was: always the one whose guests end at once"
         );
         let _ = instant;
+    }
+
+    /// Runs to the cycle cap count against their submitter only: three from two addresses hold
+    /// neither the program nor anyone else.
+    #[test]
+    fn a_run_to_the_cycle_cap_holds_its_submitter_and_never_the_program() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let program = B256::repeat_byte(0x61);
+        let mut h = Holds::default();
+        for n in 0..3 {
+            h.note_submitter_run(who(1 + n % 2), at(n as u64));
+        }
+        assert_eq!(
+            h.held(RISC0, program, who(3), at(10)),
+            None,
+            "the program is not held"
+        );
+        for n in 0..TIMEOUTS_BEFORE_HOLD {
+            let hold = h.note_submitter_run(who(9), at(20 + n as u64));
+            assert_eq!(hold.is_some(), n + 1 == TIMEOUTS_BEFORE_HOLD);
+        }
+        assert_eq!(h.held(RISC0, program, who(9), at(30)), Some(SUBMITTER_HELD));
     }
 
     /// Three timeouts of a submitter's jobs in an hour hold its new measurements for 30 minutes,
