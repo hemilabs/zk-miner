@@ -12757,6 +12757,27 @@ impl WorkerPool {
             }
         }
 
+        // Every candidate card's worker declined its backend here (a stale worker after a protocol
+        // change, an unpinned server): no declined slot is dispatched to before its decline retry, so
+        // the poll below would only spend the job's proving timeout and fail untyped. Said at once,
+        // typed, so a held lock waits for the backend to come back instead of spending its attempts.
+        // (A slot busy proving is not declined: its lock is held.)
+        if let Some(first) = all_keys.first() {
+            let all_declined = all_keys.iter().all(|k| {
+                self.workers
+                    .get(k)
+                    .and_then(|e| e.slot.try_lock().ok())
+                    .is_some_and(|slot| slot.declined.is_some())
+            });
+            if all_declined {
+                return Err(anyhow::Error::new(
+                    zkminer_prover_protocol::types::WorkerDeclined {
+                        slot_key: first.clone(),
+                    },
+                ));
+            }
+        }
+
         // Apply the VRAM floor (if requested). vram_bytes lives on WorkerEntry
         // (outside the slot Mutex), so this is lock-free even for busy workers.
         let vram_keys: Vec<String> = match min_vram_bytes {
@@ -25848,6 +25869,46 @@ mod declined_backend_tests {
             deaths_without_proof: 0,
             last_use: None,
         }
+    }
+
+    /// Every candidate card of the backend declined: the dispatch says so at once, typed, instead of
+    /// polling slots it never dispatches to for the job's proving timeout and failing untyped (with
+    /// two or more cards the caller then counted an attempt per timeout and released a held lock
+    /// before the first decline retry).
+    #[test]
+    fn a_proof_for_a_backend_every_card_of_which_declined_is_refused_at_once_typed() {
+        let pool = pool_with(vec![
+            ("sp1:generic:0", slot(Some("stale worker"), 0)),
+            ("sp1:generic:1", slot(Some("stale worker"), 0)),
+        ]);
+        let mut used = None;
+        let started = Instant::now();
+        let err = pool
+            .prove_min_vram(
+                "sp1",
+                &[],
+                &[],
+                None,
+                Some(Duration::from_secs(60)),
+                None,
+                None,
+                &[],
+                &[],
+                &mut used,
+                None,
+                None,
+                None,
+                JobCards::default(),
+                0,
+            )
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
+                .is_some(),
+            "{err:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10), "not polled");
+        assert!(!pool.is_backend_healthy("sp1"));
     }
 
     /// W7-M10: an Apple GPU slot's figure follows the owner tier on the claim side, per Mac size,

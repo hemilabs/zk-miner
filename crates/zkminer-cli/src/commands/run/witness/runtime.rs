@@ -5665,6 +5665,9 @@ impl WitnessRuntime {
         let mut waited_for_gpu_memory = false;
         // Whether the job's row shows the GPU-memory wait (cleared at the next dispatch).
         let mut wait_note_up = false;
+        // Whether the last attempt found no worker of its backend that can run here (see the
+        // decline arm below): a budget that runs out meanwhile is the host's.
+        let mut waiting_for_backend = false;
         // After a divergence, the re-versioned bundle is proven on the slot that diverged: it is the
         // one whose execution the new version records.
         let mut only_slot: Option<String> = None;
@@ -5707,10 +5710,16 @@ impl WitnessRuntime {
                     // waited for GPU memory (its proof started late on the host's account). An
                     // earlier attempt that ran the guest and failed stands as it was: no wait
                     // forgives it.
+                    if waiting_for_backend {
+                        run::page_host_release(run::HostCause::Declined, jid);
+                    }
                     l.failure = Some(guest_failure.take().unwrap_or(LockFailure {
                         slot: None,
                         class: PostLockFailureClass::ProveTimeEstimate,
-                        caller: ran && cutoff == l.lock_deadline && !waited_for_gpu_memory,
+                        caller: ran
+                            && cutoff == l.lock_deadline
+                            && !waited_for_gpu_memory
+                            && !waiting_for_backend,
                     }));
                     bail!(
                         "abandoning witness lock {} before its {}: only {} s of proving budget left",
@@ -5971,6 +5980,8 @@ impl WitnessRuntime {
                     continue;
                 }
                 Err(e) => {
+                    // Set again below only by a wait for the backend.
+                    waiting_for_backend = false;
                     let msg = zkminer_chain::programs::sanitize_log(&format!("{e:#}"));
                     // An attempt refunded below (a kill at a stale cutoff, a wait for GPU memory)
                     // is not the job's failure: it leaves the earlier one as it was.
@@ -6025,6 +6036,46 @@ impl WitnessRuntime {
                             "proving stopped for witness lock {} (deadline): {msg}",
                             short(jid)
                         );
+                    }
+                    // A worker that declined its backend here ran nothing of the job (typed, built
+                    // only for a worker that was sent no guest): never the caller's failure. With
+                    // no card of the backend left that can run it (every one declined, by the
+                    // dispatcher's own record, or none registered) the attempt does not count
+                    // either: the lock is held for one to come back, or released at its release
+                    // point by the budget check above as the host's, as in the inline loop.
+                    let declined = e
+                        .downcast_ref::<zkminer_prover_protocol::types::WorkerDeclined>()
+                        .map(|d| d.to_string());
+                    if declined.is_some() {
+                        guest_failure = earlier_failure.clone();
+                    }
+                    if (declined.is_some() && !pool.is_backend_healthy(backend))
+                        || !pool.has_slots(backend)
+                    {
+                        if shutting_down() {
+                            return Err(run::HandBack(format!(
+                                "no {backend} worker can run here now"
+                            ))
+                            .into());
+                        }
+                        guest_failure = earlier_failure;
+                        attempt = attempt.saturating_sub(1);
+                        waiting_for_backend = true;
+                        let why = declined.unwrap_or_else(|| {
+                            "no worker of it is registered on this host".to_string()
+                        });
+                        run::page_backend_unavailable(backend, jid, &why, l.lock_deadline);
+                        self.state.write().await.set_job_note(
+                            jid,
+                            zkminer_tui::state::JobNoteKind::Wait,
+                            format!(
+                                "waiting: no {backend} worker can run here now; held until one \
+                                 starts again, released before its deadline otherwise"
+                            ),
+                        );
+                        wait_note_up = true;
+                        tokio::time::sleep(run::BACKEND_BACK_WAIT).await;
+                        continue;
                     }
                     if let Some(shortage) = e.downcast_ref::<GpuMemoryShortage>() {
                         if let Some(k) = used.clone() {
@@ -8713,8 +8764,9 @@ mod tests {
         let arm = &arm[..arm
             .find("} else if let Some(shortage) = e.downcast_ref::<HostMemoryShortage>()")
             .unwrap()];
-        // Both refunds restore it, before they continue.
-        assert_eq!(arm.matches("guest_failure = earlier_failure;").count(), 2);
+        // Both refunds restore it, before they continue, and so does a wait for a backend that
+        // cannot run here (nothing of the job ran).
+        assert_eq!(arm.matches("guest_failure = earlier_failure;").count(), 3);
         let refund = arm.find("guest_failure = earlier_failure;").unwrap();
         assert!(arm[refund..].trim_start().starts_with(
             "guest_failure = earlier_failure;
@@ -8722,7 +8774,10 @@ mod tests {
                             continue;"
         ));
         assert!(arm.contains("f.caller &= !waited_for_gpu_memory;"));
-        assert!(src.contains("caller: ran && cutoff == l.lock_deadline && !waited_for_gpu_memory,"));
+        assert!(src.contains(
+            "caller: ran\n                            && cutoff == l.lock_deadline\n                            \
+             && !waited_for_gpu_memory\n                            && !waiting_for_backend,"
+        ));
         // The wait forgives only the overrun built for this refusal, never a carried guest
         // failure: the exemption sits in the overrun's own arm, after the carried one is taken.
         let carried = arm
