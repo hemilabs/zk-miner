@@ -9,7 +9,7 @@ use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Child;
-use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -774,7 +774,7 @@ fn probe_exit_nowait(pid: u32) -> ExitProbe {
 /// actual pgrp, but `setpgid` failing already aborts the spawn (`spawn_on_this_thread`), so the
 /// condition is unreachable rather than screened.
 #[cfg(unix)]
-fn may_signal_group(pid: u32) -> bool {
+pub(crate) fn may_signal_group(pid: u32) -> bool {
     pid != 0 && (pid as i32) != unsafe { libc::getpgrp() }
 }
 
@@ -1044,8 +1044,15 @@ pub struct WorkerHandle {
     pub sdk_version: Option<String>,
     pub worker_version: Option<String>,
     child: Child,
-    reader: BufReader<ChildStdout>,
-    writer: BufWriter<ChildStdin>,
+    /// The miner's ends of its pipes, which `stop` ends (`crate::stop`).
+    reader: BufReader<crate::stop::PipeReader>,
+    writer: BufWriter<crate::stop::PipeWriter>,
+    /// Ends every read and write on the pipes above, for whatever must end this worker while a
+    /// request holds this handle and waits on it (`crate::stop::end`, by pid).
+    stop: Arc<crate::stop::StopIo>,
+    /// When the worker started, as the system said while it was still fresh
+    /// (`memory::pid_starttime`'s unit): with the pid, what names it to `crate::stop`.
+    started: Option<u64>,
     stderr_task: Option<std::thread::JoinHandle<()>>,
     /// The last non-empty line the worker wrote on stderr (sanitized, capped), recorded even when
     /// forwarding is suppressed. A worker that dies before its handshake usually says why there
@@ -1342,11 +1349,27 @@ impl WorkerHandle {
                         }
                     }
                     let _ = child.kill();
+                    // Before the reap: the number is no longer this worker's after it.
+                    crate::stop::release(pid);
                     let _ = reap_within(child, DROP_REAP_BUDGET);
                 }
             }
         }
         let mut spawn_guard = SpawnGuard(Some(child), backend);
+
+        // What ends this worker from outside its handle goes by this from now on (`crate::stop`),
+        // never by asking the system about its pid later: recorded here, while the worker is the
+        // miner's own code and has been sent nothing. The guard above takes it back.
+        let stop = crate::stop::StopIo::new().context("Failed to make the worker's stop")?;
+        let pid = spawn_guard.get().id();
+        #[cfg(windows)]
+        let started = spawn_guard.get().created();
+        #[cfg(not(windows))]
+        let started = crate::memory::pid_starttime(pid);
+        #[cfg(windows)]
+        crate::stop::hold(pid, started, stop.clone(), spawn_guard.get().process());
+        #[cfg(not(windows))]
+        crate::stop::hold(pid, started, stop.clone());
 
         let child_stdout = spawn_guard
             .get()
@@ -1360,8 +1383,14 @@ impl WorkerHandle {
             .context("Failed to capture worker stdin")?;
         let child_stderr = spawn_guard.get().stderr.take();
 
-        let reader = BufReader::new(child_stdout);
-        let writer = BufWriter::new(child_stdin);
+        let reader = BufReader::new(
+            crate::stop::PipeReader::new(child_stdout, stop.clone())
+                .context("Failed to set up the worker's stdout")?,
+        );
+        let writer = BufWriter::new(
+            crate::stop::PipeWriter::new(child_stdin, stop.clone())
+                .context("Failed to set up the worker's stdin")?,
+        );
 
         // Spawn stderr reader thread: it drains the pipe, keeps the last lines, and forwards or
         // counts them (`WorkerOutput`).
@@ -1610,6 +1639,8 @@ impl WorkerHandle {
             child,
             reader,
             writer,
+            stop,
+            started,
             stderr_task,
             last_stderr,
             recent_output,
@@ -1683,17 +1714,17 @@ impl WorkerHandle {
         };
         self.send(&cmd)?;
 
-        // Spawn a watchdog thread that SIGKILLs the child if the handshake
-        // doesn't complete within HANDSHAKE_TIMEOUT. This is necessary because
-        // recv() calls read_exact() which blocks indefinitely on a pipe — there
-        // is no way to set a read timeout on a pipe fd. When the child is killed,
-        // read_exact() returns UnexpectedEof, unblocking this thread.
+        // Spawn a watchdog thread that ends the worker if the handshake doesn't complete within
+        // HANDSHAKE_TIMEOUT: `recv()` waits on the pipe for as long as nothing arrives. Ended by
+        // what the miner holds of it (`crate::stop::end`: its pipes, so the `recv()` below returns
+        // whatever becomes of the processes, then its cgroup or job and its process group, so a
+        // child it started goes with it).
         let child_pid = self.child.id();
+        let started = self.started;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_clone = cancel.clone();
         let backend = self.backend.clone();
 
-        #[cfg(unix)]
         let watchdog = std::thread::Builder::new()
             .name(format!("handshake-watchdog-{backend}"))
             .spawn(move || {
@@ -1709,53 +1740,15 @@ impl WorkerHandle {
                         "Handshake watchdog: worker {backend} (PID {child_pid}) did not respond \
                          within {HANDSHAKE_TIMEOUT:?}, killing"
                     );
-                    // Kill the worker's whole process group (see setpgid in spawn)
-                    // so any forked child dies too and releases the stdout pipe,
-                    // unblocking the recv() read below.
-                    unsafe {
-                        // Guarded like every other group kill in this file. It is safe here by
-                        // ownership — the `Child` is live and unreaped in `self.child` for the whole
-                        // of `handshake()`, and the caller joins this thread before the handle can
-                        // drop, so the pid cannot be recycled — but that argument is non-local, and
-                        // the asymmetry invites someone to "fix" the wrong site.
-                        if may_signal_group(child_pid) {
-                            libc::kill(-(child_pid as i32), libc::SIGKILL);
-                        }
-                        libc::kill(child_pid as i32, libc::SIGKILL);
-                    }
+                    crate::stop::end(&backend, child_pid, started);
                 }
             })
             .ok();
-        // Windows: the same watchdog, terminating the worker by its pid and creation time. Its
-        // children (SP1's server) are in its kill-on-close job and end with it.
-        #[cfg(windows)]
-        let watchdog = crate::memory::pid_starttime(child_pid).and_then(|start| {
-            std::thread::Builder::new()
-                .name(format!("handshake-watchdog-{backend}"))
-                .spawn(move || {
-                    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-                    while Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(100));
-                        if cancel_clone.load(Ordering::Relaxed) {
-                            return;
-                        }
-                    }
-                    if !cancel_clone.load(Ordering::Relaxed) {
-                        tracing::error!(
-                            "Handshake watchdog: worker {backend} (PID {child_pid}) did not \
-                             respond within {HANDSHAKE_TIMEOUT:?}, killing"
-                        );
-                        crate::memory::terminate_if_our_worker(child_pid, Some(start));
-                    }
-                })
-                .ok()
-        });
 
         let result = self.recv();
 
         // Cancel the watchdog regardless of outcome
         cancel.store(true, Ordering::Relaxed);
-        #[cfg(any(unix, windows))]
         if let Some(handle) = watchdog {
             let _ = handle.join();
         }
@@ -1862,7 +1855,21 @@ impl WorkerHandle {
         ) {
             self.sent_guest = true;
         }
+        // The commands sent outside any request's watchdog must not wait for ever on a worker that
+        // does not read (its pipe full of what it left unread); one that takes no `Shutdown` is
+        // killed next anyway. Every other command is sent under its request's watchdog, which
+        // stops the pipes (`crate::stop::end`).
+        let unwatched = matches!(cmd, WorkerCommand::Shutdown | WorkerCommand::Cancel { .. });
+        self.writer
+            .get_mut()
+            .give_up_at(unwatched.then(|| Instant::now() + UNWATCHED_SEND_BUDGET));
         write_message(&mut self.writer, cmd).map_err(|e| anyhow::anyhow!("Send error: {e}"))
+    }
+
+    /// When the worker started, as recorded when it was spawned (`memory::pid_starttime`'s unit):
+    /// with its pid, what names it to whatever ends it from outside this handle.
+    pub fn start_time(&self) -> Option<u64> {
+        self.started
     }
 
     /// Whether this worker has been sent anything a requester or another worker made (see the
@@ -2215,6 +2222,9 @@ impl WorkerHandle {
     /// timeout-watchdog kill path in the dispatcher.
     fn force_kill_group(&mut self) {
         let pid = self.child.id();
+        // Nothing more is read from or written to it: a later write (the `Shutdown` its drop
+        // sends) fails at once, whoever still holds the other end of its pipe.
+        self.stop.set();
         #[cfg(unix)]
         {
             // pid is a live spawned child's id, hence non-zero; guard anyway so
@@ -2265,9 +2275,11 @@ impl WorkerHandle {
         // The cost of giving up is one zombie, which is bounded by the slot count and which
         // `Drop` tries again to collect. `reaped` records what actually happened: claiming a reap
         // that did not occur would let the group-kill guards believe the pid is free to recycle.
-        #[cfg(target_os = "linux")]
         if !self.reaped {
+            #[cfg(target_os = "linux")]
             crate::containment::end(pid);
+            // Before the reap: the number is no longer this worker's after it.
+            crate::stop::release(pid);
         }
         self.reaped = reap_within(&mut self.child, DROP_REAP_BUDGET);
         if !self.reaped {
@@ -2321,6 +2333,7 @@ impl WorkerHandle {
                 ExitProbe::Gone => {
                     #[cfg(target_os = "linux")]
                     crate::containment::end(pid);
+                    crate::stop::release(pid);
                     self.reaped = true;
                     return;
                 }
@@ -2337,6 +2350,7 @@ impl WorkerHandle {
                 let _ = sweep_process_group(pid, &self.backend);
                 #[cfg(target_os = "linux")]
                 crate::containment::end(pid);
+                crate::stop::release(pid);
                 let _ = self.child.wait();
                 self.reaped = true;
                 return;
@@ -2467,9 +2481,18 @@ impl Drop for WorkerHandle {
         // land on a process in uninterruptible sleep (a GPU helper inside a driver ioctl, or
         // paging a 236MB image in from a stalled mount). This reap is bounded for that reason,
         // like `proc::reap_briefly`.
-        // Its cgroup, whatever is left in it, and its registration with the reaper.
-        #[cfg(target_os = "linux")]
-        crate::containment::end(pid);
+        // Its cgroup, whatever is left in it, and its registration with the reaper and with what
+        // ends workers by pid (`crate::stop`): before the reap, after which the number is no longer
+        // this worker's. Not for a handle that reaped already (`kill`, `shutdown`), which let go
+        // of both then: the number may by now be a later worker's.
+        if !self.reaped {
+            #[cfg(target_os = "linux")]
+            crate::containment::end(pid);
+            crate::stop::release(pid);
+        }
+        // Its pipes are done with, whoever still holds their other ends: the buffered writer's own
+        // drop, which flushes, must not wait on one.
+        self.stop.set();
         #[cfg(unix)]
         {
             // Record what actually happened, not what we attempted. `reaped` is the flag every
@@ -2528,6 +2551,12 @@ impl Drop for WorkerHandle {
 /// Bound on becoming reapable in `Drop`. A zombie is reaped instantly; this budget only matters
 /// when the kernel has not finished tearing the process down.
 const DROP_REAP_BUDGET: Duration = Duration::from_millis(300);
+
+/// How long a command sent outside any request's watchdog (`Shutdown`, `Cancel`) may wait for room
+/// in the worker's pipe (`WorkerHandle::send`). A few bytes go into an empty pipe at once whether or
+/// not the worker is reading; only a worker that left its pipe full of what it never read makes
+/// them wait, and such a worker is not waited for.
+const UNWATCHED_SEND_BUDGET: Duration = Duration::from_secs(1);
 
 /// Bound on waiting for the stderr forwarder. Normally instant: the pipe is at EOF the moment the
 /// last holder dies.

@@ -22,6 +22,7 @@ pub mod sp1_metal_state;
 #[cfg(target_os = "macos")]
 pub mod sp1_orphans;
 pub mod sp1_shard_caps;
+mod stop;
 #[cfg(windows)]
 pub mod windows_account;
 #[cfg(windows)]

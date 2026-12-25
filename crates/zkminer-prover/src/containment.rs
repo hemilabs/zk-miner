@@ -418,6 +418,16 @@ pub(crate) fn end(pid: u32) {
     }
 }
 
+/// Kills everything in live worker `pid`'s cgroup, if it has one (`cgroup.kill`, which reaches every
+/// process in it whatever its process group), and leaves it registered: for a worker ended from
+/// outside its handle (`crate::stop::end`, which holds the pid unreaped meanwhile). Its handle
+/// then reaps it, which ends the registration ([`end`]).
+pub(crate) fn kill_cgroup(pid: u32) {
+    if let Some(dir) = lock(&LIVE).get(&pid).and_then(|l| l.dir.as_ref()) {
+        let _ = std::fs::write(dir.join("cgroup.kill"), "1");
+    }
+}
+
 /// Kills every live worker: its cgroup, else its process group (or itself). Their handles see the
 /// death and respawn them.
 fn kill_all() -> usize {

@@ -16,6 +16,15 @@
 //!   `MOCK_PROVE_DELAY_SECS`) with an `Internal` error, as the SP1 worker refuses a proof when its
 //!   server cannot start (SP1 Metal port ZS11). With `MOCK_REFUSED_FILE` set, it first writes the
 //!   refused marker for that request there, as the SP1 worker does for a refusal while paused.
+//! - `MOCK_DEAF_AFTER_COMMANDS`: after answering this many commands (the handshake is the first)
+//!   the worker stays alive and never reads its input again, as a worker that a guest took over
+//!   may.
+//! - `MOCK_PIPE_HOLDER`: on a Prove, first start a child that inherits this worker's output pipe
+//!   and outlives it (ten minutes), then `"exit"` (exit 1 at once: the pipe stays open in the
+//!   child) or `"hang"`. `MOCK_PIPE_HOLDER_PID_FILE`: a file the child's pid is written to.
+//! - `MOCK_LOCK_SELF`: on a Prove (before `MOCK_HANG_ON` applies), give this process an access
+//!   list that grants nobody anything, so that it can no longer be opened by its pid (Windows; a
+//!   no-op elsewhere).
 //! - `MOCK_HOLD_MIB`: at start, allocate and touch this many MiB and hold them for the worker's
 //!   life, as SP1's measure worker holds its CPU prover on a Mac (SP1 Metal port ZS11).
 //! - `MOCK_BENCH_ROWS`: `"all"` answers each `Benchmark` request with one made-up row per requested
@@ -108,7 +117,83 @@ fn start_lurker() {
 #[cfg(not(unix))]
 fn start_lurker() {}
 
+/// `MOCK_LOCK_SELF`: an empty access list on this process, which refuses every later open of it by
+/// pid (a handle from before, such as the one it was created with, keeps its rights).
+#[cfg(windows)]
+fn lock_self() {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Acl {
+        revision: u8,
+        sbz1: u8,
+        size: u16,
+        ace_count: u16,
+        sbz2: u16,
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: i32,
+            info: u32,
+            owner: *const c_void,
+            group: *const c_void,
+            dacl: *const Acl,
+            sacl: *const c_void,
+        ) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+    const SE_KERNEL_OBJECT: i32 = 6;
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    let nobody = Acl {
+        revision: 2,
+        sbz1: 0,
+        size: std::mem::size_of::<Acl>() as u16,
+        ace_count: 0,
+        sbz2: 0,
+    };
+    // SAFETY: this process's own pseudo-handle, and a valid empty ACL that outlives the call.
+    let rc = unsafe {
+        SetSecurityInfo(
+            GetCurrentProcess(),
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null(),
+            std::ptr::null(),
+            &nobody,
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0, "MOCK_LOCK_SELF: SetSecurityInfo failed");
+}
+
+#[cfg(not(windows))]
+fn lock_self() {}
+
+/// `MOCK_PIPE_HOLDER`: a child of this worker that holds its output pipe open and outlives it.
+fn start_pipe_holder() {
+    let holder = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("MOCK_BE_PIPE_HOLDER", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("MOCK_PIPE_HOLDER: spawn");
+    if let Some(file) = std::env::var_os("MOCK_PIPE_HOLDER_PID_FILE") {
+        std::fs::write(file, holder.id().to_string()).expect("MOCK_PIPE_HOLDER_PID_FILE");
+    }
+    std::mem::forget(holder);
+}
+
 fn main() {
+    // A `MOCK_PIPE_HOLDER` child: it only holds the pipe it inherited.
+    if std::env::var_os("MOCK_BE_PIPE_HOLDER").is_some() {
+        std::thread::sleep(Duration::from_secs(600));
+        return;
+    }
     // The Windows miner's Medium-integrity install step before a Low worker's warm-up: nothing to
     // install, answered as a real worker answers it.
     if std::env::args().any(|a| a == zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG) {
@@ -208,8 +293,19 @@ fn main() {
     let mut stdin = BufReader::new(io::stdin().lock());
     let mut stdout = BufWriter::new(io::stdout().lock());
 
+    let deaf_after: Option<u32> = std::env::var("MOCK_DEAF_AFTER_COMMANDS")
+        .ok()
+        .map(|v| v.trim().parse().expect("MOCK_DEAF_AFTER_COMMANDS"));
+    let mut commands = 0u32;
     let mut first = true;
     loop {
+        if deaf_after.is_some_and(|n| commands >= n) {
+            // Alive, and reading nothing more.
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        commands += 1;
         let cmd: WorkerCommand = match read_message(&mut stdin) {
             Ok(cmd) => cmd,
             Err(FrameError::UnexpectedEof) => break,
@@ -301,6 +397,23 @@ fn main() {
                 }
                 if (crash_on == "prove" || crash_on == "both") && crash_due() {
                     std::process::exit(crash_code);
+                }
+                match std::env::var("MOCK_PIPE_HOLDER").as_deref() {
+                    Ok("exit") => {
+                        start_pipe_holder();
+                        std::process::exit(1);
+                    }
+                    Ok("hang") => {
+                        start_pipe_holder();
+                        loop {
+                            std::thread::sleep(Duration::from_secs(3600));
+                        }
+                    }
+                    Ok(other) => panic!("MOCK_PIPE_HOLDER={other}"),
+                    Err(_) => {}
+                }
+                if std::env::var_os("MOCK_LOCK_SELF").is_some() {
+                    lock_self();
                 }
                 if hang_on == "prove" || hang_on == "both" {
                     loop {

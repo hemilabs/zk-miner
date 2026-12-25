@@ -185,6 +185,13 @@ extern "system" {
     fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> i32;
+    fn GetProcessTimes(
+        process: Handle,
+        creation: *mut u64,
+        exit: *mut u64,
+        kernel: *mut u64,
+        user: *mut u64,
+    ) -> i32;
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
     fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
     fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
@@ -1690,7 +1697,11 @@ pub(crate) struct WorkerChild {
     pub stdin: Option<ChildStdin>,
     pub stdout: Option<ChildStdout>,
     pub stderr: Option<ChildStderr>,
-    process: OwnedHandle,
+    /// The handle it was created with, which may do anything to it whatever access list the
+    /// process later sets on itself. Shared only weakly, with what ends a worker from outside its
+    /// handle (`crate::stop`): this is still its only owner, and while it is open the pid is not
+    /// given to another process.
+    process: std::sync::Arc<OwnedHandle>,
     pid: u32,
     /// Its job (`windows_job::new_worker_job`), if it could be put in one. Closing it ends
     /// whatever is still in it. Shared only weakly, with the outage recycle's socket check
@@ -1707,6 +1718,24 @@ impl WorkerChild {
     /// Whether it runs at Low integrity.
     pub fn is_low_integrity(&self) -> bool {
         self.low
+    }
+
+    /// Its process handle, for `crate::stop`'s registry (see the field).
+    pub(crate) fn process(&self) -> std::sync::Weak<OwnedHandle> {
+        std::sync::Arc::downgrade(&self.process)
+    }
+
+    /// When it was created (a FILETIME, `memory::pid_starttime`'s unit), read through the handle it
+    /// was created with: an `OpenProcess` by pid, which the process's own access list can refuse,
+    /// is not needed.
+    pub(crate) fn created(&self) -> Option<u64> {
+        let mut times = [0u64; 4];
+        let [creation, exit, kernel, user] = &mut times;
+        // SAFETY: a valid process handle; each FILETIME (two little-endian words, low first: the
+        // u64 it is) outlives the call.
+        let ok =
+            unsafe { GetProcessTimes(self.process.as_raw_handle(), creation, exit, kernel, user) };
+        (ok != 0).then_some(times[0])
     }
 
     /// Ends the worker and everything it started (its job), as Unix ends its process group. Ok if it
@@ -2067,7 +2096,7 @@ fn lower_to_low_integrity(process: Handle) -> io::Result<()> {
 /// which wait forever on an anonymous pipe from `CreatePipe`. Neither end is inheritable yet: the
 /// child's is made so only for the `CreateProcess` call (see [`spawn`]), so a process another
 /// thread starts with std (which inherits every inheritable handle) does not get a copy.
-fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
+pub(crate) fn pipe(child_reads: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
     const PIPE_ACCESS_INBOUND: u32 = 0x1;
     const PIPE_ACCESS_OUTBOUND: u32 = 0x2;
     const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
@@ -2386,7 +2415,7 @@ fn spawn(
         stdin: Some(ChildStdin::from(stdin_ours)),
         stdout: Some(ChildStdout::from(stdout_ours)),
         stderr: Some(ChildStderr::from(stderr_ours)),
-        process,
+        process: std::sync::Arc::new(process),
         pid,
         job,
         low,

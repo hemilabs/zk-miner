@@ -1105,16 +1105,18 @@ pub fn process_group_peak_bytes(proc_root: &std::path::Path, pgid: i32) -> Optio
         // Group membership FIRST: `stat` is one short line, `status` is ~60, and on a busy host
         // most of `/proc` is not ours. Reading `status` for every pid and then discarding it would
         // be the wrong order.
-        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+        // As bytes: both files carry the process's name, which it sets itself and need not be
+        // UTF-8 (see `identity_of_stat`); read as text, such a process would be left out of the sum.
+        let Ok(stat) = std::fs::read(e.path().join("stat")) else {
             continue;
         };
-        if group_of_stat(&stat) != Some(pgid) {
+        if group_of_stat(&String::from_utf8_lossy(&stat)) != Some(pgid) {
             continue;
         }
-        let Ok(status) = std::fs::read_to_string(e.path().join("status")) else {
+        let Ok(status) = std::fs::read(e.path().join("status")) else {
             continue;
         };
-        if let Some(kb) = parse_status_kb(&status, "VmHWM") {
+        if let Some(kb) = parse_status_kb(&String::from_utf8_lossy(&status), "VmHWM") {
             total = total.saturating_add(kb);
             found = true;
         }
@@ -1170,12 +1172,26 @@ pub(crate) fn proc_identity(pid: u32) -> Option<ProcIdentity> {
     if pid == 0 {
         return None;
     }
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    Some(ProcIdentity {
-        ppid: parent_of_stat(&stat)?,
-        pgid: group_of_stat(&stat)?,
-        start: starttime_of_stat(&stat)?,
-    })
+    let (ppid, pgid, start) = identity_of_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)?;
+    Some(ProcIdentity { ppid, pgid, start })
+}
+
+/// `(parent pid, process group, start time)` from the bytes of a `/proc/<pid>/stat` line.
+///
+/// Bytes, not text. The line's second field is the thread's name, which the process sets itself
+/// (`prctl(PR_SET_NAME)`, which the workers' confinement allows) and which need not be UTF-8. Read
+/// with `read_to_string`, one byte `0xff` in it made the whole file unreadable, the process "gone",
+/// and every check built on this answer "not ours": a worker that a guest took over could make
+/// itself unfindable that way. The numbers are read past the last `)`, so nothing the name holds
+/// (spaces, parentheses, bytes that are not text) moves them.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+pub(crate) fn identity_of_stat(stat: &[u8]) -> Option<(i32, i32, u64)> {
+    let stat = String::from_utf8_lossy(stat);
+    Some((
+        parent_of_stat(&stat)?,
+        group_of_stat(&stat)?,
+        starttime_of_stat(&stat)?,
+    ))
 }
 
 /// `ProcIdentity` from `proc_pidinfo(PROC_PIDTBSDINFO)`, `None` if the process is gone (or reaped:
@@ -2855,6 +2871,37 @@ pub fn windows_failure_is_host_shortage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process's `/proc/<pid>/stat` is read as bytes: a thread name that is not UTF-8, or that
+    /// holds spaces, parentheses or what looks like the fields after it, moves none of the numbers.
+    /// (Read as text, the first of these made the process unreadable, and so "not our worker".)
+    #[test]
+    fn a_stat_line_names_its_process_whatever_the_thread_is_called() {
+        let line = |name: &[u8]| {
+            let mut l = b"4242 (".to_vec();
+            l.extend_from_slice(name);
+            l.extend_from_slice(
+                b") S 77 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 2 3\n",
+            );
+            l
+        };
+        let names: [&[u8]; 5] = [
+            b"zkminer-prove",
+            b"\xff",
+            b"\xff\xfe) R 1 1 1",
+            b"a b (c)",
+            b"",
+        ];
+        for name in names {
+            assert_eq!(
+                identity_of_stat(&line(name)),
+                Some((77, 4242, 987_654)),
+                "{name:?}"
+            );
+        }
+        assert_eq!(identity_of_stat(b"4242 (x"), None);
+        assert_eq!(identity_of_stat(b""), None);
+    }
 
     #[test]
     fn risc0_cuda_workers_pin_the_groth16_key_on_large_windows_hosts() {

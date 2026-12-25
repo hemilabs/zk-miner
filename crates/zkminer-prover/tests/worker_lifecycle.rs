@@ -2290,3 +2290,175 @@ fn a_measure_worker_that_declines_in_its_set_up_is_declined() {
     assert_eq!(wait, Duration::from_secs(600));
     assert!(!pool.has_idle_or_revivable_worker("sp1"));
 }
+
+// ---- A worker cannot keep the miner waiting ----
+
+/// More than any pipe holds, so that sending it to a worker that does not read waits.
+fn large_elf() -> Vec<u8> {
+    vec![0x5a; 4 << 20]
+}
+
+/// Whether a process has pid `pid` now.
+fn process_exists(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let list = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&list.stdout).contains(&format!("\"{pid}\""))
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// A worker that completes its handshake and then never reads its input again (as one a guest took
+/// over may) is ended at its request's bound, on the proving and the measuring path alike: the
+/// command is written under the request's watchdog, so the write that waits on it ends with the
+/// worker. Written before the watchdog existed, it waited for good, and with it the card, the slot
+/// and a claimed job's way to its release.
+#[test]
+fn a_worker_that_stops_reading_is_ended_at_its_requests_bound() {
+    let deaf = || {
+        let mut env = mock_env("", "");
+        env.insert("MOCK_DEAF_AFTER_COMMANDS".to_string(), "1".to_string());
+        env
+    };
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), deaf())
+        .expect("failed to spawn mock worker");
+    let pid = pool.test_pid("mock:generic").unwrap();
+    assert!(pid > 0);
+
+    let started = Instant::now();
+    let err = pool
+        .prove(
+            "mock",
+            &large_elf(),
+            b"input",
+            None,
+            Some(Duration::from_secs(3)),
+            None,
+        )
+        .expect_err("a worker that does not read proves nothing");
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(2), "{took:?}: {err:#}");
+    assert!(took < Duration::from_secs(40), "{took:?}: {err:#}");
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    assert_ne!(pool.test_pid("mock:generic"), Some(pid));
+    // Ended by the watchdog: not held against the slot.
+    assert_eq!(pool.test_intentional_kill("mock:generic"), Some(true));
+    assert_eq!(pool.test_consecutive_failures("mock:generic"), Some(0));
+    assert!(!process_exists(pid), "the worker outlived its request");
+
+    // A measurement the same way: typed, the slot cleared, its worker gone.
+    pool.insert_test_measure_worker("mock", 0, mock_worker_path(), deaf())
+        .expect("failed to spawn mock worker");
+    let (_, pid, _) = pool.test_measure_slot_state("mock", 0).unwrap();
+    let started = Instant::now();
+    let err = pool
+        .execute_cycles(
+            "mock",
+            &large_elf(),
+            b"input",
+            Some(Duration::from_secs(3)),
+            None,
+            None,
+        )
+        .expect_err("a worker that does not read measures nothing");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(40), "{took:?}: {err:#}");
+    assert!(
+        err.downcast_ref::<zkminer_prover_protocol::types::MeasureWorkerGone>()
+            .is_some(),
+        "{err:#}"
+    );
+    let (live, _, _) = pool.test_measure_slot_state("mock", 0).unwrap();
+    assert!(!live);
+    assert!(!process_exists(pid), "the worker outlived its request");
+}
+
+/// A worker that starts a child holding its output pipe and then exits leaves the miner's read with
+/// no end of the stream to see. The request's watchdog ends everything the worker started (its
+/// cgroup or job, its process group) and the read with it, so the request returns at its bound and
+/// the child is gone.
+#[test]
+fn a_child_that_holds_a_dead_workers_pipe_does_not_hold_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    // Windows: the worker runs at Low integrity, and writes only where a Low process may.
+    #[cfg(windows)]
+    zkminer_prover::windows_sandbox::label_low_writable_for_tests(dir.path()).unwrap();
+    let pid_file = dir.path().join("holder.pid");
+    let mut env = mock_env("", "");
+    env.insert("MOCK_PIPE_HOLDER".to_string(), "exit".to_string());
+    env.insert(
+        "MOCK_PIPE_HOLDER_PID_FILE".to_string(),
+        pid_file.display().to_string(),
+    );
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+
+    let started = Instant::now();
+    let err = pool
+        .prove(
+            "mock",
+            b"elf",
+            b"input",
+            None,
+            Some(Duration::from_secs(4)),
+            None,
+        )
+        .expect_err("its worker exited");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(40), "{took:?}: {err:#}");
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    let holder: u32 = std::fs::read_to_string(&pid_file)
+        .expect("the worker started its child")
+        .trim()
+        .parse()
+        .unwrap();
+    // It goes with the worker's cgroup, job or process group; give the system a moment.
+    let gone = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        !process_exists(holder)
+    });
+    assert!(gone, "the child that held the pipe outlived the worker");
+}
+
+/// Windows: a worker that gives its own process an access list refusing everyone cannot be opened by
+/// its pid any more, which is how it used to be ended: nothing was terminated and the request
+/// waited for good. It is ended through its job and the handle it was created with instead.
+#[cfg(windows)]
+#[test]
+fn a_worker_that_refuses_to_be_opened_is_still_ended() {
+    let mut env = mock_env("prove", "");
+    env.insert("MOCK_LOCK_SELF".to_string(), "1".to_string());
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_worker("mock:generic", "mock", mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+    let pid = pool.test_pid("mock:generic").unwrap();
+
+    let started = Instant::now();
+    let err = pool
+        .prove(
+            "mock",
+            b"elf",
+            b"input",
+            None,
+            Some(Duration::from_secs(3)),
+            None,
+        )
+        .expect_err("a worker that hangs proves nothing");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(40), "{took:?}: {err:#}");
+    assert_eq!(pool.test_has_handle("mock:generic"), Some(false));
+    assert_eq!(pool.test_intentional_kill("mock:generic"), Some(true));
+    assert!(!process_exists(pid), "the worker outlived its request");
+}

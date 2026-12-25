@@ -1395,7 +1395,7 @@ struct WorkerEntry {
     /// Kernel start time of the process named by `pid`, so a signal can prove the number is still
     /// that process. 0 when there is no live worker.
     ///
-    /// A pid alone is not an identity. The parent-and-group check in `pid_is_our_worker` cannot tell
+    /// A pid alone is not an identity. By the number nothing can tell
     /// our worker from our NEXT worker, and the likeliest recipient of a pid this process just freed
     /// is another worker this same process forks seconds later — so a stale signal would land on a
     /// different, healthy, mid-proof worker's group. A start time cannot be inherited.
@@ -1549,7 +1549,9 @@ impl WorkerEntry {
     /// with a stale identity. Paired helpers exist because the pid is published from a dozen places
     /// and the two values must never drift apart.
     fn publish_pid(&self, pid: u32) {
-        let st = crate::memory::pid_starttime(pid).unwrap_or(0);
+        // As recorded when the worker was spawned (`crate::stop`), which is what ends it by pid
+        // later: not asked of the system now, when a guest may have run in it.
+        let st = crate::stop::start_of(pid).unwrap_or(0);
         self.pid_starttime.store(st, Ordering::Release);
         // SeqCst, as is `signal_target`'s load and `WorkerPool::closing`: a dispatch publishes then
         // checks `closing`, while `close` sets `closing` then reads the pids. Any weaker ordering lets
@@ -1980,10 +1982,7 @@ impl Watched {
                     );
                     stopped_mib.store(evicted.max(1), Ordering::Release);
                     intentional_kill.store(true, Ordering::Release);
-                    if !crate::memory::terminate_if_our_worker(
-                        pid,
-                        (started != 0).then_some(started),
-                    ) {
+                    if !crate::stop::end(&key, pid, (started != 0).then_some(started)) {
                         tracing::warn!(
                             "not stopping PID {pid} for {key}: it is no longer our worker (exited, \
                              and the number may have been reused)"
@@ -2071,7 +2070,10 @@ struct ProvingWatchdog {
 }
 
 impl ProvingWatchdog {
-    /// Spawn a watchdog that SIGKILLs the worker after `timeout`.
+    /// Spawn a watchdog that ends the worker after `timeout` (`crate::stop::end`: the request
+    /// waiting on it returns even if something of the worker outlives the kill). Arm it BEFORE the
+    /// request's command is written: a worker that does not read would otherwise hold that write
+    /// for good, with nothing yet to end it.
     /// Re-reads the PID from the shared atomic before killing to avoid hitting
     /// a stale/recycled PID. Sets `intentional_kill` before killing so the error
     /// handler knows not to count it as a consecutive failure.
@@ -2158,8 +2160,7 @@ impl ProvingWatchdog {
     /// `as_timeout`, else at debug.
     fn with_clock_logged(
         pid_ref: Arc<AtomicU32>,
-        // Only the identity-checked group kill reads it, and that is Unix-only.
-        #[cfg_attr(not(unix), allow(unused_variables))] starttime_ref: Arc<AtomicU64>,
+        starttime_ref: Arc<AtomicU64>,
         timeout: Duration,
         slot_key: String,
         intentional_kill: Arc<AtomicBool>,
@@ -2205,54 +2206,24 @@ impl ProvingWatchdog {
                             );
                         }
                         intentional_kill.store(true, Ordering::Release);
-                        // Kill the worker's ENTIRE process group (the worker calls
-                        // setpgid(0,0) at spawn) so forked GPU/helper children die
-                        // too and release the stdout pipe. Killing only the main PID
-                        // leaves such a child holding the pipe's write end, so the
-                        // dispatcher's recv_proof read never sees EOF and hangs.
-                        // current_pid is guaranteed non-zero here (guarded above), so
-                        // kill(-pid) can never degenerate into kill(0)/kill(-1).
-                        // IDENTITY-CHECKED. The load above and this kill are not atomic with
-                        // respect to the reap, so the number could already belong to a stranger —
-                        // and the next statement signals an entire process GROUP. See
-                        // `memory::pid_is_our_worker`.
-                        //
-                        // Unix-only as a WHOLE, as the unchecked kill it replaced was: there are no
-                        // process groups to signal elsewhere. The `cfg` once sat on the first
-                        // statement alone, which compiled `libc::kill` into the Windows build.
-                        #[cfg(unix)]
-                        {
-                            let expected_start = starttime_ref.load(Ordering::Acquire);
-                            if crate::memory::pid_is_our_worker(
-                                current_pid,
-                                (expected_start != 0).then_some(expected_start),
-                            ) {
-                                crate::worker::unlink_group_sp1_shm(&slot_key, current_pid);
-                                unsafe {
-                                    libc::kill(-(current_pid as i32), libc::SIGKILL);
-                                    libc::kill(current_pid as i32, libc::SIGKILL);
-                                }
-                            } else {
-                                tracing::warn!(
-                                    "not killing PID {current_pid} for {slot_key}: it is no longer \
-                                     our worker (reaped, and the number may have been reused)"
-                                );
-                            }
-                        }
-                        // Windows has no process groups; the worker itself is terminated, under the
-                        // same identity check (see `memory::terminate_if_our_worker`).
-                        #[cfg(windows)]
-                        {
-                            let expected_start = starttime_ref.load(Ordering::Acquire);
-                            if !crate::memory::terminate_if_our_worker(
-                                current_pid,
-                                (expected_start != 0).then_some(expected_start),
-                            ) {
-                                tracing::warn!(
-                                    "not killing PID {current_pid} for {slot_key}: it is no longer \
-                                     our worker (exited, and the number may have been reused)"
-                                );
-                            }
+                        // Ended by what the miner holds of it (`crate::stop::end`), never by what
+                        // the system says of the pid now, which a worker that a guest took over
+                        // can make lie: first its pipes, so the request waiting on it returns
+                        // whatever becomes of its processes, then its cgroup or job and its process
+                        // group, so nothing it started keeps the card or the pipe. A pid the
+                        // registry no longer holds under this start time was reaped (the load above
+                        // and this are not atomic with the reap), and the number may be a
+                        // stranger's: nothing is signalled.
+                        let expected_start = starttime_ref.load(Ordering::Acquire);
+                        if !crate::stop::end(
+                            &slot_key,
+                            current_pid,
+                            (expected_start != 0).then_some(expected_start),
+                        ) {
+                            tracing::warn!(
+                                "not killing PID {current_pid} for {slot_key}: it is no longer our \
+                                 worker (reaped, and the number may have been reused)"
+                            );
                         }
                     }
                 })
@@ -2923,8 +2894,10 @@ fn boot_ticks_now() -> Option<u64> {
 
 /// Process group of `pid` from `/proc`, or `None` when it is gone or there is no `/proc`.
 fn proc_group(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    match crate::memory::group_of_stat(&stat)? {
+    // As bytes: the line carries the process's name, which need not be UTF-8
+    // (`memory::identity_of_stat`).
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    match crate::memory::group_of_stat(&String::from_utf8_lossy(&stat))? {
         pgid if pgid > 0 => Some(pgid as u32),
         _ => None,
     }
@@ -2952,8 +2925,9 @@ enum PidOwner {
 /// Parent pid of `pid` from `/proc`, or `None` when the process is gone or there is no `/proc`.
 #[cfg(not(windows))]
 fn proc_parent(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    match crate::memory::parent_of_stat(&stat)? {
+    // As bytes, as in `proc_group`.
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    match crate::memory::parent_of_stat(&String::from_utf8_lossy(&stat))? {
         ppid if ppid > 0 => Some(ppid as u32),
         _ => None,
     }
@@ -7632,7 +7606,7 @@ impl WorkerPool {
                             pci_bus_id: pci_bus_id.clone().filter(|b| !b.is_empty()),
                             pid: Arc::new(AtomicU32::new(worker_pid)),
                             pid_starttime: Arc::new(AtomicU64::new(
-                                crate::memory::pid_starttime(worker_pid).unwrap_or(0),
+                                crate::stop::start_of(worker_pid).unwrap_or(0),
                             )),
                             intentional_kill: Arc::new(AtomicBool::new(false)),
                             build,
@@ -7759,7 +7733,7 @@ impl WorkerPool {
                                 "Measure worker {mkey} ready (pid {worker_pid}, binary {})",
                                 path.display()
                             );
-                            let st = crate::memory::pid_starttime(worker_pid).unwrap_or(0);
+                            let st = crate::stop::start_of(worker_pid).unwrap_or(0);
                             (Some(h), worker_pid, st, 0, None)
                         }
                         Err(e) => {
@@ -7884,7 +7858,7 @@ impl WorkerPool {
                                 "Measure worker {mkey} ready (pid {worker_pid}, binary {})",
                                 path.display()
                             );
-                            let st = crate::memory::pid_starttime(worker_pid).unwrap_or(0);
+                            let st = crate::stop::start_of(worker_pid).unwrap_or(0);
                             (Some(h), worker_pid, st, 0, None)
                         }
                         Err(e) => {
@@ -8226,14 +8200,7 @@ impl WorkerPool {
                 message: "no live worker".to_string(),
             });
         };
-        if let Err(e) = handle.send(&WorkerCommand::Warmup { request_id }) {
-            Self::mark_slot_dead(slot, entry);
-            return Err(MeasureSetupError {
-                gone: true,
-                declined: false,
-                message: format!("{e:#}"),
-            });
-        }
+        // Armed before the command is written, as every request's is.
         let watchdog = ProvingWatchdog::new(
             entry.pid.clone(),
             entry.pid_starttime.clone(),
@@ -8241,6 +8208,15 @@ impl WorkerPool {
             key.to_string(),
             entry.intentional_kill.clone(),
         );
+        if let Err(e) = handle.send(&WorkerCommand::Warmup { request_id }) {
+            drop(watchdog);
+            Self::mark_slot_dead(slot, entry);
+            return Err(MeasureSetupError {
+                gone: true,
+                declined: false,
+                message: format!("{e:#}"),
+            });
+        }
         let response = handle.recv();
         drop(watchdog);
         match response {
@@ -8589,15 +8565,8 @@ impl WorkerPool {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Worker not available for {key}"))?;
 
-        let request_id = po2 as u64;
-        if let Err(e) = handle.send(&WorkerCommand::CalibrateSegmentLimit { request_id, po2 }) {
-            Self::mark_slot_failed(&mut slot, entry);
-            return Err(e);
-        }
-
         // A calibration run is a full proof — reuse the benchmark timeout budget, or the sweep's
-        // limit when that is shorter.
-        let sent = Instant::now();
+        // limit when that is shorter. Armed before the command is written, as every request's is.
         let benchmark_timeout = self.benchmark_timeout_for(key);
         // The sweep's limit, when it is the deadline, is reported as `CalibrationTooSlow` below, not
         // as a proving timeout.
@@ -8620,6 +8589,12 @@ impl WorkerPool {
                 )
             }),
         };
+        let request_id = po2 as u64;
+        if let Err(e) = handle.send(&WorkerCommand::CalibrateSegmentLimit { request_id, po2 }) {
+            Self::mark_slot_failed(&mut slot, entry);
+            return Err(e);
+        }
+        let sent = Instant::now();
 
         let spill_watch = SpillWatch::new(
             entry.pid.clone(),
@@ -9041,10 +9016,7 @@ impl WorkerPool {
 
         static WARMUP_REQUEST: AtomicU64 = AtomicU64::new(1);
         let request_id = WARMUP_REQUEST.fetch_add(1, Ordering::Relaxed);
-        if let Err(e) = handle.send(&WorkerCommand::Warmup { request_id }) {
-            Self::mark_slot_failed(&mut slot, entry);
-            return Err(e);
-        }
+        // Armed before the command is written, as every request's is.
         let _watchdog = ProvingWatchdog::new(
             entry.pid.clone(),
             entry.pid_starttime.clone(),
@@ -9052,6 +9024,14 @@ impl WorkerPool {
             key.to_string(),
             entry.intentional_kill.clone(),
         );
+        if let Err(e) = handle.send(&WorkerCommand::Warmup { request_id }) {
+            if entry.intentional_kill.load(Ordering::Acquire) {
+                Self::mark_slot_dead(&mut slot, entry);
+            } else {
+                Self::mark_slot_failed(&mut slot, entry);
+            }
+            return Err(e);
+        }
         let mut logged_step: Option<String> = None;
         let response = loop {
             match handle.recv() {
@@ -10556,6 +10536,14 @@ impl WorkerPool {
             };
             let request_id = 0x2000_0000_0000_0000 | NEXT.fetch_add(1, Ordering::Relaxed);
             entry.intentional_kill.store(false, Ordering::Release);
+            // Armed before the command is written, as every request's is.
+            let _watchdog = ProvingWatchdog::new(
+                entry.pid.clone(),
+                entry.pid_starttime.clone(),
+                Duration::from_secs(90),
+                key.clone(),
+                entry.intentional_kill.clone(),
+            );
             if let Err(e) = handle.send(&WorkerCommand::Grind {
                 request_id,
                 state,
@@ -10567,13 +10555,6 @@ impl WorkerPool {
                 Self::mark_slot_failed(&mut slot, entry);
                 continue;
             }
-            let _watchdog = ProvingWatchdog::new(
-                entry.pid.clone(),
-                entry.pid_starttime.clone(),
-                Duration::from_secs(90),
-                key.clone(),
-                entry.intentional_kill.clone(),
-            );
             loop {
                 match handle.recv() {
                     Ok(WorkerResponse::GrindResult {
@@ -10812,6 +10793,20 @@ impl WorkerPool {
         let Some(handle) = slot.handle.as_mut() else {
             anyhow::bail!("worker '{key}' has no live handle");
         };
+        // Bound it the same way a proof is bounded: the watchdog ends the worker if the
+        // guest never terminates. Destructive, but the alternative is a wedged worker holding
+        // its slot forever, and the dispatcher already respawns on death. A guest that cannot
+        // be executed inside the budget is also one we must not claim. Armed before the command is
+        // written, so a worker that does not read it is ended as well (the write then fails).
+        let _watchdog = timeout.map(|t| {
+            ProvingWatchdog::new(
+                entry.pid.clone(),
+                entry.pid_starttime.clone(),
+                t,
+                key.to_string(),
+                entry.intentional_kill.clone(),
+            )
+        });
         if let Err(e) = handle.send(&WorkerCommand::Execute {
             request_id,
             elf: elf.to_vec(),
@@ -10852,20 +10847,6 @@ impl WorkerPool {
                 },
             ));
         }
-
-        // Bound it the same way a proof is bounded: the watchdog SIGKILLs the worker if the
-        // guest never terminates. Destructive, but the alternative is a wedged worker holding
-        // its slot forever, and the dispatcher already respawns on death. A guest that cannot
-        // be executed inside the budget is also one we must not claim.
-        let _watchdog = timeout.map(|t| {
-            ProvingWatchdog::new(
-                entry.pid.clone(),
-                entry.pid_starttime.clone(),
-                t,
-                key.to_string(),
-                entry.intentional_kill.clone(),
-            )
-        });
 
         // CLEAR THE SLOT on death. This was the one dispatch path that propagated an EOF without
         // touching the slot: the dead `WorkerHandle` stayed in place, so its child was never reaped
@@ -11118,6 +11099,16 @@ impl WorkerPool {
         let Some(handle) = slot.handle.as_mut() else {
             anyhow::bail!("worker '{key}' has no live handle");
         };
+        // Armed before the command is written, as in `execute_cycles`.
+        let _watchdog = timeout.map(|t| {
+            ProvingWatchdog::new(
+                entry.pid.clone(),
+                entry.pid_starttime.clone(),
+                t,
+                key.to_string(),
+                entry.intentional_kill.clone(),
+            )
+        });
         if let Err(e) = handle.send(&WorkerCommand::ProgramId {
             request_id,
             elf: elf.to_vec(),
@@ -11135,15 +11126,6 @@ impl WorkerPool {
                 },
             ));
         }
-        let _watchdog = timeout.map(|t| {
-            ProvingWatchdog::new(
-                entry.pid.clone(),
-                entry.pid_starttime.clone(),
-                t,
-                key.to_string(),
-                entry.intentional_kill.clone(),
-            )
-        });
         let response = match handle.recv_proof(request_id, &None) {
             Ok(r) => r,
             Err(e) => {
@@ -13767,9 +13749,8 @@ impl WorkerPool {
     ///  * if the key is present but its `generation` differs, this is a LATER measurement on the same
     ///    (reused, same-pid) worker — killing it would strike a healthy sibling, so skip;
     ///  * only when the live `generation` still equals the snapshot's do we signal — and then with
-    ///    the SAME identity guard `ProvingWatchdog` uses (`pid`/start-time re-read, `pid_is_our_worker`,
-    ///    group SIGKILL then pid, the worker's `setpgid(0,0)` ensuring a forked child cannot hold the
-    ///    pipe open).
+    ///    the SAME identity guard `ProvingWatchdog` uses (`pid`/start-time re-read, then
+    ///    `crate::stop::end`: the worker and all it started, by what the miner holds of it).
     ///
     /// Crucially the `inflight_measures` lock is HELD ACROSS the kill: the measurement's RAII guard
     /// must take that same lock to deregister, so while we hold it the measurement cannot finish and
@@ -13778,10 +13759,9 @@ impl WorkerPool {
     /// `preempt` flag is set on the LIVE entry, before the kill, so the measurement's recv-failure
     /// reclassifies the kill as the typed transient `MeasurePreempted`. This takes NO *slot* lock
     /// (the measurement thread holds it, and never waits on `inflight_measures` while doing so), so
-    /// it cannot deadlock against the measurement; the only work done under the lock is a `/proc`
-    /// read, `unlink_group_sp1_shm` (bounded, whatever the worker is stuck on) and two `kill(2)`s,
-    /// none of which re-enter `inflight_measures`.
-    #[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
+    /// it cannot deadlock against the measurement; the only work done under the lock is
+    /// `crate::stop::end` (a registry lookup, `unlink_group_sp1_shm`, bounded whatever the worker is
+    /// stuck on, and the kills), none of which re-enters `inflight_measures`.
     fn preempt_one_measure(&self, key: &str, m: &InflightMeasure) -> bool {
         let map = self
             .inflight_measures
@@ -13818,83 +13798,36 @@ impl WorkerPool {
             );
             return true;
         }
-        #[cfg(unix)]
-        {
-            let pid = live.pid.load(Ordering::Acquire);
-            let start = live.pid_starttime.load(Ordering::Acquire);
-            if pid == 0 {
-                return false;
-            }
-            // Belt-and-suspenders on top of the generation guard: the live Arcs must still equal what
-            // this registration recorded. They cannot have moved while the registration is live and
-            // we hold the lock, but a reused pid is rejected here too (a start time is not inheritable).
-            if pid != live.expected_pid || start != live.expected_starttime {
-                tracing::debug!(
-                    "not preempting measurement {key}: identity moved (pid {}/{} -> {pid}/{start})",
-                    live.expected_pid,
-                    live.expected_starttime
-                );
-                return false;
-            }
-            if crate::memory::pid_is_our_worker(pid, (start != 0).then_some(start)) {
-                // SAFETY: pid is non-zero (guarded above), so `kill(-pid)` can never degenerate into
-                // `kill(0)` (our whole group) or `kill(-1)` (every process we may signal). Identity is
-                // checked immediately above, and the `inflight_measures` lock is held across the kill
-                // so the slot cannot be redispatched out from under us.
-                crate::worker::unlink_group_sp1_shm(key, pid);
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                    libc::kill(pid as i32, libc::SIGKILL);
-                }
-                tracing::warn!(
-                    "preempted in-flight measurement {key} (pid {pid}) to free resources for a \
-                     claimed proof"
-                );
-                true
-            } else {
-                // The number was reaped and may have been reused — do not signal a stranger. The
-                // `preempt` flag is already set; if that measurement is in fact still ours and merely
-                // between pids, its own death/return clears the registration and the caller retries.
-                tracing::debug!(
-                    "not preempting measurement {key}: pid {pid} is no longer our worker"
-                );
-                false
-            }
+        let pid = live.pid.load(Ordering::Acquire);
+        let start = live.pid_starttime.load(Ordering::Acquire);
+        if pid == 0 {
+            return false;
         }
-        // Windows has no process groups: the worker itself is terminated, under the same identity
-        // check as the watchdog's (`memory::terminate_if_our_worker`: the pid must still be the
-        // process created at the recorded time). What it started goes with it: the SP1 measure worker
-        // puts itself in a kill-on-close job (`windows_job`), and the risc0 one executes in-process.
-        #[cfg(windows)]
-        {
-            let pid = live.pid.load(Ordering::Acquire);
-            let start = live.pid_starttime.load(Ordering::Acquire);
-            if pid == 0 || start == 0 {
-                return false;
-            }
-            if pid != live.expected_pid || start != live.expected_starttime {
-                tracing::debug!(
-                    "not preempting measurement {key}: identity moved (pid {}/{} -> {pid}/{start})",
-                    live.expected_pid,
-                    live.expected_starttime
-                );
-                return false;
-            }
-            if crate::memory::terminate_if_our_worker(pid, Some(start)) {
-                tracing::warn!(
-                    "preempted in-flight measurement {key} (pid {pid}) to free resources for a \
-                     claimed proof"
-                );
-                true
-            } else {
-                tracing::debug!(
-                    "not preempting measurement {key}: pid {pid} is no longer our worker"
-                );
-                false
-            }
+        // Belt-and-suspenders on top of the generation guard: the live Arcs must still equal what
+        // this registration recorded. They cannot have moved while the registration is live and
+        // we hold the lock, but a reused pid is rejected here too (a start time is not inheritable).
+        if pid != live.expected_pid || start != live.expected_starttime {
+            tracing::debug!(
+                "not preempting measurement {key}: identity moved (pid {}/{} -> {pid}/{start})",
+                live.expected_pid,
+                live.expected_starttime
+            );
+            return false;
         }
-        #[cfg(not(any(unix, windows)))]
-        {
+        // The worker and what it started (`crate::stop::end`: its pipes, its cgroup or job, its
+        // process group), by what the miner holds of it. The `inflight_measures` lock is held
+        // across the kill, so the slot cannot be redispatched out from under us.
+        if crate::stop::end(key, pid, (start != 0).then_some(start)) {
+            tracing::warn!(
+                "preempted in-flight measurement {key} (pid {pid}) to free resources for a claimed \
+                 proof"
+            );
+            true
+        } else {
+            // The number was reaped and may have been reused — do not signal a stranger. The
+            // `preempt` flag is already set; if that measurement is in fact still ours and merely
+            // between pids, its own death/return clears the registration and the caller retries.
+            tracing::debug!("not preempting measurement {key}: pid {pid} is no longer our worker");
             false
         }
     }
@@ -17613,7 +17546,7 @@ impl WorkerPool {
             // The worker reads a witness job's input from its bundle: nothing inline.
             ProveInput::Witness(w) => (Vec::new(), Some(Box::new(w.clone()))),
         };
-        if let Err(e) = handle.send(&WorkerCommand::Prove {
+        let command = WorkerCommand::Prove {
             request_id,
             elf: elf.to_vec(),
             input_data,
@@ -17632,15 +17565,14 @@ impl WorkerPool {
             } else {
                 zkminer_prover_protocol::OutputKind::Groth16
             },
-        }) {
-            // Send failed (broken pipe = worker died before receiving the command).
-            Self::mark_slot_failed(&mut slot, entry);
-            return Err(e);
-        }
+        };
 
-        // Start proving timeout watchdog if a deadline is set.
-        // The watchdog SIGKILLs the worker via PID if the proof exceeds the timeout.
-        // On SIGKILL, recv_proof gets EOF and returns an error, releasing the Mutex.
+        // Start proving timeout watchdog if a deadline is set, BEFORE the command is written: a
+        // worker that is alive and does not read its pipe (the ELF and input are far more than a
+        // pipe holds) would otherwise hold that write, and with it the card, the slot and the
+        // job's way to a release, for good.
+        // The watchdog ends the worker if the proof exceeds the timeout (`crate::stop::end`): the
+        // write below fails, or recv_proof gets EOF and returns an error, releasing the Mutex.
         let _watchdog = watchdog_timeout.map(|t| {
             ProvingWatchdog::with_deadline(
                 entry.pid.clone(),
@@ -17651,6 +17583,18 @@ impl WorkerPool {
                 abort_at.map(|at| (at, sleep_mark)),
             )
         });
+        let sent = handle.send(&command);
+        drop(command);
+        if let Err(e) = sent {
+            if !entry.intentional_kill.load(Ordering::Acquire) {
+                // Send failed (broken pipe = worker died before receiving the command).
+                Self::mark_slot_failed(&mut slot, entry);
+                return Err(e);
+            }
+            // Ended on purpose (the watchdog above, a cancel, the recycle) while the command was
+            // being written: its pipes are stopped, so the read below reports the end at once and
+            // the kill is accounted for there, as one that came while the worker proved.
+        }
         // Under Windows, a GPU proof whose memory another program's pushes off the card is stopped
         // rather than left to run many times slower (see `SpillWatch`).
         let spill_watch = SpillWatch::new(
@@ -18190,25 +18134,11 @@ impl WorkerPool {
                         {
                             tracing::warn!("Cancelling proof on {key} by killing worker PID {pid}");
                             entry.intentional_kill.store(true, Ordering::Release);
-                            // Kill the whole process group (worker calls setpgid(0,0)),
-                            // so a forked GPU server child (e.g. sp1-gpu-server) dies too
-                            // instead of leaking VRAM and holding the stdout write end
-                            // (which would hang recv_proof). Matches the timeout watchdog.
-                            // Identity-checked, as in the timeout watchdog.
-                            #[cfg(unix)]
-                            if crate::memory::pid_is_our_worker(pid, expected_start) {
-                                crate::worker::unlink_group_sp1_shm(&key, pid);
-                                unsafe {
-                                    libc::kill(-(pid as i32), libc::SIGKILL);
-                                    libc::kill(pid as i32, libc::SIGKILL);
-                                }
-                            } else {
-                                tracing::warn!(
-                                    "not killing PID {pid} for {key}: it is no longer our worker"
-                                );
-                            }
-                            #[cfg(windows)]
-                            if !crate::memory::terminate_if_our_worker(pid, expected_start) {
+                            // The worker and everything it started (`crate::stop::end`), so a
+                            // forked GPU server child (e.g. sp1-gpu-server) dies too instead of
+                            // leaking VRAM, and the `recv_proof` waiting on it returns whoever
+                            // still holds its pipe. Matches the timeout watchdog.
+                            if !crate::stop::end(&key, pid, expected_start) {
                                 tracing::warn!(
                                     "not killing PID {pid} for {key}: it is no longer our worker"
                                 );
@@ -18883,22 +18813,11 @@ impl WorkerPool {
         prove.chain(measure)
     }
 
-    /// End worker `pid` (started at `start`) and everything it started: its job on Windows, its
-    /// process group on Unix. Identity-checked, as everywhere a pid is signalled.
-    fn kill_worker_tree(pid: u32, start: Option<u64>) {
-        if !crate::memory::pid_is_our_worker(pid, start) {
-            return;
-        }
-        #[cfg(windows)]
-        if !crate::netwatch::terminate_job_of(pid) {
-            crate::memory::terminate_if_our_worker(pid, start);
-        }
-        #[cfg(unix)]
-        // SAFETY: pid is non-zero, so neither call degenerates to kill(0)/kill(-1).
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-            libc::kill(pid as i32, libc::SIGKILL);
-        }
+    /// End worker `pid` of slot `key` (started at `start`) and everything it started
+    /// (`crate::stop::end`: its job on Windows, its cgroup and process group on Unix), by what the
+    /// miner holds of it: a worker cannot keep itself from being found.
+    fn kill_worker_tree(key: &str, pid: u32, start: Option<u64>) {
+        crate::stop::end(key, pid, start);
     }
 
     /// The sockets each running worker's processes hold (`netwatch`), for the chain watch's outage
@@ -18913,8 +18832,9 @@ impl WorkerPool {
                 let Some((pid, start)) = entry.signal_target() else {
                     continue;
                 };
-                // Still that worker: a pid freed since may name a stranger.
-                if !crate::memory::pid_is_our_worker(pid, start) {
+                // Still that worker (by the miner's own record, which the worker cannot spoil): a
+                // pid freed since may name a stranger.
+                if !crate::stop::is_live(pid, start) {
                     continue;
                 }
                 let busy = entry.slot.try_lock().is_err();
@@ -18956,7 +18876,7 @@ impl WorkerPool {
                 .insert(key.clone(), pid);
             // Not a failure of the slot: its death is not counted (see `intentional_kill`).
             entry.intentional_kill.store(true, Ordering::Release);
-            Self::kill_worker_tree(pid, start);
+            Self::kill_worker_tree(&key, pid, start);
             if let Ok(mut slot) = entry.slot.try_lock() {
                 // Idle: no proof will report the death.
                 self.take_recycled(&key, pid);
@@ -18980,7 +18900,7 @@ impl WorkerPool {
                 continue;
             }
             if let Some((pid, start)) = entry.signal_target() {
-                Self::kill_worker_tree(pid, start);
+                Self::kill_worker_tree(&key, pid, start);
             }
             Self::mark_slot_dead(&mut slot, entry);
             stopped.push(key);
@@ -19037,26 +18957,18 @@ impl WorkerPool {
             // Unix only: Windows has no SIGTERM, so its workers are terminated in phase 3.
             #[cfg(not(unix))]
             let _ = (key, pid, expected_start);
+            // To the GROUP, not just the leader (`crate::stop::ask_to_exit`): a forked GPU helper
+            // (SP1's sp1-gpu-server) should get a chance to release its VRAM and exit cleanly rather
+            // than being SIGKILLed in phase 3.
+            // On Linux the SP1 worker has no SIGTERM handler, so its executor's cleanup is skipped
+            // by this as by a SIGKILL, and a miner restarted at once would stage beside what it
+            // left: hence the unlink there. On macOS (no /dev/shm staging; the unlink does nothing
+            // there) the worker started under this dispatcher does handle SIGTERM (KS1D-WRK,
+            // `macos_procs::start_guard`): it SIGKILLs its server and the server's Groth16
+            // helper, removes the server's socket when it is its own, and exits by SIGTERM.
             #[cfg(unix)]
-            if crate::memory::pid_is_our_worker(pid, expected_start) {
-                tracing::info!("Sending SIGTERM to worker {key} (PID {pid})");
-                // On Linux the SP1 worker has no SIGTERM handler, so its executor's cleanup is skipped
-                // by this as by a SIGKILL, and a miner restarted at once would stage beside what it
-                // left: hence the unlink. On macOS (no /dev/shm staging; the unlink does nothing
-                // there) the worker started under this dispatcher does handle SIGTERM (KS1D-WRK,
-                // `macos_procs::start_guard`): it SIGKILLs its server and the server's Groth16
-                // helper, removes the server's socket when it is its own, and exits by SIGTERM.
-                #[cfg(unix)]
-                crate::worker::unlink_group_sp1_shm(key, pid);
-                #[cfg(unix)]
-                unsafe {
-                    // Signal the GROUP, not just the leader: a forked GPU helper
-                    // (SP1's sp1-gpu-server) should get a chance to release its VRAM
-                    // and exit cleanly rather than being SIGKILLed in phase 3. pid is
-                    // non-zero here, so kill(-pid) cannot degenerate to kill(0)/kill(-1).
-                    libc::kill(-(pid as i32), libc::SIGTERM);
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
+            if crate::stop::ask_to_exit(key, pid, expected_start) {
+                tracing::info!("Sent SIGTERM to worker {key} (PID {pid})");
             }
         }
 
@@ -19072,20 +18984,13 @@ impl WorkerPool {
             .values()
             .chain(self.measure_workers.values().flatten())
         {
-            // Identity-checked, as everywhere a pid from this atomic is signalled.
+            // By what the miner holds of it, as everywhere a pid from this atomic is ended
+            // (`crate::stop::end`; no slot key: phase 2 did what a key is for).
             let Some((pid, expected_start)) = entry.signal_target() else {
                 continue;
             };
-            if crate::memory::pid_is_our_worker(pid, expected_start) {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                    libc::kill(pid as i32, libc::SIGKILL);
-                }
-            }
             // Windows: no SIGTERM in phase 2, so survivors are every worker still running.
-            #[cfg(windows)]
-            crate::memory::terminate_if_our_worker(pid, expected_start);
+            crate::stop::end("", pid, expected_start);
         }
 
         // Brief pause for EOF to propagate through pipes
@@ -19110,15 +19015,7 @@ impl WorkerPool {
                     Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
                     Err(std::sync::TryLockError::WouldBlock) => {
                         if let Some((pid, expected_start)) = entry.signal_target() {
-                            if crate::memory::pid_is_our_worker(pid, expected_start) {
-                                #[cfg(unix)]
-                                unsafe {
-                                    libc::kill(-(pid as i32), libc::SIGKILL);
-                                    libc::kill(pid as i32, libc::SIGKILL);
-                                }
-                            }
-                            #[cfg(windows)]
-                            crate::memory::terminate_if_our_worker(pid, expected_start);
+                            crate::stop::end("", pid, expected_start);
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
@@ -19196,9 +19093,7 @@ impl WorkerPool {
                 vram_bytes: None,
                 pci_bus_id: None,
                 pid: Arc::new(AtomicU32::new(pid)),
-                pid_starttime: Arc::new(AtomicU64::new(
-                    crate::memory::pid_starttime(pid).unwrap_or(0),
-                )),
+                pid_starttime: Arc::new(AtomicU64::new(crate::stop::start_of(pid).unwrap_or(0))),
                 intentional_kill: Arc::new(AtomicBool::new(false)),
                 build,
             },
@@ -19314,9 +19209,7 @@ impl WorkerPool {
             vram_bytes: None,
             pci_bus_id: None,
             pid: Arc::new(AtomicU32::new(pid)),
-            pid_starttime: Arc::new(AtomicU64::new(
-                crate::memory::pid_starttime(pid).unwrap_or(0),
-            )),
+            pid_starttime: Arc::new(AtomicU64::new(crate::stop::start_of(pid).unwrap_or(0))),
             intentional_kill: Arc::new(AtomicBool::new(false)),
             build: WorkerBuild::default(),
         };
@@ -26424,7 +26317,9 @@ mod preemption_tests {
             .spawn()
             .expect("spawn ping");
         let pid = child.id();
-        let start = crate::memory::pid_starttime(pid).expect("a live child has a creation time");
+        // Held as a worker is from its spawn: what ends it goes by that record.
+        let held = crate::stop::StandIn::of(&child);
+        let start = held.start.expect("a live child has a creation time");
         let pool = empty_pool();
         let register = |expected_starttime: u64| {
             let (mut m, flag) = fake_measure(8 << 30);

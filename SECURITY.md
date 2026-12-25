@@ -552,7 +552,14 @@ executor:
   confined process cannot signal, trace or open `/proc/<pid>/mem`, `environ`, `maps` or `fd` of a
   process outside its domain (the miner, other workers, their servers): `kill`, `tgkill`,
   `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and `pidfd_send_signal` alike. The miner can still signal
-  its workers. seccomp also denies `ptrace`, `process_vm_*`, `pidfd_getfd`, `io_uring`, `bpf`, the
+  its workers, and ends one by what it holds itself, recorded when the worker started: the
+  worker's cgroup and process group (on Windows its job object, else the handle it was created
+  with), never by what the system says of the worker's pid afterwards, which a worker that a
+  guest took over could spoil (a thread name that is not text in `/proc/<pid>/stat`, an access
+  list of its own on its process). Each request to a worker is sent and awaited under a watchdog,
+  and once a worker is to end the miner's own read or write on its pipes ends at once, even if
+  another process still holds their other end: a worker can fail the one job it holds, at its
+  bound, and cannot keep the miner waiting on it past that. seccomp also denies `ptrace`, `process_vm_*`, `pidfd_getfd`, `io_uring`, `bpf`, the
   kernel keyrings, `mknod`, `TIOCSTI`, and a seccomp listener of the process's own.
 - **File metadata.** Landlock has no right for a file's mode, owner, extended attributes or
   times, and a confined process runs as the miner's uid, which owns most of what it can name by

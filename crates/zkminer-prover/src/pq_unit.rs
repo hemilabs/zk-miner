@@ -207,17 +207,27 @@ impl PqUnit {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let handle = self.live(&mut st, expected)?;
         let request_id = next_id();
+        // Armed before the command is written: a unit that does not read its pipe (the receipt is
+        // more than a pipe holds) would otherwise hold that write, and every Rewrap queued behind
+        // it, for good.
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let watchdog = Watchdog::arm(handle.pid(), handle.start_time(), remaining);
         let sent = handle.send(&WorkerCommand::Rewrap {
             request_id,
             succinct: succinct.to_vec(),
             pow_start,
         });
         if let Err(e) = sent {
+            let fired = watchdog.disarm();
             st.handle = None;
+            if fired {
+                bail!(
+                    "the CPU unit did not take the Rewrap within its {:.0}s watchdog and was killed",
+                    remaining.as_secs_f64()
+                )
+            }
             return Err(e.context("sending the Rewrap to the CPU unit"));
         }
-        let remaining = timeout.saturating_sub(started.elapsed());
-        let watchdog = Watchdog::arm(handle.pid(), remaining);
         let mut grind_card = None;
         let answer = recv_rewrap(handle, request_id, relay, &mut grind_card);
         let fired = watchdog.disarm();
@@ -279,11 +289,12 @@ fn alloy_hex(b: &[u8]) -> String {
 /// `PqParams` on a fresh unit, bounded by [`PARAMS_TIMEOUT`].
 fn ask_params(handle: &mut WorkerHandle) -> Result<[u8; 32]> {
     let request_id = next_id();
-    handle
-        .send(&WorkerCommand::PqParams { request_id })
-        .context("sending PqParams to the CPU unit")?;
-    let watchdog = Watchdog::arm(handle.pid(), PARAMS_TIMEOUT);
-    let answer = recv_for(handle, request_id);
+    // Armed before the command is written, as a Rewrap's is.
+    let watchdog = Watchdog::arm(handle.pid(), handle.start_time(), PARAMS_TIMEOUT);
+    let answer = match handle.send(&WorkerCommand::PqParams { request_id }) {
+        Ok(()) => recv_for(handle, request_id),
+        Err(e) => Err(e.context("sending PqParams to the CPU unit")),
+    };
     watchdog.disarm();
     match answer.context("the CPU unit's PqParams answer")? {
         WorkerResponse::PqParamsResult { pq_params, .. } => Ok(pq_params),
@@ -372,7 +383,8 @@ fn recv_for(handle: &mut WorkerHandle, request_id: u64) -> Result<WorkerResponse
     }
 }
 
-/// Kills a worker (its process group) unless disarmed within its timeout.
+/// Ends a worker (`crate::stop::end`: its pipes, and it and what it started) unless disarmed within
+/// its timeout.
 struct Watchdog {
     done: Arc<(Mutex<bool>, Condvar)>,
     fired: Arc<AtomicBool>,
@@ -380,10 +392,11 @@ struct Watchdog {
 }
 
 impl Watchdog {
-    fn arm(pid: u32, timeout: Duration) -> Self {
+    /// `started`: the worker's start time as its handle recorded it (`WorkerHandle::start_time`).
+    fn arm(pid: u32, started: Option<u64>, timeout: Duration) -> Self {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let fired = Arc::new(AtomicBool::new(false));
-        let starttime = crate::memory::pid_starttime(pid);
+        let starttime = started;
         let thread = {
             let done = done.clone();
             let fired = fired.clone();
@@ -432,24 +445,10 @@ impl Watchdog {
     }
 }
 
-#[cfg(unix)]
+/// Ends the unit by what the miner holds of it (`crate::stop::end`), as the proving watchdog ends a
+/// worker: its pipes first, so the blocked `recv` returns whatever becomes of its processes.
 fn kill_unit(pid: u32, starttime: Option<u64>) {
-    if !crate::memory::pid_is_our_worker(pid, starttime) {
-        return;
-    }
-    tracing::warn!("CPU unit pid {pid} passed its watchdog: killing it");
-    // Workers lead their own process group.
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-        libc::kill(pid as i32, libc::SIGKILL);
-    }
-}
-
-// Windows has no process groups: the unit itself is terminated, under the same identity check the
-// proving watchdog uses. Its end of the pipes closes with it, so the blocked `recv` returns.
-#[cfg(windows)]
-fn kill_unit(pid: u32, starttime: Option<u64>) {
-    if crate::memory::terminate_if_our_worker(pid, starttime) {
+    if crate::stop::end("risc0:pq-unit", pid, starttime) {
         tracing::warn!("CPU unit pid {pid} passed its watchdog: killed it");
     } else {
         tracing::warn!(
@@ -458,9 +457,6 @@ fn kill_unit(pid: u32, starttime: Option<u64>) {
         );
     }
 }
-
-#[cfg(not(any(unix, windows)))]
-fn kill_unit(_pid: u32, _starttime: Option<u64>) {}
 
 #[cfg(test)]
 mod tests {
@@ -488,7 +484,9 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let watchdog = Watchdog::arm(stuck.id(), Duration::from_millis(200));
+        // Held as a worker is from its spawn: what the watchdog ends it by.
+        let held = crate::stop::StandIn::of(&stuck);
+        let watchdog = Watchdog::arm(stuck.id(), held.start, Duration::from_millis(200));
         let started = Instant::now();
         let status = loop {
             if let Some(status) = stuck.try_wait().unwrap() {
