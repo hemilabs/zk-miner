@@ -885,9 +885,12 @@ with `eth_getCode` pinned to one block hash, at the safe head (else at the lates
 fresh publish); a manifest larger than `max_elf_bytes`, or in more chunks than `zkminer artifact
 publish` plans for its length, is refused before any chunk is read; the chunks are read in batches
 of up to 256 (halved while the endpoint refuses a batch, as free plans do above a few requests, down
-to single requests; the size that worked is kept), each answer capped at what the manifest's length
+to single requests; the size then served is kept for an hour, and a refusal of every size, as a
+refused key or quota answers, keeps nothing), each answer capped at what the manifest's length
 allows, and the assembled bytes
-checked against the manifest's sha256; the whole read is bounded at 30 s. The bytes are then held
+checked against the manifest's sha256; the whole read is bounded at 30 s. With single requests at
+the default 2 a second that is about 1.4 MB of ELF (57 chunks): for an endpoint that serves no
+batches, raise `max_requests_per_sec` to what its plan allows. The bytes are then held
 to the registry `elfHash` and the URI's content hash, as any download's. A manifest found invalid
 at the safe head is remembered and not read again; one read there is remembered as its ELF's
 keccak256, so a program that expects another hash (its registry `elfHash`, its URI's content hash,
