@@ -451,6 +451,117 @@ pub enum WorkerCommand {
     Devices,
 }
 
+/// The most of an error message a worker sends, or the miner keeps of one it is sent, in bytes
+/// ([`bounded_error_message`]). An honest error says what it has to in far less. A guest can put
+/// text of its own in one (a risc0 guest names any syscall it likes, and the executor quotes the
+/// name whole, six bytes for each of the guest's), and the frame would carry it whole up to the
+/// frame limit, held again at each copy on its way to the log.
+pub const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
+
+/// `message` as it is sent and kept: whole when it fits [`MAX_ERROR_MESSAGE_BYTES`], else its start
+/// and its end (an error chain's outermost context and its root cause), cut on character
+/// boundaries, with how much was left out between them. Formats through a bounded buffer, so a long
+/// message is never held whole here.
+pub fn bounded_error_message(message: impl std::fmt::Display) -> String {
+    use std::fmt::Write as _;
+    const MAX: usize = MAX_ERROR_MESSAGE_BYTES;
+    // What is kept of each end of a message that is cut, leaving room for the note between.
+    const KEEP: usize = (MAX - 64) / 2;
+    /// The last `n` bytes of `s` or fewer, from a character boundary.
+    fn last(s: &str, n: usize) -> &str {
+        let mut from = s.len().saturating_sub(n);
+        while !s.is_char_boundary(from) {
+            from += 1;
+        }
+        &s[from..]
+    }
+    /// The first `KEEP` bytes, and a window of the last `MAX` bytes after them (at most twice
+    /// that held): all of a message that fits, and both ends of one that does not.
+    #[derive(Default)]
+    struct Bounded {
+        head: String,
+        head_done: bool,
+        tail: String,
+        total: usize,
+    }
+    impl std::fmt::Write for Bounded {
+        fn write_str(&mut self, mut s: &str) -> std::fmt::Result {
+            self.total = self.total.saturating_add(s.len());
+            if !self.head_done {
+                let mut take = (KEEP - self.head.len()).min(s.len());
+                while !s.is_char_boundary(take) {
+                    take -= 1;
+                }
+                self.head.push_str(&s[..take]);
+                s = &s[take..];
+                self.head_done = !s.is_empty();
+            }
+            if s.len() >= MAX {
+                self.tail.clear();
+                self.tail.push_str(last(s, MAX));
+            } else {
+                self.tail.push_str(s);
+                if self.tail.len() > 2 * MAX {
+                    let keep = last(&self.tail, MAX).len();
+                    self.tail.drain(..self.tail.len() - keep);
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut out = Bounded::default();
+    // A `Display` that fails leaves what it wrote.
+    let _ = write!(out, "{message}");
+    if out.total <= MAX {
+        // Nothing was let go of: the window holds all that is not in the head.
+        out.head.push_str(&out.tail);
+        return out.head;
+    }
+    let tail = last(&out.tail, KEEP);
+    let cut = out.total - out.head.len() - tail.len();
+    format!("{} …[{cut} bytes cut]… {tail}", out.head)
+}
+
+fn serialize_bounded_message<S: serde::Serializer>(
+    message: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if message.len() <= MAX_ERROR_MESSAGE_BYTES {
+        serializer.serialize_str(message)
+    } else {
+        serializer.serialize_str(&bounded_error_message(message))
+    }
+}
+
+/// Read as a borrowed string where the decoder can lend one (a frame decoded from its bytes), so
+/// a long message is cut without being copied whole first.
+fn deserialize_bounded_message<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    struct Bounded;
+    impl serde::de::Visitor<'_> for Bounded {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an error message")
+        }
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<String, E> {
+            Ok(if s.len() <= MAX_ERROR_MESSAGE_BYTES {
+                s.to_string()
+            } else {
+                bounded_error_message(s)
+            })
+        }
+        fn visit_string<E: serde::de::Error>(self, s: String) -> Result<String, E> {
+            Ok(if s.len() <= MAX_ERROR_MESSAGE_BYTES {
+                s
+            } else {
+                bounded_error_message(&s)
+            })
+        }
+    }
+    deserializer.deserialize_str(Bounded)
+}
+
 /// Responses sent from worker to host via stdout.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerResponse {
@@ -569,6 +680,12 @@ pub enum WorkerResponse {
     Error {
         request_id: u64,
         kind: ErrorKind,
+        /// At most [`MAX_ERROR_MESSAGE_BYTES`] of it is written and read
+        /// ([`bounded_error_message`]), whatever was put in.
+        #[serde(
+            serialize_with = "serialize_bounded_message",
+            deserialize_with = "deserialize_bounded_message"
+        )]
         message: String,
     },
     /// Result of a CalibrateSegmentLimit run.
@@ -4618,6 +4735,93 @@ mod describe_tests {
         assert_eq!(
             WorkerResponse::Cancelled { request_id: 1 }.variant_name(),
             "Cancelled"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bounded_message_tests {
+    use super::*;
+
+    /// A message that fits is kept whole; one that does not keeps both ends, cut on character
+    /// boundaries, and says how much it left out: never more than the bound, whether it came in
+    /// one piece or in many.
+    #[test]
+    fn an_error_message_is_kept_whole_or_cut_to_its_ends() {
+        let fits = "x".repeat(MAX_ERROR_MESSAGE_BYTES);
+        assert_eq!(bounded_error_message(&fits), fits);
+        assert_eq!(bounded_error_message("execute: no"), "execute: no");
+
+        let long = format!(
+            "execute: Session limit exceeded {} root cause",
+            "é".repeat(1 << 20)
+        );
+        let cut = bounded_error_message(&long);
+        assert!(cut.len() <= MAX_ERROR_MESSAGE_BYTES, "{}", cut.len());
+        assert!(cut.starts_with("execute: Session limit exceeded"));
+        assert!(cut.ends_with(" root cause"));
+        assert!(cut.contains(" bytes cut]… "));
+
+        // A `Display` that writes a byte at a time is held to the bound as it writes.
+        struct Drip(usize);
+        impl std::fmt::Display for Drip {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("start")?;
+                for _ in 0..self.0 {
+                    f.write_str("\u{7f}")?;
+                }
+                f.write_str("end")
+            }
+        }
+        let dripped = bounded_error_message(Drip(1 << 20));
+        assert!(dripped.len() <= MAX_ERROR_MESSAGE_BYTES);
+        assert!(dripped.starts_with("start") && dripped.ends_with("end"));
+        let just_over = bounded_error_message(Drip(MAX_ERROR_MESSAGE_BYTES));
+        assert!(just_over.len() <= MAX_ERROR_MESSAGE_BYTES && just_over.ends_with("end"));
+        assert_eq!(
+            bounded_error_message(Drip(10)),
+            format!("start{}end", "\u{7f}".repeat(10))
+        );
+    }
+
+    /// An `Error` frame carries at most the bound, whatever message it was given, and a frame that
+    /// carries more (a worker of another build, or one a guest took over) is cut as it is read.
+    #[test]
+    fn an_error_frame_is_bounded_when_written_and_when_read() {
+        let huge = "\u{7f}".repeat(8 << 20);
+        let response = WorkerResponse::Error {
+            request_id: 7,
+            kind: ErrorKind::ProofFailed,
+            message: format!("execute: Unknown syscall: {huge}"),
+        };
+        let mut frame = Vec::new();
+        crate::codec::write_message(&mut frame, &response).unwrap();
+        assert!(frame.len() < 2 * MAX_ERROR_MESSAGE_BYTES, "{}", frame.len());
+        let read: WorkerResponse = crate::codec::read_message(&mut frame.as_slice()).unwrap();
+        let WorkerResponse::Error { message, .. } = read else {
+            panic!("not an error")
+        };
+        assert!(message.starts_with("execute: Unknown syscall: "));
+
+        // The same frame written whole: the message is the last field, a length and its bytes.
+        let empty = WorkerResponse::Error {
+            request_id: 7,
+            kind: ErrorKind::ProofFailed,
+            message: String::new(),
+        };
+        let mut raw = bincode::serialize(&empty).unwrap();
+        raw.truncate(raw.len() - 8);
+        raw.extend_from_slice(&(huge.len() as u64).to_le_bytes());
+        raw.extend_from_slice(huge.as_bytes());
+        let read: WorkerResponse = bincode::deserialize(&raw).unwrap();
+        let WorkerResponse::Error { message, kind, .. } = read else {
+            panic!("not an error")
+        };
+        assert!(matches!(kind, ErrorKind::ProofFailed));
+        assert!(
+            message.len() <= MAX_ERROR_MESSAGE_BYTES,
+            "{}",
+            message.len()
         );
     }
 }

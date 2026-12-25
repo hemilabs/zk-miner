@@ -919,7 +919,10 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         write_message(&mut stdout, &resp)?;
                     }
                     Ok(Err(e)) => {
-                        let msg = format!("{e:#}");
+                        // Bounded as it is formatted: the executor quotes a syscall name the guest
+                        // chose whole, and the message would be several times its size.
+                        let msg =
+                            zkminer_prover_protocol::bounded_error_message(format_args!("{e:#}"));
                         // Execution failure is NOT proof failure: the guest may simply panic
                         // on this input, which is a property of the job, not of this worker.
                         // Report InvalidInput so the dispatcher does not kill and respawn a
@@ -1265,7 +1268,8 @@ fn devices_seen() -> Result<Vec<String>, String> {
 
 /// The answer to a Prove that failed with an error (inline and witness proofs alike).
 fn prove_error_response(request_id: u64, e: anyhow::Error) -> WorkerResponse {
-    let msg = format!("{e:#}");
+    // Bounded as it is formatted (`bounded_error_message`): a guest's text can be in the chain.
+    let msg = zkminer_prover_protocol::bounded_error_message(format_args!("{e:#}"));
     // A full segment filesystem (or quota) is this host's, not the job's: known by the error's type
     // (an ENOSPC or EDQUOT in its chain, or the room check's refusal), never by its text.
     if segments::storage_exhausted(&e) {

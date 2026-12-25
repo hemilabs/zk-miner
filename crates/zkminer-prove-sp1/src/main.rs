@@ -4722,7 +4722,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         break;
                     }
                     Ok(Err(e)) => {
-                        let msg = format!("{e:#}");
+                        // Bounded as it is formatted (`bounded_error_message`).
+                        let msg =
+                            zkminer_prover_protocol::bounded_error_message(format_args!("{e:#}"));
                         // The vkey-binding bails are THIS binary's own host-authored strings, not
                         // guest text (the executor's errors are a typed enum with no free-form guest
                         // field), so matching them is safe — unlike matching the guest-controlled
@@ -4884,7 +4886,9 @@ fn run_worker_loop(ipc_stdout: impl io::Write + Send + 'static) -> Result<()> {
                         write_message(&mut stdout, &resp)?;
                     }
                     Ok(Err(e)) => {
-                        let msg = format!("{e:#}");
+                        // Bounded as it is formatted (`bounded_error_message`).
+                        let msg =
+                            zkminer_prover_protocol::bounded_error_message(format_args!("{e:#}"));
                         // Execution failure is NOT proof failure: the guest may trip the cycle cap
                         // (canonicalized to "exceeded cycle limit …", which the host classifies as
                         // too-heavy), fail the vkey bind, or simply error on this input. All are
