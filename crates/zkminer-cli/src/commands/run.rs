@@ -11794,6 +11794,15 @@ fn spawn_sp1_warmup() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use zkminer_prover_protocol::{BACKEND_RISC0, BACKEND_SP1};
     static RUNNING: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    /// Clears a backend's flag however its warm-up thread ends, a panic included: a flag left set
+    /// would keep the backend from being warmed up again, and its jobs from being claimed, until
+    /// the miner is restarted.
+    struct Running(usize);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING[self.0].store(false, Ordering::Release);
+        }
+    }
     let Some(pool) = zkminer_prover::engine::worker_pool() else {
         return;
     };
@@ -11810,12 +11819,12 @@ fn spawn_sp1_warmup() {
         let spawned = std::thread::Builder::new()
             .name(format!("{backend}-warmup"))
             .spawn(move || {
+                let _running = Running(i);
                 let mut retry = SetupRetry::default();
                 loop {
                     match pool.warm_up(backend, zkminer_prover::dispatcher::WARMUP_TIMEOUT) {
                         Ok(summary) => {
                             tracing::info!("{name} is ready: {summary}");
-                            RUNNING[i].store(false, Ordering::Release);
                             return;
                         }
                         // The card or the host was short of memory for the warm-up proof (or

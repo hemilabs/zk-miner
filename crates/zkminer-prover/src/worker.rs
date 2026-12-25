@@ -386,27 +386,49 @@ pub(crate) fn install_artifacts_at_medium(
     .with_context(|| format!("cannot run {} to install its artifacts", path.display()))?;
     let pid = child.id();
     let started = crate::memory::pid_starttime(pid);
+    // The threads that read its stderr and end it at `timeout`. One that cannot be started (out of
+    // memory to commit, where Windows refuses new threads) ends the installer: it is not left to
+    // run with nothing to read its output or bound its time.
+    let refused = |child: &mut std::process::Child, what: &str, e: std::io::Error| {
+        let _ = child.kill();
+        guard_thread_refused(
+            &format!(
+                "the {what} of {}'s install step, which was ended",
+                path.display()
+            ),
+            &e,
+        );
+        anyhow::anyhow!(
+            "{} {}: no thread for its {what} ({e})",
+            path.display(),
+            zkminer_prover_protocol::types::INSTALL_ARTIFACTS_ARG
+        )
+    };
     // Its last lines, for a failure; read to the end, so it never blocks on a full pipe: the first
     // 16 MiB kept (as text, whatever its encoding), the rest drained.
-    let tail = child.stderr.take().map(|stderr| {
-        std::thread::spawn(move || {
-            let mut stderr = std::io::BufReader::new(stderr);
-            let mut bytes = Vec::new();
-            let _ = (&mut stderr).take(16 * 1024 * 1024).read_to_end(&mut bytes);
-            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-            let text = String::from_utf8_lossy(&bytes);
-            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-            lines[lines.len().saturating_sub(4)..]
-                .iter()
-                .map(|l| sanitize_worker_line(l))
-                .collect::<Vec<_>>()
-                .join(" | ")
-        })
-    });
+    let tail = match child.stderr.take() {
+        None => None,
+        Some(stderr) => Some(
+            guard_thread("install-artifacts-stderr".into(), move || {
+                let mut stderr = std::io::BufReader::new(stderr);
+                let mut bytes = Vec::new();
+                let _ = (&mut stderr).take(16 * 1024 * 1024).read_to_end(&mut bytes);
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                let text = String::from_utf8_lossy(&bytes);
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                lines[lines.len().saturating_sub(4)..]
+                    .iter()
+                    .map(|l| sanitize_worker_line(l))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .map_err(|e| refused(&mut child, "output reader", e))?,
+        ),
+    };
     let done = Arc::new(AtomicBool::new(false));
     let watchdog = {
         let done = done.clone();
-        std::thread::spawn(move || {
+        guard_thread("install-artifacts-watchdog".into(), move || {
             let deadline = Instant::now() + timeout;
             while Instant::now() < deadline {
                 if done.load(Ordering::Acquire) {
@@ -416,6 +438,7 @@ pub(crate) fn install_artifacts_at_medium(
             }
             !done.load(Ordering::Acquire) && end_install(pid, started)
         })
+        .map_err(|e| refused(&mut child, "time limit", e))?
     };
     let mut stdout = BufReader::new(child.stdout.take().context("no stdout")?);
     let answer = loop {
@@ -4993,5 +5016,29 @@ mod low_integrity_tests {
             refused.err().expect("a handshake without its watchdog")
         );
         assert!(refused.contains("not begun"), "{refused}");
+    }
+
+    /// The Medium install step is not left running when the threads that read its output and
+    /// bound its time cannot be started: it is ended, and the step fails with why (it used to panic
+    /// there, which left the installer running with no time limit).
+    #[test]
+    fn an_install_step_without_its_threads_is_ended() {
+        let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("where.exe");
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(true));
+        let ran = install_artifacts_at_medium(
+            "mock",
+            &program,
+            &HashMap::new(),
+            Duration::from_secs(60),
+            &mut |_| {},
+        );
+        REFUSE_GUARD_THREADS.with(|refuse| refuse.set(false));
+        let e = format!(
+            "{:#}",
+            ran.expect_err("an install step without its threads")
+        );
+        assert!(e.contains("no thread for its output reader"), "{e}");
     }
 }
