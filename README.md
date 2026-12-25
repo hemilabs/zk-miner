@@ -2186,10 +2186,23 @@ Check these before restarting a miner (or a script) on this version:
   --all`, `zkminer withdraw` 7 days later; make the new key in a config of its own (`zkminer -c
   <new folder>\config.toml init --generate-key`: an existing key file is never overwritten); move
   the HEMI and the ETH to its address with a wallet that holds the old key; `zkminer -c
-  <new folder>\config.toml stake <amount>`; keep the old key until nothing is left on its address.
-  Restore points taken on those builds keep the old label: this build starts no Low worker while
-  one holds a copy of the key (`PAGE: SECRETS-IN-SNAPSHOT`, with the `vssadmin` lines that delete
-  it).
+  <new folder>\config.toml stake <amount>`; keep the old key until nothing is left on its address,
+  then move it off the PC or delete it. This build labels `~/.zkminer\key` and every other file
+  directly in `~/.zkminer` anew at each start, whatever the config says; a copy of the key
+  elsewhere keeps the old label. Restore points taken on those builds keep the old label too: this
+  build starts no Low worker while one holds a copy of the key (`PAGE: SECRETS-IN-SNAPSHOT`, with
+  the `vssadmin` lines that delete it).
+- **Windows: run this build's `zkminer doctor` before stopping the old miner with `zkminer stop
+  --keep-locks`.** This build starts no Low-integrity worker while a copy of the key they could
+  read exists: a restore point that kept a key file under an older label, a `setx` copy of the
+  key's variable (also one left from before the key moved to a key file), a copy in the machine's
+  or a service's environment. The page says so, names the fix, and says what happens to the locks
+  held meanwhile: each waits for a worker until it must be released, then is released before its
+  deadline at the job's release penalty. So fix what doctor names first, or let the old miner
+  drain (`zkminer stop`) instead of keeping its locks.
+- A config written by this build's `zkminer init --import-env-key` has an `imported_key_env_var`
+  line in its `[wallet]` table, which an older build refuses as a key it does not know: to go back
+  to one, delete that line.
 
 ## Upgrading from a version without `zkminer stop`
 

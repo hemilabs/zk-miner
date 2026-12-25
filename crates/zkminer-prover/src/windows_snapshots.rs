@@ -225,7 +225,10 @@ pub(crate) fn protect(key_file: Option<&Path>, key_env_vars: &[String]) -> Resul
     }
     match report.refusal() {
         Some(why) => {
-            tracing::error!("PAGE: SECRETS-IN-SNAPSHOT — {why}");
+            tracing::error!(
+                "PAGE: SECRETS-IN-SNAPSHOT — {why}. {}",
+                crate::windows_sandbox::HELD_LOCKS_WAIT
+            );
             Err(why)
         }
         None => Ok(()),

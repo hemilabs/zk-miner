@@ -1950,6 +1950,18 @@ fn both(a: Result<(), String>, b: Result<(), String>) -> Result<(), String> {
     }
 }
 
+/// What a refusal of Low workers means for the locks already held, said with it: a held lock waits
+/// in line for a worker until it must be released, and is then released before its deadline at the
+/// job's release penalty, as any lock the miner cannot prove. A start after an upgrade with locks
+/// kept comes here when the new checks find a copy of the key an older build left open.
+pub(crate) const HELD_LOCKS_WAIT: &str =
+    "Until it is fixed no Low-integrity worker starts: a lock \
+     already held (one kept through a restart too) waits for a worker until it must be released, \
+     then is released before its deadline at the job's release penalty. Fix it first (`zkminer \
+     doctor` names it): a label or a registry copy is looked at again before each worker and \
+     every 2 minutes, a restore point at the next start (`zkminer stop --keep-locks`, then start \
+     the miner again)";
+
 /// What [`protect_secrets`] found: `None` until it ran, then whether every secret is labelled (as
 /// [`recheck_secrets`] last found it).
 static SECRETS: Mutex<Option<Result<(), String>>> = Mutex::new(None);
@@ -2002,12 +2014,19 @@ fn recheck_secrets() {
         tracing::error!("PAGE: SECRET-WAS-OPEN — {}", secret_was_open(path));
     }
     match &live {
-        Err(why) if protected.live_ok => tracing::error!("PAGE: SECRETS-UNLABELLED — {why}"),
-        Ok(()) if !protected.live_ok => {
-            tracing::warn!(
-                "every secret is closed to Low-integrity workers again: they start again"
-            )
+        Err(why) if protected.live_ok => {
+            tracing::error!("PAGE: SECRETS-UNLABELLED — {why}. {HELD_LOCKS_WAIT}")
         }
+        Ok(()) if !protected.live_ok => match &protected.snapshots {
+            Ok(()) => tracing::warn!(
+                "every secret is closed to Low-integrity workers again: they start again"
+            ),
+            Err(_) => tracing::warn!(
+                "every secret is closed to Low-integrity workers again, but the restore points \
+                 found at start still refuse them until the miner starts again \
+                 (SECRETS-IN-SNAPSHOT)"
+            ),
+        },
         _ => {}
     }
     protected.live_ok = live.is_ok();
@@ -2190,7 +2209,7 @@ pub fn protect_secrets(
         ),
     );
     if let Err(why) = &labelled {
-        tracing::error!("PAGE: SECRETS-UNLABELLED — {why}");
+        tracing::error!("PAGE: SECRETS-UNLABELLED — {why}. {HELD_LOCKS_WAIT}");
     }
     // Old unlabelled copies in restore points refuse Low workers too (pages its own).
     let snapshots = crate::windows_snapshots::protect(key_file, &names);
@@ -2262,7 +2281,7 @@ fn secrets_labelled() -> Result<(), String> {
             other_key_copies(None, dirs::config_dir().as_deref(), |_| Vec::new()),
         );
         if let Err(why) = &labelled {
-            tracing::error!("PAGE: SECRETS-UNLABELLED — {why}");
+            tracing::error!("PAGE: SECRETS-UNLABELLED — {why}. {HELD_LOCKS_WAIT}");
         }
         let labelled = both(labelled, crate::windows_snapshots::protect(None, &[]));
         *state = Some(labelled);
