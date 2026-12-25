@@ -4,7 +4,9 @@
 //! client to run, and captures the raw transactions it signs. Checked: the one transaction sent is
 //! `slashAndReopen(jobId)` to the router; a refusal from the contract at gas estimation ("Not
 //! expired yet", the slash not open yet) is an answer, `Ok(false)`, with nothing sent; a mined
-//! revert is `Ok(false)` too; a mined success is `Ok(true)`.
+//! revert is `Ok(false)` too; a mined success is `Ok(true)`. With no receipt, the lock is gone only
+//! on a read at a block that includes our transaction: a replica behind it that shows the job not
+//! ours is no proof (the same for the grace release).
 
 use std::sync::{Arc, Mutex};
 
@@ -33,6 +35,12 @@ enum Chain {
     NotExpiredYet,
     /// It is sent and mines, reverted.
     MinedRevert,
+    /// It is sent and no receipt comes; the record reads not ours, but our transaction count never
+    /// passes the nonce (a replica behind our claim, the transaction not mined).
+    NoReceiptLagging,
+    /// It is sent and no receipt comes; our transaction count passes the nonce (it mined) and the
+    /// record reads not ours.
+    NoReceiptMined,
 }
 
 struct Stub {
@@ -47,7 +55,15 @@ fn handle(req: &Value, stub: &Arc<Mutex<Stub>>) -> Value {
     let result: Value = match method {
         "eth_chainId" => json!(format!("0x{:x}", CHAIN_ID)),
         "eth_blockNumber" => json!("0x100"),
-        "eth_getTransactionCount" => json!(format!("0x{:x}", PENDING_NONCE)),
+        "eth_getTransactionCount" => {
+            let sent = !stub.lock().unwrap().raw_txs.is_empty();
+            let count = if chain == Chain::NoReceiptMined && sent {
+                PENDING_NONCE + 1
+            } else {
+                PENDING_NONCE
+            };
+            json!(format!("0x{count:x}"))
+        }
         "eth_gasPrice" | "eth_maxPriorityFeePerGas" => json!("0x3b9aca00"),
         "eth_feeHistory" => json!({
             "oldestBlock": "0xfe",
@@ -71,7 +87,16 @@ fn handle(req: &Value, stub: &Arc<Mutex<Stub>>) -> Value {
             });
         }
         "eth_estimateGas" => json!("0x186a0"),
+        // `jobs(jobId)`: 27 words, all zero (no prover: not ours).
+        "eth_call" if matches!(chain, Chain::NoReceiptLagging | Chain::NoReceiptMined) => {
+            json!(format!("0x{}", "00".repeat(32 * 27)))
+        }
         "eth_call" => json!(format!("0x{}", "00".repeat(32 * 12))),
+        "eth_getTransactionReceipt"
+            if matches!(chain, Chain::NoReceiptLagging | Chain::NoReceiptMined) =>
+        {
+            Value::Null
+        }
         "eth_sendRawTransaction" => {
             let raw = params[0].as_str().unwrap_or("0x");
             let bytes: Bytes = raw.parse().expect("raw tx hex");
@@ -182,6 +207,11 @@ fn config(rpc_url: &str) -> zkminer_config::ZkMinerConfig {
 }
 
 async fn slash(chain: Chain) -> (Vec<Bytes>, anyhow::Result<bool>) {
+    send(chain, false).await
+}
+
+/// The self-slash, or the grace release when `grace`, against a stub chain.
+async fn send(chain: Chain, grace: bool) -> (Vec<Bytes>, anyhow::Result<bool>) {
     let stub = Arc::new(Mutex::new(Stub {
         chain,
         raw_txs: Vec::new(),
@@ -189,7 +219,11 @@ async fn slash(chain: Chain) -> (Vec<Bytes>, anyhow::Result<bool>) {
     let url = start_stub(stub.clone()).await;
     let signer: alloy::signers::local::PrivateKeySigner = KEY.parse().unwrap();
     let client = ChainClient::new(&config(&url), signer).await.unwrap();
-    let res = client.slash_own_expired_lock(B256::repeat_byte(0x42)).await;
+    let res = if grace {
+        client.grace_release_job(B256::repeat_byte(0x42)).await
+    } else {
+        client.slash_own_expired_lock(B256::repeat_byte(0x42)).await
+    };
     let txs = stub.lock().unwrap().raw_txs.clone();
     (txs, res)
 }
@@ -222,4 +256,27 @@ async fn a_mined_revert_is_not_a_slash() {
     let (txs, res) = slash(Chain::MinedRevert).await;
     assert!(!res.expect("a mined revert is an answer"));
     assert_eq!(txs.len(), 1);
+}
+
+/// No receipt, and a read showing the job not ours from a node whose count says our transaction is
+/// not in: not gone (an error: kept, tried again), for the slash and the grace release alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_receipt_and_a_lagging_read_is_not_a_lock_gone() {
+    let (slash_txs, slash_res) = send(Chain::NoReceiptLagging, false).await;
+    assert_eq!(slash_txs.len(), 1);
+    assert!(slash_res.is_err(), "{slash_res:?}");
+    let (grace_txs, grace_res) = send(Chain::NoReceiptLagging, true).await;
+    assert_eq!(grace_txs.len(), 1);
+    assert!(grace_res.is_err(), "{grace_res:?}");
+}
+
+/// No receipt, but our transaction is in at the block the record is read at: the lock is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_receipt_but_our_transaction_mined_is_a_lock_gone() {
+    let (txs, res) = send(Chain::NoReceiptMined, false).await;
+    assert_eq!(txs.len(), 1);
+    assert!(res.expect("gone at a block that includes it"));
+    let (txs, res) = send(Chain::NoReceiptMined, true).await;
+    assert_eq!(txs.len(), 1);
+    assert!(res.expect("gone at a block that includes it"));
 }

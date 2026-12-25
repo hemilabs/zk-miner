@@ -1542,7 +1542,10 @@ impl ChainClient {
                 Ok(false)
             }
             None => {
-                if let Ok((rec, at)) = self.read_job_record(job_id, None).await {
+                // Gone only on a read at a block that includes our transaction at `nonce`: an
+                // unpinned one may come from a replica behind our claim, still showing the job's
+                // previous holder, and acting on it drops the record of a live lock.
+                if let Ok((rec, at)) = self.read_job_record_after_nonce(job_id, nonce).await {
                     if rec.prover != self.address {
                         self.settle_nonce(nonce, Some(at)).await;
                         return Ok(true);
@@ -1643,8 +1646,9 @@ impl ChainClient {
             None => {
                 // The lock is gone, most likely to this very slash mining just after the wait:
                 // settle, not abort, as `grace_release_job` does — recycling a mined nonce hands
-                // the next reservation a "nonce too low".
-                if let Ok((rec, at)) = self.read_job_record(job_id, None).await {
+                // the next reservation a "nonce too low". Judged only at a block that includes our
+                // transaction at `nonce`, as there.
+                if let Ok((rec, at)) = self.read_job_record_after_nonce(job_id, nonce).await {
                     if rec.prover != self.address {
                         self.settle_nonce(nonce, Some(at)).await;
                         return Ok(true);
