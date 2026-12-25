@@ -984,10 +984,10 @@ and other networks' prefixes stay refused for an hour, then are forgotten; if a 
 many that one withdrawn less than an hour ago must make room, IPv6 is refused there until that
 hour ends. Once a forger on the network stops, such a refusal ends within about 95 minutes (one
 forged advertisement: at the real router's next one). `its public ... address there is being
-learned again` follows a move to another network (on Linux also a default gateway that shows
-another link-layer address, until it shows the known one again or the new one holds; or a
-gateway whose neighbour entry is gone and does not come back when asked): it clears by itself
-within seconds. `the connection to ... was dropped
+learned again` follows a move to another network (on Linux and Windows also a default gateway
+that shows another link-layer address, until it shows the known one again or the new one holds;
+a gateway whose neighbour entry is gone and does not come back when asked; or the uplink's link
+going down and up): it clears by itself within seconds. `the connection to ... was dropped
 once made` means the route changed between the check and the connection (a VPN coming up): the
 next attempt is judged on the new route.
 
