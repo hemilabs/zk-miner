@@ -434,11 +434,12 @@ pub struct ChainConfig {
     /// the miner's own and SYSTEM, LOCAL SERVICE and NETWORK SERVICE, whose process may be the one
     /// listening there. Before each request the miner looks up the process listening at the
     /// endpoint and sends nothing to one of another account, at Low integrity, or of its own
-    /// workers (`PAGE: RPC-LISTENER-UNTRUSTED`). Account names (`NT SERVICE\\geth`, `MYPC\\node`)
-    /// or SIDs; `"*"` for any account. Windows does not show a standard account another account's
-    /// processes, a service's usually included: naming any account here also trusts a listener
-    /// whose account the miner cannot read, which may then be any account's. Empty (the default):
-    /// only the four above, and a listener the miner cannot read is refused.
+    /// workers (`PAGE: RPC-LISTENER-UNTRUSTED`). Account names as Windows writes them
+    /// (`NT SERVICE\geth`, `MYPC\node`; in TOML `'NT SERVICE\geth'`) or SIDs; `"*"` for any
+    /// account. Windows does not show a standard account another account's processes, a
+    /// service's usually included: naming any account here also trusts a listener whose account
+    /// the miner cannot read, which may then be any account's. Empty (the default): only the four
+    /// above, and a listener the miner cannot read is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rpc_listener_accounts: Vec<String>,
     /// Keys of `[chain]` no field reads: see [`ZkMinerConfig::key_issues`].
