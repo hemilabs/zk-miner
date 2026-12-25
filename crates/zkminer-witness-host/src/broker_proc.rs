@@ -345,17 +345,229 @@ fn spool_dir_refusal(spool_dir: &Path, kept: &[KeptApart]) -> Option<String> {
 /// or a temporary directory, or that is or holds the directory of the miner's configuration file
 /// or key file ([`kept_apart`]). `zkminer simulate` does not come here: it never uses the
 /// operator's `spool_dir`, each of its brokers gets a directory of the run's own.
+///
+/// On Windows it first takes back what an earlier build granted the broker's sandbox on a whole
+/// `spool_dir`, wherever that grant would still reach something now ([`stale_grant_dirs`]),
+/// also when the file or its `spool_dir` is refused.
 pub fn check_spool_dir(
     broker_config: &Path,
     miner: &ZkMinerConfig,
     miner_config: &Path,
 ) -> Result<()> {
+    let kept = kept_apart(miner, miner_config);
     let cfg = BrokerConfig::load_for_connector(broker_config, miner.net_mode())
-        .with_context(|| format!("the broker config {}", broker_config.display()))?;
-    match spool_dir_refusal(&cfg.spool_dir, &kept_apart(miner, miner_config)) {
+        .with_context(|| format!("the broker config {}", broker_config.display()));
+    #[cfg(windows)]
+    clear_stale_grants(&stale_grant_dirs(
+        broker_config,
+        &kept,
+        cfg.as_ref().ok().map(|c| c.spool_dir.as_path()),
+    ));
+    let cfg = cfg?;
+    match spool_dir_refusal(&cfg.spool_dir, &kept) {
         Some(why) => anyhow::bail!("the broker config {}: {why}", broker_config.display()),
         None => Ok(()),
     }
+}
+
+/// Windows: where a grant an earlier build made on all of `spool_dir` would still matter, each
+/// with every directory above it (an earlier `spool_dir` may have been any of them): the
+/// `spool_dir` named now, the directories the spool is kept apart from (`kept`: the miner's own,
+/// its configuration's and key file's, the retention store, the segment directory, the temporary
+/// directories), and the directories of the broker file and of the key files it names (a broker
+/// that could write there could rewrite the file the miner reads to know what to grant it).
+#[cfg(windows)]
+fn stale_grant_dirs(
+    broker_config: &Path,
+    kept: &[KeptApart],
+    spool_dir: Option<&Path>,
+) -> Vec<std::path::PathBuf> {
+    let parent = |file: &Path| {
+        std::path::absolute(file)
+            .ok()
+            .and_then(|f| f.parent().map(Path::to_path_buf))
+    };
+    let mut named: Vec<std::path::PathBuf> = spool_dir.map(Path::to_path_buf).into_iter().collect();
+    named.extend(kept.iter().map(|k| k.dir.clone()));
+    named.extend(parent(broker_config));
+    named.extend(
+        broker_key_files(broker_config)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|f| parent(f)),
+    );
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for dir in named {
+        let Ok(dir) = std::path::absolute(&dir) else {
+            continue;
+        };
+        for at in dir.ancestors() {
+            // Every walk goes up to the root: what is above one already listed is listed too.
+            if out.iter().any(|seen| seen == at) {
+                break;
+            }
+            out.push(at.to_path_buf());
+        }
+    }
+    out
+}
+
+/// Windows: takes back from each of `dirs` what an earlier build granted the broker's sandbox
+/// there ([`revoke_own_grant`]), saying so. Never refuses anything: one that cannot be checked
+/// is named, with the command that removes such a grant by hand.
+#[cfg(windows)]
+fn clear_stale_grants(dirs: &[std::path::PathBuf]) {
+    use zkminer_witness_winsandbox as ws;
+    let sid = match ws::container_sid(ws::Role::Broker) {
+        Ok(sid) => sid,
+        Err(e) => {
+            tracing::warn!(
+                "could not check for access an earlier build granted the witness broker's \
+                 sandbox: its capability SID ({e})"
+            );
+            return;
+        }
+    };
+    for dir in dirs {
+        match revoke_own_grant(dir, sid.as_psid()) {
+            Ok(false) => {}
+            Ok(true) => tracing::warn!(
+                "removed the access an earlier build granted the witness broker's sandbox to {} \
+                 and everything below it",
+                dir.display()
+            ),
+            Err(e) => tracing::warn!(
+                "could not check {} for access an earlier build granted the witness broker's \
+                 sandbox ({e}): remove any there by hand with `icacls \"{}\" /remove:g *{}`",
+                dir.display(),
+                dir.display(),
+                sid.to_string_sid()
+            ),
+        }
+    }
+}
+
+/// Windows: removes the allow entries `sid` has on `dir` itself, and with them what everything
+/// below inherited from them; `false` when it has none of its own there, which is the usual case
+/// and writes nothing (an entry inherited from a directory above is that directory's). Also
+/// `false` for a directory that is not there, and for one whose access list this account cannot
+/// read: an earlier build, running as this account, read the list before it wrote one.
+///
+/// An earlier build granted the broker's role capability all of `spool_dir`, read and write,
+/// inherited by everything below. A grant persists and the capability is the same at every
+/// start, so a broker of this build would still hold whatever else `spool_dir` holds beside its
+/// own directory. `SetNamedSecurityInfoW` takes the inherited entries off what is below too.
+#[cfg(windows)]
+fn revoke_own_grant(dir: &Path, sid: windows_sys::Win32::Security::PSID) -> std::io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::{
+        DeleteAce, EqualSid, GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        DACL_SECURITY_INFORMATION, INHERITED_ACE, PSECURITY_DESCRIPTOR, PSID,
+    };
+    // advapi32's own, as `zkminer-witness-winsandbox` calls them for its grants: the features
+    // this crate builds windows-sys with do not have them.
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            name: *const u16,
+            object_type: i32,
+            information: u32,
+            owner: *mut PSID,
+            group: *mut PSID,
+            dacl: *mut *mut ACL,
+            sacl: *mut *mut ACL,
+            descriptor: *mut PSECURITY_DESCRIPTOR,
+        ) -> u32;
+        fn SetNamedSecurityInfoW(
+            name: *const u16,
+            object_type: i32,
+            information: u32,
+            owner: PSID,
+            group: PSID,
+            dacl: *const ACL,
+            sacl: *const ACL,
+        ) -> u32;
+    }
+    const SE_FILE_OBJECT: i32 = 1;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    let name: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: plain FFI; `descriptor` is LocalFree'd below and `dacl` points into it.
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    match rc {
+        0 => {}
+        // Not made yet: nothing was ever granted on it. Not readable: nor could it be granted.
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_ACCESS_DENIED => return Ok(false),
+        _ => return Err(std::io::Error::from_raw_os_error(rc as i32)),
+    }
+    let mut removed = false;
+    let mut failed = None;
+    // SAFETY: `dacl` is the descriptor's own access list (null: it has none, and nothing to
+    // remove), which is this call's copy to edit; every entry is read through `GetAce`, by its
+    // header first, and only an allow entry is read as one. An entry removed moves the next one
+    // to its index.
+    let rc = unsafe {
+        let mut i = 0u32;
+        while !dacl.is_null() && i < u32::from((*dacl).AceCount) {
+            let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+            let own_allow = GetAce(dacl, i, &mut ace) != 0 && !ace.is_null() && {
+                let header = &*ace.cast::<ACE_HEADER>();
+                header.AceType == ACCESS_ALLOWED_ACE_TYPE
+                    && u32::from(header.AceFlags) & INHERITED_ACE == 0
+                    && EqualSid(
+                        std::ptr::addr_of_mut!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast(),
+                        sid,
+                    ) != 0
+            };
+            if !own_allow {
+                i += 1;
+            } else if DeleteAce(dacl, i) != 0 {
+                removed = true;
+            } else {
+                failed = Some(std::io::Error::last_os_error());
+                break;
+            }
+        }
+        let rc = if removed && failed.is_none() {
+            SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            )
+        } else {
+            0
+        };
+        LocalFree(descriptor as _);
+        rc
+    };
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    if rc != 0 {
+        return Err(std::io::Error::from_raw_os_error(rc as i32));
+    }
+    Ok(removed)
 }
 
 /// Windows: makes the broker's own directory `work` (inside `spool_dir`) anew, with an ACL of this
@@ -597,7 +809,8 @@ impl BrokerProcess {
     /// reading (with Low workers, in a DACL that keeps them out), and its own directory inside
     /// `spool_dir` (`zkminer_witness_broker::spool::work_dir`, made anew with an ACL of this
     /// account alone: [`fresh_work_dir`]) for reading and writing. Nothing else of `spool_dir` is
-    /// granted.
+    /// granted, and a grant on all of it that an earlier build left there is removed
+    /// ([`revoke_own_grant`]).
     /// `cgroup_root` is unused; `spawner` too (the job object, not the spawning thread, ties the
     /// broker's life to the miner's).
     pub fn start(
@@ -659,6 +872,21 @@ impl BrokerProcess {
         }
         std::fs::create_dir_all(&spool_dir)
             .with_context(|| format!("creating the broker's spool {}", spool_dir.display()))?;
+        // An earlier build granted the capability all of `spool_dir`, and a grant persists: it
+        // is taken back, or this broker would hold everything there beside its own directory.
+        let stale = revoke_own_grant(&spool_dir, sid.as_psid()).with_context(|| {
+            format!(
+                "removing the access an earlier build granted the broker's sandbox to all of {}",
+                spool_dir.display()
+            )
+        })?;
+        if stale {
+            tracing::info!(
+                "removed the access an earlier build granted the witness broker's sandbox to \
+                 all of {}: it now holds only its own directory inside it",
+                spool_dir.display()
+            );
+        }
         // Only its own directory inside it, made here: what else `spool_dir` holds stays closed
         // to the broker.
         let work = zkminer_witness_broker::spool::work_dir(&spool_dir);
@@ -1278,6 +1506,148 @@ mod spool_dir_tests {
         let e = format!("{:#}", fresh_work_dir(&work).unwrap_err());
         assert!(e.contains("must be an empty directory"), "{e}");
         assert!(work.join("stray").exists());
+    }
+
+    /// The access list (and label) of a file or directory, as SDDL.
+    #[cfg(windows)]
+    fn sddl(path: &Path) -> String {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        zkminer_witness_winsandbox::security_sddl(f.as_raw_handle()).unwrap()
+    }
+
+    /// Windows: the grant an earlier build made on all of `spool_dir` is taken back, with what
+    /// the files and directories below inherited from it; the broker's own directory keeps its
+    /// own grant, and a directory with no entry of its own is left as it is.
+    #[cfg(windows)]
+    #[test]
+    fn a_grant_an_earlier_build_left_on_the_spool_is_removed() {
+        use zkminer_witness_winsandbox as ws;
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        let sid = ws::container_sid(ws::Role::Broker).unwrap();
+        let name = sid.to_string_sid();
+        // Derived from the role's name, so the same on every PC: SECURITY.md names it for
+        // removing such a grant by hand.
+        assert_eq!(
+            name,
+            "S-1-15-3-1024-1806167812-2728954249-1946923014-3681870653-508213648-1950848148-\
+             1586525179-4275339341"
+        );
+        // Nothing granted yet, and a directory that is not there: nothing to remove.
+        assert!(!revoke_own_grant(&spool, sid.as_psid()).unwrap());
+        assert!(!revoke_own_grant(&dir.path().join("absent"), sid.as_psid()).unwrap());
+        let before = sddl(&spool);
+        // As the earlier build did at every broker start, then what was put there under it.
+        ws::grant(&spool, &sid, ws::Access::ReadWriteTree).unwrap();
+        std::fs::write(spool.join("other"), b"x").unwrap();
+        std::fs::create_dir(spool.join("below")).unwrap();
+        std::fs::write(spool.join("below").join("deep"), b"x").unwrap();
+        for held in [
+            spool.clone(),
+            spool.join("other"),
+            spool.join("below").join("deep"),
+        ] {
+            assert!(sddl(&held).contains(&name), "{}", held.display());
+        }
+        // What is below holds the entry by inheritance only: not its own to remove.
+        assert!(!revoke_own_grant(&spool.join("below"), sid.as_psid()).unwrap());
+        assert!(sddl(&spool.join("below")).contains(&name));
+        // This build's start: the stale grant goes, the broker's own directory gets its own.
+        assert!(revoke_own_grant(&spool, sid.as_psid()).unwrap());
+        let work = zkminer_witness_broker::spool::work_dir(&spool);
+        fresh_work_dir(&work).unwrap();
+        ws::grant(&work, &sid, ws::Access::ReadWriteTree).unwrap();
+        for freed in [
+            spool.clone(),
+            spool.join("other"),
+            spool.join("below"),
+            spool.join("below").join("deep"),
+        ] {
+            let now = sddl(&freed);
+            assert!(!now.contains(&name), "{}: {now}", freed.display());
+        }
+        // The other entries are as they were (a list once written says which of its entries
+        // are inherited, `AI` and `ID`, where one made with its directory did not).
+        let entries = |sddl: &str| sddl.replace("D:AI", "D:").replace("ID;", ";");
+        assert_eq!(entries(&sddl(&spool)), entries(&before));
+        assert!(sddl(&work).contains(&name));
+        // The next start finds nothing to remove, and leaves the broker's own directory alone.
+        assert!(!revoke_own_grant(&spool, sid.as_psid()).unwrap());
+        clear_stale_grants(std::slice::from_ref(&spool));
+        assert!(sddl(&work).contains(&name));
+    }
+
+    /// Windows: a grant an earlier build left on a directory that is no longer the spool is
+    /// looked for wherever it would still reach something: above the broker file (an earlier
+    /// spool that held it would let the broker rewrite it), above the spool named now and above
+    /// the miner's own directories; and taken back there. One elsewhere is not looked at.
+    #[cfg(windows)]
+    #[test]
+    fn a_grant_an_earlier_build_left_above_the_brokers_files_is_removed() {
+        use zkminer_witness_winsandbox as ws;
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        // The earlier spool: the broker file's directory, its key in a directory below.
+        let old = r.join("broker");
+        std::fs::create_dir_all(old.join("keys")).unwrap();
+        let config = old.join("broker.toml");
+        std::fs::write(
+            &config,
+            "[[evm_rpc]]\nalias = \"a\"\nkey_file = \"keys/a.key\"\n\
+             [artifacts]\nkey_file = 'C:\\elsewhere\\b.key'\n",
+        )
+        .unwrap();
+        std::fs::write(old.join("keys").join("a.key"), b"k").unwrap();
+        let sid = ws::container_sid(ws::Role::Broker).unwrap();
+        let name = sid.to_string_sid();
+        ws::grant(&old, &sid, ws::Access::ReadWriteTree).unwrap();
+        let unrelated = r.join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        ws::grant(&unrelated, &sid, ws::Access::ReadWriteTree).unwrap();
+        assert!(sddl(&config).contains(&name));
+
+        let (spool, home) = (r.join("spool"), r.join("home").join(".zkminer"));
+        let all = stale_grant_dirs(
+            &config,
+            &[kept("the miner's own directory", &home, true)],
+            Some(&spool),
+        );
+        for dir in [
+            old.clone(),
+            old.join("keys"),
+            spool.clone(),
+            home.clone(),
+            r.join("home"),
+            Path::new(r"C:\elsewhere").to_path_buf(),
+        ] {
+            assert!(all.contains(&dir), "{} not in {all:?}", dir.display());
+        }
+        for above in r.ancestors() {
+            assert!(all.contains(&above.to_path_buf()), "{}", above.display());
+        }
+        assert!(!all.contains(&unrelated));
+        let mut once = all.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), all.len(), "{all:?}");
+
+        // Taken back where it is listed (here only below the test's own directory: what is above
+        // it is not the test's to write), with what was inherited from it.
+        let ours: Vec<_> = all.into_iter().filter(|d| d.starts_with(r)).collect();
+        clear_stale_grants(&ours);
+        for freed in [&old, &config, &old.join("keys").join("a.key")] {
+            let now = sddl(freed);
+            assert!(!now.contains(&name), "{}: {now}", freed.display());
+        }
+        assert!(sddl(&unrelated).contains(&name));
     }
 }
 

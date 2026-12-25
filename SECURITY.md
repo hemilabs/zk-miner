@@ -1112,8 +1112,18 @@ no second one):
   mode 0700 by the broker on Linux and granted to Landlock through the descriptor it was checked
   on (a link there is refused, not followed); made anew by the miner on Windows with an ACL of
   its account alone and granted to the broker's AppContainer. Nothing else below `spool_dir` is
-  the broker's. `spool_dir` is still to be a directory of the broker's own: the file is refused
-  when `spool_dir` is, or contains, the directory of the broker file or of a key file it names,
+  the broker's. (Windows builds before this one granted the broker's sandbox all of `spool_dir`,
+  and such a grant outlives the build that made it. Before a running miner starts the broker it
+  takes such a grant back, with what the files below inherited from it, wherever it would still
+  reach something, also when it then refuses the file: on `spool_dir`, on the directories of the
+  broker file and its key files (a broker that can write there can rewrite the file that tells
+  the miner what to grant it), on the directories the spool is kept apart from (below), and on
+  every directory above them. One left on any other directory stays until removed by hand:
+  `icacls "<dir>" /remove:g
+  *S-1-15-3-1024-1806167812-2728954249-1946923014-3681870653-508213648-1950848148-1586525179-4275339341`,
+  the broker's capability, the same on every PC.) `spool_dir` is still to be a directory
+  of the broker's own: the file is refused when `spool_dir` is, or contains, the directory of
+  the broker file or of a key file it names,
   and a running miner switches witness serving off (`PAGE: WITNESS-DISABLED`, with the directory
   and what to do) when it is, contains or lies inside the miner's own directory (`~/.zkminer`),
   `[retention] dir`, `[retention] segment_dir` or a temporary directory (`/tmp`, `/var/tmp`,
