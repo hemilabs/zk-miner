@@ -98,6 +98,12 @@ pub fn answer_build(args: &[std::ffi::OsString], out: &mut impl Write) -> Option
     if args.len() != 1 || args[0] != zkminer_witness::ipc::RUNNER_BUILD_ARG {
         return None;
     }
+    // A runner that cannot make compiled code executable here judges every module invalid: it
+    // answers no build, so the miner does not serve with it and says why.
+    if let Err(why) = code_publication_check() {
+        let _ = writeln!(io::stderr(), "[runner] cannot run a module here: {why}");
+        return Some(zkminer_witness::ipc::exit::INTERNAL);
+    }
     let answer = zkminer_witness::ipc::runner_build_answer(env!("CARGO_PKG_VERSION"));
     Some(
         match out.write_all(answer.as_bytes()).and_then(|()| out.flush()) {
@@ -105,6 +111,37 @@ pub fn answer_build(args: &[std::ffi::OsString], out: &mut impl Write) -> Option
             Err(_) => zkminer_witness::ipc::exit::INTERNAL,
         },
     )
+}
+
+/// A module of one function returning 0, built in (no requester's bytes).
+const TRIVIAL_MODULE: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
+    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type: () -> i32
+    0x03, 0x02, 0x01, 0x00, // func 0 of type 0
+    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x00, 0x0b, // body: i32.const 0
+];
+
+/// Compiles [`TRIVIAL_MODULE`] with the runner's own engine, which makes its code executable as a
+/// builder's would be: what Arbitrary Code Guard on this binary (ERROR_DYNAMIC_CODE_BLOCKED, 1655),
+/// or a host that cannot commit the code, refuses for every module.
+fn code_publication_check() -> Result<(), String> {
+    let engine = crate::engine::engine().map_err(|e| format!("its engine: {e:#}"))?;
+    wasmtime::Module::from_binary(&engine, TRIVIAL_MODULE)
+        .map(drop)
+        .map_err(|e| {
+            let acg = e.chain().any(|c| {
+                c.downcast_ref::<io::Error>()
+                    .is_some_and(|io| io.raw_os_error() == Some(1655))
+            });
+            if acg {
+                format!(
+                    "Windows refused to make compiled code executable (Arbitrary Code Guard is on \
+                     for this program: turn it off for zkminer-witness-builder.exe): {e:#}"
+                )
+            } else {
+                format!("compiling a trivial module failed: {e:#}")
+            }
+        })
 }
 
 /// Parses argv (without `argv[0]`).
@@ -373,5 +410,11 @@ mod build_tests {
             assert_eq!(answer_build(&other, &mut Vec::new()), None);
         }
         assert!(parse_args(&["--build".to_string()]).is_err());
+    }
+
+    /// The check the handshake makes compiles here (no code guard on the test binary).
+    #[test]
+    fn the_trivial_module_compiles_and_publishes() {
+        code_publication_check().unwrap();
     }
 }
