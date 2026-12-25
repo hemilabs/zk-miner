@@ -1064,16 +1064,19 @@ pub fn page_account_risk() {
         ),
         Ok(Some(AccountRisk::AdminService)) => tracing::error!(
             "PAGE: PRIVILEGED-ACCOUNT — the miner runs as an administrator under a service logon \
-             ({ALLOW_PRIVILEGED_ACCOUNT_ENV}=1): its prover workers are administrators of this \
-             PC, and a requester's guest that breaks out of one can take the miner's key. Run it \
+             ({ALLOW_PRIVILEGED_ACCOUNT_ENV}=1): its prover workers hold the Administrators group \
+             deny-only, but the miner itself and every other program it starts are administrators \
+             of this PC, so a flaw in any of them gives the PC and the miner's key away. Run it \
              as a dedicated standard user (README: Windows service)"
         ),
         Ok(Some(AccountRisk::Elevated)) => tracing::error!(
             "PAGE: ELEVATED — the miner runs as an administrator with the Administrators \
              group enabled (an elevated console, or an OpenSSH, WinRM or PsExec logon or a \
-             \"highest privileges\" scheduled task): its prover workers do too, so a \
-             requester's guest that breaks out of one is an administrator of this PC. Run it \
-             from a console that is not elevated, or as a dedicated standard user"
+             \"highest privileges\" scheduled task): its prover workers hold that group \
+             deny-only, as a console that is not elevated does, but the miner itself and every \
+             other program it starts (installs, GPU probes, the witness sandboxes' set-up) are \
+             administrators of this PC. Run it from a console that is not elevated, or as a \
+             dedicated standard user"
         ),
         Ok(Some(AccountRisk::FilteredAdmin)) => tracing::warn!(
             "the miner runs as an administrator, in a console that is not elevated: UAC is not a \
@@ -4303,14 +4306,14 @@ fn narrow_low_child(pid: u32, workers: Handle, dacl: *mut c_void) {
 /// The token a Low worker is created with: this process's, with one rarely granted group of it
 /// deny-only (`zkminer_prover_protocol::logon`). The objects the witness sandbox creates are granted
 /// to that SID (and not this user) until they are locked down, which a label cannot do for a
-/// process Low from its first instruction: a worker then gets nothing of them. `None` (this
-/// process's own token, as before) with `ZKMINER_WORKER_KEEP_MARKER=1`, for a host where a worker
-/// needs that group.
+/// process Low from its first instruction: a worker then gets nothing of them. Every group UAC takes
+/// from an administrator's console that is not elevated is deny-only in it too, so a worker of an
+/// elevated miner is no administrator (`logon::worker_token`). With `ZKMINER_WORKER_KEEP_MARKER=1`,
+/// for a host where a worker needs the marker, the marker is kept: then `None` (this process's own
+/// token, as before) unless the miner is elevated.
 fn worker_token() -> io::Result<Option<OwnedHandle>> {
-    if std::env::var_os("ZKMINER_WORKER_KEEP_MARKER").is_some_and(|v| v == "1") {
-        return Ok(None);
-    }
-    zkminer_prover_protocol::logon::token_without_marker().map(Some)
+    let keep_marker = std::env::var_os("ZKMINER_WORKER_KEEP_MARKER").is_some_and(|v| v == "1");
+    zkminer_prover_protocol::logon::worker_token(keep_marker)
 }
 
 /// Lower the token of `process` (a worker created suspended, not yet run) to Low integrity. A

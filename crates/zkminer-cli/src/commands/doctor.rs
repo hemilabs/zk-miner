@@ -871,16 +871,18 @@ fn account_finding(
         Some(AccountRisk::AdminService) => (
             Level::Fail,
             format!(
-                "an administrator under a service logon: `zkminer run` {run} as it: every prover \
-                 worker would be an administrator of this PC. Run the miner as a dedicated \
-                 standard user (README: Windows service)"
+                "an administrator under a service logon: `zkminer run` {run} as it: the prover \
+                 workers would hold the Administrators group deny-only, but the miner and every \
+                 other program it starts would be administrators of this PC. Run the miner as a \
+                 dedicated standard user (README: Windows service)"
             ),
         ),
         Some(AccountRisk::Elevated) => (
             Level::Warn,
-            "an administrator, elevated: the prover workers would be too, so a requester's \
-             guest that broke out of one would be an administrator of this PC. Run the miner \
-             from a console that is not elevated, or as a dedicated standard user"
+            "an administrator, elevated: the prover workers would hold the Administrators \
+             group deny-only, but the miner and every other program it starts would be \
+             administrators of this PC. Run the miner from a console that is not elevated, or as \
+             a dedicated standard user"
                 .to_string(),
         ),
         Some(AccountRisk::FilteredAdmin) => (

@@ -977,7 +977,14 @@ escape its executor:
   nothing of them before they are locked down (`ZKMINER_WORKER_KEEP_MARKER=1` opts out). Every
   local logon holds the marker groups, other accounts' included, so the grant is conditional on
   this user's SID as well (`Member_of`): another account of the PC holds the marker but not the
-  user, and gets nothing either.
+  user, and gets nothing either. Every group UAC takes from an administrator's console that is
+  not elevated (Administrators, the operators' groups, a domain's administrators) is deny-only in
+  a worker's token too, whatever the marker setting, so a worker of a miner started elevated
+  (`PAGE: ELEVATED`), or of an administrator's service logon, is no administrator: its token's
+  default owner and DACL are then made the user's, and a worker token that still holds one of
+  those groups enabled is not used (not run elevated here; the API's documented effect). The
+  miner itself, and every other program it starts, keeps the administrator's rights: do not run
+  it elevated.
 - **A worker's pipes.** A worker's stdin, stdout and stderr are named pipes the miner creates
   and connects itself, one instance each. They get names no other process can guess and a
   descriptor that grants them to SYSTEM and their owner only, under a Medium label that refuses
