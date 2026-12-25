@@ -186,6 +186,11 @@ pub fn event_id(code: &str) -> u32 {
         "THREAD-REFUSED" => 195,
         "CPU-CAP-UNAVAILABLE" => 196,
         "WORKER-UI-LIMITS-OFF" => 197,
+        // Host memory: what a worker or a zkVM's proofs take of RAM and commit.
+        "MEASURE-MEMORY-LIMIT" => 200,
+        "HOST-COMMIT-TOO-SMALL" => 201,
+        "HOST-RAM-TOO-SMALL" => 202,
+        "HOST-COMMIT-SHORT" => 210,
         _ => 199,
     }
 }
