@@ -484,8 +484,8 @@ fn warn_of_rpc_exposure(rpc_url: &str) {
 /// The environment variable whose proxy the HTTP client uses for `rpc_url`, if one is set
 /// (`set(name)`): `HTTP_PROXY` for an http URL, `HTTPS_PROXY` for an https one (either also in
 /// lower case), else `ALL_PROXY`. The name only: a proxy URL may carry a password. `NO_PROXY` may
-/// still exempt the host; Windows' own setting is read in `crate::rpc_path::proxy` (macOS's is
-/// followed by the client too, and not read).
+/// still exempt the host. Windows' own setting, which comes before `ALL_PROXY`, is read in
+/// `crate::rpc_path::proxy` (macOS's is followed by the client too, and not read).
 pub(crate) fn proxy_variable_for(
     rpc_url: &str,
     set: impl Fn(&str) -> bool,

@@ -192,32 +192,53 @@ pub(crate) fn note_start(chain_url: &str) {
     AT_START.get_or_init(|| (SystemProxy::read(), chain_url.to_string()));
 }
 
-/// What a proxy does to the requests for `url`, said once at start for `what` (`[chain] rpc_url`):
-/// the variable that carries them (its name only: a proxy URL may hold a password), or the system
-/// setting's proxy.
-pub(crate) fn warn_at_start(what: &str, url: &str) {
+/// The proxy that carries the requests for an endpoint.
+enum Carrier {
+    /// The one set in this variable (its name only: a proxy URL may hold a password).
+    Variable(&'static str),
+    /// The one in Windows' setting (its `ProxyServer`, as shown).
+    System(String),
+}
+
+/// Which proxy the HTTP client sends the requests for `url` through, under `setting` and the
+/// environment `env` reads: Windows' setting comes before `ALL_PROXY`, and only the variable for
+/// the URL's own scheme comes before the setting ([`SystemProxy::carries`]). `None` for an
+/// endpoint on this machine, which no proxy carries.
+fn carrier(
+    url: &str,
+    setting: &SystemProxy,
+    env: impl Fn(&str) -> Option<String> + Copy,
+) -> Option<Carrier> {
     if zkminer_config::rpc_on_loopback(url) {
-        return;
+        return None;
     }
-    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    if let Some(variable) = crate::client::proxy_variable_for(url, set) {
-        tracing::warn!(
-            "{what}: requests go through the proxy set in {variable} (unless NO_PROXY exempts the \
-             endpoint's host): the proxy sees them, and for an http:// endpoint can read and answer \
-             them. Unset it for the miner if that is not intended."
-        );
+    if let Some(proxy) = setting.carries(url, env) {
+        return Some(Carrier::System(proxy));
     }
+    let set = |name: &str| env(name).is_some_and(|v| !v.is_empty());
+    crate::client::proxy_variable_for(url, set).map(Carrier::Variable)
+}
+
+/// The proxy that carries the requests for `url`, if one does, said once at start for `what`
+/// (`[chain] rpc_url`).
+pub(crate) fn warn_at_start(what: &str, url: &str) {
     let setting = AT_START
         .get()
         .map(|(s, _)| s.clone())
         .unwrap_or_else(SystemProxy::read);
-    if let Some(proxy) = setting.carries(url, process_env) {
-        tracing::warn!(
+    match carrier(url, &setting, process_env) {
+        Some(Carrier::Variable(variable)) => tracing::warn!(
+            "{what}: requests go through the proxy set in {variable} (unless NO_PROXY exempts the \
+             endpoint's host): the proxy sees them, and for an http:// endpoint can read and answer \
+             them. Unset it for the miner if that is not intended."
+        ),
+        Some(Carrier::System(proxy)) => tracing::warn!(
             "{what}: requests go through {proxy}, the proxy in Windows' proxy setting (\"Use a \
              proxy server\"): it sees which host is asked, and for an http:// endpoint reads every \
              request and can answer in the endpoint's place. The miner reads the setting at start \
              only. Set NO_PROXY to the endpoint's host for the miner if that is not intended."
-        );
+        ),
+        None => {}
     }
 }
 
@@ -273,24 +294,21 @@ fn doctor_line_with(
             setting.describe()
         ));
     }
-    let set = |name: &str| env(name).is_some_and(|v| !v.is_empty());
-    if let Some(variable) = crate::client::proxy_variable_for(url, set) {
-        return Err(format!(
+    match carrier(url, setting, env) {
+        Some(Carrier::Variable(variable)) => Err(format!(
             "{what}: requests go through the proxy set in {variable} (unless NO_PROXY exempts the \
              host); for an http:// endpoint it can read and answer them"
-        ));
-    }
-    if let Some(proxy) = setting.carries(url, env) {
-        return Err(format!(
+        )),
+        Some(Carrier::System(proxy)) => Err(format!(
             "{what}: requests go through {proxy}, the proxy in Windows' proxy setting; for an \
              http:// endpoint it can read and answer them. Set NO_PROXY to the endpoint's host \
              for the miner if that is not intended"
-        ));
+        )),
+        None => Ok(format!(
+            "{what}: no proxy (system setting: {})",
+            setting.describe()
+        )),
     }
-    Ok(format!(
-        "{what}: no proxy (system setting: {})",
-        setting.describe()
-    ))
 }
 
 #[cfg(windows)]
@@ -545,6 +563,28 @@ mod tests {
                 .unwrap()
                 .contains("no proxy")
         );
+        // The proxy named is the one that carries the requests: Windows' setting comes before
+        // ALL_PROXY, and only the variable for the URL's own scheme comes before the setting.
+        let all = &[("ALL_PROXY", "http://other:1")];
+        let err = line("https://rpc.example.org", all).unwrap_err();
+        assert!(
+            err.contains("10.0.0.9:3128") && !err.contains("ALL_PROXY"),
+            "{err}"
+        );
+        let err = line(
+            "https://rpc.example.org",
+            &[("HTTPS_PROXY", "http://other:1")],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("HTTPS_PROXY") && !err.contains("10.0.0.9"),
+            "{err}"
+        );
+        // A setting the client cannot use leaves ALL_PROXY to carry them.
+        let per_protocol = on("http=10.0.0.9:80;https=10.0.0.9:443", "");
+        let err =
+            doctor_line_with(what, "https://rpc.example.org", &per_protocol, env(all)).unwrap_err();
+        assert!(err.contains("ALL_PROXY"), "{err}");
     }
 
     #[test]
