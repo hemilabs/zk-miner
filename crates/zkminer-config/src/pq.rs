@@ -63,7 +63,8 @@ pub struct PqConfig {
     /// Seconds before the deadline exit's point the withheld final chunk needs to go out at all
     /// (App. E.2 *Final chunk*). Default: max(10 blocks, 2 × the p95 inclusion latency of the last
     /// 20 session transactions) + the 120-s fulfil ladder, i.e. 240 s while transactions land in a
-    /// few blocks. Never below 2 blocks + the ladder (144 s), at most [`MAX_FINAL_CHUNK_MARGIN_SECS`];
+    /// few blocks. Never below 2 blocks + the ladder (144 s), at most [`MAX_FINAL_CHUNK_MARGIN_SECS`]
+    /// (a larger value is held to it, said at start);
     /// the claim gate leaves the time above the default in each hash job's window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_final_chunk_margin_secs: Option<u64>,
@@ -142,8 +143,25 @@ impl PqConfig {
     }
 
     /// The configured final-chunk margin, 0 for the plan's rule.
+    /// The final chunk's margin as used: at most [`MAX_FINAL_CHUNK_MARGIN_SECS`] (a larger value is
+    /// held to it, and said at start: [`Self::final_chunk_margin_warning`]; it never stops a start,
+    /// which would leave held locks undriven).
     pub fn final_chunk_margin_secs(&self) -> u64 {
-        self.pq_final_chunk_margin_secs.unwrap_or(0)
+        self.pq_final_chunk_margin_secs
+            .unwrap_or(0)
+            .min(MAX_FINAL_CHUNK_MARGIN_SECS)
+    }
+
+    /// What the start says of a `pq_final_chunk_margin_secs` above [`MAX_FINAL_CHUNK_MARGIN_SECS`].
+    pub fn final_chunk_margin_warning(&self) -> Option<String> {
+        let m = self.pq_final_chunk_margin_secs?;
+        (m > MAX_FINAL_CHUNK_MARGIN_SECS).then(|| {
+            format!(
+                "[prover] pq_final_chunk_margin_secs = {m} is above the most it may be \
+                 ({MAX_FINAL_CHUNK_MARGIN_SECS}): {MAX_FINAL_CHUNK_MARGIN_SECS} is used. Lower it, or \
+                 omit it for the default (240 s while transactions land in a few blocks)"
+            )
+        })
     }
 
     /// Refuse values out of their ranges (see each key).
@@ -182,16 +200,6 @@ impl PqConfig {
                 );
             }
         }
-        if let Some(m) = self.pq_final_chunk_margin_secs {
-            if m > MAX_FINAL_CHUNK_MARGIN_SECS {
-                anyhow::bail!(
-                    "prover.pq_final_chunk_margin_secs must be at most {MAX_FINAL_CHUNK_MARGIN_SECS} \
-                     (got {m}): a hash job whose final chunk cannot go out within its margin has \
-                     paid its session and is released; omit it for the default (240 s while \
-                     transactions land in a few blocks)"
-                );
-            }
-        }
         if self.pq_upload_tip_wei == Some(0) {
             anyhow::bail!(
                 "prover.pq_upload_tip_wei must be at least 1 wei; omit it for the default 0.1 gwei"
@@ -206,7 +214,8 @@ mod tests {
     use super::*;
 
     /// The final chunk's margin is at most 15 minutes: a larger one turned the hash jobs the gate
-    /// claimed into deadline exits after their sessions were paid.
+    /// claimed into deadline exits after their sessions were paid. One left in an older config is
+    /// held to it, never a refused start (held locks would go undriven).
     #[test]
     fn the_final_chunk_margin_is_bounded() {
         let with = |m| PqConfig {
@@ -214,8 +223,15 @@ mod tests {
             ..PqConfig::default()
         };
         assert!(with(MAX_FINAL_CHUNK_MARGIN_SECS).validate().is_ok());
-        let e = with(1_800).validate().unwrap_err().to_string();
-        assert!(e.contains("at most 900"), "{e}");
+        assert!(with(MAX_FINAL_CHUNK_MARGIN_SECS)
+            .final_chunk_margin_warning()
+            .is_none());
+        // Above it the start is not refused: the value is held to the bound and said.
+        let old = with(1_800);
+        assert!(old.validate().is_ok());
+        assert_eq!(old.final_chunk_margin_secs(), MAX_FINAL_CHUNK_MARGIN_SECS);
+        let w = old.final_chunk_margin_warning().unwrap();
+        assert!(w.contains("1800") && w.contains("900 is used"), "{w}");
     }
 
     #[test]

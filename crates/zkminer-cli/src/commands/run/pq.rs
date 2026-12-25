@@ -79,6 +79,9 @@ pub(super) fn init_uploaders(
     for w in tip_warnings(&config.prover.pq, client.fee_ceiling) {
         tracing::warn!("Keccak STARK: {w}");
     }
+    if let Some(w) = config.prover.pq.final_chunk_margin_warning() {
+        tracing::warn!("Keccak STARK: {w}");
+    }
     let backlog = match config.dev_da_backlog_bytes() {
         Some(b) => zkminer_chain::da::BacklogSource::Fixed(
             zkminer_chain::da::BacklogReading::fixed(zkminer_chain::da::Backlog::Known(b), Some(0)),
