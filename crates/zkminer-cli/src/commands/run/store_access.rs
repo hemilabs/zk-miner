@@ -94,8 +94,17 @@ pub(crate) fn private_dir_remedy(dir: &Path, own: &str) -> String {
         "Make it this account's alone: `icacls \"{}\" /inheritance:r /grant:r \
          \"*{own}:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\"` (as an \
          administrator if this account does not own it; in cmd or PowerShell)",
-        dir.display()
+        icacls_path(dir)
     )
+}
+
+/// `dir` as an `icacls` line quotes it: without a trailing separator, which cmd and the C runtime
+/// read with the closing quote as `\"` (a literal quote). Not for a volume's root.
+pub(crate) fn icacls_path(dir: &Path) -> String {
+    dir.display()
+        .to_string()
+        .trim_end_matches(['\\', '/'])
+        .to_string()
 }
 
 /// Windows: [`exposure`] of each of `dirs` (what, path) that exists, read from its ACL
@@ -177,6 +186,7 @@ mod tests {
         )
         .unwrap();
         assert!(!read.refuse);
+        assert_eq!(icacls_path(Path::new("D:\\segments\\")), "D:\\segments");
         assert!(
             read.text
                 .starts_with("the segment directory D:\\segments: Users")

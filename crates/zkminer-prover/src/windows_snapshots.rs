@@ -57,7 +57,7 @@
 //! (`vssadmin delete shadows /shadow={id}`).
 
 use std::ffi::{c_void, OsStr};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

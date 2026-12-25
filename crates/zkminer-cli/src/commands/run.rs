@@ -1216,11 +1216,11 @@ fn stop_request_is_own(path: &Path) -> std::result::Result<(), String> {
     }
     #[cfg(windows)]
     {
-        if zkminer_config::wallet::file_owner_sid(path).is_none() {
-            return Err("its owner could not be read".into());
-        }
-        if let Some(exposure) = zkminer_config::wallet::windows_key_file_exposure(path) {
-            return Err(exposure.why);
+        // Closed when anything cannot be read: this account's SID, the owner, the DACL.
+        match zkminer_config::wallet::secret_file_exposure(path) {
+            Ok(None) => {}
+            Ok(Some(exposure)) => return Err(exposure.why),
+            Err(e) => return Err(e),
         }
     }
     #[cfg(not(any(unix, windows)))]

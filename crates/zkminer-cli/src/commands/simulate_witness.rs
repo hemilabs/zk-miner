@@ -1291,7 +1291,7 @@ fn cache_reach(
             "pass --cache-dir a folder of this account's, or make this one its alone: `icacls \
              \"{}\" /inheritance:r /grant:r \"*{own}:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\" \
              \"*S-1-5-32-544:(OI)(CI)F\"` (as an administrator if this account does not own it)",
-            dir.display()
+            dir.display().to_string().trim_end_matches(['\\', '/'])
         )
     };
     if !writers.is_empty() {
