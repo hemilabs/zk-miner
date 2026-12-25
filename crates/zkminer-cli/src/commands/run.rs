@@ -10379,8 +10379,11 @@ async fn miner_brain(
             // Advance the backlog model by real elapsed time, not by tick count: the brain
             // loop awaits `recover_claimed_jobs` inline and can stall for minutes, and a
             // count-based decay would leave stale work blocking a device that is long idle.
+            // At the deadline margin in force, the pace its deadlines count the cards' work at
+            // (`QueueModel::tick`, which also says what a Windows sleep does to this clock).
+            let margin = state.read().await.runtime_settings.deadline_safety_margin;
             let now = std::time::Instant::now();
-            queue_model.tick(now.duration_since(queue_last_tick));
+            queue_model.tick(now.duration_since(queue_last_tick), margin);
             queue_last_tick = now;
         }
 
