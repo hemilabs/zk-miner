@@ -1302,7 +1302,11 @@ fn detect_gpu() -> (bool, Option<String>) {
         }
         // The host pins this worker to one card through ZE_AFFINITY_MASK, which sysfs does not see;
         // name the card only when the box has exactly one Intel GPU, so the name is never another
-        // card's. The host names its slots from its own discovery either way.
+        // card's. The host names its slots from its own discovery either way. Not built for
+        // Windows (returned above): there a path rooted at `/` is relative to the current drive.
+        #[cfg(windows)]
+        let names: Vec<String> = Vec::new();
+        #[cfg(not(windows))]
         let names: Vec<String> = std::fs::read_dir("/sys/class/drm")
             .into_iter()
             .flatten()
