@@ -28,6 +28,8 @@ mod unix_path_scan;
 #[cfg(windows)]
 pub mod windows_account;
 #[cfg(windows)]
+mod windows_amd;
+#[cfg(windows)]
 pub mod windows_crash;
 #[cfg(windows)]
 mod windows_gpu_memory;

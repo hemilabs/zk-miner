@@ -1583,6 +1583,12 @@ fn detect_amd_gpus_windows(
     let Some(probe) = find_hip_probe(explicit_binaries, search_dirs) else {
         return Vec::new();
     };
+    // The probe starts the HIP runtime at Medium, which obeys whoever serves AMD's developer pipe:
+    // not while someone else may (paged there).
+    if let Some(why) = crate::windows_amd::devdriver_refusal() {
+        tracing::warn!("not listing the AMD GPUs with {}: {why}", probe.display());
+        return Vec::new();
+    }
     // The probe must see every device, whatever this process was started with.
     let mut cmd = probe_command(&probe);
     cmd.arg("--list-hip-devices")

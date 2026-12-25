@@ -3653,6 +3653,19 @@ pub(crate) fn spawn_worker(
     env.retain(|(k, _)| {
         !k.eq_ignore_ascii_case(zkminer_prover_protocol::types::LOW_INTEGRITY_WORKER_ENV)
     });
+    // An AMD worker: what its HIP runtime and the risc0 fork's HIP code reach by a fixed name
+    // that any account can take first (`windows_amd`). Refused as a decline, which holds for as
+    // long as that thing is there: tried again after the decline back-off.
+    if crate::windows_amd::starts_hip(program, &env) {
+        if let Some(why) = crate::windows_amd::devdriver_refusal() {
+            return Err(io::Error::other(declined(&why)));
+        }
+    }
+    if crate::windows_amd::rocm_prove_worker(program, &env) {
+        if let Some(why) = crate::windows_amd::kfd_tree_refusal(program) {
+            return Err(io::Error::other(declined(&why)));
+        }
+    }
     if low {
         // Never beside a key it could read (`protect_secrets`). Unit tests label none of the user's.
         if test_root.is_none() && !cfg!(test) {

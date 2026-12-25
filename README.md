@@ -1728,7 +1728,15 @@ Worth knowing:
   a worker that cannot
   start at Low is never started at Medium instead; its slot proves nothing, with `PAGE:
   LOW-IL-WORKER-FAILED` naming the worker binary and its last words (`PAGE: LOW-IL-WARMUP-FAILED`
-  for one whose warm-up fails), and the miner tries it again at Low with back-off. A job whose
+  for one whose warm-up fails), and the miner tries it again at Low with back-off. On an AMD
+  card, close the Radeon Developer Service and AMD's profiling tools while the miner runs: the HIP
+  runtime obeys whoever serves their pipe and checks nothing, so the miner starts no AMD worker
+  (and lists no AMD GPU at its start) while that pipe is served by any program of a user's,
+  yours included (`PAGE: AMD-DEVDRIVER-PIPE`, naming the process); and a folder `sys` at the root
+  of the drive the workers run from, which no part of Windows uses, keeps the RISC Zero AMD worker
+  from starting unless only administrators could have made it (`PAGE: KFD-TREE-PLANTED`, with
+  the commands that remove it or lock it down). A lock held for such a card waits meanwhile and
+  is released at its release point. A job whose
   proof (once a worker accepted it) the miner has died in the middle of three runs in a row (a
   crash, or a guest that broke out and ended it) is released, with `PAGE: JOB-CRASH-LOOP`, rather
   than proven again, and is not claimed again for a week (nor its submitter's jobs of the same

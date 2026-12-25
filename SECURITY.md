@@ -1223,6 +1223,33 @@ and start time runs; an `SP1_SHM_DIR` set without a drive is warned about), and 
 directory for the caches, where they were. No other worker uses that directory, but, like every
 directory a Low worker writes, it is not private from another Low worker.
 
+The pinned risc0 fork's HIP code is the other exception: the RISC Zero ROCm worker walks
+`/sys/class/kfd/kfd/topology/nodes`, which Windows reads as `<drive>:\sys\...` on the drive of the
+worker's own directory, the first time it uses the GPU (inside a claimed proof). Another account
+that puts files there, and holds them open, can stall that worker past the proof's time limit, and
+the numbers it reads set a few of its tuning variables. Until the fork builds that walk for Linux
+only, the miner checks before every ROCm risc0 worker it starts: where `<drive>:\sys` exists and
+anyone but SYSTEM, the Administrators or TrustedInstaller owns it, or it or what of that tree is
+below it can be added to or changed by anyone else (this account included), the worker is
+declined (`PAGE: KFD-TREE-PLANTED`, with the remedy) and a lock held for it waits; it is tried
+again after the decline back-off. A `sys` folder made after a worker started is not seen by that
+worker's check: an administrator closes that for good with an empty `C:\sys` only SYSTEM and the
+Administrators may write (the page gives the two commands).
+
+The AMD HIP runtime shipped with the AMD workers connects, at its start, to the fixed pipe names
+`\\.\pipe\AMD-Developer-Service` (with its port form) and `\\.\pipe\AmdUmUtilityDriver` and does
+not check who serves them; pipe names are one namespace for the whole machine, so another account,
+or a guest that escaped into a Low worker, could serve them first and halt, pause or slow every AMD
+process the miner starts (its GPU listing at the start included). Before each such process the
+miner opens a pipe of those names that exists (at identification level: its server cannot act as
+the miner), reads its owner (the account that made it) and refuses unless that is SYSTEM, the
+Administrators, LocalService, NetworkService or a service's own account: it pages
+`AMD-DEVDRIVER-PIPE` with the server's process id and declines the AMD workers while it is there
+(a miner that found no AMD GPU at its start for this reason needs a restart once it is gone). The
+operator's own Radeon Developer Service, a process of this account, is refused the same way, as the
+miner cannot tell it from a Low worker's: close it while the miner runs. The miner does not take the
+names itself, which would keep AMD's own developer tools from starting.
+
 ## Witness jobs: the broker
 
 A witness job's builder asks the miner's broker (`zkminer-witness-broker`, sandboxed) for data.
