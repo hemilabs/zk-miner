@@ -286,8 +286,15 @@ fn lib_dir_for(
 }
 
 /// Copies `from` to `to`, executable, unless `to` already has the same contents. Whether it
-/// copied.
+/// copied. Copies an install ended mid-copy left beside `to` are removed first
+/// ([`remove_stale_copies`]).
 pub(crate) fn install(from: &Path, to: &Path) -> Result<bool> {
+    let base = to
+        .file_name()
+        .map_or_else(|| "sp1-gpu-server".into(), |n| n.to_string_lossy());
+    if let Some(dir) = to.parent() {
+        remove_stale_copies(dir, &base, STALE_COPY);
+    }
     if same_contents(from, to)? {
         return Ok(false);
     }
@@ -295,9 +302,6 @@ pub(crate) fn install(from: &Path, to: &Path) -> Result<bool> {
         .parent()
         .ok_or_else(|| anyhow!("{} has no parent directory", to.display()))?;
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let base = to
-        .file_name()
-        .map_or_else(|| "sp1-gpu-server".into(), |n| n.to_string_lossy());
     let temp = dir.join(format!(".{base}.{}.tmp", std::process::id()));
     let copied = (|| -> Result<()> {
         fs::copy(from, &temp).with_context(|| format!("cannot copy to {}", temp.display()))?;
@@ -318,6 +322,44 @@ pub(crate) fn install(from: &Path, to: &Path) -> Result<bool> {
         let _ = fs::remove_file(&temp);
     }
     copied.map(|()| true)
+}
+
+/// How long a copy an install writes must have been left alone before another install takes it for
+/// debris: a copy in progress (another worker's install of the same server) is written all along.
+const STALE_COPY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Removes from `dir` the copies of `base` that an install ended mid-copy left (`.<base>.<pid>.tmp`,
+/// the size of the server, which [`install`] names so): another process's, once nothing has written
+/// to it for `stale`. A Low worker cannot remove them, and leaves them to the next Medium install.
+fn remove_stale_copies(dir: &Path, base: &str, stale: std::time::Duration) {
+    let prefix = format!(".{base}.");
+    let own = format!(".{base}.{}.tmp", std::process::id());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let a_copy = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+        let left = entry
+            .metadata()
+            .ok()
+            .filter(|meta| meta.is_file())
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= stale);
+        if a_copy && name != own && left && fs::remove_file(entry.path()).is_ok() {
+            tracing::info!(
+                "removed {}, a copy an interrupted install left",
+                entry.path().display()
+            );
+        }
+    }
 }
 
 /// Whether the files at `a` and `b` have the same contents; false when `b` does not exist.
@@ -530,6 +572,53 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["sp1-gpu-server".to_string()]);
+    }
+
+    /// A copy an install ended mid-copy left (`.<server>.<pid>.tmp`) is removed by the next install,
+    /// once nothing has written to it for the time given; a fresh one (another install copying now)
+    /// and other files are left alone.
+    #[test]
+    fn a_copy_an_interrupted_install_left_is_removed() {
+        let root = TestDir::new();
+        let shipped = root.path().join("sp1-gpu-server");
+        fs::write(&shipped, b"server").unwrap();
+        let bin = root.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let installed = bin.join("sp1-gpu-server");
+        let left = bin.join(".sp1-gpu-server.999999.tmp");
+        let fresh = bin.join(".sp1-gpu-server.888888.tmp");
+        let other = bin.join(".sp1-gpu-server-hip.777777.tmp");
+        let unnamed = bin.join(".sp1-gpu-server.x.tmp");
+        for file in [&left, &fresh, &other, &unnamed] {
+            fs::write(file, b"part of a server").unwrap();
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        for file in [&left, &other, &unnamed] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert!(install(&shipped, &installed).unwrap());
+        assert!(!left.exists(), "a stale copy is removed");
+        assert!(fresh.exists(), "a copy being written is left alone");
+        assert!(
+            other.exists(),
+            "another server's copy is not this install's to remove"
+        );
+        assert!(unnamed.exists(), "only names an install gives are removed");
+        // Removed by an install that has nothing to copy too.
+        fs::write(&left, b"again").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&left)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(!install(&shipped, &installed).unwrap());
+        assert!(!left.exists());
     }
 
     /// A server running from the old file keeps its file: the new one is renamed over the name,
