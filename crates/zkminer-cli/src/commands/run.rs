@@ -2745,6 +2745,113 @@ fn descriptor_names_another_program(
     descriptor.programId != event_program_id
 }
 
+/// What a measure worker makes of an ELF's program id, asked after a prove worker refused the ELF
+/// as not the job's program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeasureDerivation {
+    /// The id it derives.
+    Id(alloy::primitives::B256),
+    /// It refuses the bytes: not an ELF the backend derives an id for.
+    Refused,
+    /// No derivation to be had now.
+    Unavailable,
+}
+
+/// A prove worker's verdict that an ELF is not the job's program, checked against a measure
+/// worker's derivation of the same bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MismatchCheck {
+    /// The measure worker derives another id too, or refuses the bytes: the program is marked.
+    Confirmed,
+    /// It derives the job's `programId`: the prove worker is wrong, and the program is not marked.
+    Contradicted,
+    /// No derivation was to be had: the lock is released on the prove worker's word as before,
+    /// and the program is not marked on it.
+    Unconfirmed,
+}
+
+fn prove_mismatch_check(
+    derived: MeasureDerivation,
+    program_id: alloy::primitives::B256,
+) -> MismatchCheck {
+    match derived {
+        MeasureDerivation::Id(id) if id == program_id => MismatchCheck::Contradicted,
+        MeasureDerivation::Id(_) | MeasureDerivation::Refused => MismatchCheck::Confirmed,
+        MeasureDerivation::Unavailable => MismatchCheck::Unconfirmed,
+    }
+}
+
+/// How long a risc0 measure worker is waited for to check a prove worker's mismatch verdict: the
+/// derivation is milliseconds, the workers may be measuring, and the lock is held meanwhile.
+const MISMATCH_CHECK_WAIT: Duration = Duration::from_secs(10);
+/// The most the whole check may take, a wait for a worker included.
+const MISMATCH_CHECK_BOUND: Duration = Duration::from_secs(15);
+
+/// How long the check of a prove worker's mismatch verdict may take on a lock whose cutoff is
+/// `lock_deadline`: [`MISMATCH_CHECK_BOUND`], and never past the point where the lock must be
+/// released (`deadline_proof_budget`), so the check takes nothing from the time kept for the
+/// release. With none left there is no check, and the lock is released as it was before.
+fn mismatch_check_bound(lock_deadline: u64) -> Duration {
+    deadline_proof_budget(lock_deadline)
+        .map_or(MISMATCH_CHECK_BOUND, |left| left.min(MISMATCH_CHECK_BOUND))
+}
+
+/// The program id a measure worker derives from `elf` under `backend`, for
+/// [`prove_mismatch_check`]. risc0: the image id, derived now on a risc0 measure worker. SP1: the
+/// verifying key as it was derived before the claim (`sp1_bind`); the minutes-long derivation is
+/// never started on a held lock. Never on a prove worker.
+async fn measure_workers_program_id(backend: &'static str, elf: &[u8]) -> MeasureDerivation {
+    use zkminer_prover_protocol::types as t;
+    let bytes = elf.to_vec();
+    if backend == zkminer_prover_protocol::BACKEND_SP1 {
+        let keccak = tokio::task::spawn_blocking(move || alloy::primitives::keccak256(&bytes))
+            .await
+            .ok();
+        return match keccak {
+            Some(k) => sp1_bind::known(k)
+                .await
+                .map_or(MeasureDerivation::Unavailable, MeasureDerivation::Id),
+            None => MeasureDerivation::Unavailable,
+        };
+    }
+    let Some(pool) = zkminer_prover::engine::worker_pool().filter(|p| {
+        backend == zkminer_prover_protocol::BACKEND_RISC0
+            && p.measure_worker_count(backend).is_some_and(|n| n > 0)
+    }) else {
+        return MeasureDerivation::Unavailable;
+    };
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + MISMATCH_CHECK_WAIT;
+        loop {
+            match pool.derive_program_id(backend, &bytes, Some(Duration::from_secs(10))) {
+                Ok(d) => return MeasureDerivation::Id(B256::from(d.program_id)),
+                Err(e) if e.downcast_ref::<t::ProgramIdRefused>().is_some() => {
+                    return MeasureDerivation::Refused
+                }
+                Err(e) => {
+                    let busy = e.downcast_ref::<t::MeasureSlotsBusy>().is_some()
+                        || e.downcast_ref::<t::HostMemoryShortage>()
+                            .is_some_and(|h| !h.attempted)
+                        || e.downcast_ref::<t::MeasureWorkerGone>().is_some();
+                    let retry = Duration::from_millis(250);
+                    if busy && std::time::Instant::now() + retry < deadline {
+                        std::thread::sleep(retry);
+                        continue;
+                    }
+                    tracing::warn!(
+                        "checking a prove worker's program mismatch: no {backend} measure worker \
+                         derived the ELF's id ({})",
+                        zkminer_chain::programs::sanitize_log(&format!("{e:#}"))
+                    );
+                    return MeasureDerivation::Unavailable;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or(MeasureDerivation::Unavailable)
+}
+
 /// What the lifecycle does with an SP1 job right before its claim, from what this host derived of
 /// the verifying key of the ELF it would prove (`sp1_bind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17042,31 +17149,64 @@ async fn process_job_lifecycle(
                         e.downcast_ref::<zkminer_prover_protocol::types::WorkerProofError>();
                     // A programId/vkey mismatch is PERMANENT for this program: the served ELF's
                     // verifying key / image id can never equal its on-chain programId, so no job for it
-                    // can ever be proved. Record the program so the claim gate, measure gate, batch-claim
-                    // task, and each per-job lifecycle task all skip every future job for it (capping the
-                    // loss to the one claim wave already in flight when this prove faulted, not a penalty
-                    // per job), and return terminally — more attempts on the same binding fail
-                    // identically. Typed, so
-                    // guest-controlled error text can never forge it.
+                    // can ever be proved, and more attempts on the same binding fail identically.
+                    // Typed, so guest-controlled error text can never forge it. But it is one prove
+                    // worker's word, of a worker that has run requesters' guests, and marking the
+                    // program retires it for the rest of the run: so the mark is made only when a
+                    // measure worker's derivation of the same bytes agrees (`prove_mismatch_check`).
                     if worker_err.map(|w| w.is_program_mismatch()).unwrap_or(false) {
-                        // Key by the BACKEND that derived the mismatch: a risc0 image-id and an SP1
-                        // vkey are different derivations, and proofSystemId is submitter-controlled, so
-                        // marking programId alone would let an SP1-declared decoy carrying a legit risc0
-                        // programId permanently over-block that program under risc0 (and vice versa).
-                        mark_program_vkey_mismatch(program_id, backend);
-                        if rode_measurement {
-                            note_post_claim_divergence(
-                                program_id,
-                                backend,
-                                submitter,
-                                "image-id mismatch at prove",
-                            );
+                        let derived = tokio::time::timeout(
+                            mismatch_check_bound(lock_deadline),
+                            measure_workers_program_id(backend, &elf),
+                        )
+                        .await
+                        .unwrap_or(MeasureDerivation::Unavailable);
+                        let check = prove_mismatch_check(derived, program_id);
+                        if check != MismatchCheck::Contradicted {
+                            if check == MismatchCheck::Confirmed {
+                                // Key by the BACKEND that derived the mismatch: a risc0 image-id and
+                                // an SP1 vkey are different derivations, and proofSystemId is
+                                // submitter-controlled, so marking programId alone would let an
+                                // SP1-declared decoy carrying a legit risc0 programId permanently
+                                // over-block that program under risc0 (and vice versa).
+                                mark_program_vkey_mismatch(program_id, backend);
+                            }
+                            if rode_measurement {
+                                note_post_claim_divergence(
+                                    program_id,
+                                    backend,
+                                    submitter,
+                                    "image-id mismatch at prove",
+                                );
+                            }
+                            return Err(if check == MismatchCheck::Confirmed {
+                                anyhow::anyhow!(
+                                    "proving stopped for {} (served ELF's vkey/image-id does not \
+                                     match its programId — program is unprovable; skipping its \
+                                     future jobs): {msg}",
+                                    short_id(job_id)
+                                )
+                            } else {
+                                anyhow::anyhow!(
+                                    "proving stopped for {} (its worker says the served ELF's \
+                                     vkey/image-id does not match its programId; no measure worker \
+                                     could confirm that now, so the program is not marked): {msg}",
+                                    short_id(job_id)
+                                )
+                            });
                         }
-                        return Err(anyhow::anyhow!(
-                            "proving stopped for {} (served ELF's vkey/image-id does not match its \
-                             programId — program is unprovable; skipping its future jobs): {msg}",
-                            short_id(job_id)
-                        ));
+                        // A measure worker derives exactly this programId from the same bytes: the
+                        // prove worker's verdict is wrong (a fault of its own, or of a guest it
+                        // ran). Neither the program's nor the job's: it goes on below as a failure
+                        // of that card's worker, and another card tries.
+                        tracing::error!(
+                            "{}: {} says the ELF is not program {}, and a measure worker derives \
+                             that very id from the same bytes — the program is not marked; treated \
+                             as a failure of that worker",
+                            short_id(job_id),
+                            used_slot.as_deref().unwrap_or(backend),
+                            short_id(program_id)
+                        );
                     }
                     // A worker that DIED has no typed error, and its message carries its last
                     // lines of output (`WorkerHandle::death_note`), which can be a job's guest
@@ -23420,6 +23560,80 @@ mod tests {
             .unwrap()..];
         assert!(deferred.contains("return;"));
         assert!(!deferred.contains("mark_program_vkey_mismatch"));
+    }
+
+    /// A prove worker's verdict that an ELF is not the job's program marks the program only when
+    /// a measure worker's derivation of the same bytes agrees. When that derives the job's own
+    /// program id the program is not marked and the attempt goes on as a failure of the worker;
+    /// with no derivation to be had the lock is released as before, and the program not marked.
+    #[test]
+    fn a_prove_workers_mismatch_marks_the_program_only_when_a_measure_worker_agrees() {
+        let (program, other) = (B256::repeat_byte(0xA1), B256::repeat_byte(0xB2));
+        use MeasureDerivation::{Id, Refused, Unavailable};
+        assert_eq!(
+            prove_mismatch_check(Id(program), program),
+            MismatchCheck::Contradicted
+        );
+        assert_eq!(
+            prove_mismatch_check(Id(other), program),
+            MismatchCheck::Confirmed
+        );
+        assert_eq!(
+            prove_mismatch_check(Refused, program),
+            MismatchCheck::Confirmed
+        );
+        assert_eq!(
+            prove_mismatch_check(Unavailable, program),
+            MismatchCheck::Unconfirmed
+        );
+
+        let src = include_str!("run.rs");
+        let job = body(src, "\nasync fn process_job_lifecycle(");
+        let arm = job
+            .find("if worker_err.map(|w| w.is_program_mismatch()).unwrap_or(false) {")
+            .expect("the prove loop's mismatch arm");
+        let end = job[arm..]
+            .find("let died = e")
+            .expect("the health-failure handling follows")
+            + arm;
+        let arm = &job[arm..end];
+        // The mark, once, and only under a confirmed check of a measure worker's derivation.
+        assert_eq!(arm.matches("mark_program_vkey_mismatch(").count(), 1);
+        let check = arm
+            .find("measure_workers_program_id(backend, &elf)")
+            .expect("a measure worker is asked");
+        // Within a bound that leaves the release its time.
+        assert!(arm[..check].contains("mismatch_check_bound(lock_deadline)"));
+        let now = zkminer_chain::client::chain_now();
+        assert_eq!(mismatch_check_bound(0), MISMATCH_CHECK_BOUND);
+        assert_eq!(mismatch_check_bound(now + 100_000), MISMATCH_CHECK_BOUND);
+        assert_eq!(mismatch_check_bound(now), Duration::ZERO);
+        assert_eq!(
+            mismatch_check_bound(now + DEADLINE_RELEASE_MARGIN_SECS),
+            Duration::ZERO
+        );
+        assert!(
+            mismatch_check_bound(now + DEADLINE_RELEASE_MARGIN_SECS + 5) <= Duration::from_secs(5)
+        );
+        let confirmed = arm
+            .find("if check == MismatchCheck::Confirmed {")
+            .expect("only a confirmed mismatch marks");
+        let mark = arm.find("mark_program_vkey_mismatch(").unwrap();
+        assert!(check < confirmed && confirmed < mark);
+        // A contradicted one neither marks nor returns: it falls through to the handling of a
+        // worker failure.
+        let not_contradicted = arm
+            .find("if check != MismatchCheck::Contradicted {")
+            .expect("the contradicted case is set apart");
+        assert!(not_contradicted < confirmed);
+        let returns = arm.find("return Err(").expect("the others end the proving");
+        let fallthrough = arm.find("treated \\\n").unwrap_or(arm.len());
+        assert!(returns < fallthrough);
+        // An SP1 key is never derived on a held lock, and nothing is derived on a prove worker.
+        let derive = body(src, "\nasync fn measure_workers_program_id(");
+        assert!(derive.contains("sp1_bind::known(k)"));
+        assert!(!derive.contains("sp1_bind::bind("));
+        assert!(derive.contains("p.measure_worker_count(backend).is_some_and(|n| n > 0)"));
     }
 
     /// The candidate loop only asks for measurements: none starts inside it, where the price order
