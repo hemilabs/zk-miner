@@ -947,14 +947,9 @@ mod tests {
         assert_eq!(event_id("LOW-DIR-REPLACED"), 123);
         assert_eq!(event_id("SEGMENT-DISK-UNREADABLE"), 157);
         assert_eq!(event_id("CONFIG-READABLE"), 164);
-<<<<<<< HEAD
+        assert_eq!(event_id("PROVIDER-KEYS-IN-SNAPSHOT"), 165);
         assert_eq!(event_id("PAGES-UNWRITABLE"), 158);
         assert_eq!(event_id("LOG-FILE-UNWRITABLE"), 159);
-=======
-        assert_eq!(event_id("PROVIDER-KEYS-IN-SNAPSHOT"), 165);
-        assert_eq!(event_id("PAGES-UNWRITABLE"), 154);
-        assert_eq!(event_id("LOG-FILE-UNWRITABLE"), 155);
->>>>>>> 13cba036 (Windows restore points: the hive is searched, not loaded, and the config, the broker files and a moved key file are looked at too)
         assert_eq!(event_id("PAGE"), 199);
         assert_eq!(event_id("SOMETHING-NEW"), 199);
     }
