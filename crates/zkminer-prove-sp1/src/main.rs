@@ -2060,8 +2060,9 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
             server.display(),
             stdout.trim()
         )),
-        // And it must share memory through descriptors (`SERVER_CAPABILITY`), checked again here,
-        // with a full budget, for a handshake that could not tell: unsettled is a no here.
+        // And it must share memory through descriptors and listen where this worker says
+        // (`SERVER_NEEDS`), checked again here, with a full budget, for a handshake that could not
+        // tell: unsettled is a no here.
         #[cfg(target_os = "linux")]
         _ => match server_capability(&server, PROBE_TIMEOUT) {
             Capability::Present => Ok(()),
@@ -2074,6 +2075,26 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
                  worker starts no server",
                 server.display()
             )),
+        },
+        // On Windows, that it takes its pipe's name from this worker (`SERVER_NEEDS`). Unsettled
+        // is not a no there: a server that did not take the name would only not be reached, and
+        // the proof fail as it does without a server, while refusing to start one over a slow
+        // probe would fail a proof that a good server makes.
+        #[cfg(windows)]
+        _ => match server_capability(&server, PROBE_TIMEOUT) {
+            Capability::Present => Ok(()),
+            Capability::Absent(why) => Err(format!(
+                "{}: {why}",
+                zkminer_prover_protocol::types::WORKER_DECLINED
+            )),
+            Capability::Unknown(why) => {
+                tracing::warn!(
+                    "could not ask {} what it can do (--capabilities: {why}); starting it all the \
+                     same",
+                    server.display()
+                );
+                Ok(())
+            }
         },
         // On a Mac, that it is the Metal build, likewise (SP1 Metal port ZS1).
         #[cfg(target_os = "macos")]
@@ -2089,7 +2110,7 @@ fn server_needs_no_download() -> std::result::Result<(), String> {
                 server.display()
             )),
         },
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         _ => Ok(()),
     }
 }
@@ -2851,7 +2872,7 @@ fn sp1_usability() -> Result<(), String> {
         // It runs. Then what it can do: see `server_capability`. Only here, where `--version` came
         // back, so the two probes fit the handshake: the second has what is left of the first's
         // budget, and at least a second (the binary is in the page cache by now).
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Outcome::Ran { success: true, .. } => {
             let timeout = PROBE_TIMEOUT
                 .saturating_sub(probed.elapsed())
@@ -2861,8 +2882,8 @@ fn sp1_usability() -> Result<(), String> {
                 Capability::Absent(why) => Err(why),
                 Capability::Unknown(why) => {
                     tracing::warn!(
-                        "could not tell whether {} shares memory through descriptors ({why}); \
-                         leaving SP1 advertised, and checking again before its server starts",
+                        "could not ask {} what it can do (--capabilities: {why}); leaving SP1 \
+                         advertised, and checking again before its server starts",
                         server.display()
                     );
                     Ok(())
@@ -2888,7 +2909,7 @@ fn sp1_usability() -> Result<(), String> {
                 }
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         Outcome::Ran { success: true, .. } => {
             let _ = probed;
             Ok(())
@@ -2974,16 +2995,51 @@ fn sp1_usability() -> Result<(), String> {
     }
 }
 
-/// What a worker needs of its server, which `sp1-gpu-server --capabilities` lists: its executor
-/// shares the guest's memory and trace ring with its runner process through file descriptors, never
-/// names in `/dev/shm`. The confinement gives no SP1 process `/dev/shm`, so a server without it
-/// fails every proof, after the job is claimed. A server built before the flag reports the same
-/// `--version` and refuses `--capabilities`.
-#[cfg(target_os = "linux")]
-const SERVER_CAPABILITY: &str = "fd-shared-memory";
+/// One thing a worker needs of its server: the line `sp1-gpu-server --capabilities` lists for it,
+/// and what a server without it does, for the decline (it completes "<the server's path> ...").
+/// A server built before the flag reports the same `--version` and refuses `--capabilities`.
+#[cfg(any(target_os = "linux", windows))]
+struct ServerNeed {
+    capability: &'static str,
+    without: &'static str,
+}
 
-/// Whether the server has [`SERVER_CAPABILITY`] (on a Mac: `metal_device::SERVER_CAPABILITIES`).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The server's executor shares the guest's memory and trace ring with its runner process through
+/// file descriptors, never names in `/dev/shm`. The confinement gives no SP1 process `/dev/shm`, so
+/// a server without it fails every proof, after the job is claimed.
+#[cfg(any(target_os = "linux", all(windows, test)))]
+const FD_SHARED_MEMORY: ServerNeed = ServerNeed {
+    capability: "fd-shared-memory",
+    without: "cannot share memory with its executor's runner except through /dev/shm, which no \
+              confined SP1 process may reach",
+};
+
+/// The server listens where this worker's environment says (`sp1_cuda::client`'s
+/// `SOCKET_FROM_ENV_CAPABILITY`): on Linux in the worker's private directory
+/// (`confinement::SOCKET_DIR_ENV`), on Windows on a pipe whose name ends with the token of this
+/// start (`server_pipe::TOKEN_ENV`). A server built before these variables listens at the place
+/// every host had, where the worker's client does not look (and where, on Linux, its confinement
+/// lets it create nothing): every proof would fail, after the job is claimed. The miner replaces
+/// such a server with the one it ships, unless `ZKMINER_SP1_SERVER_INSTALL=0` keeps it.
+#[cfg(any(target_os = "linux", windows))]
+const SOCKET_FROM_ENV: ServerNeed = ServerNeed {
+    capability: "socket-from-env",
+    without: "does not listen where this worker tells it to (the directory of its socket, or on \
+              Windows the name of its pipe, which it is given in its environment), so no proof \
+              would reach it",
+};
+
+/// What a worker needs of its server here. A server too old to list anything is declined for the
+/// first.
+#[cfg(target_os = "linux")]
+const SERVER_NEEDS: &[ServerNeed] = &[FD_SHARED_MEMORY, SOCKET_FROM_ENV];
+/// What a worker needs of its server here.
+#[cfg(windows)]
+const SERVER_NEEDS: &[ServerNeed] = &[SOCKET_FROM_ENV];
+
+/// Whether the server has every one of [`SERVER_NEEDS`] (on a Mac:
+/// `metal_device::SERVER_CAPABILITIES`).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Debug, PartialEq)]
 enum Capability {
     Present,
@@ -2993,46 +3049,59 @@ enum Capability {
     Unknown(String),
 }
 
-/// Runs `server --capabilities`, bounded by `timeout`, and looks for [`SERVER_CAPABILITY`].
-#[cfg(target_os = "linux")]
+/// Runs `server --capabilities`, bounded by `timeout`, and looks for [`SERVER_NEEDS`].
+#[cfg(any(target_os = "linux", windows))]
 fn server_capability(server: &std::path::Path, timeout: Duration) -> Capability {
     let (outcome, stdout) = proc::output_with_timeout_capturing_stdout(
         std::process::Command::new(server).arg("--capabilities"),
         timeout,
         PROBE_STDERR_CAP,
     );
-    capability_of(server, outcome, &stdout)
+    capability_of(server, outcome, &stdout, SERVER_NEEDS)
 }
 
-/// [`server_capability`]'s verdict on what the probe gave.
-#[cfg(target_os = "linux")]
-fn capability_of(server: &std::path::Path, outcome: Outcome, stdout: &str) -> Capability {
-    let lacks = |detail: String| {
+/// [`server_capability`]'s verdict on what the probe gave, for a worker with these `needs` (at
+/// least one): absent with the first of them the server does not list, or, for a server that
+/// lists nothing at all, with the first.
+#[cfg(any(target_os = "linux", windows))]
+fn capability_of(
+    server: &std::path::Path,
+    outcome: Outcome,
+    stdout: &str,
+    needs: &[ServerNeed],
+) -> Capability {
+    let lacks = |need: &ServerNeed, detail: String| {
         Capability::Absent(format!(
-            "{} cannot share memory with its executor's runner except through /dev/shm, which no \
-             confined SP1 process may reach: {detail}. Install the sp1-gpu-server this release \
-             ships",
-            server.display()
+            "{} {}: {detail}. Install the sp1-gpu-server this release ships, or let the miner \
+             install it (do not set {}=0)",
+            server.display(),
+            need.without,
+            bundled_server::INSTALL_ENV,
         ))
     };
     match outcome {
         Outcome::Ran { success: true, .. } => {
-            if stdout.lines().any(|line| line.trim() == SERVER_CAPABILITY) {
-                Capability::Present
-            } else {
-                lacks(format!(
-                    "its --capabilities do not include {SERVER_CAPABILITY}"
-                ))
+            let listed =
+                |need: &&ServerNeed| stdout.lines().any(|line| line.trim() == need.capability);
+            match needs.iter().find(|need| !listed(need)) {
+                None => Capability::Present,
+                Some(need) => lacks(
+                    need,
+                    format!("its --capabilities do not include {}", need.capability),
+                ),
             }
         }
-        Outcome::Ran { stderr, .. } => lacks(format!(
-            "it is older than --capabilities ({})",
-            stderr.lines().next().unwrap_or("").trim()
-        )),
+        Outcome::Ran { stderr, .. } => lacks(
+            &needs[0],
+            format!(
+                "it is older than --capabilities ({})",
+                stderr.lines().next().unwrap_or("").trim()
+            ),
+        ),
         Outcome::SpawnFailed {
             err,
             transient: false,
-        } => lacks(format!("it cannot be run ({err})")),
+        } => lacks(&needs[0], format!("it cannot be run ({err})")),
         Outcome::SpawnFailed { err, .. } => Capability::Unknown(err.to_string()),
         Outcome::TimedOut { .. } => Capability::Unknown("--capabilities timed out".to_string()),
         Outcome::Unsettled(e) => Capability::Unknown(e.to_string()),
@@ -7290,9 +7359,11 @@ mod metal_capability_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod capability_tests {
-    use super::{capability_of, Capability, Outcome};
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod server_need_tests {
+    use super::{
+        capability_of, Capability, Outcome, ServerNeed, FD_SHARED_MEMORY, SOCKET_FROM_ENV,
+    };
     use std::path::Path;
 
     fn ran(success: bool, stderr: &str) -> Outcome {
@@ -7302,75 +7373,166 @@ mod capability_tests {
         }
     }
 
-    /// Only a server that lists `fd-shared-memory` has it; one older than `--capabilities`
-    /// refuses the flag (clap's exit 2), which is a no, as is one that cannot run at all. A probe
-    /// that did not settle it is neither.
-    #[test]
-    fn only_a_server_listing_fd_shared_memory_has_it() {
-        let server = Path::new("/x/sp1-gpu-server");
-        let listed = "fd-shared-memory\ncommit=fd8ecf573474c6fc49ccb8e249f14410a163bd33\n";
-        assert_eq!(
-            capability_of(server, ran(true, ""), listed),
-            Capability::Present
-        );
-        assert_eq!(
-            capability_of(server, ran(true, ""), "  fd-shared-memory  \n"),
-            Capability::Present
-        );
-        for stdout in ["", "fd-shared-memory-v2\n", "6.8.1\n", "commit=abc\n"] {
-            assert!(matches!(
-                capability_of(server, ran(true, ""), stdout),
-                Capability::Absent(_)
-            ));
+    /// What a Linux worker needs of its server, and a Windows one.
+    const LINUX: &[ServerNeed] = &[FD_SHARED_MEMORY, SOCKET_FROM_ENV];
+    const WINDOWS: &[ServerNeed] = &[SOCKET_FROM_ENV];
+
+    fn absent(outcome: Outcome, stdout: &str, needs: &[ServerNeed]) -> String {
+        match capability_of(Path::new("/x/sp1-gpu-server"), outcome, stdout, needs) {
+            Capability::Absent(why) => why,
+            other => panic!("{stdout:?} is not refused: {other:?}"),
         }
-        let old = "error: unexpected argument '--capabilities' found\n\nUsage: sp1-gpu-server";
-        match capability_of(server, ran(false, old), "") {
-            Capability::Absent(why) => {
-                assert!(why.contains("/dev/shm") && why.contains("older"), "{why}")
-            }
-            other => panic!("an old server is not refused: {other:?}"),
-        }
-        // A server that prints the name but fails is not trusted with it either.
-        assert!(matches!(
-            capability_of(server, ran(false, ""), listed),
-            Capability::Absent(_)
-        ));
-        let not_exec = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert!(matches!(
-            capability_of(
-                server,
-                Outcome::SpawnFailed {
-                    err: not_exec,
-                    transient: false
-                },
-                ""
-            ),
-            Capability::Absent(_)
-        ));
-        let busy = std::io::Error::from(std::io::ErrorKind::WouldBlock);
-        assert!(matches!(
-            capability_of(
-                server,
-                Outcome::SpawnFailed {
-                    err: busy,
-                    transient: true
-                },
-                ""
-            ),
-            Capability::Unknown(_)
-        ));
-        assert!(matches!(
-            capability_of(
-                server,
-                Outcome::TimedOut {
-                    stderr: String::new()
-                },
-                ""
-            ),
-            Capability::Unknown(_)
-        ));
     }
 
+    /// The lines are the ones the pinned server prints.
+    #[test]
+    fn the_capabilities_are_named_as_the_server_names_them() {
+        assert_eq!(FD_SHARED_MEMORY.capability, "fd-shared-memory");
+        assert_eq!(
+            SOCKET_FROM_ENV.capability,
+            sp1_cuda::client::SOCKET_FROM_ENV_CAPABILITY
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            super::SERVER_NEEDS
+                .iter()
+                .map(|need| need.capability)
+                .collect::<Vec<_>>(),
+            ["fd-shared-memory", "socket-from-env"]
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            super::SERVER_NEEDS
+                .iter()
+                .map(|need| need.capability)
+                .collect::<Vec<_>>(),
+            ["socket-from-env"]
+        );
+    }
+
+    /// Only a server that lists everything its worker needs has it; one older than
+    /// `--capabilities` refuses the flag (clap's exit 2), which is a no, as is one that cannot run
+    /// at all. A probe that did not settle it is neither.
+    #[test]
+    fn only_a_server_listing_every_need_has_them() {
+        let server = Path::new("/x/sp1-gpu-server");
+        let listed = "fd-shared-memory\nsocket-from-env\n\
+                      commit=fd8ecf573474c6fc49ccb8e249f14410a163bd33\n";
+        for needs in [LINUX, WINDOWS] {
+            assert_eq!(
+                capability_of(server, ran(true, ""), listed, needs),
+                Capability::Present
+            );
+            assert_eq!(
+                capability_of(
+                    server,
+                    ran(true, ""),
+                    "  socket-from-env  \n  fd-shared-memory \n",
+                    needs
+                ),
+                Capability::Present
+            );
+            for stdout in [
+                "",
+                "fd-shared-memory-v2\nsocket-from-env-v2\n",
+                "6.8.1\n",
+                "commit=abc\n",
+                "fd-shared-memory socket-from-env\n",
+            ] {
+                absent(ran(true, ""), stdout, needs);
+            }
+            // A server that prints the names but fails is not trusted with them either.
+            absent(ran(false, ""), listed, needs);
+            let not_exec = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+            absent(
+                Outcome::SpawnFailed {
+                    err: not_exec,
+                    transient: false,
+                },
+                "",
+                needs,
+            );
+            let busy = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+            assert!(matches!(
+                capability_of(
+                    server,
+                    Outcome::SpawnFailed {
+                        err: busy,
+                        transient: true
+                    },
+                    "",
+                    needs
+                ),
+                Capability::Unknown(_)
+            ));
+            assert!(matches!(
+                capability_of(
+                    server,
+                    Outcome::TimedOut {
+                        stderr: String::new()
+                    },
+                    "",
+                    needs
+                ),
+                Capability::Unknown(_)
+            ));
+        }
+        // The Windows worker asks for nothing of the executor's.
+        assert_eq!(
+            capability_of(server, ran(true, ""), "socket-from-env\n", WINDOWS),
+            Capability::Present
+        );
+        let why = absent(ran(true, ""), "socket-from-env\n", LINUX);
+        assert!(
+            why.contains("/dev/shm") && why.contains("fd-shared-memory"),
+            "{why}"
+        );
+    }
+
+    /// A server built before the socket's place came from its worker, which reports the same
+    /// `--version` (one kept by hand with `ZKMINER_SP1_SERVER_INSTALL=0`), lists only what it had:
+    /// it is declined, on Linux and on Windows, and the reason says what to install.
+    #[test]
+    fn a_server_that_listens_at_the_old_place_is_declined() {
+        let before = "fd-shared-memory\ncommit=9b25a02fd0\n";
+        for needs in [LINUX, WINDOWS] {
+            let why = absent(ran(true, ""), before, needs);
+            assert!(
+                why.starts_with("/x/sp1-gpu-server does not listen where"),
+                "{why}"
+            );
+            assert!(why.contains("do not include socket-from-env"), "{why}");
+            assert!(
+                why.contains("Install the sp1-gpu-server this release ships")
+                    && why.contains("ZKMINER_SP1_SERVER_INSTALL=0"),
+                "{why}"
+            );
+            assert!(!why.contains("/dev/shm"), "{why}");
+        }
+        // The Metal build's own list is no Linux or Windows server's either.
+        let metal = "backend=metal\nexecutor=portable\nsocket-from-env\n";
+        assert!(absent(ran(true, ""), metal, LINUX).contains("/dev/shm"));
+    }
+
+    /// A server older than `--capabilities` itself has nothing a worker needs: declined for the
+    /// first of them, with the server's own word that it does not know the flag.
+    #[test]
+    fn a_server_older_than_the_flag_is_declined() {
+        let old = "error: unexpected argument '--capabilities' found\n\nUsage: sp1-gpu-server";
+        let why = absent(ran(false, old), "", LINUX);
+        assert!(why.contains("/dev/shm") && why.contains("older"), "{why}");
+        assert!(why.contains("unexpected argument"), "{why}");
+        let why = absent(ran(false, old), "", WINDOWS);
+        assert!(
+            why.contains("does not listen where") && why.contains("older"),
+            "{why}"
+        );
+        assert!(why.contains("ZKMINER_SP1_SERVER_INSTALL=0"), "{why}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod capability_tests {
     /// A server built before `--capabilities`, which answers `--version` as the right one does,
     /// is declined at the handshake (or on the no-GPU arm, on a host without one); one that lists
     /// the capability is not declined for it.
@@ -7385,11 +7547,21 @@ mod capability_tests {
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\n\
              echo \"error: unexpected argument '$1' found\" >&2\nexit 2\n"
         );
-        let new = format!(
+        // One built before the socket's place came from its worker: it lists what it had.
+        let stale = format!(
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\n\
              if [ \"$1\" = --capabilities ]; then echo fd-shared-memory; exit 0; fi\nexit 2\n"
         );
-        for (name, script, declined) in [("old", old, true), ("new", new, false)] {
+        let new = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\n\
+             if [ \"$1\" = --capabilities ]; then echo fd-shared-memory; echo socket-from-env; \
+             exit 0; fi\nexit 2\n"
+        );
+        for (name, script, declined) in [
+            ("old", old, Some("/dev/shm")),
+            ("stale", stale, Some("does not listen where")),
+            ("new", new, None),
+        ] {
             let tmp = std::env::temp_dir().join(format!("sp1caps-{name}-{}", std::process::id()));
             let bin = tmp.join(".sp1/bin");
             std::fs::create_dir_all(&bin).unwrap();
@@ -7406,8 +7578,8 @@ mod capability_tests {
             let _ = std::fs::remove_dir_all(&tmp);
             match r {
                 Err(e) if e.contains("GPU") => {}
-                Err(e) => assert!(declined && e.contains("/dev/shm"), "{name}: {e}"),
-                Ok(()) => assert!(!declined, "{name}: an old server is offered"),
+                Err(e) => assert!(declined.is_some_and(|why| e.contains(why)), "{name}: {e}"),
+                Ok(()) => assert!(declined.is_none(), "{name}: an old server is offered"),
             }
         }
     }

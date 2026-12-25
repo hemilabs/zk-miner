@@ -681,7 +681,12 @@ executor:
   socket itself is created closed to group and others, and the worker and the server each refuse
   a peer that runs as another user. Where `TMPDIR` is so long that the socket's path would not fit
   a Unix socket's address (107 bytes), the worker declines SP1 at its handshake and says so: start
-  the miner with a shorter `TMPDIR`.
+  the miner with a shorter `TMPDIR`. The server learns the directory from its worker, so a worker
+  offers SP1 only with a server that takes it (`sp1-gpu-server --capabilities` lists
+  `socket-from-env`). One built before that, which only `ZKMINER_SP1_SERVER_INSTALL=0` keeps in
+  place, would try `/tmp`, where its confinement lets it create nothing: it is declined at the
+  handshake, before any job is claimed, with a message that says to install the server this
+  release ships.
 - **Docker.** The CPU risc0 worker (and an Intel worker with `RISC0_GROTH16_INTEL_PROVER=docker`)
   wraps Groth16 in RISC Zero's prover image. A confined worker cannot reach the Docker daemon (its
   socket is root-equivalent, with the host's network), so a helper process started before the
@@ -772,7 +777,10 @@ escape its executor:
   creates the pipe for this user and SYSTEM only (the default would let every account open it to
   read, which is enough to connect), so another account can neither open it nor add an instance
   of its own once the name can be seen. As before, the worker uses a pipe only if the server it
-  started is the process serving it.
+  started is the process serving it. A worker offers SP1 only with a server that takes the name
+  from it (`sp1-gpu-server --capabilities` lists `socket-from-env`): one built before that, which
+  only `ZKMINER_SP1_SERVER_INSTALL=0` keeps in place, is declined at the handshake, before any job
+  is claimed, with a message that says to install the server this release ships.
 - **Files.** A Low worker writes only its temporary, cache and segment directories, which the
   miner makes plain directories again before each Low worker (a file or a link a Low process
   put there is removed, never followed). What a warm-up downloads or builds in the profile (the

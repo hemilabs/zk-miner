@@ -286,7 +286,11 @@ publishes (`.github/workflows/release.yml`).
   `ZKMINER_SP1_SERVER_INSTALL=0` leaves `~/.sp1/bin` alone, for a server you build yourself: build
   it from the hemilabs/sp1 commit `Cargo.toml` pins (the `rev` of `sp1-sdk`), with SP1's portable
   executor (`SP1_USE_PORTABLE_EXECUTOR=1`; the worker refuses a server built with the native x86-64
-  one).
+  one). Build it again when you upgrade the miner: the worker tells its server where to listen (a
+  private directory on Linux, a pipe with a new random name at every start on Windows), and a
+  server from an older commit, which would listen where it always did, is declined when the
+  worker starts (`sp1-gpu-server --capabilities` must list `socket-from-env`), so SP1 is not
+  offered until the server is replaced.
 - `libcudart.so.12`, the CUDA 12 runtime `sp1-gpu-server` links, ships beside it too. The worker
   puts its own directory on the server's library path, so a host needs only the NVIDIA driver,
   whatever CUDA toolkit it has, or none. Without that file the worker looks for a CUDA 12 runtime

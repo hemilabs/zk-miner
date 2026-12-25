@@ -20,6 +20,10 @@
 //! A guest that got out of another Low worker is this user at this worker's own integrity level.
 //! It can no longer hold a name it knew in advance, which took one action and lasted. It can still
 //! open the server's process itself, and end it (SECURITY.md, "Windows workers: Low integrity").
+//!
+//! A server that does not read the variable (one older than it, kept in place by
+//! `ZKMINER_SP1_SERVER_INSTALL=0`) would listen at the old name, where this worker's client does
+//! not look: SP1 is declined with such a server at the handshake (`SOCKET_FROM_ENV` in `main`).
 
 /// The variable the SDK's client, and the server it starts, read the end of the pipe's name from
 /// (`sp1_cuda::client::PIPE_TOKEN_ENV`). The server inherits it from this worker.

@@ -51,6 +51,10 @@ fn fake_server(mode: &str) {
             std::process::exit(2);
         }
         println!("fd-shared-memory");
+        // One built before its socket's directory came from its worker lists only the above.
+        if mode != "stale" {
+            println!("socket-from-env");
+        }
         return;
     }
     if mode.starts_with("probe-shm:") {
@@ -742,7 +746,21 @@ fn an_orphan_is_waited_for(elf: &[u8]) -> Result<(), String> {
 /// none of: the worker declines SP1 at its handshake, before any job could be claimed for it, and
 /// starts no server.
 fn an_old_server_is_declined_at_the_handshake() -> Result<(), String> {
-    let rig = Rig::new("old", CUDA_SERVER, "old");
+    declined_at_the_handshake("old", "/dev/shm")
+}
+
+/// A server built before its socket's directory came from its worker, which answers `--version`
+/// as the right one does (one kept by hand with `ZKMINER_SP1_SERVER_INSTALL=0`), would listen in
+/// `/tmp`, where its confinement lets it create nothing and its worker does not look: the worker
+/// declines SP1 at its handshake, and starts no server.
+fn a_server_that_listens_in_tmp_is_declined_at_the_handshake() -> Result<(), String> {
+    declined_at_the_handshake("stale", "does not listen where")
+}
+
+/// A worker whose server is the stand-in in `mode` declines SP1 at its handshake, with `reason`
+/// in what it answers, and starts no server.
+fn declined_at_the_handshake(mode: &str, reason: &str) -> Result<(), String> {
+    let rig = Rig::new(mode, CUDA_SERVER, mode);
     let mut child = rig
         .command()
         .stdin(Stdio::piped())
@@ -761,11 +779,11 @@ fn an_old_server_is_declined_at_the_handshake() -> Result<(), String> {
     let answer = worker.answer();
     let _ = worker.child.wait();
     match answer {
-        Some(WorkerResponse::Error { message, .. }) if message.contains("/dev/shm") => {}
+        Some(WorkerResponse::Error { message, .. }) if message.contains(reason) => {}
         Some(WorkerResponse::Error { message, .. }) if message.contains("GPU") => {
             // A host with no NVIDIA card declines on that first.
         }
-        other => return Err(format!("an old server was not declined: {other:?}")),
+        other => return Err(format!("the {mode} server was not declined: {other:?}")),
     }
     if rig.server_was_reached() {
         return Err("a server was started".to_string());
@@ -969,6 +987,10 @@ fn main() {
         (
             "a server older than --capabilities is declined at the handshake",
             Box::new(an_old_server_is_declined_at_the_handshake),
+        ),
+        (
+            "a server that would listen in /tmp is declined at the handshake",
+            Box::new(a_server_that_listens_in_tmp_is_declined_at_the_handshake),
         ),
     ];
     let mut failed = 0;
