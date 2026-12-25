@@ -77,6 +77,8 @@
 //! - `MOCK_SETUP_SECS`: a one-time setup of this many seconds (default 0), paid by the first
 //!   Warmup, Execute or ProgramId, as SP1's measure worker builds its CPU prover on first use.
 //! - `MOCK_WARMUP_LOG`: a file each Warmup appends a line to, so a test can count them.
+//! - `MOCK_EXECUTE_LIE_AFTER`: after this many Executes answered by this process, an Execute
+//!   reports 1 cycle, as a worker that an earlier guest took over may lie about every later job.
 //! - `MOCK_BENCHMARK_SECS`: how long each Benchmark request takes (default 0): a benchmark is several
 //!   (the warm-up, the suite), so a test can make the whole run outlast a per-step deadline.
 //! - `MOCK_PROTOCOL_VERSION`: the protocol version the HelloAck reports, as a worker built for
@@ -298,6 +300,10 @@ fn main() {
         .map(|v| v.trim().parse().expect("MOCK_DEAF_AFTER_COMMANDS"));
     let mut commands = 0u32;
     let mut first = true;
+    let lie_after: Option<u32> = std::env::var("MOCK_EXECUTE_LIE_AFTER")
+        .ok()
+        .map(|v| v.trim().parse().expect("MOCK_EXECUTE_LIE_AFTER"));
+    let mut executes = 0u32;
     loop {
         if deaf_after.is_some_and(|n| commands >= n) {
             // Alive, and reading nothing more.
@@ -544,9 +550,15 @@ fn main() {
                         std::thread::sleep(Duration::from_secs(3600));
                     }
                 }
+                let lies = lie_after.is_some_and(|n| executes >= n);
+                executes += 1;
                 let resp = WorkerResponse::ExecuteResult {
                     request_id,
-                    cycles: 1000 + u64::from(po2.unwrap_or(0)),
+                    cycles: if lies {
+                        1
+                    } else {
+                        1000 + u64::from(po2.unwrap_or(0))
+                    },
                     duration_secs: 0.01,
                     journal_len: journal.len() as u64,
                     peak_host_bytes: 0,

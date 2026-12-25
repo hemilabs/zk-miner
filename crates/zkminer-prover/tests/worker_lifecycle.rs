@@ -2227,46 +2227,38 @@ fn an_exit_as_declined_under_a_proof_is_a_death_like_any_other() {
 }
 
 /// The same on the measuring path, which costs a requester nothing: a measure worker that exits
-/// `WORKER_EXIT_DECLINED` under a guest, its first or a later one, died. Its slot is failed, not
-/// declined, and the request's error is not the `WorkerDeclined` that excuses the job.
+/// `WORKER_EXIT_DECLINED` under its guest died. Its slot is failed, not declined, and the request's
+/// error is not the `WorkerDeclined` that excuses the job. (A measure worker runs one guest, so
+/// there is no later one to exit under.)
 #[test]
 fn an_exit_as_declined_under_a_measurement_is_a_death_like_any_other() {
     use zkminer_prover_protocol::types::WorkerDeclined;
-    for answered_first in [0, 1] {
-        let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
-        pool.insert_test_measure_worker(
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_measure_worker(
+        "mock",
+        0,
+        mock_worker_path(),
+        exits_declined_on("execute", 0),
+    )
+    .expect("failed to spawn mock worker");
+    let err = pool
+        .execute_cycles(
             "mock",
-            0,
-            mock_worker_path(),
-            exits_declined_on("execute", answered_first),
+            b"elf",
+            b"input",
+            Some(Duration::from_secs(30)),
+            None,
+            None,
         )
-        .expect("failed to spawn mock worker");
-        let execute = |pool: &WorkerPool| {
-            pool.execute_cycles(
-                "mock",
-                b"elf",
-                b"input",
-                Some(Duration::from_secs(30)),
-                None,
-                None,
-            )
-        };
-        for _ in 0..answered_first {
-            execute(&pool).expect("measured before the exit");
-        }
-        let err = execute(&pool).expect_err("its worker died");
-        assert!(
-            err.downcast_ref::<WorkerDeclined>().is_none(),
-            "after {answered_first}: {err:#}"
-        );
-        assert!(
-            pool.test_measure_decline("mock", 0).is_none(),
-            "after {answered_first}: a guest's exit status declined the measure slot"
-        );
-        let (live, _, failures) = pool.test_measure_slot_state("mock", 0).unwrap();
-        assert!(!live);
-        assert_eq!(failures, 1, "scored against the slot as any crash is");
-    }
+        .expect_err("its worker died");
+    assert!(err.downcast_ref::<WorkerDeclined>().is_none(), "{err:#}");
+    assert!(
+        pool.test_measure_decline("mock", 0).is_none(),
+        "a guest's exit status declined the measure slot"
+    );
+    let (live, _, failures) = pool.test_measure_slot_state("mock", 0).unwrap();
+    assert!(!live);
+    assert_eq!(failures, 1, "scored against the slot as any crash is");
 }
 
 /// An SP1 measure worker runs its own check in its set-up, before any guest is sent to it: an exit
@@ -2295,6 +2287,153 @@ fn a_measure_worker_that_declines_in_its_set_up_is_declined() {
     let (_, wait) = pool.test_measure_decline("sp1", 0).expect("declined");
     assert_eq!(wait, Duration::from_secs(600));
     assert!(!pool.has_idle_or_revivable_worker("sp1"));
+}
+
+// ---- A measure worker answers for one guest ----
+
+/// A measure worker that answers its first `Execute` truly and every later one with one cycle, as
+/// one that its first guest took over may.
+fn lies_after_its_first_guest(backend: &str) -> HashMap<String, String> {
+    let mut env = mock_env("", "");
+    env.insert("MOCK_BACKEND".to_string(), backend.to_string());
+    env.insert("MOCK_EXECUTE_LIE_AFTER".to_string(), "1".to_string());
+    env
+}
+
+/// A guest may take over the process that executes it, and a measurement costs its submitter
+/// nothing. So a measure worker is ended once it has answered for the guest it was sent, and the
+/// next measurement, of whoever's job, runs in another process: a pool of two that reused its
+/// workers answered the third measurement, and every one after it, with what the first guests
+/// chose.
+#[test]
+fn a_measure_worker_answers_for_one_guest_only() {
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    for i in 0..2 {
+        pool.insert_test_measure_worker(
+            "mock",
+            i,
+            mock_worker_path(),
+            lies_after_its_first_guest("mock"),
+        )
+        .expect("failed to spawn mock worker");
+    }
+    let first: Vec<u32> = (0..2)
+        .map(|i| pool.test_measure_slot_state("mock", i).unwrap().1)
+        .collect();
+    for round in 0..5 {
+        let m = pool
+            .execute_cycles(
+                "mock",
+                b"elf",
+                b"input",
+                Some(Duration::from_secs(30)),
+                None,
+                None,
+            )
+            .expect("measured");
+        assert_eq!(
+            m.cycles, 1000,
+            "measurement {round} was answered by a worker that had run a guest before"
+        );
+    }
+    for pid in first {
+        assert!(!process_exists(pid), "worker {pid} outlived its guest");
+    }
+    // A derivation reads a requester's bytes too: its worker is not kept either.
+    pool.derive_program_id("mock", b"elf", Some(Duration::from_secs(30)))
+        .expect("derived");
+    for i in 0..2 {
+        let (live, _, _) = pool.test_measure_slot_state("mock", i).unwrap();
+        assert!(!live, "slot {i}: the worker that derived was kept");
+    }
+    // Ending a worker after its guest is not a failure of its slot.
+    for i in 0..2 {
+        assert_eq!(pool.test_measure_slot_state("mock", i).unwrap().2, 0);
+    }
+    assert!(pool.has_idle_or_revivable_worker("mock"));
+}
+
+/// The replacement is started before the next request asks for it (the miner's pool does this on
+/// a thread of its own), so that request finds a worker ready; one that comes first starts its
+/// own, and the spare is dropped.
+#[test]
+fn a_used_measure_worker_is_replaced_before_the_next_request() {
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_measure_worker(
+        "mock",
+        0,
+        mock_worker_path(),
+        lies_after_its_first_guest("mock"),
+    )
+    .expect("failed to spawn mock worker");
+    let execute = |pool: &WorkerPool| {
+        pool.execute_cycles(
+            "mock",
+            b"elf",
+            b"input",
+            Some(Duration::from_secs(30)),
+            None,
+            None,
+        )
+        .expect("measured")
+    };
+    assert_eq!(execute(&pool).cycles, 1000);
+    let (live, _, _) = pool.test_measure_slot_state("mock", 0).unwrap();
+    assert!(!live, "the worker that ran the guest is gone");
+    pool.test_replace_measure_worker("mock", 0);
+    let (live, spare, failures) = pool.test_measure_slot_state("mock", 0).unwrap();
+    assert!(live && spare != 0, "a fresh worker waits in the slot");
+    assert_eq!(failures, 0);
+    // A second call finds the slot filled and leaves it alone.
+    pool.test_replace_measure_worker("mock", 0);
+    assert_eq!(pool.test_measure_slot_state("mock", 0).unwrap().1, spare);
+    assert!(process_exists(spare));
+    assert_eq!(execute(&pool).cycles, 1000, "the spare had run no guest");
+    assert!(!process_exists(spare), "and is ended after its own");
+}
+
+/// An SP1 measure worker builds its CPU prover once per process. The replacement builds it in the
+/// background, so the next measurement does not wait for it, charged to the host-memory ledger
+/// and given up to a claimed proof like a measurement.
+#[test]
+fn a_replaced_sp1_measure_worker_is_set_up_before_the_next_request() {
+    let log = warmup_log("sp1-replace");
+    let mut env = lies_after_its_first_guest("sp1");
+    env.insert("MOCK_WARMUP_LOG".to_string(), log.display().to_string());
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.measure_setup_bound(Some(Duration::from_secs(30)));
+    pool.insert_test_measure_worker("sp1", 0, mock_worker_path(), env)
+        .expect("failed to spawn mock worker");
+    let execute = |pool: &WorkerPool| {
+        pool.execute_cycles(
+            "sp1",
+            b"elf",
+            b"input",
+            Some(Duration::from_secs(30)),
+            None,
+            None,
+        )
+        .expect("measured")
+    };
+    assert_eq!(execute(&pool).cycles, 1000);
+    assert_eq!(
+        warmups(&log),
+        1,
+        "the first worker set up inside its request"
+    );
+    pool.test_replace_measure_worker("sp1", 0);
+    assert_eq!(warmups(&log), 2, "the replacement is set up as it starts");
+    assert_eq!(
+        pool.test_inflight_measure_count(),
+        0,
+        "its set-up is no longer registered once done"
+    );
+    assert_eq!(execute(&pool).cycles, 1000);
+    assert_eq!(
+        warmups(&log),
+        2,
+        "and the request on it does not set up again"
+    );
 }
 
 // ---- A worker cannot keep the miner waiting ----

@@ -109,9 +109,11 @@ includes deleting `<cache-dir>/program-failures`**, or the new run may answer fr
 
 **Bounds.** `--execute-timeout-secs` (default 600) and `--program-id-timeout-secs` (default 900)
 bound one execution and one derivation: at least 60 (a lower value is raised to it) and at most
-86400. An SP1 measure worker's one-time setup (its CPU prover: about 170 CPU-seconds, so 38 s with
-five free cores and nearly three minutes with one) is not in them: it runs before READY, and again
-before the next SP1 request when its worker was respawned, bounded at 120 s. A host with fewer than
+86400. A measure worker answers one request and is then replaced by a fresh one, so that no guest
+can decide what a later job's report says. An SP1 measure worker's setup (its CPU prover: about 170
+CPU-seconds, so 38 s with five free cores and nearly three minutes with one) is therefore paid for
+each SP1 execution and each derivation, and is not in those bounds: it runs before READY, and again
+before each SP1 request, bounded at 120 s. A host with fewer than
 two free cores can need longer: the setup is then stopped, and the request's derivation or execution
 builds the prover within its own bound. Every
 other wait is bounded too, so the longest one request can take, in seconds, is

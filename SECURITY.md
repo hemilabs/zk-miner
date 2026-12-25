@@ -741,6 +741,22 @@ the miner, with a key that holds only the stake and ETH mining needs. `ZKMINER_S
 the same. Witness jobs, whose builder and execute sandboxes are Linux's and Windows's, are not
 served on a Mac. See [docs/macos-beta.md](docs/macos-beta.md), "No confinement on a Mac".
 
+## What the miner believes of a worker
+
+Confinement bounds what a worker can reach once a guest has taken it over. These rules bound what
+such a worker can make the miner believe, on every platform:
+
+- **A measure worker answers for one request.** A measurement costs its submitter nothing, so the
+  worker that ran it is ended as soon as it has answered (an `Execute`, or a `ProgramId`
+  derivation), and the next measurement, whoever's job it is, runs in a process that has seen no
+  requester's bytes. A guest that takes its measure worker over decides what the miner believes of
+  its own job and of no other. The miner starts the replacement at once, in the background, so a
+  worker is usually ready when the next job arrives. An SP1 measure worker builds its CPU prover
+  again each time (about 170 CPU-seconds, 7.4 GB at its peak; charged to the host-memory ledger,
+  and given up to a claimed proof that needs the memory), so SP1 jobs are measured no faster than
+  its measure workers are set up: `ZKMINER_SP1_MEASURE_WORKERS` (default 2, 1 on macOS, at most
+  8) raises that on a host with cores and memory to spare.
+
 ## Windows workers: Low integrity
 
 Windows has no Landlock or seccomp, and `confine()` does nothing there. The workers are kept

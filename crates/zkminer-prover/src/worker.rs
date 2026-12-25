@@ -2372,6 +2372,13 @@ impl WorkerHandle {
         self.force_kill_group();
     }
 
+    /// [`Self::kill`] for a worker the miner ends as a matter of course (a measure worker that has
+    /// answered for its guest): the same end, not a warning.
+    pub fn retire(&mut self) {
+        tracing::debug!("Ending worker {} (PID {})", self.backend, self.child.id());
+        self.force_kill_group();
+    }
+
     /// Graceful shutdown: send Shutdown command, wait up to 5s, then SIGKILL.
     pub fn shutdown(&mut self) {
         tracing::info!("Shutting down worker {}", self.backend);
