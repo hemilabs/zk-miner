@@ -1428,7 +1428,11 @@ Worth knowing:
   submitted, also when the window closes during a stop already under way), and its workers end
   with it. Nothing starts an interactive miner again after that,
   so an unattended Windows miner belongs in the service set-up (below), not in a terminal window:
-  a terminal can be closed, by you or by a program, and the locks then wait for you. A dashboard
+  a terminal can be closed, by you or by a program, and the locks then wait for you. Windows
+  Terminal (the default terminal of Windows 11 22H2 and 23H2, and on Windows 10 if you use it) is
+  closed by the Microsoft Store whenever it updates itself; the miner warns at start when it runs
+  in it. A close with locks held pages `LOCKS-KEPT` with the time to start again by, so the alert
+  reaches `pages.log` and the event log, not only the window that closed. A dashboard
   that can no longer draw (its console's host process was ended, which sends no event, or it
   failed) does not stop the miner on Windows: it carries on without it as a headless miner would,
   mining and driving its locks, and pages `DASHBOARD-GONE`; stop it with `zkminer stop`. With

@@ -134,6 +134,42 @@ fn locks_held() -> bool {
     held.caveat().is_some() || !held.live(now).is_empty()
 }
 
+/// `PAGE: LOCKS-KEPT` for a close of the console window (or a Windows shutdown) with `held` live
+/// locks on record, the earliest cutoff among them `cutoffs` (unix seconds, 0 unknown), and
+/// `caveat` when the journal cannot be used. A window close is not an operator's stop: it is also
+/// what a Microsoft Store update of Windows Terminal does to every tab, with nobody there, and
+/// nothing starts an interactive miner again. So it reaches `pages.log` and the event log, with
+/// the time to start again by.
+pub(crate) fn locks_kept_page(held: usize, cutoffs: &[u64], caveat: bool) -> String {
+    let by = super::run::start_by(cutoffs.iter().copied())
+        .map(|t| format!("by {t} at the latest"))
+        .unwrap_or_else(|| "soon".to_string());
+    let what = if caveat {
+        "with the job journal unusable (locks may be held)".to_string()
+    } else {
+        format!("with {held} lock(s) held")
+    };
+    format!(
+        "PAGE: LOCKS-KEPT — the miner's console window closed (or Windows is shutting down) {what}: \
+         they are kept for the next start, and nothing starts this miner again by itself. START \
+         IT AGAIN {by}, or each lock still held at its cutoff is slashed in full. A Microsoft \
+         Store update of Windows Terminal closes its windows this way: for unattended mining run \
+         the miner as a service (README: Windows service)"
+    )
+}
+
+/// The warning at start for a miner in Windows Terminal (`WT_SESSION` set, not a service): the
+/// Store closes Terminal to update it (on Windows 10, and on Windows 11 before builds that defer
+/// it), which stops the miner with nobody there.
+pub(crate) fn terminal_warning(wt_session: bool, service: bool) -> Option<&'static str> {
+    (wt_session && !service).then_some(
+        "this miner runs in Windows Terminal, which a Microsoft Store update of Terminal closes \
+         (on Windows 10 and Windows 11 before 24H2): the miner then stops keeping its locks and \
+         nothing starts it again. For unattended mining run it as a service (README: Windows \
+         service), or start it in the classic console (`conhost.exe zkminer run`)",
+    )
+}
+
 /// An interrupt at a console a person is at ([`console_press`]).
 async fn console_interrupt(
     sig_tx: &tokio::sync::watch::Sender<u8>,
@@ -338,6 +374,9 @@ fn spawn_ladder(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState, at_c
             shutdown.is_some()
         );
     }
+    if let Some(warning) = terminal_warning(std::env::var_os("WT_SESSION").is_some(), service) {
+        tracing::warn!("{warning}");
+    }
     // The task holds `sig_tx` for the life of the process: dropping it would read as "shut down now".
     tokio::spawn(async move {
         let mut n = 0u8;
@@ -391,6 +430,16 @@ fn spawn_ladder(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState, at_c
             // miner outright. Once a stop is under way, a close changes nothing but the wait.
             if supervised && *sig_tx.borrow() < 2 && !super::run::keep_in_progress() {
                 super::run::SUPERVISED_STOP.store(true, Ordering::SeqCst);
+                // Paged first: Windows ends the process within seconds, before the stop's own
+                // verdict is reached.
+                if !super::run::watch_only() {
+                    let report = crate::journal::JobJournal::report();
+                    let live = report.live(zkminer_chain::client::chain_now_floor());
+                    let caveat = report.caveat().is_some();
+                    if caveat || !live.is_empty() {
+                        tracing::error!("{}", locks_kept_page(live.len(), &live, caveat));
+                    }
+                }
                 {
                     let mut st = state.write().await;
                     st.shutdown_requested = true;
@@ -486,7 +535,30 @@ fn spawn_ladder(sig_tx: tokio::sync::watch::Sender<u8>, state: SharedState, at_c
 
 #[cfg(test)]
 mod tests {
-    use super::{next_stage, Event};
+    use super::{locks_kept_page, next_stage, terminal_warning, Event};
+
+    /// A window close with locks held is paged with the time to start again by and the service
+    /// advice; with the journal unusable it says locks may be held.
+    #[test]
+    fn a_window_close_with_locks_held_is_paged() {
+        let now = 1_900_000_000u64;
+        let page = locks_kept_page(2, &[now + 7_200, 0, now + 3_600], false);
+        assert!(page.starts_with("PAGE: LOCKS-KEPT — "), "{page}");
+        assert_eq!(crate::logging::page_code(&page), "LOCKS-KEPT");
+        let by = crate::commands::run::start_by([now + 3_600]).unwrap();
+        assert!(page.contains(&format!("START IT AGAIN by {by} at the latest")), "{page}");
+        assert!(page.contains("with 2 lock(s) held") && page.contains("as a service"), "{page}");
+        let unusable = locks_kept_page(0, &[], true);
+        assert!(unusable.contains("locks may be held") && unusable.contains("AGAIN soon"));
+    }
+
+    /// The Windows Terminal warning: in a Terminal tab, not under a service.
+    #[test]
+    fn a_miner_in_windows_terminal_is_told_to_run_as_a_service() {
+        assert!(terminal_warning(true, false).is_some_and(|w| w.contains("as a service")));
+        assert_eq!(terminal_warning(true, true), None);
+        assert_eq!(terminal_warning(false, false), None);
+    }
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
