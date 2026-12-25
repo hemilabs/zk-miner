@@ -570,10 +570,19 @@ fn search_file(copy: &Path, names: &[String]) -> Content {
     }
 }
 
-/// Whether `haystack` holds `name` (ASCII, case-insensitive) as a whole word: not inside a longer
-/// identifier. Names only: `$env:ZKMINER_PRIVATE_KEY = ...`, `ZKMINER_PRIVATE_KEY=...`, `setx
-/// ZKMINER_PRIVATE_KEY ...` all match.
+/// Whether `haystack` holds `name` (case-insensitive in ASCII) as a whole word: not inside a
+/// longer identifier. Names only: `$env:ZKMINER_PRIVATE_KEY = ...`, `ZKMINER_PRIVATE_KEY=...`,
+/// `setx ZKMINER_PRIVATE_KEY ...` all match. In single bytes (ASCII, UTF-8) and in UTF-16 of
+/// either byte order: Windows PowerShell's `>` and `Out-File` write UTF-16, and a copy in which
+/// the name was looked for byte by byte only was judged free of it.
 fn mentions_name(haystack: &[u8], name: &str) -> bool {
+    mentions_name_in_bytes(haystack, name)
+        || mentions_name_in_utf16(haystack, name, true)
+        || mentions_name_in_utf16(haystack, name, false)
+}
+
+/// [`mentions_name`] in text of single bytes.
+fn mentions_name_in_bytes(haystack: &[u8], name: &str) -> bool {
     let needle = name.as_bytes();
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
@@ -583,6 +592,37 @@ fn mentions_name(haystack: &[u8], name: &str) -> bool {
         haystack[at..at + needle.len()].eq_ignore_ascii_case(needle)
             && (at == 0 || !ident(haystack[at - 1]))
             && haystack.get(at + needle.len()).is_none_or(|&b| !ident(b))
+    })
+}
+
+/// [`mentions_name`] in UTF-16 text, `little`-endian or big, starting at any byte (a file need not
+/// be aligned). Compared where it lies: no second copy of the text is made.
+fn mentions_name_in_utf16(haystack: &[u8], name: &str, little: bool) -> bool {
+    let needle: Vec<u16> = name.encode_utf16().collect();
+    let length = needle.len() * 2;
+    if needle.is_empty() || haystack.len() < length {
+        return false;
+    }
+    let unit = |at: usize| -> Option<u16> {
+        let pair = [*haystack.get(at)?, *haystack.get(at + 1)?];
+        Some(if little {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        })
+    };
+    let ascii = |unit: u16| u8::try_from(unit).ok().filter(u8::is_ascii);
+    let ident = |unit: u16| ascii(unit).is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let same = |a: u16, b: u16| {
+        a == b || matches!((ascii(a), ascii(b)), (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b))
+    };
+    (0..=haystack.len() - length).any(|at| {
+        needle
+            .iter()
+            .enumerate()
+            .all(|(i, wanted)| unit(at + 2 * i).is_some_and(|found| same(found, *wanted)))
+            && (at < 2 || !unit(at - 2).is_some_and(ident))
+            && !unit(at + length).is_some_and(ident)
     })
 }
 
@@ -1105,6 +1145,77 @@ mod tests {
             key_var_names(Some("MY_KEY")),
             vec![DEFAULT_KEY_ENV_VAR.to_string(), "MY_KEY".to_string()]
         );
+    }
+
+    /// `text` as Windows PowerShell 5.1's `>` and `Out-File` write it: UTF-16, a byte-order mark
+    /// first.
+    fn utf16(text: &str, little: bool) -> Vec<u8> {
+        "\u{feff}"
+            .encode_utf16()
+            .chain(text.encode_utf16())
+            .flat_map(|unit| {
+                if little {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                }
+            })
+            .collect()
+    }
+
+    /// A copy written as UTF-16 names the variable all the same: in either byte order, at an
+    /// odd offset, in any case, and still only as a whole word.
+    #[test]
+    fn the_name_is_found_in_utf16_text() {
+        let name = "ZKMINER_PRIVATE_KEY";
+        for little in [true, false] {
+            for text in [
+                "ZKMINER_PRIVATE_KEY=0xabc\r\n",
+                "RPC=x\r\nzkminer_private_key = 0xabc",
+                "$env:ZKMINER_PRIVATE_KEY = \"0xabc\"",
+                "ZKMINER_PRIVATE_KEY",
+            ] {
+                let bytes = utf16(text, little);
+                assert!(mentions_name(&bytes, name), "{text} (little: {little})");
+                // Not aligned to two bytes (a stray byte before it).
+                let shifted = [&b"\n"[..], &bytes].concat();
+                assert!(mentions_name(&shifted, name), "{text} (little: {little})");
+            }
+            for text in [
+                "",
+                "ZKMINER_PRIVATE_KEY_FILE=C:\\k",
+                "MY_ZKMINER_PRIVATE_KEY=1",
+                "ZKMINER_PRIVATE_KE",
+                "cargo build --release",
+            ] {
+                let bytes = utf16(text, little);
+                assert!(!mentions_name(&bytes, name), "{text} (little: {little})");
+            }
+        }
+        // A name that is not ASCII is matched unit for unit.
+        assert!(mentions_name(
+            &utf16("SCHL\u{dc}SSEL=1", true),
+            "SCHL\u{dc}SSEL"
+        ));
+        assert!(!mentions_name(
+            &utf16("SCHL\u{dc}SSEL=1", true),
+            "SCHLUSSEL"
+        ));
+    }
+
+    /// A `.env` copy PowerShell wrote (UTF-16) is a hit like one an editor wrote.
+    #[test]
+    fn a_utf16_copy_is_searched_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = key_var_names(None);
+        for (file, little) in [("le.env", true), ("be.env", false)] {
+            let with = dir.path().join(file);
+            std::fs::write(&with, utf16("ZKMINER_PRIVATE_KEY=0xnot-a-key\r\n", little)).unwrap();
+            assert_eq!(search_file(&with, &names), Content::Hit, "{file}");
+            let without = dir.path().join(format!("no-{file}"));
+            std::fs::write(&without, utf16("RPC_URL=https://example.org\r\n", little)).unwrap();
+            assert_eq!(search_file(&without, &names), Content::Miss, "{file}");
+        }
     }
 
     #[test]

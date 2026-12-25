@@ -1315,7 +1315,8 @@ Worth knowing:
   or `NTUSER.DAT` from while a `setx` copy of the key's variable existed. At start (and in
   `zkminer doctor`) the miner looks at the snapshots of those files' drive: an unlabelled copy of
   the key file, or an unlabelled `.env` or history copy, or a snapshot hive's `Environment`, that
-  names the key's variable (it looks for the name only) keeps the workers from starting (`PAGE:
+  names the key's variable (it looks for the name only, in plain text and in UTF-16, which
+  PowerShell's `>` writes) keeps the workers from starting (`PAGE:
   SECRETS-IN-SNAPSHOT`); a copy it cannot check is only paged (`PAGE: SNAPSHOT-UNCHECKED`) and
   warned of. To remove them, as an administrator: `vssadmin list shadows` shows each snapshot's
   id and its "Shadow Copy Volume" (the `HarddiskVolumeShadowCopy<N>` device the page names), and
