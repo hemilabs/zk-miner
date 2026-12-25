@@ -1913,17 +1913,20 @@ Worth knowing:
   that does not rotate them while it runs, and of an unregistered event source.
   `PAGE: CHAIN-UNREACHABLE` says no chain read has succeeded for a minute while locks are held
   (repeated every 5 minutes): fulfils and releases go through the same RPC, so the locks can be
-  neither proven nor given back until it returns. `PAGE: LOCK-AT-RISK <job>` follows for each lock
+  neither proven nor given back until it returns. With no lock held it pages after 10 minutes,
+  then hourly: nothing is at stake, but the miner claims nothing until a read succeeds. `PAGE:
+  LOCK-AT-RISK <job>` follows for each lock
   whose cutoff comes inside its release margin meanwhile. The dashboard's link badge shows the age
   of the last chain read (`STALE`, then `DISCONNECTED` after 2 minutes). On Windows, where a Low
-  worker has the network, an outage of 10 minutes with locks held also checks the sockets each
+  worker has the network, an outage of 10 minutes, locks held or not, also checks the sockets each
   worker holds (its job's processes included). Only a worker holding more than 8 TCP or 4 UDP
   sockets after its first 2 minutes is stopped, busy or not: `PAGE: WORKERS-RECYCLED` names the
   slot, its pids and its sockets. It starts again on demand, and a proof stopped this way is
   retried without counting against its job or card (twice per job at most). When no worker holds
   sockets, no proof is stopped (only idle workers), and `PAGE: CHAIN-UNREACHABLE` says the link
   or the RPC is down. Checks repeat at least 30 minutes apart, the gap doubling with each recycle
-  in the last 24 hours up to 4 hours. `ZKMINER_RECYCLE_TCP_MAX`, `ZKMINER_RECYCLE_UDP_MAX` and
+  in the last 24 hours up to 4 hours; a worker found holding sockets waits only 30 minutes after
+  the last such stop. `ZKMINER_RECYCLE_TCP_MAX`, `ZKMINER_RECYCLE_UDP_MAX` and
   `ZKMINER_RECYCLE_GRACE_SECS` change the limits.
   `PAGE: MINER-TASK-DIED <task>` says one of the miner's own long-lived tasks (`brain`, `refresh`,
   `chain-monitor`, `monitor-events`, `chain-watch`, and `pq-uploader-funding`, which keeps the

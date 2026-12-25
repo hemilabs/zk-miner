@@ -14,13 +14,16 @@
 //!   and once more at half the time that was left. Judged on the host clock's chain-time estimate,
 //!   which needs no RPC.
 //!
-//! Nothing is paged while no lock is held: an idle miner that lost the chain loses nothing.
+//! A miner that holds no lock loses nothing to an outage but its income: it cannot claim while it
+//! cannot read the chain, and nothing would ever say so. It pages `CHAIN-UNREACHABLE` too, later
+//! ([`IDLE_UNREACHABLE_AFTER`]) and less often ([`IDLE_UNREACHABLE_REPEAT`]).
 //!
 //! On Windows the watch also recycles workers (review r6 G-1). A Low-integrity worker keeps the
 //! network, so one whose guest broke out of its executor can cut the miner off its RPC without
 //! ending it (the host's ephemeral ports held open, or the uplink flooded): nothing crashes, so the
 //! crash-loop guard never counts it, and every lock runs to a slash. When no chain read has
-//! succeeded for [`RECYCLE_AFTER`] while locks are held and workers run, the watch looks for the
+//! succeeded for [`RECYCLE_AFTER`] while workers run, locks held or not (a miner cut off holds none
+//! for long, and can take none), the watch looks for the
 //! symptom: the sockets each worker's processes hold (`zkminer_prover::netwatch`; an honest worker
 //! holds none while it proves). Only the workers past the limits are stopped, busy or not
 //! (`PAGE: WORKERS-RECYCLED`, naming each slot, its pids and its sockets); a proof stopped that way
@@ -32,8 +35,9 @@
 //! An outage anyone can cause must not churn the cards, so the stops are spaced: at least
 //! [`RECYCLE_GAP_FIRST`] after the last one, doubling with each in the last [`RECYCLE_WINDOW`] up
 //! to [`RECYCLE_GAP_MAX`], whatever the chain did after each. A stop of workers found holding
-//! sockets needs only [`RECYCLE_GAP_FIRST`]: it had evidence, not timing. More than one can come in
-//! one outage. On Linux a confined worker has no socket at all, so it is not done there.
+//! sockets needs only [`RECYCLE_GAP_FIRST`] after the last such stop: it had evidence, not timing,
+//! and a recycle that found nobody does not hold it back. More than one can come in one outage. On
+//! Linux a confined worker has no socket at all, so it is not done there.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -48,6 +52,13 @@ pub(crate) const UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
 
 /// How often CHAIN-UNREACHABLE is repeated while the outage lasts.
 pub(crate) const UNREACHABLE_REPEAT: Duration = Duration::from_secs(5 * 60);
+
+/// No successful chain read for this long with no lock held pages too: nothing is at stake, but
+/// the miner claims nothing, and its operator would otherwise never hear of it.
+pub(crate) const IDLE_UNREACHABLE_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// How often that is repeated while the outage lasts.
+pub(crate) const IDLE_UNREACHABLE_REPEAT: Duration = Duration::from_secs(3600);
 
 /// How often the watch looks.
 const TICK: Duration = Duration::from_secs(5);
@@ -106,6 +117,8 @@ pub(crate) struct Watch {
     at_risk: HashMap<B256, (u64, bool)>,
     /// When the workers were recycled, within the last [`RECYCLE_WINDOW`], oldest first.
     recycles: VecDeque<Instant>,
+    /// When workers found holding sockets were last stopped: all the next such stop waits for.
+    suspects_stopped: Option<Instant>,
 }
 
 impl Watch {
@@ -116,21 +129,23 @@ impl Watch {
             paged: None,
             at_risk: HashMap::new(),
             recycles: VecDeque::new(),
+            suspects_stopped: None,
         }
     }
 
     /// Whether the outage calls for a look at the workers' sockets now: no chain read for
-    /// [`RECYCLE_AFTER`] (`age`, as in [`Watch::step`]) while a lock is on record (`holding`) and a
-    /// prove worker is up (`workers_running`). Rate limits do not veto it (see the module docs).
+    /// [`RECYCLE_AFTER`] (`age`, as in [`Watch::step`]) while a prove worker is up
+    /// (`workers_running`), locks held or not: a worker that cut the miner off its RPC is just as
+    /// much there when none is (and with no lock held, no proof is lost to a stop). Rate limits do
+    /// not veto it (see the module docs).
     pub(crate) fn recycle_look_due(
         &self,
         now: Instant,
         age: Option<Duration>,
-        holding: bool,
         workers_running: bool,
     ) -> bool {
         let age = age.unwrap_or_else(|| now.saturating_duration_since(self.started));
-        age >= RECYCLE_AFTER && holding && workers_running
+        age >= RECYCLE_AFTER && workers_running
     }
 
     /// The least time after the last recycle before the next: [`RECYCLE_GAP_FIRST`] doubled for each
@@ -154,15 +169,21 @@ impl Watch {
     }
 
     /// Whether a recycle may run now, after a look that `found` (or did not) workers holding
-    /// sockets; if so, recorded as done.
+    /// sockets; if so, recorded as done. A stop of workers found holding sockets waits only for
+    /// the last such stop: a recycle that found nobody does not hold it back.
     pub(crate) fn recycle_now(&mut self, now: Instant, found: bool) -> bool {
         let gap = self.recycle_gap(now, found);
-        let due = self
-            .recycles
-            .back()
-            .is_none_or(|t| now.saturating_duration_since(*t) >= gap);
+        let last = if found {
+            self.suspects_stopped
+        } else {
+            self.recycles.back().copied()
+        };
+        let due = last.is_none_or(|t| now.saturating_duration_since(t) >= gap);
         if due {
             self.recycles.push_back(now);
+            if found {
+                self.suspects_stopped = Some(now);
+            }
         }
         due
     }
@@ -194,12 +215,16 @@ impl Watch {
         self.outage.get_or_insert(now);
         self.at_risk
             .retain(|job, _| held.iter().any(|h| h.job == *job));
-        if held.is_empty() {
-            return out;
-        }
-        if self
-            .paged
-            .is_none_or(|t| now.saturating_duration_since(t) >= UNREACHABLE_REPEAT)
+        // With no lock held: later, and less often (see the module docs).
+        let (after, repeat) = if held.is_empty() {
+            (IDLE_UNREACHABLE_AFTER, IDLE_UNREACHABLE_REPEAT)
+        } else {
+            (UNREACHABLE_AFTER, UNREACHABLE_REPEAT)
+        };
+        if age >= after
+            && self
+                .paged
+                .is_none_or(|t| now.saturating_duration_since(t) >= repeat)
         {
             self.paged = Some(now);
             out.push(Action::Unreachable {
@@ -244,6 +269,13 @@ impl Watch {
 /// The page text for `a`.
 pub(crate) fn describe(a: &Action, margin: u64) -> String {
     match a {
+        Action::Unreachable { secs, locks: 0, .. } => format!(
+            "PAGE: CHAIN-UNREACHABLE — no successful chain read for {secs}s; no lock is held, so \
+             nothing is at stake, but the miner claims no job until a read succeeds again. Check \
+             this host's link and the RPC endpoint ([chain] rpc_url); on Windows a worker found \
+             holding this host's network is stopped (WORKERS-RECYCLED). If it goes on, restart \
+             the miner"
+        ),
         Action::Unreachable {
             secs,
             locks,
@@ -437,7 +469,7 @@ pub(crate) fn spawn(
                 && watch
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .recycle_look_due(now, age, !held.is_empty(), workers_running);
+                    .recycle_look_due(now, age, workers_running);
             if look {
                 let w = watch.clone();
                 let done = tokio::task::spawn_blocking(move || recycle(now, &w))
@@ -569,11 +601,39 @@ mod tests {
         assert_eq!(unreachable_pages(&a), 1);
     }
 
+    /// With no lock held an outage costs only income, and it pages too: after ten minutes, then
+    /// hourly, with wording that says nothing is at stake.
     #[test]
-    fn nothing_pages_while_no_lock_is_held_or_before_the_first_minute() {
+    fn an_idle_miner_pages_an_outage_after_ten_minutes_then_hourly() {
         let t0 = Instant::now();
         let mut w = Watch::new(t0);
-        assert!(w.step(t0, Some(secs(600)), &[], 0, MARGIN).is_empty());
+        assert!(w.step(t0, Some(secs(599)), &[], 0, MARGIN).is_empty());
+        let a = w.step(t0 + secs(5), Some(secs(604)), &[], 0, MARGIN);
+        assert!(
+            matches!(a[..], [Action::Unreachable { locks: 0, .. }]),
+            "{a:?}"
+        );
+        let text = describe(&a[0], MARGIN);
+        assert!(text.starts_with("PAGE: CHAIN-UNREACHABLE — "), "{text}");
+        assert!(text.contains("nothing is at stake"), "{text}");
+        let mut n = 0;
+        for i in 1..700 {
+            n += unreachable_pages(&w.step(
+                t0 + secs(5 + i * 5),
+                Some(secs(604 + i * 5)),
+                &[],
+                0,
+                MARGIN,
+            ));
+        }
+        assert_eq!(n, 0, "not again within the hour");
+        let a = w.step(t0 + secs(3_605), Some(secs(4_204)), &[], 0, MARGIN);
+        assert_eq!(unreachable_pages(&a), 1);
+    }
+
+    #[test]
+    fn nothing_pages_before_the_first_minute() {
+        let t0 = Instant::now();
         // Never refreshed: counted from the watch's start.
         let mut w = Watch::new(t0);
         assert!(w
@@ -629,16 +689,17 @@ mod tests {
             .is_empty());
     }
 
+    /// A look is due after ten minutes without a chain read while workers run, locks held or not
+    /// (a miner a worker cut off holds none for long), rate limits or not.
     #[test]
-    fn a_look_is_due_after_ten_minutes_with_locks_held_and_workers_running_rate_limits_or_not() {
+    fn a_look_is_due_after_ten_minutes_with_workers_running_locks_or_not() {
         let t0 = Instant::now();
         let w = Watch::new(t0);
-        assert!(!w.recycle_look_due(t0, Some(secs(599)), true, true));
-        assert!(!w.recycle_look_due(t0, Some(secs(700)), false, true));
-        assert!(!w.recycle_look_due(t0, Some(secs(700)), true, false));
-        assert!(w.recycle_look_due(t0, Some(secs(700)), true, true));
+        assert!(!w.recycle_look_due(t0, Some(secs(599)), true));
+        assert!(!w.recycle_look_due(t0, Some(secs(700)), false));
+        assert!(w.recycle_look_due(t0, Some(secs(700)), true));
         // Never read: counted from the watch's start.
-        assert!(w.recycle_look_due(t0 + RECYCLE_AFTER, None, true, true));
+        assert!(w.recycle_look_due(t0 + RECYCLE_AFTER, None, true));
         // No rate-limit veto: the look takes no such input (review r7 LD-4/C7-7).
         let src = include_str!("chain_watch.rs");
         let body = &src[src.find("    pub(crate) fn recycle_look_due(").unwrap()..];
@@ -672,14 +733,30 @@ mod tests {
             assert!(w.recycle_now(t, false));
         }
         assert_eq!(w.recycle_gap(t, false), RECYCLE_GAP_MAX);
-        // Workers found holding sockets need only the first gap.
+        // Workers found holding sockets need only the first gap after the last such stop, and a
+        // recycle that found nobody does not hold them back.
         assert_eq!(w.recycle_gap(t, true), RECYCLE_GAP_FIRST);
-        assert!(!w.recycle_now(t + RECYCLE_GAP_FIRST - secs(1), true));
-        assert!(w.recycle_now(t + RECYCLE_GAP_FIRST, true));
+        assert!(w.recycle_now(t + secs(5), true));
+        let s = t + secs(5);
+        assert!(!w.recycle_now(s + RECYCLE_GAP_FIRST - secs(1), true));
+        assert!(w.recycle_now(s + RECYCLE_GAP_FIRST, true));
+        let t = s + RECYCLE_GAP_FIRST;
         // A day without one: back to the first gap.
         let later = t + RECYCLE_GAP_FIRST + RECYCLE_WINDOW;
         assert_eq!(w.recycle_gap(later, false), RECYCLE_GAP_FIRST);
         assert!(w.recycle_now(later, false));
+    }
+
+    /// A recycle that found nobody (a link that was down) does not hold back the stop of a worker
+    /// a later look finds holding sockets.
+    #[test]
+    fn a_no_suspect_recycle_does_not_hold_back_a_suspect_stop() {
+        let t0 = Instant::now();
+        let mut w = Watch::new(t0);
+        assert!(w.recycle_now(t0, false));
+        assert!(w.recycle_now(t0 + secs(5), true));
+        // But it is a recycle: the next that finds nobody waits its gap.
+        assert!(!w.recycle_now(t0 + secs(10), false));
     }
 
     #[test]
