@@ -2952,6 +2952,7 @@ pub fn worker_device_id(w: &DiscoveredWorker) -> String {
 const VISIBILITY_VARS: &[(&str, &str)] = &[
     ("cuda", "CUDA_VISIBLE_DEVICES"),
     ("rocm", "HIP_VISIBLE_DEVICES"),
+    ("rocm", "ROCR_VISIBLE_DEVICES"),
     ("intel", "ZE_AFFINITY_MASK"),
 ];
 

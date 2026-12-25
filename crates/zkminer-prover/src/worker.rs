@@ -173,6 +173,21 @@ const REMOTE_PROVER_AND_DEV_ENV: &[&str] = &[
     "WITHOUT_VK_VERIFICATION",
 ];
 
+/// The GPU runtimes' device visibility variables. Not passed from the miner's environment to a
+/// worker pinned to a card: its pin is an index over every device (as discovery numbers them, and
+/// its HIP probe drops these too), and the check of which card it is on asks its runtime inside
+/// the worker. An inherited `CUDA_VISIBLE_DEVICES=1` left an SP1 CUDA worker, which takes no
+/// `CUDA_VISIBLE_DEVICES` of the miner's (its SDK gives the server one), seeing a renumbered subset,
+/// and every SP1 slot was declined as GPU-GONE on a healthy host. HIP reads `CUDA_VISIBLE_DEVICES`
+/// and `GPU_DEVICE_ORDINAL` too, and ROCr `ROCR_VISIBLE_DEVICES` under HIP's.
+const DEVICE_VISIBILITY_ENV: &[&str] = &[
+    "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+    "ZE_AFFINITY_MASK",
+];
+
 /// The environment a worker for `backend` starts with: `inherited` minus secret-named variables,
 /// proxy settings that carry credentials ([`is_proxy_with_credentials`]) and
 /// [`GUEST_VISIBLE_ENV`], then the dispatcher's `overrides`, all without
@@ -185,6 +200,9 @@ fn worker_env(
     inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     overrides: &HashMap<String, String>,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    // A worker pinned to a card (`gpu_env` names it) sees the devices discovery numbered, all of
+    // them: the operator's own visibility variables are not passed on, and the pin's are set below.
+    let pinned = overrides.contains_key(zkminer_prover_protocol::types::GPU_PCI_BUS_ID_ENV);
     let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = inherited
         .into_iter()
         .filter(|(k, v)| {
@@ -192,6 +210,7 @@ fn worker_env(
                 is_secret_env_name(k)
                     || GUEST_VISIBLE_ENV.contains(&k)
                     || is_proxy_with_credentials(k, v)
+                    || (pinned && DEVICE_VISIBILITY_ENV.contains(&k))
             })
         })
         .chain(overrides.iter().map(|(k, v)| (k.into(), v.into())))
@@ -682,6 +701,63 @@ pub(crate) fn device_mismatch(expected: &str, seen: &[String]) -> Option<String>
             "its GPU runtime shows it {} instead of the card at {expected}",
             named(list)
         )),
+    }
+}
+
+#[cfg(test)]
+mod pinned_visibility_tests {
+    use super::{worker_env, HashMap};
+    use zkminer_prover_protocol::types::{CUDA_DEVICE_ID_ENV, GPU_PCI_BUS_ID_ENV};
+
+    /// W8 F1: the operator's own `CUDA_VISIBLE_DEVICES=1` (and HIP's and ROCr's variables) reached
+    /// an SP1 CUDA worker, which takes none of the miner's, so its CUDA driver showed it a
+    /// renumbered subset, and each SP1 slot of a healthy two-card host was declined as GPU-GONE. A
+    /// worker pinned to a card gets none of them, and keeps those its pin sets; one pinned to no
+    /// card keeps the operator's, as before.
+    #[test]
+    fn a_worker_pinned_to_a_card_sees_every_device() {
+        let inherited = || {
+            [
+                ("CUDA_VISIBLE_DEVICES", "1"),
+                ("HIP_VISIBLE_DEVICES", "1"),
+                ("ROCR_VISIBLE_DEVICES", "1"),
+                ("GPU_DEVICE_ORDINAL", "1"),
+                ("ZE_AFFINITY_MASK", "1"),
+                ("PATH", "/bin"),
+            ]
+            .map(|(k, v)| (k.into(), v.into()))
+        };
+        let get = |env: &[(std::ffi::OsString, std::ffi::OsString)], var: &str| {
+            env.iter()
+                .rev()
+                .find(|(k, _)| k == var)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        let sp1 = HashMap::from([
+            (GPU_PCI_BUS_ID_ENV.to_string(), "0000:01:00.0".to_string()),
+            (CUDA_DEVICE_ID_ENV.to_string(), "0".to_string()),
+            ("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()),
+        ]);
+        let env = worker_env("sp1", inherited(), &sp1);
+        for var in [
+            "CUDA_VISIBLE_DEVICES",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "GPU_DEVICE_ORDINAL",
+            "ZE_AFFINITY_MASK",
+        ] {
+            assert_eq!(get(&env, var), None, "{var}");
+        }
+        assert_eq!(get(&env, "PATH").as_deref(), Some("/bin"));
+        // The pin's own value stands.
+        let mut risc0 = sp1.clone();
+        risc0.insert("CUDA_VISIBLE_DEVICES".into(), "0".into());
+        let env = worker_env("risc0", inherited(), &risc0);
+        assert_eq!(get(&env, "CUDA_VISIBLE_DEVICES").as_deref(), Some("0"));
+        assert_eq!(get(&env, "ROCR_VISIBLE_DEVICES"), None);
+        // Pinned to no card (an explicit binary, the card-less SP1 entry): the operator's.
+        let env = worker_env("sp1", inherited(), &HashMap::new());
+        assert_eq!(get(&env, "CUDA_VISIBLE_DEVICES").as_deref(), Some("1"));
     }
 }
 
