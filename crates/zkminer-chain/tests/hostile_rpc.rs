@@ -271,7 +271,12 @@ fn handle(req: &Value, stub: &Stub) -> Value {
                     success: true,
                     returnData: v.abi_encode().into(),
                 };
-                let mut results = vec![wide(U256::from(1u8) << 64), wide(U256::from(1u8) << 200)];
+                let mut results = vec![
+                    wide(U256::from(1u8) << 64),
+                    wide(U256::from(1u8) << 200),
+                    // The HEMI balance (`balanceOf`), past u128 too.
+                    wide(U256::from(1u8) << 130),
+                ];
                 results.resize_with(6, || McResult {
                     success: false,
                     returnData: Bytes::new(),
@@ -684,6 +689,7 @@ async fn an_answer_wider_than_its_field_is_a_failed_read() {
         .expect("the multicall itself was answered");
     assert_eq!(refresh.head, None, "a block number of 2^64");
     assert_eq!(refresh.eth_balance, None, "a balance of 2^200 wei");
+    assert_eq!(refresh.hemi_balance, None, "a HEMI balance of 2^130");
     let floor = client.get_min_collateral_amount().await;
     assert!(floor.is_err(), "a collateral floor of 2^256 - 1: {floor:?}");
 }

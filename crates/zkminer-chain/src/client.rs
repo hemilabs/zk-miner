@@ -201,6 +201,8 @@ impl SubmitTxCache {
 #[derive(Debug, Default, Clone)]
 pub struct RefreshData {
     pub head: Option<u64>,
+    /// The two balances always fit a u128, which is what every caller keeps them in: a wider
+    /// answer (no real balance is one) reads as `None`, so narrowing them cannot panic.
     pub eth_balance: Option<alloy::primitives::U256>,
     pub hemi_balance: Option<alloy::primitives::U256>,
     pub stake: Option<crate::staking::StakeInfo>,
