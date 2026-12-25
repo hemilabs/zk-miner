@@ -533,7 +533,8 @@ executor:
   credentials, give the workers one that does not, or install what they download yourself), and
   so are the SDKs' switches that hand proving to someone else, fake or weaken proofs or write a
   file where they say (`RISC0_SKIP_VERIFY`, `RISC0_DEV_MODE`, `RISC0_EVAL_CHECK_SKIP_SYNC`,
-  `RISC0_PPROF_OUT`, `SP1_WRAP_VERIFY_FAIL_INJECT`, `SP1_PROVER`, `SP1_CIRCUIT_MODE` and the
+  `RISC0_PPROF_OUT`, `RISC0_DUMP_PATH`, `RISC0_WORK_DIR`, `CUDA_INJECTION64_PATH`,
+  `SP1_WRAP_VERIFY_FAIL_INJECT`, `SP1_PROVER`, `SP1_CIRCUIT_MODE` and the
   rest in `worker.rs`), and the workers' own test hooks (`RISC0_TEST_INJECT_INVALID`,
   `ZKMINER_TEST_FORCE_FAIL`), which only a worker started by hand reads. `RISC0_KECCAK_PO2` is
   passed: the miner reads it too, and both must agree. On Linux a worker inherits no open file

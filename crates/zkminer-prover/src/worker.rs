@@ -194,11 +194,18 @@ const DEVICE_VISIBILITY_ENV: &[&str] = &[
 /// released `sp1-gpu-server` (the final wrap's check fails that many times, so every claimed SP1
 /// job failed and was released at its penalty). `RISC0_EVAL_CHECK_SKIP_SYNC`: the risc0 fork's,
 /// which by its own comment gives invalid multi-segment proofs on RDNA3 and Blackwell.
-/// `RISC0_PPROF_OUT`: the executor writes a profile to that path.
+/// `RISC0_PPROF_OUT`: the executor writes a profile to that path; `RISC0_DUMP_PATH` and
+/// `RISC0_WORK_DIR`: the prover writes its intermediate files (the guest's memory among them) there.
+/// `CUDA_INJECTION64_PATH` (and the 32-bit one): the CUDA driver loads the DLL it names into the
+/// worker at `cuInit`, as a profiler's.
 const NOT_FOR_WORKERS_ENV: &[&str] = &[
     "SP1_WRAP_VERIFY_FAIL_INJECT",
     "RISC0_EVAL_CHECK_SKIP_SYNC",
     "RISC0_PPROF_OUT",
+    "RISC0_DUMP_PATH",
+    "RISC0_WORK_DIR",
+    "CUDA_INJECTION64_PATH",
+    "CUDA_INJECTION32_PATH",
 ];
 
 /// The names a worker is given of the miner's environment ([`worker_env`]; matched without case on
@@ -4140,6 +4147,10 @@ mod secret_env_tests {
             ("SP1_WRAP_VERIFY_FAIL_INJECT", "4"),
             ("RISC0_EVAL_CHECK_SKIP_SYNC", "1"),
             ("RISC0_PPROF_OUT", "/tmp/r0.pb"),
+            ("RISC0_DUMP_PATH", "/tmp/dump"),
+            ("RISC0_WORK_DIR", "/tmp/work"),
+            ("CUDA_INJECTION64_PATH", "/tmp/x.dll"),
+            ("cuda_injection64_path", "/tmp/x.dll"),
             ("WITHOUT_VK_VERIFICATION", "1"),
             ("FRI_QUERIES", "1"),
             ("LD_PRELOAD", "/tmp/x.so"),
