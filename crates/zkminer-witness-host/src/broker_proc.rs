@@ -266,10 +266,15 @@ fn kept_apart(miner: &ZkMinerConfig, miner_config: &Path) -> Vec<KeptApart> {
         &ZkMinerConfig::default_dir(),
         true,
     )];
-    if let Some(dir) = miner_config.parent().filter(|d| !d.as_os_str().is_empty()) {
+    // The directory of a file as the miner opens it: a relative name from where it was started.
+    let dir_of = |file: &Path| {
+        let file = std::path::absolute(file).ok()?;
+        file.parent().map(Path::to_path_buf)
+    };
+    if let Some(dir) = dir_of(miner_config) {
         v.push(kept(
             "the directory of the miner's configuration file",
-            dir,
+            &dir,
             false,
         ));
     }
@@ -277,11 +282,9 @@ fn kept_apart(miner: &ZkMinerConfig, miner_config: &Path) -> Vec<KeptApart> {
         .wallet
         .key_file_path
         .as_deref()
-        .map(Path::new)
-        .filter(|p| p.is_absolute())
-        .and_then(Path::parent)
+        .and_then(|file| dir_of(Path::new(file)))
     {
-        v.push(kept("the directory of the miner's key file", dir, false));
+        v.push(kept("the directory of the miner's key file", &dir, false));
     }
     if let Some(r) = &miner.retention {
         v.push(kept("the retention store ([retention] dir)", &r.dir, true));
@@ -303,6 +306,14 @@ fn kept_apart(miner: &ZkMinerConfig, miner_config: &Path) -> Vec<KeptApart> {
     v
 }
 
+/// A place for the broker's spool that no miner refuses, for the refusal to name: not beside
+/// the broker's configuration file, which may itself be in the miner's own directory.
+const SPOOL_EXAMPLE: &str = if cfg!(windows) {
+    r"C:\ProgramData\zkminer-broker\spool"
+} else {
+    "/var/lib/zkminer-broker/spool"
+};
+
 /// Why `spool_dir` is refused among `kept`, in the operator's words; `None` when it stands apart
 /// from all of them.
 fn spool_dir_refusal(spool_dir: &Path, kept: &[KeptApart]) -> Option<String> {
@@ -317,12 +328,13 @@ fn spool_dir_refusal(spool_dir: &Path, kept: &[KeptApart]) -> Option<String> {
         Some(format!(
             "spool_dir {} {how} {} ({}): the witness broker, which parses what requesters and \
              endpoints send, writes below spool_dir. Give it a directory of its own that holds \
-             nothing else, outside the miner's directories and off the temporary directories (for \
-             example a new directory beside the broker's configuration file), and set spool_dir \
-             to it",
+             nothing else, outside the miner's directories ({} included) and off the temporary \
+             directories (for example {}), and set spool_dir to it",
             spool_dir.display(),
             k.what,
-            k.dir.display()
+            k.dir.display(),
+            ZkMinerConfig::default_dir().display(),
+            SPOOL_EXAMPLE
         ))
     })
 }
@@ -1201,7 +1213,32 @@ mod spool_dir_tests {
         if refused(&base).is_none() {
             assert_eq!(refused(&base.join("broker-spool")), None);
             assert_eq!(refused(&base.join("etc").join("spool")), None);
+            // A key file and a configuration file named relative to where the miner was started
+            // are kept apart too, where the miner opens them.
+            c.wallet.key_file_path = Some("zkminer-spool-test/rel-keys/prover.key".into());
+            let list = kept_apart(&c, Path::new("zkminer-spool-test/rel-etc/config.toml"));
+            for (dir, what) in [
+                ("rel-keys", "the miner's key file"),
+                ("rel-etc", "the miner's configuration file"),
+            ] {
+                let why = spool_dir_refusal(&base.join(dir), &list)
+                    .unwrap_or_else(|| panic!("{dir} accepted"));
+                assert!(why.contains(what), "{why}");
+            }
         }
+        // The place a refusal names is one no miner refuses, whatever its own layout: the broker's
+        // configuration file may be in the miner's own directory, and a spool beside it is not.
+        let why = refused(&ZkMinerConfig::default_dir().join("spool")).unwrap();
+        assert!(why.contains(SPOOL_EXAMPLE), "{why}");
+        assert!(
+            why.contains(&ZkMinerConfig::default_dir().display().to_string()),
+            "{why}"
+        );
+        assert!(
+            !why.contains("beside the broker's configuration file"),
+            "{why}"
+        );
+        assert_eq!(refused(Path::new(SPOOL_EXAMPLE)), None);
     }
 
     /// Windows: the broker's own directory is made anew and private; what stood there is removed

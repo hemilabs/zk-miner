@@ -827,9 +827,35 @@ fn path_names(p: &Path) -> Vec<String> {
         .collect()
 }
 
+/// `p` made absolute, with its links resolved as far as it exists (on Windows its short 8.3 names
+/// too) and the rest as named: what the directory is, also before it is made. The nearest
+/// existing ancestor is what decides, as for a directory a worker is given to write in
+/// (`zkminer_witness_sandbox::reach::resolved`, the prover's `windows_sandbox::comparable_dir`).
+fn resolved(p: &Path) -> PathBuf {
+    let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut rest = Vec::new();
+    let mut at = p.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return p.clone(),
+        }
+    }
+}
+
 /// How the directory `a` stands to the directory `b`: the same, holding it or inside it; `None`
-/// when they are apart. Judged by their names ([`path_names`]) and, where both exist, once more
-/// with links resolved.
+/// when they are apart. Judged by their names ([`path_names`]) and by what they resolve to
+/// ([`resolved`]: links followed as far as each exists), and the closer of the two answers
+/// counts. A directory that is still to be made is so judged as it will be once it exists: the
+/// verdict on a `spool_dir` is the same at the start that makes it and at every later one, also
+/// when it is named through a link or (Windows) a short name, in another case or with a `\\?\`
+/// prefix.
 pub fn dir_overlap(a: &Path, b: &Path) -> Option<DirOverlap> {
     let by_names = |a: &Path, b: &Path| {
         let (a, b) = (path_names(a), path_names(b));
@@ -843,12 +869,10 @@ pub fn dir_overlap(a: &Path, b: &Path) -> Option<DirOverlap> {
             None
         }
     };
-    by_names(a, b).or_else(
-        || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(a), Ok(b)) => by_names(&a, &b),
-            _ => None,
-        },
-    )
+    let found = [by_names(a, b), by_names(&resolved(a), &resolved(b))];
+    [DirOverlap::Same, DirOverlap::Contains, DirOverlap::Inside]
+        .into_iter()
+        .find(|how| found.contains(&Some(*how)))
 }
 
 /// What a load refuses of `spool_dir` by this file alone: a `..`, and a spool that is, or holds,
@@ -1892,6 +1916,113 @@ url_template = "https://mirror.example/artifacts/{{type}}/{{id}}"
             assert_eq!(dir_overlap(&link, &b), Some(Contains));
             assert_eq!(dir_overlap(&link, &a), Some(Same));
         }
+    }
+
+    /// A second name for the directory `real`, at `alias`: a symbolic link, or on Windows a
+    /// junction (which needs no privilege).
+    fn alias_of(real: &Path, alias: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(real, alias).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(alias)
+                .arg(real)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "mklink /J: {made:?}");
+        }
+    }
+
+    /// A directory that is not made yet is judged as it will resolve once it is: by its nearest
+    /// existing ancestor, with links followed. The verdict on a spool named through another name
+    /// of a directory it must keep apart from is the same before the broker makes it and after.
+    #[test]
+    fn a_directory_still_to_be_made_overlaps_as_it_will_once_made() {
+        use DirOverlap::*;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let real = d.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = d.join("alias");
+        alias_of(&real, &alias);
+        // The spool named through the alias, the kept directory by its own name; and the reverse.
+        for (spool, kept) in [
+            (alias.join("spool"), real.clone()),
+            (alias.join("deep").join("spool"), real.clone()),
+            (real.join("spool-2"), alias.clone()),
+        ] {
+            assert!(!spool.exists());
+            let before = dir_overlap(&spool, &kept);
+            assert_eq!(before, Some(Inside), "{}", spool.display());
+            assert_eq!(dir_overlap(&kept, &spool), Some(Contains));
+            std::fs::create_dir_all(&spool).unwrap();
+            assert_eq!(dir_overlap(&spool, &kept), before, "once it exists");
+        }
+        assert_eq!(dir_overlap(&alias, &real), Some(Same));
+        // Apart stays apart, made or not; a name is still not a prefix.
+        let apart = d.join("apart").join("spool");
+        assert_eq!(dir_overlap(&apart, &real), None);
+        assert_eq!(dir_overlap(&apart, &alias), None);
+        assert_eq!(dir_overlap(&d.join("real-2").join("spool"), &alias), None);
+        std::fs::create_dir_all(&apart).unwrap();
+        assert_eq!(dir_overlap(&apart, &alias), None);
+        // Two that overlap by name although they resolve apart (a link inside the first leads
+        // out of it): the closer answer counts, as it always did.
+        let out = d.join("apart").join("out");
+        alias_of(&real, &out);
+        assert_eq!(dir_overlap(&d.join("apart"), &out), Some(Contains));
+        assert_eq!(dir_overlap(&out, &d.join("apart")), Some(Inside));
+    }
+
+    /// Windows: one directory, however it is spelled: in another case, with the `\\?\` prefix,
+    /// and by its short 8.3 name where the volume keeps such names. All of them before the
+    /// directory below it exists, too.
+    #[cfg(windows)]
+    #[test]
+    fn windows_spellings_of_one_directory_are_one_directory() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        use DirOverlap::*;
+        let dir = tempfile::tempdir().unwrap();
+        let long = dir.path().join("A Long Directory Name");
+        std::fs::create_dir_all(&long).unwrap();
+        let upper = PathBuf::from(long.to_string_lossy().to_uppercase());
+        let verbatim = std::fs::canonicalize(&long).unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+        for other in [&upper, &verbatim] {
+            assert_eq!(dir_overlap(other, &long), Some(Same));
+            assert_eq!(dir_overlap(&other.join("spool"), &long), Some(Inside));
+            assert_eq!(
+                dir_overlap(&long, &other.join("x").join("spool")),
+                Some(Contains)
+            );
+        }
+        // The short name, where there is one (a volume may keep none).
+        let wide: Vec<u16> = long.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: a NUL-terminated path and a buffer of the length given.
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n as usize]));
+        if n == 0 || short == long {
+            eprintln!(
+                "no short name for {}: that spelling is not checked",
+                long.display()
+            );
+            return;
+        }
+        assert_ne!(path_names(&short), path_names(&long));
+        let spool = short.join("spool");
+        assert_eq!(
+            dir_overlap(&spool, &long),
+            Some(Inside),
+            "{}",
+            spool.display()
+        );
+        std::fs::create_dir_all(&spool).unwrap();
+        assert_eq!(dir_overlap(&spool, &long), Some(Inside));
+        assert_eq!(dir_overlap(&short, &long), Some(Same));
     }
 
     #[test]

@@ -1113,7 +1113,9 @@ no second one):
   and what to do) when it is, contains or lies inside the miner's own directory (`~/.zkminer`),
   `[retention] dir`, `[retention] segment_dir` or a temporary directory (`/tmp`, `/var/tmp`,
   `/dev/shm`, `%TEMP%`), or is or contains the directory of the miner's configuration file or
-  key file.
+  key file. Each directory is judged by its name and by what it resolves to (links followed as
+  far as it exists; on Windows whatever its case, `\\?\` prefix or short name), so a spool that
+  is still to be made gets the verdict it will have once it exists.
 - **Cached RPC answers are per requester.** Answers to pinned queries are cached by the job's
   requester (its trust domain), so one requester's builder cannot tell, from how fast an answer
   comes back, whether another requester asked the same query.
