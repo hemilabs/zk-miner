@@ -62,27 +62,46 @@ pub fn secrets_of(config: &ZkMinerConfig, config_path: Option<&Path>) -> Secrets
 /// its role may not read; `Err` names each failed check (or why the test could not run). Blocking
 /// (each probe runs for up to a minute): call it from a thread of its own.
 pub fn self_test(probe: &Path, secrets: &Secrets) -> Result<Passed, String> {
+    self_test_excusing(probe, secrets, |_| false).map(|(passed, _)| passed)
+}
+
+/// [`self_test`], with the failed checks `excused` picks taken as passed and returned beside
+/// (`zkminer doctor`: a broker file `run` would lock down before its own self-test).
+pub fn self_test_excusing(
+    probe: &Path,
+    secrets: &Secrets,
+    excused: impl Fn(&zkminer_witness_winsandbox::Check) -> bool,
+) -> Result<(Passed, Vec<String>), String> {
     let reports = zkminer_witness_winsandbox::self_test(probe, secrets)
         .map_err(|e| format!("the sandbox self-test could not run: {e}"))?;
+    let excused_checks: Vec<String> = reports
+        .iter()
+        .flat_map(|r| r.failures().into_iter().filter(|c| excused(c)))
+        .map(|c| c.observed.clone())
+        .collect();
     let failures: Vec<String> = reports
         .iter()
         .flat_map(|r| {
             r.failures()
                 .into_iter()
+                .filter(|c| !excused(c))
                 .map(move |c| format!("{:?} {}: {}", r.role, c.name, c.observed))
         })
         .collect();
-    if reports.is_empty() || reports.iter().any(|r| !r.passed()) || !failures.is_empty() {
+    if reports.is_empty() || reports.iter().any(|r| r.checks.is_empty()) || !failures.is_empty() {
         return Err(if failures.is_empty() {
             "the sandbox self-test reported nothing".into()
         } else {
             failures.join("; ")
         });
     }
-    Ok(Passed {
-        roles: reports.len(),
-        checks: reports.iter().map(|r| r.checks.len()).sum(),
-    })
+    Ok((
+        Passed {
+            roles: reports.len(),
+            checks: reports.iter().map(|r| r.checks.len()).sum(),
+        },
+        excused_checks,
+    ))
 }
 
 /// The SP1 execute worker's check: `binary` starts inside the execute worker's sandbox (its

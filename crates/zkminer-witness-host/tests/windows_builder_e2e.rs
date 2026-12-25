@@ -375,6 +375,39 @@ fn the_sandbox_self_test_passes_with_the_probe() {
     assert!(passed.checks >= 3 * 10, "{passed:?}");
 }
 
+/// A broker file every AppContainer may read (as one under `C:\\Program Files` inherits) fails the
+/// self-test; `zkminer doctor`, knowing `run` locks such a file down first, may excuse it, and is
+/// told which file it excused.
+#[test]
+fn a_readable_broker_file_fails_unless_excused() {
+    let probe = binary(zkminer_witness_host::paths::PROBE_BINARY);
+    let dir = tempfile::tempdir().unwrap();
+    let granted = std::process::Command::new("icacls")
+        .arg(dir.path())
+        .args(["/grant", "*S-1-15-2-1:(OI)(CI)(R)"])
+        .output()
+        .unwrap();
+    assert!(granted.status.success(), "{granted:?}");
+    let broker = dir.path().join("broker.toml");
+    std::fs::write(&broker, b"").unwrap();
+    let secrets = zkminer_witness_host::sandbox_check::Secrets {
+        miner: Vec::new(),
+        broker: vec![broker.clone()],
+    };
+    let e = zkminer_witness_host::sandbox_check::self_test(&probe, &secrets).unwrap_err();
+    assert!(e.contains("broker.toml"), "{e}");
+    let (_, excused) =
+        zkminer_witness_host::sandbox_check::self_test_excusing(&probe, &secrets, |c| {
+            c.name == "secret_unreadable"
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The runner's and the execute worker's sandboxes read it; the broker's is not asked.
+    assert_eq!(excused.len(), 2, "{excused:?}");
+    assert!(excused
+        .iter()
+        .all(|o| o.starts_with(&format!("{}: ", broker.display()))));
+}
+
 /// Public mode against Hemi testnet: the broker in its AppContainer reads the finalized block over
 /// a TLS connection on a socket the miner's connector made, and the runner in its AppContainer
 /// writes that block's `number ‖ hash`.

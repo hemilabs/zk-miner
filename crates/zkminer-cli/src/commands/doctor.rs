@@ -1731,14 +1731,44 @@ fn witness_sandbox_verdict(config: &ZkMinerConfig) -> (Level, String) {
         }
         Err(e) => return (absent, format!("locating the probe: {e}")),
     };
-    match sandbox_check::self_test(&probe, &sandbox_check::secrets_of(config, None)) {
-        Ok(p) => (
-            Level::Pass,
+    let secrets = sandbox_check::secrets_of(config, None);
+    // With Low-integrity workers `zkminer run` gives the broker's files an access list of their own
+    // before its self-test (`windows_sandbox::protect_broker_files`), which no other sandbox can
+    // read: one that a sandbox reads now is not a reason to fail here.
+    let run_locks = zkminer_prover::windows_sandbox::low_il_workers();
+    let broker_file = |c: &zkminer_witness_winsandbox::Check| {
+        run_locks
+            && c.name == "secret_unreadable"
+            && secrets
+                .broker
+                .iter()
+                .any(|f| c.observed.starts_with(&format!("{}: ", f.display())))
+    };
+    match sandbox_check::self_test_excusing(&probe, &secrets, broker_file) {
+        Ok((p, locked_by_run)) => (
+            if locked_by_run.is_empty() {
+                Level::Pass
+            } else {
+                Level::Warn
+            },
             format!(
                 "AppContainer self-test passed ({} checks in {} roles: no network, no user file nor \
-                 secret of the miner's, no child process, the memory cap){}",
+                 secret of the miner's, no child process, the memory cap){}{}",
                 p.checks,
                 p.roles,
+                if locked_by_run.is_empty() {
+                    String::new()
+                } else {
+                    let files: Vec<&str> = locked_by_run
+                        .iter()
+                        .filter_map(|o| o.split_once(": ").map(|x| x.0))
+                        .collect();
+                    format!(
+                        "; a sandbox can read {} now, and zkminer run will lock it down (it gives \
+                         the broker's files an access list of their own before it serves)",
+                        files.join(", ")
+                    )
+                },
                 if enabled { "" } else { "; [witness] enabled is off" }
             ),
         ),
