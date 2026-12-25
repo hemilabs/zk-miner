@@ -727,6 +727,16 @@ pub struct ProverConfig {
     /// locked. Never under the deployment's per-job minimum, so a small stake still holds one job.
     #[serde(default = "default_max_locked_stake_fraction")]
     pub max_locked_stake_fraction: f64,
+    /// The most of the total stake that this miner's own release penalties may come to in any 24
+    /// hours, from 0 up to 1 (default 0.1: a tenth). Every penalised release counts (a proof that
+    /// failed after the claim, a lack of GPU or host memory, a stage after the proof, a crash loop,
+    /// a stop that releases); at the budget no new job is claimed until the penalties of the last
+    /// 24 hours fall under it again, or until `zkminer resume-claims`. Locks already held are still
+    /// proven, fulfilled or released. A requester can make proofs fail after the claim, each such
+    /// release costing up to 2.5% of the stake at the default collateral caps; this bounds what that
+    /// costs in a day. `0` stops claiming at the first penalised release; `1` sets no bound.
+    #[serde(default = "default_daily_penalty_budget_fraction")]
+    pub daily_penalty_budget_fraction: f64,
     /// Decline jobs whose program the ProgramRegistry marks other than Active (Deprecated or
     /// Revoked: its author pulled it). Default false: such jobs are proven, with a WARN, since the
     /// registry's status numbering is not in its ABI and a wrong reading would refuse Active
@@ -767,6 +777,10 @@ pub struct ProverConfig {
 
 fn default_max_locked_stake_fraction() -> f64 {
     0.5
+}
+
+fn default_daily_penalty_budget_fraction() -> f64 {
+    0.1
 }
 
 fn default_status_line_secs() -> u64 {
@@ -882,6 +896,7 @@ impl Default for ProverConfig {
             skip_benchmark_gate: default_skip_benchmark_gate(),
             sp1_metal: None,
             max_locked_stake_fraction: default_max_locked_stake_fraction(),
+            daily_penalty_budget_fraction: default_daily_penalty_budget_fraction(),
             refuse_nonactive_programs: false,
             status_line_secs: default_status_line_secs(),
             devices: Vec::new(),
@@ -1055,6 +1070,7 @@ const PROVER_KEYS: &[&str] = &[
     "skip_benchmark_gate",
     "sp1_metal",
     "max_locked_stake_fraction",
+    "daily_penalty_budget_fraction",
     "refuse_nonactive_programs",
     "status_line_secs",
     "devices",
@@ -2032,6 +2048,14 @@ impl ZkMinerConfig {
                  share of the stake every lock held at once may come to; omit it for the default 0.5"
             );
         }
+        let b = self.prover.daily_penalty_budget_fraction;
+        if !(b.is_finite() && (0.0..=1.0).contains(&b)) {
+            anyhow::bail!(
+                "prover.daily_penalty_budget_fraction must be from 0 to 1 (got {b}): the share of the \
+                 stake this miner's release penalties may come to in 24 hours before it stops \
+                 claiming; omit it for the default 0.1"
+            );
+        }
         self.prover.pq.validate()?;
         // At least 1: under it the deadline check shrinks the estimate and claims jobs that cannot
         // finish. Finite and bounded: it multiplies a duration (`Duration::from_secs_f64` panics on a
@@ -2791,6 +2815,30 @@ mod validation_tests {
             &|c| c.prover.pq.pq_gas_headroom = Some(1.0),
             "pq_"
         ));
+    }
+
+    /// The share of the stake a day's release penalties may come to: a tenth unless set, and only
+    /// from 0 up to 1.
+    #[test]
+    fn daily_penalty_budget_fraction_defaults_to_a_tenth_and_is_held_to_its_range() {
+        let default = |c: ZkMinerConfig| c.prover.daily_penalty_budget_fraction;
+        assert_eq!(default(ZkMinerConfig::default()), 0.1);
+        assert_eq!(default(parse("[prover]\n").unwrap()), 0.1);
+        let c = parse("[prover]\ndaily_penalty_budget_fraction = 0.05\n").unwrap();
+        assert_eq!(c.prover.daily_penalty_budget_fraction, 0.05);
+        let refused = |f: f64| {
+            let mut c = ZkMinerConfig::default();
+            c.prover.daily_penalty_budget_fraction = f;
+            c.validate_for_chain()
+                .err()
+                .is_some_and(|e| e.to_string().contains("daily_penalty_budget_fraction"))
+        };
+        for f in [-0.1, 1.01, f64::NAN, f64::INFINITY] {
+            assert!(refused(f), "{f}");
+        }
+        for f in [0.0, 0.1, 1.0] {
+            assert!(!refused(f), "{f}");
+        }
     }
 
     /// The share of the stake every held lock may come to together: half unless set, and only from

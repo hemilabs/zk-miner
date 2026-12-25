@@ -3935,6 +3935,11 @@ fn note_claim_retry_after(
 /// failures over fresh programs and addresses, or our own hardware failing) page and hold new claims
 /// for programs not already PROVEN by a successful fulfil in this process (and not marked since) — so
 /// the hold cannot be used to stop honest, established work.
+///
+/// The marks, the failures behind them and the hold's recent failures are kept in the slash latch's
+/// record (`slash_latch::BreakerRecord`), so a restart does not clear them; "proven" is not (a
+/// restart proves programs again). What the breaker does not bound — a program bought "proven" with
+/// one honest job, releases with no mark — the daily penalty budget does (`slash_latch`).
 const DIVERGENCE_WINDOW: Duration = Duration::from_secs(3600);
 const DIVERGENCE_HOLD_COUNT: usize = 3;
 const DIVERGENCE_MARK_MAX: Duration = Duration::from_secs(24 * 3600);
@@ -4043,9 +4048,181 @@ fn note_post_claim_divergence_for(
             "PAGE: {distinct} programs failed after a clean measurement within {}h — claiming only \
              programs already proven in this session (hostile guests, or our own GPUs failing). \
              This lifts by itself once fewer than {DIVERGENCE_HOLD_COUNT} programs have failed in \
-             the last {}h; a restart also clears it",
+             the last {}h (a restart keeps it)",
             DIVERGENCE_WINDOW.as_secs() / 3600,
             DIVERGENCE_WINDOW.as_secs() / 3600,
+        );
+    }
+    let record = divergence_record(st, std::time::Instant::now(), unix_now_secs());
+    drop(g);
+    slash_latch::save_breaker(record);
+}
+
+/// Unix seconds now (0 before 1970).
+fn unix_now_secs() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+/// The backend name `name` as the breaker keys it, if it is one.
+fn breaker_backend(name: &str) -> Option<&'static str> {
+    ["risc0", "sp1", "openvm"].into_iter().find(|b| *b == name)
+}
+
+/// The breaker's state as kept across restarts, at `now` (`now_unix` on the wall clock): marks still
+/// in force, failures still inside their windows, the newest [`slash_latch::BREAKER_KEPT`] of each.
+fn divergence_record(
+    st: &DivergenceState,
+    now: std::time::Instant,
+    now_unix: u64,
+) -> slash_latch::BreakerRecord {
+    use slash_latch::{BreakerRecord, Failure, ProgramMark, SubmitterMark, BREAKER_KEPT};
+    let ahead =
+        |t: std::time::Instant| now_unix.saturating_add(t.saturating_duration_since(now).as_secs());
+    let ago =
+        |t: std::time::Instant| now_unix.saturating_sub(now.saturating_duration_since(t).as_secs());
+    let newest = |mut v: Vec<(u64, usize)>| {
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.truncate(BREAKER_KEPT);
+        v
+    };
+    let programs: Vec<_> = st.programs.iter().filter(|(_, e)| e.1 > now).collect();
+    let keep = newest(
+        programs
+            .iter()
+            .enumerate()
+            .map(|(i, (_, e))| (ahead(e.1), i))
+            .collect(),
+    );
+    let programs = keep
+        .into_iter()
+        .map(|(until, i)| {
+            let ((program, backend), (strikes, _)) = programs[i];
+            ProgramMark {
+                program: *program,
+                backend: backend.to_string(),
+                strikes: *strikes,
+                until,
+            }
+        })
+        .collect();
+    let submitters: Vec<_> = st.submitters.iter().filter(|(_, e)| e.1 > now).collect();
+    let keep = newest(
+        submitters
+            .iter()
+            .enumerate()
+            .map(|(i, (_, e))| (ahead(e.1), i))
+            .collect(),
+    );
+    let submitters = keep
+        .into_iter()
+        .map(|(until, i)| {
+            let (submitter, (strikes, _)) = submitters[i];
+            SubmitterMark {
+                submitter: *submitter,
+                strikes: *strikes,
+                until,
+            }
+        })
+        .collect();
+    let mut failers: Vec<Failure> = st
+        .failers
+        .iter()
+        .flat_map(|((program, backend), list)| {
+            list.iter()
+                .filter(|(t, _)| now.saturating_duration_since(*t) < DIVERGENCE_MARK_MAX)
+                .map(move |(t, a)| Failure {
+                    program: *program,
+                    backend: backend.to_string(),
+                    submitter: *a,
+                    at: ago(*t),
+                })
+        })
+        .collect();
+    failers.sort_unstable_by(|a, b| b.at.cmp(&a.at));
+    failers.truncate(BREAKER_KEPT);
+    let mut recent: Vec<Failure> = st
+        .recent
+        .iter()
+        .filter(|(t, _)| now.saturating_duration_since(*t) < DIVERGENCE_WINDOW)
+        .map(|(t, p)| Failure {
+            program: *p,
+            backend: String::new(),
+            submitter: alloy::primitives::Address::ZERO,
+            at: ago(*t),
+        })
+        .collect();
+    recent.sort_unstable_by(|a, b| b.at.cmp(&a.at));
+    recent.truncate(BREAKER_KEPT);
+    BreakerRecord {
+        programs,
+        submitters,
+        failers,
+        recent,
+        unknown: Default::default(),
+    }
+}
+
+/// The breaker's state from its kept `record`, at `now` (`now_unix` on the wall clock). A mark is
+/// never longer than [`DIVERGENCE_MARK_MAX`] from now, whatever the wall clock did; a failure stamped
+/// ahead of the clock counts as now.
+fn divergence_from_record(
+    record: &slash_latch::BreakerRecord,
+    now: std::time::Instant,
+    now_unix: u64,
+) -> DivergenceState {
+    let until = |u: u64| {
+        u.checked_sub(now_unix)
+            .filter(|left| *left > 0)
+            .map(|left| now + Duration::from_secs(left).min(DIVERGENCE_MARK_MAX))
+    };
+    let at = |a: u64| now.checked_sub(Duration::from_secs(now_unix.saturating_sub(a)));
+    let mut st = DivergenceState::default();
+    for m in &record.programs {
+        if let (Some(b), Some(t)) = (breaker_backend(&m.backend), until(m.until)) {
+            st.programs.insert((m.program, b), (m.strikes, t));
+        }
+    }
+    for m in &record.submitters {
+        if let Some(t) = until(m.until) {
+            st.submitters.insert(m.submitter, (m.strikes, t));
+        }
+    }
+    let mut failers = record.failers.clone();
+    failers.sort_unstable_by_key(|f| f.at);
+    for f in &failers {
+        if let (Some(b), Some(t)) = (breaker_backend(&f.backend), at(f.at)) {
+            if now.saturating_duration_since(t) < DIVERGENCE_MARK_MAX {
+                st.failers
+                    .entry((f.program, b))
+                    .or_default()
+                    .push((t, f.submitter));
+            }
+        }
+    }
+    let mut recent = record.recent.clone();
+    recent.sort_unstable_by_key(|f| f.at);
+    for f in &recent {
+        if let Some(t) = at(f.at) {
+            if now.saturating_duration_since(t) < DIVERGENCE_WINDOW {
+                st.recent.push_back((t, f.program));
+            }
+        }
+    }
+    st
+}
+
+/// Take up the breaker's kept marks at the start of a run (after `slash_latch::init`).
+fn restore_divergence() {
+    let Some(record) = slash_latch::breaker_record() else {
+        return;
+    };
+    let st = divergence_from_record(&record, std::time::Instant::now(), unix_now_secs());
+    let (programs, submitters) = (st.programs.len(), st.submitters.len());
+    *DIVERGENCE.lock().unwrap_or_else(|p| p.into_inner()) = Some(st);
+    if programs + submitters > 0 {
+        tracing::warn!(
+            "post-claim failures of earlier runs still hold {programs} program(s) and \
+             {submitters} submitter(s) (each until its mark expires)"
         );
     }
 }
@@ -4477,9 +4654,15 @@ fn lock_end(
         Some(MinerJobStatus::EndedPastDeadline)
     } else if held {
         // A release of ours that this process sent noted its penalty before the send; one it did
-        // not (an earlier run's) is not known here.
+        // not (an earlier run's) is not known here. One this process sent counts toward the daily
+        // penalty budget (once: one already counted is not counted again); a lock gone with no
+        // release of ours sent may be another party's grace release, which costs nothing.
+        let noted = slash_latch::noted_release_penalty(job_id);
+        if noted.is_some() {
+            slash_latch::note_release_found(job_id, noted);
+        }
         Some(MinerJobStatus::Released {
-            penalty: slash_latch::noted_release_penalty(job_id).unwrap_or(0),
+            penalty: noted.unwrap_or(0),
         })
     } else {
         None
@@ -7145,6 +7328,7 @@ pub async fn run(
     zkminer_chain::rpc_path::listener::set_worker_pids(zkminer_prover::netwatch::worker_job_pids);
     let queue_horizon_secs = config.prover.queue_horizon_secs;
     collateral::set_stake_fraction(config.prover.max_locked_stake_fraction);
+    slash_latch::set_budget_fraction(config.prover.daily_penalty_budget_fraction);
     let client = match watch {
         Some(w) => {
             WATCH_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -7268,6 +7452,7 @@ pub async fn run(
     }
     // Before the first state read, which it watches; a watch-only run never writes it.
     slash_latch::init(client.chain_id, client.address, !watch_only());
+    restore_divergence();
 
     splash.status("Verifying the deployment contracts");
     // Before ANY transaction (handoff §13 tests 1-2): the configured stack must be the live
@@ -31333,6 +31518,55 @@ mod r2_sizing_tests {
             .get()
             .and_then(|m| m.lock().ok().and_then(|m| m.get(&jid).copied()));
         assert_eq!(k, None);
+    }
+
+    /// The breaker's marks, its failures and its hold come back after a restart (kept in the slash
+    /// latch's record): a restart no longer clears them. "Proven" does not come back.
+    #[test]
+    fn the_breakers_marks_and_hold_survive_a_restart() {
+        let now = std::time::Instant::now();
+        let now_unix = 1_700_000_000;
+        let mut st = DivergenceState::default();
+        let a = alloy::primitives::Address::repeat_byte(0xa1);
+        let p = |n: u8| B256::repeat_byte(n);
+        st.submitters
+            .insert(a, (3, now + Duration::from_secs(4 * 3600)));
+        st.submitters.insert(
+            alloy::primitives::Address::repeat_byte(0xa2),
+            (1, now.checked_sub(Duration::from_secs(1)).unwrap_or(now)),
+        );
+        st.programs
+            .insert((p(1), "sp1"), (1, now + Duration::from_secs(3600)));
+        for n in 1..=3 {
+            st.recent.push_back((now, p(n)));
+        }
+        st.failers.entry((p(1), "sp1")).or_default().push((now, a));
+        st.proven.insert((p(9), "risc0"));
+        let rec = divergence_record(&st, now, now_unix);
+        assert_eq!(rec.submitters.len(), 1, "an expired mark is not kept");
+        assert_eq!(rec.submitters[0].until, now_unix + 4 * 3600);
+        // Read back after a restart a few seconds later.
+        let later = now + Duration::from_secs(5);
+        let mut back = divergence_from_record(&rec, later, now_unix + 5);
+        assert_eq!(back.submitters[&a].0, 3);
+        assert!(back.programs.contains_key(&(p(1), "sp1")));
+        assert_eq!(back.failers[&(p(1), "sp1")].len(), 1);
+        assert_eq!(
+            back.distinct_recent(),
+            3,
+            "the hold holds across the restart"
+        );
+        assert!(back.proven.is_empty());
+        // A mark stamped far ahead (the clock was wrong) holds at most the longest mark.
+        let mut far = rec.clone();
+        far.submitters[0].until = now_unix + 365 * 24 * 3600;
+        let back = divergence_from_record(&far, later, now_unix + 5);
+        assert!(back.submitters[&a].1 <= later + DIVERGENCE_MARK_MAX);
+        // Every failure persists the state.
+        let src = include_str!("run.rs");
+        let f = &src[src.find("\nfn note_post_claim_divergence_for(").unwrap()..];
+        assert!(f[..f.find("\n}\n").unwrap()].contains("slash_latch::save_breaker(record);"));
+        assert!(src.contains("slash_latch::init(client.chain_id, client.address, !watch_only());\n    restore_divergence();"));
     }
 
     #[test]

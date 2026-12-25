@@ -826,7 +826,11 @@ async fn chain_checks(report: &mut Report, config: &ZkMinerConfig) {
         Err(e) => report.say(Level::Warn, "stake", format!("unreadable: {}", redact(&e))),
     }
     // The slash latch: tripped, `run` takes no new work until `zkminer resume-claims`.
-    let (latched, lines) = super::run::slash_latch::describe(client.chain_id, client.address);
+    let (latched, lines) = super::run::slash_latch::describe(
+        client.chain_id,
+        client.address,
+        config.prover.daily_penalty_budget_fraction,
+    );
     let slashed = client
         .get_prover_stats(client.address)
         .await

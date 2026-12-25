@@ -1613,6 +1613,20 @@ no second one):
   slash of is lost with the file. None of this prevents the slash. Size the stake to
   what you accept losing, and run on a DDoS-protected link where you can. These bounds hold against
   an honest chain endpoint only (next).
+- **Requester-forced releases are bounded per day, not per job.** A requester can post jobs that
+  measure clean and fail after the claim (a guest that needs more memory while proving than while
+  measured, among others), each costing the release penalty (5% of a lock the requester may size to
+  half the stake: 2.5% of the stake). The post-claim failure breaker holds the submitter and, after
+  two submitters, the program, but submitters and programs cost little, and releases caused by too
+  little GPU or host memory or a stage after the proof are not attributed to anyone. So every
+  penalised release counts toward a persisted daily penalty budget
+  (`~/.zkminer/slash_latch.json`): at `[prover] daily_penalty_budget_fraction` of the stake over
+  any 24 hours, new claims stop (`PAGE: PENALTY-BUDGET`) until the penalties age out or the operator
+  runs `zkminer resume-claims`; held locks are still driven, and the first penalised release of a
+  day is paged. The default, a tenth of the stake per day, is a USER DECISION: it lets about four
+  releases at the largest lock through per day and stops a day of forced releases (which, without
+  it, could take most of the stake) at that; an honest bad day (a failing card) stops claiming too.
+  A lower share stops sooner, a share of 1 turns the bound off.
 - **The chain endpoint is trusted for everything it says.** The miner reads each job's terms (its
   price, collateral rate, deadline and program), its own stake and locks, every receipt, and what
   the slash latch watches (`jobsSlashed`, the stake, the staking contract's events) from the one

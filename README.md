@@ -795,6 +795,7 @@ key_env_var = "ZKMINER_PRIVATE_KEY"
 [prover]
 max_concurrent_proofs = 0           # 0 = one proof per detected GPU
 max_locked_stake_fraction = 0.5     # every held lock together: at most this share of the stake
+# daily_penalty_budget_fraction = 0.1  # release penalties of any 24 h: at most this share of the stake, then no new claims
 # refuse_nonactive_programs = true  # decline jobs of programs the registry marks Deprecated/Revoked
 # status_line_secs = 60             # headless: one INFO status line this often (0 = off)
 # devices = ["gpu0"]                # only these devices; exclude_devices, backends: see "Choosing devices"
@@ -1131,7 +1132,7 @@ zkminer run                   # interactive TUI
 zkminer -v run --headless     # headless; -v shows per-job claim/skip reasoning
 zkminer run --watch-only      # watch the market; claim, sign and send nothing
 zkminer stop                  # stop the running miner (drain); --keep-locks, --abandon, --force-exit, --wait
-zkminer resume-claims         # allow new claims again after the slash latch stopped them
+zkminer resume-claims         # allow new claims again after the slash latch or the daily penalty budget stopped them
 zkminer unstake 100           # request 100 HEMI back (or --all for all free stake, --cancel to undo)
 zkminer withdraw              # 7 days after an unstake: withdraw it, and any payouts the router holds
 ```
@@ -2001,6 +2002,20 @@ Worth knowing:
   slash was looked into: when you move a miner to another home, copy `slash_latch.json` with the
   key. `PAGE: LATCH-MARK-MOVED` says the block the latch last read was far ahead of what the
   endpoint now serves (a reset test chain, a fork, a wrong answer): check `[chain] rpc_url`.
+- **The daily penalty budget.** A release is not a slash, so the latch lets it through; but a
+  requester whose jobs measure clean and fail after the claim can force one release after another,
+  each costing 5% of a lock of up to half the stake. The same record counts every penalised release
+  of this miner (whatever its cause: a proof that failed, too little GPU or host memory, a stage
+  after the proof, a crash loop, a stop that releases) over the last 24 hours. The first one of a
+  day is paged (`PAGE: RELEASE-PENALTY`). When they come to `[prover] daily_penalty_budget_fraction`
+  of the stake (default `0.1`, a tenth; `0` stops at the first, `1` sets no bound), `PAGE:
+  PENALTY-BUDGET` says so and new claims wait, across restarts, until the penalties of the last 24
+  hours fall under it again or `zkminer resume-claims` (which then counts from that moment). Locks
+  already held are still proven, fulfilled or released. A release whose penalty could not be read
+  counts as 2.5% of the stake. `zkminer status` and `zkminer doctor` show the day's count. The
+  post-claim failure holds (a submitter whose job failed after the claim, a program that failed for
+  two submitters, the hour's hold after three programs failed) are kept in the same file, so a
+  restart no longer clears them.
 - **Drain before an upgrade that changes the `sys_rand` rule.** risc0 guests' randomness is a
   public function of the program and input (`crates/zkminer-prover-protocol/src/sys_rand.rs`), so
   a measurement and the proof after it agree on any host, and no key needs keeping (an old

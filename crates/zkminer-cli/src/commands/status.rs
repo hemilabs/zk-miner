@@ -825,7 +825,11 @@ async fn chain_status(
         .get_prover_stats(client.address)
         .await
         .map_err(|e| read_error(&e, false));
-    let (latched, latch_lines) = super::run::slash_latch::describe(client.chain_id, client.address);
+    let (latched, latch_lines) = super::run::slash_latch::describe(
+        client.chain_id,
+        client.address,
+        config.prover.daily_penalty_budget_fraction,
+    );
     let block = client
         .get_block_number()
         .await

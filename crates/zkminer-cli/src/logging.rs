@@ -133,6 +133,9 @@ pub fn event_id(code: &str) -> u32 {
         "STAKE-REQUEST" => 142,
         // The slash latch's block mark was wrong (a reset chain, a fork, a wrong answer).
         "LATCH-MARK-MOVED" => 143,
+        // The daily penalty budget, and a second miner on the key.
+        "PENALTY-BUDGET" => 144,
+        "RELEASE-PENALTY" => 145,
         // Chain watch, workers and the host.
         "LOCK-AT-RISK" => 150,
         "WORKERS-RECYCLED" => 151,
