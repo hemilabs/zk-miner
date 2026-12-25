@@ -862,14 +862,21 @@ mod windows {
                 );
             }
             if found.low_label.is_some() {
-                steps.push(format!(
-                    "reset its label (`icacls \"{path}\" /setintegritylevel {}M`), then replace \
-                     {} from the release: a Low-integrity process may have changed {} while \
-                     the label was there",
-                    if dir { "(OI)(CI)" } else { "" },
-                    if dir { "the programs in it" } else { "it" },
-                    if dir { "them" } else { "it" },
-                ));
+                steps.push(if dir {
+                    format!(
+                        "reset its label (`icacls \"{path}\" /setintegritylevel (OI)(CI)M`), then \
+                         delete every file in it you did not install and unpack the release over it \
+                         (or into a new directory): a Low-integrity process may have changed or \
+                         added files while the label was there, and after the reset they are not \
+                         told apart from the release's"
+                    )
+                } else {
+                    format!(
+                        "delete it if you did not install it; otherwise reset its label (`icacls \
+                         \"{path}\" /setintegritylevel M`) and replace it from the release: a \
+                         Low-integrity process may have changed it while the label was there"
+                    )
+                });
             }
             if found.owner.is_some() {
                 steps.push(format!(
@@ -1079,38 +1086,58 @@ mod windows {
         answer
     }
 
-    /// The first library directly beside `program` (each `.dll` in its directory; for a directory,
-    /// in it), which it loads from there, that someone else or a Low-integrity process of this
-    /// account could change, held as the program is ([`Place::Target`] on its own descriptor): the
-    /// directory's rule keeps others from adding or removing one, not from writing one whose own
-    /// access list or label lets them. One that is a link is held to the whole rule.
+    /// The first entry directly beside `program` (in its directory; for a directory, in it) that
+    /// someone else or a Low-integrity process of this account could change, or that a Low process
+    /// may have put there: each library (`.dll`), which the program loads from there, held as the
+    /// program is ([`Place::Target`] on its own descriptor; a link among them to the whole rule),
+    /// and any other entry that carries a Low label (a `.local` folder, a manifest, what a Low
+    /// process made). The directory's own rule keeps others from adding or removing an entry, not
+    /// from writing one whose own access list or label lets them. A directory that cannot be listed
+    /// refuses: what it holds cannot be told.
     fn library_refusal(program: &Path, own: &str) -> Option<Refusal> {
         let dir = if std::fs::symlink_metadata(program).is_ok_and(|m| m.is_dir()) {
             program.to_path_buf()
         } else {
             program.parent()?.to_path_buf()
         };
-        let mut libraries: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .ok()?
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                return Some(Refusal {
+                    path: shown(&dir),
+                    found: Err(format!("what is in it could not be listed: {e}")),
+                })
+            }
+        };
+        let mut beside: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        beside.sort();
+        beside.into_iter().find_map(|entry| {
+            let library = entry
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+            if library && is_link(&entry) {
+                return refusal_with(&entry, |path, place| replacers_of(path, own, place));
+            }
+            let found = match replacers_of(&entry, own, Place::Target) {
+                Ok(found) if library => found,
+                // Not a library: only a Low label counts (its owner and access list are its own
+                // business, as the program's directory is checked).
+                Ok(found) => Replacers {
+                    low_label: found.low_label,
+                    ..Replacers::default()
+                },
+                Err(e) if library => {
+                    return Some(Refusal {
+                        path: shown(&entry),
+                        found: Err(e.to_string()),
+                    })
+                }
+                Err(_) => return None,
+            };
+            (!found.is_empty()).then(|| Refusal {
+                path: shown(&entry),
+                found: Ok(found),
             })
-            .collect();
-        libraries.sort();
-        libraries.into_iter().find_map(|library| {
-            if is_link(&library) {
-                return refusal_with(&library, |path, place| replacers_of(path, own, place));
-            }
-            match replacers_of(&library, own, Place::Target) {
-                Ok(found) if found.is_empty() => None,
-                found => Some(Refusal {
-                    path: shown(&library),
-                    found: found.map_err(|e| e.to_string()),
-                }),
-            }
         })
     }
 
@@ -1784,7 +1811,7 @@ mod tests {
             assert!(
                 text.contains(&format!(
                     "Reset its label (`icacls \"{dir}\" /setintegritylevel (OI)(CI)M`), then \
-                     replace the programs in it from the release"
+                     delete every file in it you did not install"
                 )),
                 "{text}"
             );
@@ -1796,10 +1823,11 @@ mod tests {
                 },
             );
             assert!(
-                text.contains(&format!(
-                    "icacls \"{}\" /setintegritylevel M`), then replace it",
-                    file.display()
-                )),
+                text.contains("Delete it if you did not install it")
+                    && text.contains(&format!(
+                        "icacls \"{}\" /setintegritylevel M`) and replace it",
+                        file.display()
+                    )),
                 "{text}"
             );
             let text = said(
@@ -2045,6 +2073,46 @@ mod tests {
             let low = make("low");
             icacls(&low, &["/setintegritylevel", "(OI)(CI)L"]);
             assert!(mend(&low.join("tool.exe"), 3) > 0);
+        }
+
+        /// On this host's file system: anything beside a program that carries a Low label (what a
+        /// Low process made there, not only a library) refuses the program before it starts, and
+        /// so does a directory whose contents cannot be listed.
+        #[test]
+        fn a_low_labelled_entry_or_an_unlistable_directory_beside_a_program_refuses_it() {
+            let base = Scratch::new("planted");
+            let bin = base.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let program = bin.join("worker.exe");
+            std::fs::write(&program, b"MZ").unwrap();
+            // Whatever stands above the temporary directory on this host is not this test's.
+            if start_refusal(&program).is_some() {
+                return;
+            }
+            let planted = bin.join("worker.exe.manifest");
+            std::fs::write(&planted, b"<assembly/>").unwrap();
+            icacls(&planted, &["/setintegritylevel", "L"]);
+            let again = bin.join("worker-again.exe");
+            std::fs::write(&again, b"MZ").unwrap();
+            let why = start_refusal(&again).unwrap();
+            assert!(
+                why.starts_with(&format!(
+                    "{} carries a Low integrity label",
+                    planted.display()
+                )) && why.contains("Delete it if you did not install it"),
+                "{why}"
+            );
+            std::fs::remove_file(&planted).unwrap();
+            // This account may not list the directory: what is beside the program cannot be told.
+            let own = crate::logon::own_user_sid().unwrap();
+            let hidden = base.path().join("hidden");
+            std::fs::create_dir(&hidden).unwrap();
+            std::fs::write(hidden.join("worker.exe"), b"MZ").unwrap();
+            icacls(&hidden, &["/deny", &format!("*{own}:(RD)")]);
+            let why = start_refusal(&hidden.join("worker.exe"));
+            icacls(&hidden, &["/remove:d", &format!("*{own}")]);
+            let why = why.unwrap();
+            assert!(why.contains("what is in it could not be listed"), "{why}");
         }
 
         /// Put a third party's reparse tag on the file `path` (`on`), or take it off, through a

@@ -6515,14 +6515,15 @@ pub async fn run(
                     Ok(false) => {}
                     Ok(true) => tracing::warn!(
                         "{} carried the Low label an earlier build of the miner put on it, now taken \
-                         off it and everything below it: replace the programs in it from the release, \
-                         since a Low-integrity process may have changed them",
+                         off it and everything below it: delete every file in it you did not install and \
+                         unpack the release over it, since a Low-integrity process may have changed or \
+                         added files while it was there",
                         dir.display()
                     ),
                     Err(e) => tracing::warn!(
                         "{} carries the Low label an earlier build of the miner put on it, and it \
                          could not be taken off ({e}): `icacls \"{}\" /setintegritylevel (OI)(CI)M`, \
-                         then replace the programs in it from the release",
+                         then delete every file in it you did not install and unpack the release over it",
                         dir.display(),
                         dir.display()
                     ),

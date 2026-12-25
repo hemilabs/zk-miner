@@ -1578,14 +1578,17 @@ Worth knowing:
   directory still carries exactly the label the miner put there, the miner takes it off (Medium
   again, for everything below it) and says so; one no setting names any more is found when a
   program below it is to be started, which is then refused with the `icacls ... /setintegritylevel
-  (OI)(CI)M` command that resets it. Either way replace the programs in it from the release. Low
-  workers can also end your other programs and read their command lines (pass no secret to a
-  program on its command line); the miner labels the terminal program around its console (and, as
-  a service, the service host) as it labels itself where it may, and one ended anyway stops the
-  miner as a closed window does. And they share your desktop: they can open windows that look like
-  any other and, per Windows' documentation, read the keyboard's state. Never type a key or a
-  password into a window that appears while the miner mines; a miner run as a service is not on
-  your desktop. It fails closed: a worker that cannot
+  (OI)(CI)M` command that resets it. Either way delete every file in it you did not install and
+  unpack the release over it (or into a new directory): files a Low-integrity process added while
+  the label was there get the Medium label with the rest and are not told apart (a file beside a
+  program that still carries a Low label is refused). Low workers can also end your other programs
+  and read their command lines (pass no secret to a program on its command line); the miner labels
+  the terminal program around its console (and, as a service, the service host) as it labels
+  itself where it may, and one ended anyway stops the miner as a closed window does. And they
+  share your desktop: they can open windows that look like any other and, per Windows'
+  documentation, read the keyboard's state. Never type a key or a password into a window that
+  appears while the miner mines; a miner run as a service is not on your desktop. It fails closed:
+  a worker that cannot
   start at Low is never started at Medium instead; its slot proves nothing, with `PAGE:
   LOW-IL-WORKER-FAILED` naming the worker binary and its last words (`PAGE: LOW-IL-WARMUP-FAILED`
   for one whose warm-up fails), and the miner tries it again at Low with back-off. A job whose
