@@ -569,13 +569,16 @@ pub struct ProverConfig {
     pub queue_horizon_secs: u64,
     /// Minimum acceptable profit rate in HEMI/day.
     /// A proof taking T hours must net at least (threshold × T/24) HEMI after electricity costs.
+    /// A finite number (`nan` and `inf` are refused when the miner starts); a negative one claims
+    /// whatever covers its costs.
     #[serde(default = "default_min_profit")]
     pub min_profit_threshold: f64,
     /// Multiplier for estimated proving time to set safety margin before deadline: at least 1 (no
     /// margin) and at most 100.
     #[serde(default = "default_deadline_safety")]
     pub deadline_safety_margin: f64,
-    /// Electricity cost in USD/kWh for cost modeling.
+    /// Electricity cost in USD/kWh for cost modeling. Zero or more, and finite: anything else
+    /// (`nan` and `inf` included) is refused when the miner starts.
     #[serde(default = "default_electricity_cost")]
     pub electricity_cost_kwh: f64,
     /// Base system power overhead in watts (motherboard, fans, drives, PSU losses) —
@@ -586,13 +589,15 @@ pub struct ProverConfig {
     /// until then: the production path passed this value into `CostParams` as the whole
     /// machine's draw, so a two-GPU box costed its electricity at 75 W against ~872 W
     /// measured at the wall. Raise it if your board/drives/PSU losses exceed ~75 W; do NOT
-    /// raise it to cover the GPUs.
+    /// raise it to cover the GPUs. Zero or more, and finite: anything else is refused when the
+    /// miner starts.
     #[serde(default = "default_system_watts")]
     pub system_power_watts: f64,
     /// Token price in USD for profitability calculation.
     #[serde(default = "default_token_price")]
     pub token_price_usd: f64,
-    /// Estimated gas cost in USD for claim + fulfill transactions.
+    /// Estimated gas cost in USD for claim + fulfill transactions. Zero or more, and finite:
+    /// anything else is refused when the miner starts.
     #[serde(default = "default_gas_cost")]
     pub gas_cost_usd: f64,
     /// Maximum time (seconds) for a single proof. Worker is killed after this.
@@ -1700,6 +1705,36 @@ impl ZkMinerConfig {
                  estimated time is multiplied by against its deadline; omit it for the default 1.5"
             );
         }
+        // What the profit check is made of. TOML reads `nan` and `inf` as floats, and a cost or a
+        // threshold that is not a number makes every comparison with it false: the check then
+        // passed every job whose reward covered its on-chain cost, whatever power it burned. A
+        // negative cost would count as income. (A negative threshold is a choice: claim whatever
+        // covers its costs.)
+        for (key, value, is_cost) in [
+            (
+                "min_profit_threshold",
+                self.prover.min_profit_threshold,
+                false,
+            ),
+            (
+                "electricity_cost_kwh",
+                self.prover.electricity_cost_kwh,
+                true,
+            ),
+            ("system_power_watts", self.prover.system_power_watts, true),
+            ("gas_cost_usd", self.prover.gas_cost_usd, true),
+        ] {
+            if !value.is_finite() {
+                anyhow::bail!(
+                    "prover.{key} must be a finite number (got {value}): the miner cannot weigh a                      job's profit with it. Set a number, or omit the key for the default"
+                );
+            }
+            if is_cost && value < 0.0 {
+                anyhow::bail!(
+                    "prover.{key} must not be negative (got {value}): a negative cost would count                      as income when a job's profit is weighed. Set 0 or more, or omit the key for                      the default"
+                );
+            }
+        }
         if self.contracts.hemi_prove.is_empty() {
             anyhow::bail!(
                 "[contracts] hemi_prove is not set in {}: run `zkminer init`, or set it there",
@@ -2226,6 +2261,46 @@ mod validation_tests {
         c.prover.token_price_usd = f64::NAN;
         let err = c.validate_for_chain().unwrap_err().to_string();
         assert!(err.contains("token_price_usd"), "{err}");
+    }
+
+    /// TOML reads `nan`, `inf` and negative numbers as floats. A cost or a threshold that is not
+    /// a number makes every profit comparison false (which claimed every job), so each of the
+    /// four is refused unless finite, and a cost unless zero or more.
+    #[test]
+    fn cost_settings_must_be_finite_and_costs_not_negative() {
+        let with = |key: &str, value: &str| {
+            let mut c = ZkMinerConfig::default();
+            c.contracts.hemi_prove = "0x00000000000000000000000000000000000000CC".into();
+            c.contracts.hemi_token = "0x00000000000000000000000000000000000000AA".into();
+            c.prover = parse(&format!("[prover]\n{key} = {value}\n"))
+                .unwrap()
+                .prover;
+            c.validate_for_chain()
+        };
+        let costs = ["electricity_cost_kwh", "system_power_watts", "gas_cost_usd"];
+        for key in costs.into_iter().chain(["min_profit_threshold"]) {
+            for value in ["nan", "-nan", "inf", "-inf"] {
+                let err = with(key, value)
+                    .expect_err(&format!("{key} = {value}"))
+                    .to_string();
+                assert!(
+                    err.contains(&format!("prover.{key}")) && err.contains("finite number"),
+                    "{key} = {value}: {err}"
+                );
+            }
+            for value in ["0.0", "0", "12.5"] {
+                assert!(with(key, value).is_ok(), "{key} = {value}");
+            }
+        }
+        for key in costs {
+            let err = with(key, "-0.01").expect_err(key).to_string();
+            assert!(
+                err.contains(&format!("prover.{key}")) && err.contains("negative"),
+                "{err}"
+            );
+        }
+        // A negative threshold is a choice (claim whatever covers its on-chain cost).
+        assert!(with("min_profit_threshold", "-5.0").is_ok());
     }
 
     #[test]

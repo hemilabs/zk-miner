@@ -1950,8 +1950,19 @@ const PARAMETER_ROWS: usize = 9;
 const PROVING_TIMEOUT_STEP_SECS: u64 = 600;
 const PROVING_TIMEOUT_RANGE_SECS: (u64, u64) = (600, 14_400);
 
+/// `value`, or `default` when it is not a number. `f64::clamp` keeps a NaN, so a step from one
+/// would stay one, and a NaN cost or threshold makes every profit comparison false.
+fn number_or(value: f64, default: f64) -> f64 {
+    if value.is_nan() {
+        default
+    } else {
+        value
+    }
+}
+
 fn adjust_param(state: &mut MinerState, dir: i32) {
     let rs = &mut state.runtime_settings;
+    let default = crate::state::RuntimeSettings::default();
     match state.settings_ui.row_index {
         0 => {
             let v = rs.max_concurrent_proofs as i32 + dir;
@@ -1965,28 +1976,31 @@ fn adjust_param(state: &mut MinerState, dir: i32) {
             rs.queue_horizon_secs = v.clamp(0, 1800) as u64;
         }
         2 => {
-            rs.min_profit_threshold = (rs.min_profit_threshold + dir as f64).clamp(0.0, 1000.0);
+            let v = number_or(rs.min_profit_threshold, default.min_profit_threshold);
+            rs.min_profit_threshold = (v + dir as f64).clamp(0.0, 1000.0);
         }
         3 => {
-            rs.electricity_cost_kwh =
-                ((rs.electricity_cost_kwh + dir as f64 * 0.01) * 100.0).round() / 100.0;
+            let v = number_or(rs.electricity_cost_kwh, default.electricity_cost_kwh);
+            rs.electricity_cost_kwh = ((v + dir as f64 * 0.01) * 100.0).round() / 100.0;
             rs.electricity_cost_kwh = rs.electricity_cost_kwh.clamp(0.0, 1.0);
         }
         4 => {
-            let v = rs.system_power_watts + dir as f64 * 50.0;
-            rs.system_power_watts = v.clamp(50.0, 5000.0);
+            let v = number_or(rs.system_power_watts, default.system_power_watts);
+            rs.system_power_watts = (v + dir as f64 * 50.0).clamp(50.0, 5000.0);
         }
         5 => {
-            rs.deadline_safety_margin =
-                ((rs.deadline_safety_margin + dir as f64 * 0.1) * 10.0).round() / 10.0;
+            let v = number_or(rs.deadline_safety_margin, default.deadline_safety_margin);
+            rs.deadline_safety_margin = ((v + dir as f64 * 0.1) * 10.0).round() / 10.0;
             rs.deadline_safety_margin = rs.deadline_safety_margin.clamp(1.0, 5.0);
         }
         6 => {
-            rs.token_price_usd = ((rs.token_price_usd + dir as f64 * 0.05) * 100.0).round() / 100.0;
+            let v = number_or(rs.token_price_usd, default.token_price_usd);
+            rs.token_price_usd = ((v + dir as f64 * 0.05) * 100.0).round() / 100.0;
             rs.token_price_usd = rs.token_price_usd.clamp(0.01, 100.0);
         }
         7 => {
-            rs.gas_cost_usd = ((rs.gas_cost_usd + dir as f64 * 0.005) * 1000.0).round() / 1000.0;
+            let v = number_or(rs.gas_cost_usd, default.gas_cost_usd);
+            rs.gas_cost_usd = ((v + dir as f64 * 0.005) * 1000.0).round() / 1000.0;
             rs.gas_cost_usd = rs.gas_cost_usd.clamp(0.0, 10.0);
         }
         8 => {
@@ -2167,6 +2181,42 @@ mod param_row_tests {
             "row 2 must be Min Profit Rate — if this fails the arms are off by one"
         );
         assert_eq!(st.runtime_settings.queue_horizon_secs, 0);
+    }
+
+    /// `f64::clamp` keeps a NaN, and a NaN cost or threshold makes every profit comparison false:
+    /// a step on a value that is not a number lands on a number in the row's range.
+    #[test]
+    fn a_step_never_keeps_a_value_that_is_not_a_number() {
+        for row in 2..=7 {
+            for dir in [1, -1] {
+                let mut st = MinerState::default();
+                let rs = &mut st.runtime_settings;
+                rs.min_profit_threshold = f64::NAN;
+                rs.electricity_cost_kwh = f64::NAN;
+                rs.system_power_watts = f64::NAN;
+                rs.deadline_safety_margin = f64::NAN;
+                rs.token_price_usd = f64::NAN;
+                rs.gas_cost_usd = f64::NAN;
+                st.settings_ui.row_index = row;
+                adjust_param(&mut st, dir);
+                let rs = &st.runtime_settings;
+                let value = [
+                    rs.min_profit_threshold,
+                    rs.electricity_cost_kwh,
+                    rs.system_power_watts,
+                    rs.deadline_safety_margin,
+                    rs.token_price_usd,
+                    rs.gas_cost_usd,
+                ][row - 2];
+                assert!(value.is_finite(), "row {row}, step {dir}: {value}");
+            }
+        }
+        // One step from the default it fell back to.
+        let mut st = MinerState::default();
+        st.runtime_settings.gas_cost_usd = f64::NAN;
+        st.settings_ui.row_index = 7;
+        adjust_param(&mut st, 1);
+        assert_eq!(st.runtime_settings.gas_cost_usd, 0.015);
     }
 
     /// The horizon must be reachable across its whole documented range from the keyboard.

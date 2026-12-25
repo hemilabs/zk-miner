@@ -1576,6 +1576,10 @@ Check these before restarting a miner (or a script) on this version:
 - Yes/no `ZKMINER_*` flags read `0`, `false`, `no`, `off` as off: `ZKMINER_ALLOW_BROKEN_GPU=0` (and
   the like) used to turn the override on, and now leaves it off. Any other value is warned about
   and ignored.
+- `[prover] min_profit_threshold`, `electricity_cost_kwh`, `system_power_watts` and `gas_cost_usd`
+  must be finite numbers, and the three costs zero or more. A config with `nan`, `inf` or a negative
+  cost there is refused, naming the key (TOML reads `nan` as a number, and with one the miner
+  claimed every job whatever it cost to prove). Write a number, or delete the key for its default.
 - `max_concurrent_proofs` above the number of GPUs, with look-ahead off and every prove worker
   pinned to a GPU, is clamped to the GPUs (the start-up INFO line says so). Otherwise it is kept,
   with a warning when look-ahead is off.
