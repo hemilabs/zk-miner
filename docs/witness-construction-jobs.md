@@ -1593,7 +1593,12 @@ and the block at that number still has the recorded hash, and drops it if the ha
    the artifact is cached.
 4. Read the chunks in JSON-RPC batches of at most 256, each response capped at 24,576 code bytes: the
    `0x00` prefix and a body of 1–24,575 bytes; abort as soon as the running total exceeds `length`;
-   at the end require the total to equal `length`.
+   at the end require the total to equal `length`. A batch the endpoint refuses (an HTTP 4xx) is sent
+   again in halves; the size it then serves is where later reads start, for an hour (a refusal of
+   every size, as a refused key or quota answers, changes nothing). Each batch's whole answer is
+   capped at what `length` leaves for it, and at least 16 KiB, so an endpoint's error answer is read
+   as one; an answer over its cap is not judged: its chunks are read again one at a time, under the
+   cap any chunk's answer fits, and only what was parsed counts against the artifact.
 5. The broker computes `sha256` over the assembled bytes itself, requires it to equal the manifest's,
    and inserts the artifact into the cache under `(type, builderId)`; nothing a builder process
    reports is ever a cache key.
@@ -1606,7 +1611,9 @@ and the block at that number still has the recorded hash, and drops it if the ha
 - **Present but invalid** (structural failure, an empty or invalid chunk, bytes that do not hash to its
   own `sha256`): permanently bad, remembered by manifest address across jobs and callers — **only when
   read at a block at or below the safe head** (at the head, a reorg could replace the code at that
-  address, so the verdict is per job and pending until promoted as above).
+  address, so the verdict is per job and pending until promoted as above). Only answers that were
+  parsed count here: one longer than any code's answer, or naming a code longer than a contract's can
+  be, is the endpoint's failure.
 - **Valid but for another artifact** (`sha256 ≠ builderId`): bad for that `(manifest, builderId)` pair,
   so a decoy job naming someone else's good manifest cannot make it fail for others; remembered under
   the same safe-head rule.

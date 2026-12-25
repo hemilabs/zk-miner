@@ -6,6 +6,7 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alloy_primitives::{Address, B256};
@@ -204,4 +205,143 @@ async fn a_refused_batch_is_read_again_in_halves_and_the_size_is_kept() {
         "no batch refused on the second read: {seen:?}"
     );
     assert_eq!(seen.iter().map(|(n, _)| *n).sum::<usize>(), 9, "{seen:?}");
+}
+
+/// A broker reading the mock endpoint `server` serves.
+async fn broker_on(
+    dir: &std::path::Path,
+    server: &TestServer,
+) -> (
+    zkminer_witness_broker::client::BrokerClient,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let artifacts = format!(
+        "[artifacts]\nalias = \"mock\"\nurl = \"{}\"\nchain_id = {CHAIN}\nmax_requests_per_sec = 1000\nmax_builder_bytes = 33554432\ncidrs = [\"127.0.0.1/32\"]\n",
+        server.url()
+    );
+    start(dir, &config_text(dir, &artifacts), test_hooks()).await
+}
+
+/// An endpoint's error answer (one JSON-RPC error object, HTTP 200, as a rate limiter answers) to
+/// a batch holding one short chunk is the endpoint's failure, not chunks longer than the manifest
+/// declares: the builder is not remembered as invalid, and the next fetch serves it.
+#[tokio::test]
+async fn a_rate_limit_answer_to_a_short_chunk_is_the_endpoints() {
+    let mut code = HashMap::new();
+    // Two chunks: 100 bytes and 10.
+    let p = publish(
+        &mut code,
+        Address::repeat_byte(0x07),
+        0x60,
+        (0..110u32).map(|i| (i * 3) as u8).collect(),
+        100,
+    );
+    let short_chunk = Address::repeat_byte(0x61);
+    let code = Arc::new(code);
+    // The short chunk's next reads answered with the rate limiter's object.
+    let limited = Arc::new(AtomicUsize::new(2));
+    let left = limited.clone();
+    let server = TestServer::start(move |req: zkminer_witness_broker::testkit::TestRequest| {
+        let body: Value = serde_json::from_slice(&req.body).expect("JSON-RPC body");
+        match body {
+            // No batch of more than one read, so the short chunk is read alone.
+            Value::Array(calls) if calls.len() > 1 => TestResponse::status(400),
+            Value::Array(calls) => {
+                let asked: Address = calls[0]["params"][0].as_str().unwrap().parse().unwrap();
+                if asked == short_chunk
+                    && left
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                {
+                    return TestResponse::ok(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": null,
+                            "error": {"code": -32005, "message": format!("rate limit exceeded, retry later {}", "-".repeat(200))},
+                        }))
+                        .unwrap(),
+                    );
+                }
+                TestResponse::ok(
+                    serde_json::to_vec(&calls.iter().map(|c| answer(c, &code)).collect::<Vec<_>>())
+                        .unwrap(),
+                )
+            }
+            call => TestResponse::ok(serde_json::to_vec(&answer(&call, &code)).unwrap()),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, _task) = broker_on(dir.path(), &server).await;
+    // Both attempts of the fetch meet the rate limit: the endpoint's failure.
+    assert_eq!(
+        fetch(&client, &p).await.err(),
+        Some(ArtifactFailure::Endpoint)
+    );
+    assert_eq!(limited.load(Ordering::SeqCst), 0);
+    // Not remembered: the next fetch reads it.
+    let a = fetch(&client, &p)
+        .await
+        .expect("served once the limit is lifted");
+    assert_eq!(contents(&a), p.bytes);
+}
+
+/// An endpoint that refuses every batch for a while (HTTP 403: a key, quota or payment refused)
+/// fails the fetch as the endpoint's and leaves the batch size as it was: the next read sends its
+/// chunks in one batch again, not one at a time for the rest of the broker's life.
+#[tokio::test]
+async fn an_endpoint_that_refuses_every_batch_keeps_its_batch_size() {
+    let mut code = HashMap::new();
+    let first = publish(
+        &mut code,
+        Address::repeat_byte(0x08),
+        0x70,
+        (0..1_000u32).map(|i| (i * 11) as u8).collect(),
+        100,
+    );
+    let second = publish(
+        &mut code,
+        Address::repeat_byte(0x09),
+        0xa0,
+        (0..900u32).map(|i| (i * 17) as u8).collect(),
+        100,
+    );
+    let code = Arc::new(code);
+    let refusing = Arc::new(AtomicBool::new(true));
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let (on, seen) = (refusing.clone(), batches.clone());
+    let server = TestServer::start(move |req: zkminer_witness_broker::testkit::TestRequest| {
+        let body: Value = serde_json::from_slice(&req.body).expect("JSON-RPC body");
+        match body {
+            Value::Array(calls) => {
+                let refused = on.load(Ordering::SeqCst);
+                seen.lock().unwrap().push((calls.len(), !refused));
+                if refused {
+                    return TestResponse::status(403);
+                }
+                TestResponse::ok(
+                    serde_json::to_vec(&calls.iter().map(|c| answer(c, &code)).collect::<Vec<_>>())
+                        .unwrap(),
+                )
+            }
+            call => TestResponse::ok(serde_json::to_vec(&answer(&call, &code)).unwrap()),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, _task) = broker_on(dir.path(), &server).await;
+    assert_eq!(
+        fetch(&client, &first).await.err(),
+        Some(ArtifactFailure::Endpoint)
+    );
+    let refused: Vec<usize> = std::mem::take(&mut *batches.lock().unwrap())
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert!(refused.starts_with(&[10, 5, 2, 1]), "{refused:?}");
+    refusing.store(false, Ordering::SeqCst);
+    let b = fetch(&client, &second).await.expect("served");
+    assert_eq!(contents(&b), second.bytes);
+    let seen = std::mem::take(&mut *batches.lock().unwrap());
+    assert_eq!(seen, vec![(9, true)], "one batch of all nine chunks");
 }
