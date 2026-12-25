@@ -25,7 +25,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+    OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, SECURITY_ANONYMOUS,
+    SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -238,7 +239,9 @@ fn connected_pair(
             0,
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            // Anonymous to whoever holds the server end: a server may impersonate its client, and
+            // the client here is the miner.
+            SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
             std::ptr::null_mut(),
         )
     };
@@ -330,6 +333,63 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(250));
         t.join().unwrap();
         drop(w);
+    }
+
+    /// The miner opens a child's end (the client) itself, anonymous to the server end it keeps:
+    /// whoever holds a server end has no token of the miner's to impersonate.
+    #[test]
+    fn a_client_end_is_anonymous_to_its_server_end() {
+        let stop = StopReads::new().unwrap();
+        let (mut r, w) = pipe(&stop, 4096).unwrap();
+        let mut w = File::from(w);
+        // A byte through first: a client that wrote nothing cannot be impersonated at all.
+        w.write_all(b"x").unwrap();
+        r.read_exact(&mut [0u8; 1]).unwrap();
+        assert_eq!(impersonate(r.pipe.as_raw_handle() as usize), Err(1347));
+    }
+
+    /// What the holder of a server end gets by impersonating its client, on a thread of its own
+    /// (which reverts before it ends): `Ok` for a token to act with, else the error of the step
+    /// that refused (1347, `ERROR_CANT_OPEN_ANONYMOUS_TOKEN`: the client was anonymous).
+    fn impersonate(server: usize) -> Result<(), i32> {
+        use std::ffi::c_void;
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ImpersonateNamedPipeClient(pipe: *mut c_void) -> i32;
+            fn OpenThreadToken(
+                thread: *mut c_void,
+                access: u32,
+                as_self: i32,
+                token: *mut *mut c_void,
+            ) -> i32;
+            fn RevertToSelf() -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+        }
+        const TOKEN_QUERY: u32 = 0x0008;
+        std::thread::spawn(move || {
+            let error = || io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+            // SAFETY: plain advapi32 calls on a live pipe handle; a token opened is owned (and
+            // closed) at once, and the thread reverts before it ends.
+            unsafe {
+                if ImpersonateNamedPipeClient(server as *mut c_void) == 0 {
+                    return Err(error());
+                }
+                let mut token = std::ptr::null_mut();
+                let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+                let why = error();
+                RevertToSelf();
+                if opened == 0 {
+                    return Err(why);
+                }
+                drop(OwnedHandle::from_raw_handle(token as RawHandle));
+                Ok(())
+            }
+        })
+        .join()
+        .unwrap()
     }
 
     #[test]

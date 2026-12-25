@@ -4439,6 +4439,10 @@ fn pipe_client(name: &str, child_reads: bool) -> io::Result<OwnedHandle> {
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
     const OPEN_EXISTING: u32 = 3;
+    // The client is the miner, which opens this end before it hands it to the worker: anonymous to
+    // whoever holds the server end (the miner itself here; a server may impersonate its client).
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_ANONYMOUS: u32 = 0;
     let access = if child_reads {
         GENERIC_READ | FILE_WRITE_ATTRIBUTES
     } else {
@@ -4453,7 +4457,7 @@ fn pipe_client(name: &str, child_reads: bool) -> io::Result<OwnedHandle> {
             0,
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
             std::ptr::null_mut(),
         );
         if theirs as isize == -1 {
@@ -6283,6 +6287,57 @@ mod tests {
             waited < std::time::Duration::from_secs(2),
             "the dead worker's stream ended only {waited:?} later, when the other child exited"
         );
+    }
+
+    /// The miner opens a worker pipe's client end itself, anonymous to the server end: whoever holds
+    /// that end gets no token of the miner's to impersonate it with.
+    #[test]
+    fn a_pipe_client_end_is_anonymous_to_its_server() {
+        use std::io::Write;
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ImpersonateNamedPipeClient(pipe: Handle) -> i32;
+            fn OpenThreadToken(
+                thread: Handle,
+                access: u32,
+                as_self: i32,
+                token: *mut Handle,
+            ) -> i32;
+            fn RevertToSelf() -> i32;
+        }
+        const TOKEN_QUERY: u32 = 0x0008;
+        // The child writes, the miner reads: a byte through, so the server end may impersonate.
+        let (theirs, ours) = pipe(false).unwrap();
+        let mut client = std::fs::File::from(theirs);
+        client.write_all(b"x").unwrap();
+        let mut server = ChildStdout::from(ours);
+        let mut byte = [0u8; 1];
+        server.read_exact(&mut byte).unwrap();
+        let handle = server.as_raw_handle() as usize;
+        // On a thread of its own, which the impersonation changes.
+        let got = std::thread::spawn(move || {
+            // SAFETY: plain advapi32 calls on a live pipe handle; a token opened is closed at once,
+            // and the thread reverts before it ends.
+            unsafe {
+                if ImpersonateNamedPipeClient(handle as Handle) == 0 {
+                    return Err(GetLastError());
+                }
+                let mut token: Handle = std::ptr::null_mut();
+                let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+                let error = GetLastError();
+                RevertToSelf();
+                if opened != 0 {
+                    drop(OwnedHandle::from_raw_handle(token));
+                    return Ok(());
+                }
+                Err(error)
+            }
+        })
+        .join()
+        .unwrap();
+        drop(client);
+        // ERROR_CANT_OPEN_ANONYMOUS: the impersonation is anonymous.
+        assert_eq!(got, Err(1347), "the server end impersonated the miner");
     }
 
     /// A worker's pipe exists for a moment before the miner connects its own end, and has one
