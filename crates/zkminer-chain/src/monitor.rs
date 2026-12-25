@@ -101,9 +101,18 @@ pub struct JobMonitor {
     /// jobs that were already Open when the miner started (it otherwise only sees
     /// jobs submitted after it began polling). 0 = forward-only.
     backfill_blocks: u64,
+    /// When a block passed unread is asked for again, and paged.
+    gap: GapTiming,
 }
 
 impl JobMonitor {
+    /// When a block the endpoint refused is asked for again and when it is paged
+    /// ([`GapTiming::default`] unless set).
+    pub fn with_gap_timing(mut self, gap: GapTiming) -> Self {
+        self.gap = gap;
+        self
+    }
+
     /// Rewind the monitor's start block by `blocks` so it backfills already-open
     /// jobs on the first poll.
     pub fn with_backfill(mut self, blocks: u64) -> Self {
@@ -119,6 +128,7 @@ impl JobMonitor {
             poll_interval: Duration::from_secs(5),
             proof_system_filter: None,
             backfill_blocks: 0,
+            gap: GapTiming::default(),
         }
     }
 
@@ -129,6 +139,7 @@ impl JobMonitor {
             poll_interval: Duration::from_secs(5),
             proof_system_filter: Some(proof_system_id),
             backfill_blocks: 0,
+            gap: GapTiming::default(),
         }
     }
 
@@ -177,13 +188,6 @@ impl JobMonitor {
             head - last_block,
         );
 
-        // Event signatures. The filter watches JobClaimed/JobCancelled too (one
-        // widened topic0 array — same single get_logs request) so the brain can prune
-        // foreign-claimed/cancelled jobs from the candidate set purely from log data.
-        let job_submitted_topic = job_submitted_topic0();
-        let job_claimed_topic = job_claimed_topic0();
-        let job_cancelled_topic = job_cancelled_topic0();
-
         // 429 circuit-breaker for the monitor: while the endpoint is rate-limiting,
         // stretch the effective poll cadence (get_block_number + get_logs are among the
         // heavier requests) to MONITOR_RATE_LIMITED_POLL, but query IMMEDIATELY on the clear
@@ -195,6 +199,7 @@ impl JobMonitor {
         let mut last_query = tokio::time::Instant::now();
         let mut backfill_announced = false;
         let mut window = LogWindow::new();
+        let mut skipped = Skipped::default();
 
         loop {
             // The backfill range is fully delivered once `last_block` reaches the startup head.
@@ -234,6 +239,11 @@ impl JobMonitor {
             // Share the head with other tasks so they don't each poll block number.
             self.client.set_head_block(current_block);
 
+            // The blocks passed unread earlier, asked for again when due.
+            if !self.read_skipped(&mut skipped, startup_head, &tx).await {
+                return Ok(());
+            }
+
             if current_block <= last_block {
                 continue;
             }
@@ -265,25 +275,7 @@ impl JobMonitor {
             let mut start = last_block + 1;
             while start <= current_block {
                 let end = window.end(start, current_block);
-                let mut filter = Filter::new()
-                    .address(self.client.hemi_prove)
-                    .from_block(start)
-                    .to_block(end);
-                // Widen topic0 to {JobSubmitted, JobClaimed, JobCancelled} ONLY
-                // when no proof-system filter is set (the run path — the brain filters by
-                // resolve_backend at ingest). With a proof-system filter, topic2 means
-                // proofSystemId ONLY for JobSubmitted (it is prover/caller for the other
-                // events), so combining them in one query would silently mis-filter —
-                // keep the single-event query in that mode.
-                if let Some(ps) = self.proof_system_filter {
-                    filter = filter.event_signature(job_submitted_topic).topic2(ps);
-                } else {
-                    filter = filter.event_signature(vec![
-                        job_submitted_topic,
-                        job_claimed_topic,
-                        job_cancelled_topic,
-                    ]);
-                }
+                let filter = self.log_filter(start, end);
 
                 match self.client.provider.get_logs(&filter).await {
                     Ok(logs) => {
@@ -291,44 +283,8 @@ impl JobMonitor {
                             "monitor: get_logs {start}..={end} returned {} logs",
                             logs.len()
                         );
-                        for log in logs {
-                            let topic0 = log.topics().first().copied();
-                            // Cache jobId → submitting tx hash for the descriptor
-                            // fast path. Free: the log already carries both (topic1 = jobId).
-                            // Populated for BOTH the live poll and the startup backfill.
-                            // GATED on topic0 == JobSubmitted: with the widened
-                            // filter, a JobClaimed/JobCancelled log's tx is the claim/cancel
-                            // tx, NOT the submit tx — caching it would poison the fast path
-                            // (the hash-verify fallback would catch it, but every lookup for
-                            // that job would then waste the fast path).
-                            if topic0 == Some(job_submitted_topic) {
-                                if let Some(txh) = log.transaction_hash {
-                                    if let Some(jid) = log.topics().get(1) {
-                                        self.client.note_submit_tx(*jid, txh);
-                                    }
-                                }
-                            }
-                            if let Some(event) = parse_monitor_log(&log) {
-                                // Claims are NON-terminal: releaseJob and
-                                // slashAndReopen reset a job to Open (with a boosted bonus).
-                                // A historical JobClaimed replayed through the startup
-                                // backfill says NOTHING about current state — pruning on it
-                                // would permanently drop a claimed-then-reopened job on
-                                // every restart. Suppress backfill-range JobClaimed (block <=
-                                // startup head; missing block number → suppress, fail-safe =
-                                // don't prune). LIVE claims prune as designed. JobCancelled
-                                // stays unconditional: Cancelled is terminal — no contract
-                                // path resets it.
-                                if matches!(event, MonitorEvent::JobClaimed { .. })
-                                    && log.block_number.is_none_or(|b| b <= startup_head)
-                                {
-                                    continue;
-                                }
-                                if tx.send(event).await.is_err() {
-                                    tracing::info!("Monitor channel closed, stopping");
-                                    return Ok(());
-                                }
-                            }
+                        if !self.deliver(logs, startup_head, &tx).await {
+                            return Ok(());
                         }
                         window.on_ok();
                         last_block = end; // advance per successful chunk
@@ -338,26 +294,42 @@ impl JobMonitor {
                         let refused = refused_the_range(&e);
                         // One block the endpoint has refused poll after poll. Move past it only
                         // when another block reads now (so it is this block, not the endpoint),
-                        // and say so in a page: a job submitted in it is not seen.
-                        if let Some(block) = window.on_failed(start, end, refused) {
+                        // and ask for it again later: a job submitted in it is not seen until it
+                        // reads. Paged once it has been refused for a while.
+                        let now = tokio::time::Instant::now();
+                        if let Some((block, since)) = window.on_failed(start, end, refused, now) {
                             let other = block.saturating_sub(1);
                             let reads_elsewhere = other != block
                                 && self
                                     .client
                                     .provider
-                                    .get_logs(&filter.clone().from_block(other).to_block(other))
+                                    .get_logs(&self.log_filter(other, other))
                                     .await
                                     .is_ok();
                             if reads_elsewhere {
-                                let gap = format!(
-                                    "LOG-GAP — the endpoint cannot return the HemiProve events of \
-                                     block {block} ({e}), though it returns block {other}'s. The job \
-                                     monitor has moved past block {block}: a job submitted in it is \
-                                     not seen by this miner. Check the endpoint of [chain] rpc_url; \
-                                     a restart reads the block again."
+                                tracing::warn!(
+                                    "monitor: the endpoint cannot return the HemiProve events of \
+                                     block {block} ({e}), though it returns block {other}'s: moving \
+                                     past it, and asking for it again in {} s",
+                                    self.gap.retry_first.as_secs()
                                 );
-                                tracing::error!("PAGE: {gap}");
-                                let _ = tx.send(MonitorEvent::Error(gap)).await;
+                                let dropped = skipped.add(block, since, now, self.gap);
+                                if skipped.page_now(block, now, self.gap) {
+                                    let gap = refused_block_gap(&skipped, block, now, &e);
+                                    tracing::error!("PAGE: {gap}");
+                                    let _ = tx.send(MonitorEvent::Error(gap)).await;
+                                }
+                                if let Some(lowest) = dropped {
+                                    let gap = format!(
+                                        "LOG-GAP — {MAX_SKIPPED} blocks whose HemiProve events the \
+                                         endpoint would not return wait to be read again: block \
+                                         {lowest}, the lowest, is no longer asked for, and a job \
+                                         submitted in it is not seen by this miner until a restart \
+                                         reads it again. Check the endpoint of [chain] rpc_url."
+                                    );
+                                    tracing::error!("PAGE: {gap}");
+                                    let _ = tx.send(MonitorEvent::Error(gap)).await;
+                                }
                                 last_block = block;
                                 start = block + 1;
                                 continue;
@@ -388,14 +360,265 @@ impl JobMonitor {
             }
         }
     }
+
+    /// The request for the router's events in blocks `from..=to`. It watches JobClaimed and
+    /// JobCancelled too (one widened topic0 array, the same single request) so the brain can
+    /// prune foreign-claimed and cancelled jobs from the candidate set purely from log data, ONLY
+    /// when no proof-system filter is set (the run path: the brain filters by resolve_backend at
+    /// ingest). With a proof-system filter, topic2 means proofSystemId ONLY for JobSubmitted (it
+    /// is prover/caller for the other events), so combining them in one query would silently
+    /// mis-filter: that mode keeps the single-event query.
+    fn log_filter(&self, from: u64, to: u64) -> Filter {
+        let filter = Filter::new()
+            .address(self.client.hemi_prove)
+            .from_block(from)
+            .to_block(to);
+        match self.proof_system_filter {
+            Some(ps) => filter.event_signature(job_submitted_topic0()).topic2(ps),
+            None => filter.event_signature(vec![
+                job_submitted_topic0(),
+                job_claimed_topic0(),
+                job_cancelled_topic0(),
+            ]),
+        }
+    }
+
+    /// Send the events of one answered request to `tx`; `false` once the channel is closed.
+    async fn deliver(
+        &self,
+        logs: Vec<Log>,
+        startup_head: u64,
+        tx: &mpsc::Sender<MonitorEvent>,
+    ) -> bool {
+        for log in logs {
+            let topic0 = log.topics().first().copied();
+            // Cache jobId → submitting tx hash for the descriptor fast path. Free: the log already
+            // carries both (topic1 = jobId). Populated for BOTH the live poll and the startup
+            // backfill. GATED on topic0 == JobSubmitted: with the widened filter, a
+            // JobClaimed/JobCancelled log's tx is the claim/cancel tx, NOT the submit tx — caching
+            // it would poison the fast path (the hash-verify fallback would catch it, but every
+            // lookup for that job would then waste the fast path).
+            if topic0 == Some(job_submitted_topic0()) {
+                if let Some(txh) = log.transaction_hash {
+                    if let Some(jid) = log.topics().get(1) {
+                        self.client.note_submit_tx(*jid, txh);
+                    }
+                }
+            }
+            if let Some(event) = parse_monitor_log(&log) {
+                // Claims are NON-terminal: releaseJob and slashAndReopen reset a job to Open
+                // (with a boosted bonus). A historical JobClaimed replayed through the startup
+                // backfill says NOTHING about current state — pruning on it would permanently drop
+                // a claimed-then-reopened job on every restart. Suppress backfill-range JobClaimed
+                // (block <= startup head; missing block number → suppress, fail-safe = don't
+                // prune). LIVE claims prune as designed. JobCancelled stays unconditional:
+                // Cancelled is terminal — no contract path resets it.
+                if matches!(event, MonitorEvent::JobClaimed { .. })
+                    && log.block_number.is_none_or(|b| b <= startup_head)
+                {
+                    continue;
+                }
+                if tx.send(event).await.is_err() {
+                    tracing::info!("Monitor channel closed, stopping");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Ask again for the blocks passed unread whose turn has come ([`Skipped`]); a block that
+    /// reads now has its events sent like any other. `false` once the channel is closed.
+    async fn read_skipped(
+        &self,
+        skipped: &mut Skipped,
+        startup_head: u64,
+        tx: &mpsc::Sender<MonitorEvent>,
+    ) -> bool {
+        let now = tokio::time::Instant::now();
+        for block in skipped.due(now) {
+            match self
+                .client
+                .provider
+                .get_logs(&self.log_filter(block, block))
+                .await
+            {
+                Ok(logs) => {
+                    skipped.read(block);
+                    tracing::info!(
+                        "monitor: block {block}, passed unread earlier, is read now ({} log(s))",
+                        logs.len()
+                    );
+                    if !self.deliver(logs, startup_head, tx).await {
+                        return false;
+                    }
+                }
+                Err(e) => {
+                    let refused = refused_the_range(&e);
+                    tracing::debug!("monitor: block {block}, passed unread earlier: still {e}");
+                    if skipped.not_read(block, refused, now, self.gap) {
+                        let gap = refused_block_gap(skipped, block, now, &e);
+                        tracing::error!("PAGE: {gap}");
+                        let _ = tx.send(MonitorEvent::Error(gap)).await;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// The `LOG-GAP` page of a block passed unread that the endpoint has refused for a while.
+fn refused_block_gap(
+    skipped: &Skipped,
+    block: u64,
+    now: tokio::time::Instant,
+    e: &impl std::fmt::Display,
+) -> String {
+    let (age, wait) = skipped.age_and_wait(block, now).unwrap_or_default();
+    format!(
+        "LOG-GAP — the endpoint has refused the HemiProve events of block {block} for {} min \
+         ({e}), though it returns the blocks around it: a job submitted in it is not seen by this \
+         miner while it does. The job monitor reads the blocks after it and asks for block {block} \
+         again every {} min or less until it answers (a restart reads it again too). Check the \
+         endpoint of [chain] rpc_url.",
+        age.as_secs() / 60,
+        wait.as_secs().div_ceil(60).max(1)
+    )
 }
 
 /// The widest block range one `eth_getLogs` of the monitor asks for.
 const MAX_LOG_WINDOW: u64 = 9000;
 /// Requests answered in a row before the window is doubled again.
 const GROW_AFTER_OK: u32 = 4;
-/// Refusals of one single block in a row (one a poll) before the monitor may move past it.
+/// Refusals of one single block in a row (one a poll) before the monitor may move past it. Moving
+/// past is not giving up: the block is asked for again ([`GapTiming`]).
 const GIVE_UP_AFTER: u32 = 5;
+/// The most blocks passed unread that the monitor keeps asking for; past it the lowest is dropped
+/// (paged), and only a restart reads it again.
+const MAX_SKIPPED: usize = 32;
+
+/// When the monitor asks again for a block it moved past unread, and when it pages it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GapTiming {
+    /// The first read again comes this long after the block was passed; each refusal doubles the
+    /// wait, up to `retry_max`. A read that gets no answer (an outage, a rate limit) keeps it.
+    pub retry_first: Duration,
+    pub retry_max: Duration,
+    /// A block the endpoint has refused for this long since its first refusal is paged
+    /// (`LOG-GAP`), once.
+    pub page_after: Duration,
+}
+
+impl Default for GapTiming {
+    fn default() -> Self {
+        Self {
+            retry_first: Duration::from_secs(30),
+            retry_max: Duration::from_secs(600),
+            page_after: Duration::from_secs(600),
+        }
+    }
+}
+
+/// A block passed unread.
+#[derive(Debug, Clone, Copy)]
+struct Skip {
+    /// The first refusal of the streak the block was passed after.
+    since: tokio::time::Instant,
+    /// When it is asked for next, and the wait after a refusal then.
+    next: tokio::time::Instant,
+    wait: Duration,
+    paged: bool,
+}
+
+/// The blocks the monitor moved past unread, asked for again until they read. Open jobs do not
+/// expire, so a block's events matter for as long as the monitor scans its history: none leaves
+/// for its age, and the set is bounded instead ([`MAX_SKIPPED`]).
+#[derive(Debug, Default)]
+struct Skipped(std::collections::BTreeMap<u64, Skip>);
+
+impl Skipped {
+    /// `block`, refused since `since`, passed at `now`. Returns the block dropped to make room, if
+    /// one was: the lowest, the oldest stretch of history.
+    fn add(
+        &mut self,
+        block: u64,
+        since: tokio::time::Instant,
+        now: tokio::time::Instant,
+        t: GapTiming,
+    ) -> Option<u64> {
+        let dropped = if self.0.len() >= MAX_SKIPPED && !self.0.contains_key(&block) {
+            self.0.pop_first().map(|(b, _)| b)
+        } else {
+            None
+        };
+        self.0.insert(
+            block,
+            Skip {
+                since,
+                next: now + t.retry_first,
+                wait: t.retry_first,
+                paged: false,
+            },
+        );
+        dropped
+    }
+
+    /// The blocks due to be asked for again at `now`, lowest first.
+    fn due(&self, now: tokio::time::Instant) -> Vec<u64> {
+        self.0
+            .iter()
+            .filter(|(_, s)| s.next <= now)
+            .map(|(b, _)| *b)
+            .collect()
+    }
+
+    /// `block` was read: nothing more to ask for.
+    fn read(&mut self, block: u64) -> bool {
+        self.0.remove(&block).is_some()
+    }
+
+    /// `block` was asked for again at `now` and not read; `refused`: the endpoint answered with an
+    /// error ([`refused_the_range`]), which doubles the wait. Whether to page it now
+    /// ([`Self::page_now`]): only a refusal counts toward the page, an outage says nothing about
+    /// the block.
+    fn not_read(
+        &mut self,
+        block: u64,
+        refused: bool,
+        now: tokio::time::Instant,
+        t: GapTiming,
+    ) -> bool {
+        let Some(s) = self.0.get_mut(&block) else {
+            return false;
+        };
+        if refused {
+            s.wait = s.wait.saturating_mul(2).min(t.retry_max);
+        }
+        s.next = now + s.wait;
+        refused && self.page_now(block, now, t)
+    }
+
+    /// Whether `block` is to be paged now: refused for [`GapTiming::page_after`] since its first
+    /// refusal, and not paged before (it is marked paged).
+    fn page_now(&mut self, block: u64, now: tokio::time::Instant, t: GapTiming) -> bool {
+        let Some(s) = self.0.get_mut(&block) else {
+            return false;
+        };
+        if s.paged || now.saturating_duration_since(s.since) < t.page_after {
+            return false;
+        }
+        s.paged = true;
+        true
+    }
+
+    /// How long `block` has been refused at `now`, and how long it waits before its next read.
+    fn age_and_wait(&self, block: u64, now: tokio::time::Instant) -> Option<(Duration, Duration)> {
+        self.0
+            .get(&block)
+            .map(|s| (now.saturating_duration_since(s.since), s.wait))
+    }
+}
 
 /// How many blocks the monitor asks one `eth_getLogs` for.
 ///
@@ -405,15 +628,16 @@ const GIVE_UP_AFTER: u32 = 5;
 /// double it again. Doubling only after a run of answers keeps an endpoint with a fixed range cap
 /// to one refused request in several, instead of every other one.
 ///
-/// A single block is given up only on evidence that it is the block: [`GIVE_UP_AFTER`] refusals
+/// A single block is moved past only on evidence that it is the block: [`GIVE_UP_AFTER`] refusals
 /// in a row that the endpoint ANSWERED (an outage, a timeout or a rate limit says nothing about
-/// the block and does not count), and then only if the caller can read another block.
+/// the block and does not count), and then only if the caller can read another block. The caller
+/// asks for it again later ([`Skipped`]).
 #[derive(Debug)]
 struct LogWindow {
     size: u64,
     ok_streak: u32,
-    /// The single block last refused, and how many times in a row.
-    stuck: Option<(u64, u32)>,
+    /// The single block last refused, how many times in a row, and since when.
+    stuck: Option<(u64, u32, tokio::time::Instant)>,
 }
 
 impl LogWindow {
@@ -439,10 +663,17 @@ impl LogWindow {
         }
     }
 
-    /// The request for `start..=end` failed; `refused`: the endpoint answered it with an error
-    /// ([`refused_the_range`]). Returns a single block that has now been refused
-    /// [`GIVE_UP_AFTER`] times in a row: the caller moves past it if another block reads.
-    fn on_failed(&mut self, start: u64, end: u64, refused: bool) -> Option<u64> {
+    /// The request for `start..=end` failed at `now`; `refused`: the endpoint answered it with an
+    /// error ([`refused_the_range`]). Returns a single block that has now been refused
+    /// [`GIVE_UP_AFTER`] times in a row, with the time of the first of them: the caller moves past
+    /// it if another block reads.
+    fn on_failed(
+        &mut self,
+        start: u64,
+        end: u64,
+        refused: bool,
+        now: tokio::time::Instant,
+    ) -> Option<(u64, tokio::time::Instant)> {
         self.ok_streak = 0;
         if end > start {
             // Half the blocks asked for (`end > start`, so at least one).
@@ -454,16 +685,16 @@ impl LogWindow {
         if !refused {
             return None;
         }
-        let times = match self.stuck {
-            Some((block, n)) if block == start => n + 1,
-            _ => 1,
+        let (times, since) = match self.stuck {
+            Some((block, n, since)) if block == start => (n + 1, since),
+            _ => (1, now),
         };
         if times >= GIVE_UP_AFTER {
             // Counted afresh if the caller cannot move past it this time.
             self.stuck = None;
-            return Some(start);
+            return Some((start, since));
         }
-        self.stuck = Some((start, times));
+        self.stuck = Some((start, times, since));
         None
     }
 }
@@ -630,13 +861,13 @@ mod tests {
         let mut w = LogWindow::new();
         assert_eq!(w.end(1, 100_000), 9_000);
         assert_eq!(w.end(99_990, 100_000), 100_000, "never past the head");
-        assert_eq!(w.on_failed(1, 9_000, true), None);
+        assert_eq!(w.failed(1, 9_000, true), None);
         assert_eq!(w.end(1, 100_000), 4_500);
         // A transport failure narrows too: a wide range may be what times out.
-        assert_eq!(w.on_failed(1, 4_500, false), None);
+        assert_eq!(w.failed(1, 4_500, false), None);
         assert_eq!(w.size, 2_250);
         // A short range near the head halves from what was asked, not from the window.
-        assert_eq!(w.on_failed(50, 59, true), None);
+        assert_eq!(w.failed(50, 59, true), None);
         assert_eq!(w.size, 5);
         for round in 1..=3 * GROW_AFTER_OK {
             w.on_ok();
@@ -651,11 +882,11 @@ mod tests {
         }
         assert_eq!(w.size, MAX_LOG_WINDOW);
         // An answer in between starts the run again.
-        w.on_failed(1, 9_000, true);
+        w.failed(1, 9_000, true);
         for _ in 0..GROW_AFTER_OK - 1 {
             w.on_ok();
         }
-        w.on_failed(1, 4_500, true);
+        w.failed(1, 4_500, true);
         for _ in 0..GROW_AFTER_OK - 1 {
             w.on_ok();
         }
@@ -668,31 +899,124 @@ mod tests {
     #[test]
     fn only_a_block_refused_poll_after_poll_is_given_up() {
         let mut w = LogWindow::new();
-        assert_eq!(w.on_failed(500, 501, true), None, "a range is narrowed");
+        assert_eq!(w.failed(500, 501, true), None, "a range is narrowed");
         assert_eq!(w.size, 1);
         for _ in 0..GIVE_UP_AFTER - 1 {
-            assert_eq!(w.on_failed(500, 500, true), None);
+            assert_eq!(w.failed(500, 500, true), None);
             // An outage in between neither counts nor forgives.
-            assert_eq!(w.on_failed(500, 500, false), None);
+            assert_eq!(w.failed(500, 500, false), None);
         }
-        assert_eq!(w.on_failed(500, 500, true), Some(500));
+        assert_eq!(w.failed(500, 500, true), Some(500));
         // Not passed by the caller (nothing else read either): counted from the start again.
         for _ in 0..GIVE_UP_AFTER - 1 {
-            assert_eq!(w.on_failed(500, 500, true), None);
+            assert_eq!(w.failed(500, 500, true), None);
         }
         // An outage alone never gives a block up.
         for _ in 0..10 * GIVE_UP_AFTER {
-            assert_eq!(w.on_failed(700, 700, false), None);
+            assert_eq!(w.failed(700, 700, false), None);
         }
         // A clean read, or another block, starts the count again.
         let mut w = LogWindow::new();
         for _ in 0..GIVE_UP_AFTER - 1 {
-            assert_eq!(w.on_failed(500, 500, true), None);
+            assert_eq!(w.failed(500, 500, true), None);
         }
         w.on_ok();
-        assert_eq!(w.on_failed(500, 500, true), None);
-        assert_eq!(w.on_failed(501, 501, true), None);
-        assert_eq!(w.stuck, Some((501, 1)));
+        assert_eq!(w.failed(500, 500, true), None);
+        assert_eq!(w.failed(501, 501, true), None);
+        assert_eq!(w.stuck.map(|(b, n, _)| (b, n)), Some((501, 1)));
+    }
+
+    impl LogWindow {
+        /// [`Self::on_failed`] now, the block alone.
+        fn failed(&mut self, start: u64, end: u64, refused: bool) -> Option<u64> {
+            self.on_failed(start, end, refused, tokio::time::Instant::now())
+                .map(|(block, _)| block)
+        }
+    }
+
+    /// A block given up comes with the time of the first refusal of its streak, not of the last:
+    /// what the page counts from.
+    #[test]
+    fn a_block_given_up_carries_its_first_refusal() {
+        let t0 = tokio::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = LogWindow::new();
+        for i in 0..GIVE_UP_AFTER as u64 - 1 {
+            assert_eq!(w.on_failed(500, 500, true, at(i * 10)), None);
+            // An outage in between keeps the streak and its start.
+            assert_eq!(w.on_failed(500, 500, false, at(i * 10 + 5)), None);
+        }
+        assert_eq!(
+            w.on_failed(500, 500, true, at(99)),
+            Some((500, t0)),
+            "the streak's first refusal"
+        );
+    }
+
+    /// A block passed unread is asked for again with a growing wait, paged once after the
+    /// endpoint has refused it for `page_after` (an outage neither grows the wait nor counts), and
+    /// forgotten once it reads. The set is bounded: past it the lowest block is dropped.
+    #[test]
+    fn a_block_passed_unread_is_asked_for_again_and_paged_once() {
+        let t = GapTiming::default();
+        assert_eq!(
+            (t.retry_first, t.retry_max, t.page_after),
+            (
+                Duration::from_secs(30),
+                Duration::from_secs(600),
+                Duration::from_secs(600)
+            )
+        );
+        let t0 = tokio::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut s = Skipped::default();
+        // Refused since t0, passed 25 s later: nothing paged yet, asked for again 30 s on.
+        assert_eq!(s.add(500, t0, at(25), t), None);
+        assert!(!s.page_now(500, at(25), t));
+        assert!(s.due(at(54)).is_empty());
+        assert_eq!(s.due(at(55)), vec![500]);
+        // Refused again: the wait doubles (60, 120, 240, 480, then 600 at most).
+        let mut now = 55;
+        let mut waits = Vec::new();
+        let mut paged_at = None;
+        for _ in 0..7 {
+            if s.not_read(500, true, at(now), t) {
+                assert!(paged_at.is_none(), "paged twice");
+                paged_at = Some(now);
+            }
+            let (_, wait) = s.age_and_wait(500, at(now)).unwrap();
+            waits.push(wait.as_secs());
+            now += wait.as_secs();
+            assert!(s.due(at(now - 1)).is_empty() && s.due(at(now)) == vec![500]);
+        }
+        assert_eq!(waits, vec![60, 120, 240, 480, 600, 600, 600]);
+        // Paged at the first refusal 600 s after t0 (at 955 s), once.
+        assert_eq!(paged_at, Some(955));
+        // An outage: the same wait, and no page.
+        let before = s.age_and_wait(500, at(now)).unwrap().1;
+        assert!(!s.not_read(500, false, at(now), t));
+        assert_eq!(s.age_and_wait(500, at(now)).unwrap().1, before);
+        // It reads: forgotten.
+        assert!(s.read(500));
+        assert!(s.due(at(100_000)).is_empty());
+        assert!(!s.read(500));
+
+        // An outage never pages, however long.
+        let mut s = Skipped::default();
+        s.add(700, t0, t0, t);
+        assert!(!s.not_read(700, false, at(10_000), t));
+        // A block refused for long already when it is passed is paged at once.
+        assert!(s.page_now(700, at(10_000), t));
+        assert!(!s.page_now(700, at(10_001), t), "once");
+
+        // Bounded: the lowest goes first.
+        let mut s = Skipped::default();
+        for b in 0..MAX_SKIPPED as u64 {
+            assert_eq!(s.add(1_000 + b, t0, t0, t), None);
+        }
+        assert_eq!(s.add(1_000, t0, t0, t), None, "already there");
+        assert_eq!(s.add(5_000, t0, t0, t), Some(1_000));
+        assert_eq!(s.0.len(), MAX_SKIPPED);
     }
 
     #[test]

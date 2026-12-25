@@ -16,7 +16,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use zkminer_chain::client::ChainClient;
-use zkminer_chain::monitor::{JobMonitor, MonitorEvent};
+use zkminer_chain::monitor::{GapTiming, JobMonitor, MonitorEvent};
 use zkminer_contracts::bindings::IHemiProveCore;
 
 const CHAIN_ID: u64 = 743111;
@@ -30,8 +30,8 @@ struct Stub {
     job_blocks: Vec<u64>,
     /// The most logs one answer carries: a range holding more is refused.
     result_cap: usize,
-    /// A block no range holding it is answered for.
-    unreadable: Option<u64>,
+    /// A block no range holding it is answered for (while it is set).
+    unreadable: Mutex<Option<u64>>,
     /// Every range asked for, in order.
     asked: Mutex<Vec<(u64, u64)>>,
 }
@@ -78,7 +78,12 @@ fn handle(req: &Value, stub: &Stub) -> Value {
             };
             let (from, to) = (bound("fromBlock"), bound("toBlock"));
             stub.asked.lock().unwrap().push((from, to));
-            if stub.unreadable.is_some_and(|b| (from..=to).contains(&b)) {
+            if stub
+                .unreadable
+                .lock()
+                .unwrap()
+                .is_some_and(|b| (from..=to).contains(&b))
+            {
                 return refuse(-32000, "failed to read the block's receipts".into());
             }
             let logs: Vec<Value> = stub
@@ -159,6 +164,14 @@ async fn start(stub: Arc<Stub>) -> String {
 /// Run the monitor over blocks `1..=HEAD` of the stub's chain and return what it sent up to the
 /// end of its backfill. Panics if the backfill does not end.
 async fn backfill(stub: Arc<Stub>) -> Vec<MonitorEvent> {
+    backfill_with(stub, GapTiming::default()).await.0
+}
+
+/// [`backfill`] with `gap`, and the channel the monitor goes on sending on.
+async fn backfill_with(
+    stub: Arc<Stub>,
+    gap: GapTiming,
+) -> (Vec<MonitorEvent>, mpsc::Receiver<MonitorEvent>) {
     let url = start(stub).await;
     let fmt = |a: Address| format!("{a:#x}");
     let mut c = zkminer_config::ZkMinerConfig::default();
@@ -175,7 +188,8 @@ async fn backfill(stub: Arc<Stub>) -> Vec<MonitorEvent> {
     let client = ChainClient::new(&c, signer).await.unwrap();
     let monitor = JobMonitor::new(client)
         .with_backfill(HEAD)
-        .with_poll_interval(Duration::from_millis(20));
+        .with_poll_interval(Duration::from_millis(20))
+        .with_gap_timing(gap);
     let (tx, mut rx) = mpsc::channel(64);
     tokio::spawn(monitor.run(tx));
     let mut events = Vec::new();
@@ -195,7 +209,7 @@ async fn backfill(stub: Arc<Stub>) -> Vec<MonitorEvent> {
         events.len(),
         events.last()
     );
-    events
+    (events, rx)
 }
 
 fn jobs(events: &[MonitorEvent]) -> Vec<B256> {
@@ -243,17 +257,22 @@ async fn a_range_the_endpoint_refuses_is_halved_until_every_log_is_read() {
 }
 
 /// A block the endpoint answers no range for, while it answers its neighbours: the monitor narrows
-/// down to it, gives it some polls, then moves past it and says which block it could not read.
-/// The jobs around it are delivered and the backfill ends.
+/// down to it, gives it some polls, then moves past it, and once the block has been refused long
+/// enough (here at once) pages which block it could not read. The jobs around it are delivered and
+/// the backfill ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_block_the_endpoint_cannot_answer_is_passed_and_reported() {
     let stub = Arc::new(Stub {
         job_blocks: vec![499, 501],
         result_cap: 1_000,
-        unreadable: Some(500),
+        unreadable: Mutex::new(Some(500)),
         ..Default::default()
     });
-    let events = backfill(stub.clone()).await;
+    let gap = GapTiming {
+        page_after: Duration::ZERO,
+        ..GapTiming::default()
+    };
+    let (events, _rx) = backfill_with(stub.clone(), gap).await;
     assert_eq!(jobs(&events), vec![job_at(499), job_at(501)]);
     assert!(
         events.iter().any(
@@ -271,4 +290,60 @@ async fn a_block_the_endpoint_cannot_answer_is_passed_and_reported() {
             "block {block} was never read"
         );
     }
+}
+
+/// A block whose events the endpoint does not serve for a while (the newest block's logs not
+/// indexed yet, a gateway's error) is moved past, and asked for again: once the endpoint serves
+/// it, its job is delivered. Served before it has been refused for `page_after`, nothing is paged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_passed_unread_is_read_once_the_endpoint_serves_it() {
+    let stub = Arc::new(Stub {
+        job_blocks: vec![499, 500, 501],
+        result_cap: 1_000,
+        unreadable: Mutex::new(Some(500)),
+        ..Default::default()
+    });
+    let gap = GapTiming {
+        retry_first: Duration::from_millis(100),
+        retry_max: Duration::from_millis(400),
+        page_after: Duration::from_secs(3_600),
+    };
+    let (events, mut rx) = backfill_with(stub.clone(), gap).await;
+    assert_eq!(jobs(&events), vec![job_at(499), job_at(501)]);
+    let paged = |events: &[MonitorEvent]| {
+        events
+            .iter()
+            .any(|e| matches!(e, MonitorEvent::Error(m) if m.contains("LOG-GAP")))
+    };
+    assert!(!paged(&events), "paged before page_after: {events:?}");
+    // Asked for again, and refused, while the endpoint does not serve it.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let alone = |asked: &[(u64, u64)]| asked.iter().filter(|r| **r == (500, 500)).count();
+    let refused_alone = alone(&stub.asked.lock().unwrap());
+    assert!(
+        refused_alone > 5,
+        "{refused_alone} single reads of block 500"
+    );
+
+    // The endpoint serves it now: its job comes, once.
+    *stub.unreadable.lock().unwrap() = None;
+    let mut later = Vec::new();
+    let found = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = rx.recv().await {
+            let done = matches!(&event, MonitorEvent::JobSubmitted { job_id, .. } if *job_id == job_at(500));
+            later.push(event);
+            if done {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(found.is_ok(), "block 500's job never came: {later:?}");
+    assert!(!paged(&later), "{later:?}");
+    // It is not asked for again once read.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let read_alone = alone(&stub.asked.lock().unwrap());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(alone(&stub.asked.lock().unwrap()), read_alone);
+    assert_eq!(jobs(&later), vec![job_at(500)]);
 }
