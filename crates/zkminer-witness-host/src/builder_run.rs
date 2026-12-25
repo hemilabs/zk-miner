@@ -430,6 +430,14 @@ fn run_blocking<S: WitnessSink>(
         raw.spawn_error = Some(format!("granting the runner binary to its sandbox: {e}"));
         return (raw, sink);
     }
+    // Its AppContainer reads this user's registry environment: never beside a copy of the key it
+    // could read there (a `setx` copy), as no Low worker is.
+    if let Err(why) = zkminer_prover::windows_sandbox::secrets_closed_to_sandboxes() {
+        raw.spawn_error = Some(format!(
+            "the builder runner is not started beside an open copy of the key: {why}"
+        ));
+        return (raw, sink);
+    }
     let args = runner_args(&limits);
     let sandbox_limits = ws::Limits {
         memory_bytes: Some(

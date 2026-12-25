@@ -1110,6 +1110,11 @@ impl BrokerProcess {
         ws::grant(&work, &sid, ws::Access::ReadWriteTree)
             .context("granting the broker's own spool directory to its AppContainer")?;
 
+        // The broker's AppContainer reads this user's registry environment: never beside a copy
+        // of the key it could read there (a `setx` copy), as no Low worker is.
+        zkminer_prover::windows_sandbox::secrets_closed_to_sandboxes().map_err(|why| {
+            anyhow::anyhow!("the broker is not started beside an open copy of the key: {why}")
+        })?;
         let (miner_end, broker_end) = winpipe::pair().context("control pipe")?;
         // Buffering a few answers toward the broker, so one that stops reading them is cut off
         // after a few (the connector's stall bound), as on Linux.

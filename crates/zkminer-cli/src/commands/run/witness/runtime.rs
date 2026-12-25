@@ -1407,6 +1407,19 @@ impl WitnessRuntime {
         let Some(broker_section) = config.broker.clone() else {
             return self.disable("no [broker] section".into());
         };
+        // Windows: every sandboxed process (an AppContainer) reads this user's registry
+        // environment, so none starts beside a copy of the key there (a `setx` copy), nor beside
+        // a secret Low processes could read; looked at again before each one starts.
+        #[cfg(windows)]
+        if let Err(why) = blocking(zkminer_prover::windows_sandbox::secrets_closed_to_sandboxes)
+            .await
+            .unwrap_or_else(|e| Err(format!("{e:#}")))
+        {
+            return self.disable(format!(
+                "a secret is open to the witness sandboxes, which read this user's registry \
+                 environment: {why}"
+            ));
+        }
         #[cfg(target_os = "linux")]
         let root = match blocking(zkminer_witness_sandbox::delegated_root).await {
             Ok(Ok(r)) => r,

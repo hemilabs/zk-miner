@@ -2115,6 +2115,19 @@ pub fn protect_secrets(
     });
 }
 
+/// Before a witness sandbox's process (the broker, the builder runner, the execute worker: an
+/// AppContainer, at Low) starts, and before witness serving starts at all: whether the secrets are
+/// closed to it as they must be to a Low worker ([`secrets_labelled`], looked at again first). Every
+/// AppContainer is granted reading this user's registry environment, so a `setx` copy of the key's
+/// variable is as open to a broker an endpoint's answer took over as to a worker a guest broke out
+/// of. `Ok` with the workers at Medium (the opt-out: nothing is closed, and it is paged).
+pub fn secrets_closed_to_sandboxes() -> Result<(), String> {
+    if !low_il_workers() {
+        return Ok(());
+    }
+    secrets_labelled()
+}
+
 /// Before a Low worker: whether the secrets are labelled ([`protect_secrets`], looked at again
 /// first: [`recheck_secrets`]), labelling `.env`, the default journal and the default config first
 /// if nothing did.
@@ -6061,6 +6074,48 @@ mod tests {
             .and_then(|h| label_of_handle(h.as_raw_handle()))
             .unwrap();
         assert!(same_label(&base, lowdir::MEDIUM_DIR_LABEL), "{base}");
+    }
+
+    /// An AppContainer reads this user's registry environment, so a witness sandbox's process is
+    /// refused beside an open copy of the key as a Low worker is: witness serving checks first,
+    /// and each of the execute worker, the broker and the builder runner before it is started.
+    #[test]
+    fn the_witness_sandboxes_start_only_beside_closed_secrets() {
+        for (file, source, start) in [
+            (
+                "witness_exec/windows.rs",
+                include_str!("witness_exec/windows.rs"),
+                "ws::spawn_with_stderr(",
+            ),
+            (
+                "broker_proc.rs",
+                include_str!("../../zkminer-witness-host/src/broker_proc.rs"),
+                "ws::spawn_with_stderr(",
+            ),
+            (
+                "builder_run.rs",
+                include_str!("../../zkminer-witness-host/src/builder_run.rs"),
+                "ws::spawn_with_stderr(",
+            ),
+            (
+                "runtime.rs",
+                include_str!("../../zkminer-cli/src/commands/run/witness/runtime.rs"),
+                "BrokerProcess::start(",
+            ),
+        ] {
+            let spawn = source
+                .find(start)
+                .unwrap_or_else(|| panic!("{file}: {start}"));
+            let checked = source[..spawn].rfind("secrets_closed_to_sandboxes");
+            // The check stands in the same function, before the start.
+            let function = source[..spawn]
+                .rfind("\nfn ")
+                .max(source[..spawn].rfind(" fn "));
+            assert!(
+                checked.is_some_and(|c| function.is_none_or(|f| c > f)),
+                "{file}: {start} without secrets_closed_to_sandboxes before it"
+            );
+        }
     }
 
     #[test]

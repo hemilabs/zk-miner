@@ -194,6 +194,10 @@ fn run_in(
     cancel: &AtomicBool,
 ) -> Result<Finished, WitnessExecError> {
     ws::grant_program_once(binary, ws::Role::ExecuteWorker)?;
+    // An AppContainer reads this user's registry environment: never beside a copy of the key it
+    // could read there (a `setx` copy), as no Low worker is.
+    crate::windows_sandbox::secrets_closed_to_sandboxes()
+        .map_err(|why| WitnessExecError::Spawn(std::io::Error::other(why)))?;
     let pipes_err = |e: std::io::Error| {
         WitnessExecError::Sandbox(ws::SandboxError::Os {
             what: "the execute worker's pipes",
