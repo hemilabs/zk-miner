@@ -1951,6 +1951,13 @@ gets no new measurement for 30 minutes, doubling each time up to a day, and so d
 which the jobs of several submitters did. The Jobs page says so on such a job's row. Jobs already
 measured are claimed as before.
 
+An ELF is checked before any worker reads it, for what its decoder would spend on parts of the
+file that its program id does not cover: an SP1 ELF whose symbol lookup would read more than
+256 MiB (a padded symbol table, which SP1's decoder would spend minutes on at every decode), or an
+ELF with loadable segments that overlap (which risc0 maps over and over), is refused, and the
+program's jobs are not measured or claimed. The log says `the program's ELF is refused before any
+worker reads it` and why. An ordinary guest reads its string table once, tens of KB.
+
 ### Choosing devices and backends
 
 By default the miner starts a worker on every card it finds, for every backend installed. To

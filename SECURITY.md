@@ -865,6 +865,27 @@ such a worker can make the miner believe, on every platform:
   benchmarks again. While a card has no benchmark row, the rate the miner learns from its own
   proofs is held between 1,000 and 50 million cycles a second.
 
+## A requester's ELF before it is decoded
+
+A program id covers what a zkVM's decoder makes of an ELF, not every byte of the file, and the
+time a decoder spends on the rest is the requester's to choose. So every ELF the miner fetches is
+checked before any worker is used for it (`zkminer_prover_protocol::elf_intake`), and each worker
+checks it again before its decoder runs. An ELF that fails is refused: its jobs are struck like
+those of any ELF that cannot be fetched, and are neither measured nor claimed.
+
+- **SP1's symbol lookup is bounded.** Before it decodes anything, SP1's decoder looks one symbol
+  up by name, reading the string table from each symbol's name to the next NUL. A small guest
+  padded with symbols that all name one long string keeps its verifying key and costs minutes on
+  every decode (60,000 symbols on a 2 MB string table, a 3.4 MB file: 36 s on a fast core; a
+  17 MB file: about 15 minutes), and a proof decodes it at least twice. An ELF whose lookup would
+  read more than 256 MiB (about a tenth of a second) is refused. That is more than an ELF the
+  miner downloads holds (248 MiB at most), so a linker's ELF, whose names are read once each,
+  never reaches it; the guests this repository builds read 30-60 KB.
+- **Loadable segments may not overlap.** risc0 maps every word of every loadable segment, so 256
+  segments over one range cost 256 times one segment, for the same image and image id. An ELF
+  (SP1's, or either ELF of a risc0 program) with two loadable segments that overlap is refused. A
+  linker's never do; SP1's decoder refuses them too.
+
 ## Windows workers: Low integrity
 
 Windows has no Landlock or seccomp, and `confine()` does nothing there. The workers are kept

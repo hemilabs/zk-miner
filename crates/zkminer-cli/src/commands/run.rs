@@ -21509,7 +21509,7 @@ async fn fetch_elf(
                     program_id,
                     elf.len(),
                 );
-                return Ok(elf);
+                return refuse_at_intake(elf).await;
             }
             return Err(RegistryUnavailable(format!(
                 "ProgramRegistry query failed and no cached ELF for {program_id}: {e:#}"
@@ -21593,7 +21593,7 @@ async fn fetch_elf(
     .flatten();
     if let Some(elf) = cached {
         tracing::info!("Using cached ELF for {} ({} bytes)", program_id, elf.len());
-        return Ok(elf);
+        return refuse_at_intake(elf).await;
     }
     if !allow_download {
         return Err(ElfNotCached.into());
@@ -21602,7 +21602,7 @@ async fn fetch_elf(
     // (see `UNVERIFIED_ELF_STASH`): as unverified as the download they save.
     if before_claim && integrity_hash.is_none() && !honor_registry_hash {
         if let Some(elf) = take_stashed_elf(program_id) {
-            return Ok(elf);
+            return refuse_at_intake(elf).await;
         }
     }
     {
@@ -21633,10 +21633,12 @@ async fn fetch_elf(
     // Cache only bytes bound to a known hash. Unverified risc0 bytes (the measure bootstrap, a
     // recovery re-fetch) are cached by the measure path once the worker has image-id-verified them.
     if integrity_hash.is_none() && !honor_registry_hash {
-        return Ok(elf);
+        return refuse_at_intake(elf).await;
     }
     // Write the cache on a blocking thread (a disk write of up to MAX_ELF_BYTES plus a prune that
-    // stats every cache file); the ELF is moved in and handed back out so it is not copied.
+    // stats every cache file); the ELF is moved in and handed back out so it is not copied. Bytes
+    // the check below refuses are cached too: the next fetch refuses them again from the disk,
+    // instead of downloading them again.
     let elf = tokio::task::spawn_blocking(move || {
         if let Err(e) = cache.put(&program_id, &elf) {
             tracing::warn!("Failed to cache ELF: {e:#}");
@@ -21645,7 +21647,142 @@ async fn fetch_elf(
     })
     .await
     .map_err(|e| anyhow::anyhow!("ELF cache-write task failed: {e}"))?;
-    Ok(elf)
+    refuse_at_intake(elf).await
+}
+
+/// An ELF the workers would refuse before they decode it (`zkminer_prover_protocol::elf_intake`):
+/// a symbol table padded so that SP1's decoder spends minutes on each decode, or loadable segments
+/// that overlap, which multiply risc0's. The bytes are refused here instead, before any worker is
+/// used for them: a measurement, a set-up of the program's key or a proof. The same bytes are
+/// refused on every fetch, so a job of the program is struck as for any other fetch failure, and
+/// never claimed.
+#[derive(Debug)]
+pub(crate) struct ElfRefusedAtIntake(String);
+
+impl std::fmt::Display for ElfRefusedAtIntake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the program's ELF is refused before any worker reads it: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ElfRefusedAtIntake {}
+
+/// `elf`, unless [`ElfRefusedAtIntake`] says why not. Checked on a blocking thread: the check reads
+/// the ELF's tables, up to 256 MiB of a padded one's names (about a tenth of a second).
+async fn refuse_at_intake(elf: Vec<u8>) -> Result<Vec<u8>> {
+    let (elf, refusal) = tokio::task::spawn_blocking(move || {
+        let refusal = zkminer_prover_protocol::elf_intake::refusal(&elf);
+        (elf, refusal)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("ELF check task failed: {e}"))?;
+    match refusal {
+        Some(why) => Err(ElfRefusedAtIntake(why).into()),
+        None => Ok(elf),
+    }
+}
+
+#[cfg(test)]
+mod elf_intake_tests {
+    use super::*;
+
+    /// A little-endian ELF64 with one `PT_LOAD` and `count` symbols that all name one
+    /// `name_len`-byte string (none when `count` is 0).
+    fn sp1_elf(count: usize, name_len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; 64];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        (b[4], b[5], b[6]) = (2, 1, 1);
+        b[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        b[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        b[0x38..0x3A].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        let mut p = [0u8; 56];
+        p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p[16..24].copy_from_slice(&0x7800_1000u64.to_le_bytes());
+        p[40..48].copy_from_slice(&0x1000u64.to_le_bytes());
+        b.extend_from_slice(&p);
+        if count == 0 {
+            return b;
+        }
+        let symoff = b.len() as u64;
+        b.extend(std::iter::repeat_n(0u8, count * 24));
+        let stroff = b.len() as u64;
+        b.extend(std::iter::repeat_n(b'A', name_len));
+        b.push(0);
+        while !b.len().is_multiple_of(8) {
+            b.push(0);
+        }
+        let shoff = b.len() as u64;
+        let section = |kind: u32, offset: u64, size: u64, link: u32, entsize: u64| {
+            let mut s = [0u8; 64];
+            s[4..8].copy_from_slice(&kind.to_le_bytes());
+            s[24..32].copy_from_slice(&offset.to_le_bytes());
+            s[32..40].copy_from_slice(&size.to_le_bytes());
+            s[40..44].copy_from_slice(&link.to_le_bytes());
+            s[56..64].copy_from_slice(&entsize.to_le_bytes());
+            s
+        };
+        b.extend_from_slice(&[0u8; 64]);
+        b.extend_from_slice(&section(2, symoff, count as u64 * 24, 2, 24));
+        b.extend_from_slice(&section(3, stroff, name_len as u64 + 1, 0, 0));
+        b[0x28..0x30].copy_from_slice(&shoff.to_le_bytes());
+        b[0x3A..0x3C].copy_from_slice(&64u16.to_le_bytes());
+        b[0x3C..0x3E].copy_from_slice(&3u16.to_le_bytes());
+        b
+    }
+
+    /// An ELF the workers would refuse before decoding it is refused when it is fetched, with a
+    /// typed error that says why; an ordinary one is handed on unchanged.
+    #[tokio::test]
+    async fn an_elf_the_workers_would_refuse_is_refused_when_fetched() {
+        let plain = sp1_elf(0, 0);
+        assert_eq!(refuse_at_intake(plain.clone()).await.unwrap(), plain);
+        let modest = sp1_elf(1_000, 999);
+        assert_eq!(refuse_at_intake(modest.clone()).await.unwrap(), modest);
+        // 300,000 symbols x 1,000 bytes: 300 MB read on each decode, from a 7 MB file.
+        let e = refuse_at_intake(sp1_elf(300_000, 999)).await.unwrap_err();
+        let refused = e
+            .downcast_ref::<ElfRefusedAtIntake>()
+            .expect("typed as the intake's refusal");
+        assert!(refused.0.contains("looking up its symbols"), "{e:#}");
+        assert!(format!("{e:#}").contains("refused before any worker reads it"));
+        // A fetch failure like any other on the measure path: struck, never "no source".
+        assert_eq!(measure_fetch_failure(&e, None), MeasureFetchFailure::Strike);
+        // Bytes that are neither an ELF nor a risc0 program binary are left to the worker.
+        assert!(refuse_at_intake(b"not an elf".to_vec()).await.is_ok());
+    }
+
+    /// Every way `fetch_elf` hands bytes back goes through the check: the cached copy (with the
+    /// registry or without it), the bytes kept from an attempt that did not run, and a download
+    /// (cached or not).
+    #[test]
+    fn every_elf_the_fetch_returns_is_checked_first() {
+        let src = include_str!("run.rs");
+        let at = src.find("\nasync fn fetch_elf(").expect("fetch_elf");
+        let fetch = &src[at..at + src[at..].find("\n}\n").expect("its end")];
+        assert!(!fetch.contains("return Ok(elf)"), "an unchecked return");
+        assert_eq!(
+            fetch.matches("return refuse_at_intake(elf).await;").count(),
+            4
+        );
+        assert!(
+            fetch.ends_with("    refuse_at_intake(elf).await"),
+            "{}",
+            &fetch[fetch.len() - 80..]
+        );
+        // Both wrappers fetch through it (the claim step calls it itself).
+        for wrapper in [
+            "\npub(crate) async fn fetch_or_download_elf(",
+            "\nasync fn fetch_elf_before_claim(",
+        ] {
+            let at = src.find(wrapper).expect(wrapper);
+            let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+            assert!(body.contains("fetch_elf(\n"), "{wrapper}");
+        }
+    }
 }
 
 /// A kept ELF and when it was downloaded.
