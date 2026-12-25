@@ -433,6 +433,38 @@ pub fn top_up_shown(bal: u128, before: u128, value: u128, one: u128) -> bool {
     bal.saturating_add(slack) >= before.saturating_add(value)
 }
 
+/// Whether a node's error answer to a top-up's send proves it does not hold the transfer: a
+/// refusal of the transaction itself, which a node makes before it pools or forwards anything (its
+/// nonce is used or out of reach, its fees are under what the pool takes or above what the account
+/// or the RPC's fee cap allows, its gas, size, type or signature is wrong, the pool is full, it
+/// reverts). Any other error answer may come after the transfer was taken: a replica that
+/// forwards to the sequencer and then times out on it, an internal error, a gateway's limit
+/// behind which the node may have answered. Its record then stays pending, and nothing else is
+/// sent to the key until the transfer's fate is read. `message` is the error's text.
+pub fn top_up_refused(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    [
+        "nonce too low",
+        "nonce too high",
+        "underpriced",
+        "less than block base fee",
+        "insufficient funds",
+        "intrinsic gas too low",
+        "exceeds block gas limit",
+        "exceeds the configured cap",
+        "higher than max fee per gas",
+        "invalid sender",
+        "invalid chain id",
+        "only replay-protected",
+        "oversized data",
+        "transaction type not supported",
+        "txpool is full",
+        "execution reverted",
+    ]
+    .iter()
+    .any(|phrase| m.contains(phrase))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +682,49 @@ mod tests {
         // A session that costs more than half the transfer: that much may be missing.
         assert!(top_up_shown(level / 4, 0, level, 3 * level / 4));
         assert!(!top_up_shown(level / 4 - 1, 0, level, 3 * level / 4));
+    }
+
+    /// Only a refusal of the transaction itself proves the node does not hold a top-up (geth's and
+    /// op-geth's pool errors, as nodes and gateways word them); any other error answer may come
+    /// after the transfer was taken.
+    #[test]
+    fn only_a_refusal_of_the_transfer_proves_it_was_not_taken() {
+        for refused in [
+            "nonce too low: next nonce 8, tx nonce 7",
+            "nonce too high",
+            "replacement transaction underpriced",
+            "transaction underpriced: tip needed 10000000, tip permitted 1",
+            "max fee per gas less than block base fee: address 0x1, maxFeePerGas: 1, baseFee: 2",
+            "insufficient funds for gas * price + value: balance 0, tx cost 21000",
+            "intrinsic gas too low: gas 0, minimum needed 21000",
+            "exceeds block gas limit",
+            "tx fee (1.20 ether) exceeds the configured cap (1.00 ether)",
+            "max priority fee per gas higher than max fee per gas",
+            "invalid sender",
+            "invalid chain id for signer",
+            "only replay-protected (EIP-155) transactions allowed over RPC",
+            "oversized data",
+            "transaction type not supported",
+            "txpool is full",
+            "execution reverted",
+            "Nonce Too Low",
+        ] {
+            assert!(top_up_refused(refused), "{refused}");
+        }
+        for unknown in [
+            "context deadline exceeded",
+            "upstream request timeout",
+            "request timed out",
+            "internal error",
+            "Internal server error",
+            "429 Too Many Requests",
+            "rate limit exceeded",
+            "header not found",
+            "already known",
+            "",
+        ] {
+            assert!(!top_up_refused(unknown), "{unknown}");
+        }
     }
 
     #[test]

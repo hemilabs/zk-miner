@@ -1052,7 +1052,14 @@ so a restart does not forget them. When a bound stops a top-up the miner pages a
 `PQ-TOPUP-LIMIT` (the 24-hour total), `PQ-TOPUP-UNSEEN` (a mined transfer the key's balance does not
 show: check the RPC), `PQ-TOPUP-RESERVE` (send ETH to the prover key), `PQ-TOPUP-CAPPED` (fees above
 what four top-ups cover), `PQ-TOPUP-PENDING` (a transfer neither mined nor replaced, or unreadable,
-for ten minutes). The key goes on with what it holds, no Keccak STARK job is claimed while
+for ten minutes), `PQ-TOPUP-RECORD` (the record of transfers is there and cannot be read, for example
+while another program holds it open: nothing is sent, nor written over it, until it reads again). A
+transfer the node answers with an error stays on the record unless the error refuses the
+transfer itself (nonce, fee, funds, gas): an answer such as a forwarding endpoint's timeout may come
+after the transfer was taken. Every transfer the node may have taken counts toward the 24-hour
+total, also one replaced by the miner's own self-transfers during a stall, so a long stall can use
+up the day's total without funding anything (`PQ-TOPUP-LIMIT` for up to 24 hours after). The key
+goes on with what it holds, no Keccak STARK job is claimed while
 no key can pay for a session, and a held Keccak STARK lock whose session finds no key that can is
 released at the penalty, as before when no key could be funded. You may always send ETH to an
 uploader address yourself, or raise `pq_uploader_top_up_wei`, which raises both bounds.

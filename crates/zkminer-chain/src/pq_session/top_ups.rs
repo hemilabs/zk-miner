@@ -71,6 +71,10 @@ struct File {
 pub struct Ledger {
     path: Option<PathBuf>,
     sent: Vec<TopUp>,
+    /// Why the file could not be read, while it cannot ([`Ledger::unreadable`]): it may hold
+    /// pending transfers and the day's totals, so nothing is written over it, and the pool sends
+    /// no top-up.
+    unreadable: Option<String>,
 }
 
 /// Where the ledger of chain `chain_id` lives under the records root.
@@ -86,38 +90,71 @@ fn in_window(t: &TopUp, now: u64) -> bool {
 impl Ledger {
     /// The ledger at `path` (`None`: in memory only), as of `now` (unix seconds). A file that
     /// does not read as one is set aside and the ledger starts empty: the bounds then count from
-    /// this start.
+    /// this start. A file that is there but cannot be read (another program holds it, its
+    /// permissions changed) is neither: see [`Self::unreadable`].
     pub fn open(path: Option<PathBuf>, now: u64) -> Self {
-        let mut sent = Vec::new();
-        if let Some(p) = &path {
-            match std::fs::read(p) {
-                Ok(body) => match serde_json::from_slice::<File>(&body) {
-                    Ok(f) if f.version == VERSION => sent = f.sent,
+        let mut ledger = Self {
+            path,
+            sent: Vec::new(),
+            unreadable: None,
+        };
+        ledger.load(now);
+        if let (Some(why), Some(p)) = (&ledger.unreadable, &ledger.path) {
+            tracing::warn!(
+                "Keccak STARK: the record of uploader top-ups {} could not be read ({why}): no \
+                 top-up is sent, and nothing is written over it, until it can be",
+                p.display()
+            );
+        }
+        ledger
+    }
+
+    /// Read the file into the ledger, or note why it cannot be.
+    fn load(&mut self, now: u64) {
+        let Some(p) = self.path.clone() else {
+            return;
+        };
+        match std::fs::read(&p) {
+            Ok(body) => {
+                self.unreadable = None;
+                self.sent = match serde_json::from_slice::<File>(&body) {
+                    Ok(f) if f.version == VERSION => f.sent,
                     other => {
                         let why = match other {
                             Ok(f) => format!("its version is {}", f.version),
                             Err(e) => e.to_string(),
                         };
                         let aside = p.with_extension("unreadable");
-                        let _ = std::fs::rename(p, &aside);
+                        let _ = std::fs::rename(&p, &aside);
                         tracing::warn!(
                             "Keccak STARK: the record of uploader top-ups {} is unreadable \
                              ({why}): set aside as {}; the 24 h totals count from now",
                             p.display(),
                             aside.display()
                         );
+                        Vec::new()
                     }
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => tracing::warn!(
-                    "Keccak STARK: the record of uploader top-ups {} could not be read ({e}); \
-                     the 24 h totals count from now",
-                    p.display()
-                ),
+                };
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.unreadable = None;
+                self.sent = Vec::new();
+            }
+            Err(e) => self.unreadable = Some(e.to_string()),
         }
-        sent.retain(|t| in_window(t, now));
-        Self { path, sent }
+        self.sent.retain(|t| in_window(t, now));
+    }
+
+    /// Why the file is there and cannot be read, if so, as of a read made now (a passing hold on
+    /// the file ends the stop by itself). While it cannot, the pool sends no top-up and nothing is
+    /// written over the file: it holds the pending transfers and the day's totals, which an empty
+    /// ledger written in its place would forget, so that a transfer sent on a misread balance
+    /// would be sent again.
+    pub fn unreadable(&mut self, now: u64) -> Option<String> {
+        if self.unreadable.is_some() {
+            self.load(now);
+        }
+        self.unreadable.clone()
     }
 
     /// Wei sent to `key` in the window ending at `now`, whatever became of each transfer.
@@ -193,6 +230,13 @@ impl Ledger {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        if let Some(why) = &self.unreadable {
+            anyhow::bail!(
+                "the record of uploader top-ups {} could not be read ({why}): it is not written \
+                 over",
+                path.display()
+            );
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
@@ -303,6 +347,65 @@ mod tests {
         let mut m = Ledger::open(None, 10);
         m.add(top_up(1, 10, 100, 0xa1), 10).unwrap();
         assert_eq!(m.total(Address::repeat_byte(1), 10), U256::from(100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record that is there and cannot be read is not taken for an empty one: nothing is written
+    /// over it (no transfer is recorded, so none is sent), and it is read again when asked.
+    #[test]
+    fn a_record_that_cannot_be_read_is_not_taken_for_an_empty_one() {
+        let dir = std::env::temp_dir().join(format!("pq-top-ups-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = ledger_path(&dir, 743_111);
+        // Reading it fails, and not for want of a file.
+        std::fs::create_dir_all(&path).unwrap();
+        let mut l = Ledger::open(Some(path.clone()), 10);
+        assert!(l.unreadable(10).is_some());
+        assert!(l.add(top_up(1, 10, 100, 0xa1), 10).is_err());
+        l.remove(B256::repeat_byte(0xa1));
+        assert!(path.is_dir(), "written over");
+        // It is a record again: read on the next look, with what it holds.
+        std::fs::remove_dir(&path).unwrap();
+        let mut other = Ledger::open(Some(path.clone()), 10);
+        other.add(top_up(1, 10, 100, 0xa1), 10).unwrap();
+        assert_eq!(l.unreadable(20), None);
+        assert_eq!(l.total(Address::repeat_byte(1), 20), U256::from(100));
+        assert_eq!(
+            l.pending(Address::repeat_byte(1), 20).map(|t| t.tx),
+            Some(B256::repeat_byte(0xa1))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows: another program holds the record open and shares nothing (a backup tool, a
+    /// scanner). An empty ledger written in its place once it lets go would forget the day's
+    /// transfers; instead nothing is recorded while it is held, and afterwards the record's
+    /// transfers count again, the next one added to them.
+    #[cfg(windows)]
+    #[test]
+    fn a_record_another_program_holds_is_not_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("pq-top-ups-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = ledger_path(&dir, 743_111);
+        let (a, t0) = (Address::repeat_byte(1), 1_800_000_000);
+        Ledger::open(Some(path.clone()), t0)
+            .add(top_up(1, t0, 100, 0xa1), t0)
+            .unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let mut l = Ledger::open(Some(path.clone()), t0 + 60);
+        assert!(l.unreadable(t0 + 60).is_some());
+        assert!(l.add(top_up(1, t0 + 60, 7, 0xa2), t0 + 60).is_err());
+        drop(held);
+        assert_eq!(l.unreadable(t0 + 120), None);
+        assert_eq!(l.total(a, t0 + 120), U256::from(100));
+        l.add(top_up(1, t0 + 120, 7, 0xa3), t0 + 120).unwrap();
+        let again = Ledger::open(Some(path.clone()), t0 + 180);
+        assert_eq!(again.total(a, t0 + 180), U256::from(107));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

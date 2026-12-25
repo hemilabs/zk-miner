@@ -16,8 +16,11 @@
 //!   ([`UploaderPool::keeping_for`]). Each transfer is remembered on disk before its broadcast
 //!   ([`super::top_ups`]). A key that is not refilled goes on with what it holds while that pays
 //!   for a session, and the stop is paged (`PQ-TOPUP-LIMIT`, `PQ-TOPUP-UNSEEN`,
-//!   `PQ-TOPUP-RESERVE`, `PQ-TOPUP-CAPPED`; `PQ-TOPUP-PENDING` when a transfer's fate stays
-//!   unread for ten minutes).
+//!   `PQ-TOPUP-RESERVE`, `PQ-TOPUP-CAPPED`, `PQ-TOPUP-RECORD` while the record of top-ups is there
+//!   and cannot be read; `PQ-TOPUP-PENDING` when a transfer's fate stays unread for ten minutes).
+//!   A send the node answers with an error stays on record unless the error refuses the transfer
+//!   itself ([`super::rules::top_up_refused`]): an answer such as a forwarding replica's timeout
+//!   may come after the transfer was taken.
 //! - *Crash safety:* every signed transaction is recorded ([`super::record`]) before its broadcast.
 //!   Before a key sends anything new (at startup, [`UploaderPool::recover`], and at every lease) it
 //!   settles each recorded nonce the chain has not consumed: the recorded bytes are broadcast again
@@ -280,6 +283,8 @@ enum TopUpHold {
     Daily,
     /// The staked key needs what it holds for the fulfils of the locks held.
     Reserve,
+    /// The record of top-ups is there and cannot be read (why): nothing is sent until it can.
+    Record(String),
 }
 
 impl TopUpHold {
@@ -293,7 +298,7 @@ impl TopUpHold {
     fn stops(&self) -> bool {
         matches!(
             self,
-            TopUpHold::Unseen | TopUpHold::Daily | TopUpHold::Reserve
+            TopUpHold::Unseen | TopUpHold::Daily | TopUpHold::Reserve | TopUpHold::Record(_)
         )
     }
 }
@@ -310,6 +315,10 @@ impl std::fmt::Display for TopUpHold {
             TopUpHold::Reserve => f.write_str(
                 "the staked key needs its ETH for the fulfils of the locks it holds \
                  (PQ-TOPUP-RESERVE)",
+            ),
+            TopUpHold::Record(why) => write!(
+                f,
+                "the record of top-ups cannot be read ({why}) (PQ-TOPUP-RECORD)"
             ),
         }
     }
@@ -1787,6 +1796,29 @@ impl UploaderPool {
             }
         }
         let _one_at_a_time = self.funding.lock().await;
+        // The record of what was sent must be readable before anything more is: it holds the
+        // pending transfers and the day's totals (read again at every look).
+        let unreadable = self.ledger().unreadable(now);
+        if let Some(why) = unreadable {
+            if self.say_now(i, "PQ-TOPUP-RECORD") {
+                let path = self
+                    .root
+                    .as_deref()
+                    .map(|r| top_ups::ledger_path(r, self.client.chain_id));
+                tracing::error!(
+                    "PAGE: PQ-TOPUP-RECORD: the record of uploader top-ups ({}) cannot be read \
+                     ({why}): uploader key {i} ({key}) holds {} and is not topped up until it can \
+                     be, since that record holds what was sent in the last 24 h. Check that no \
+                     other program keeps the file open and that this account may read it; it is \
+                     read again at every look. No Keccak STARK job is claimed while no key can \
+                     pay for a session, and a held lock whose session finds none is released at \
+                     the penalty; you may send ETH to the key yourself",
+                    path.map_or_else(|| "?".to_string(), |p| p.display().to_string()),
+                    eth(have)
+                );
+            }
+            return Ok(self.not_funded(i, have, one, TopUpHold::Record(why)));
+        }
         // The key's last top-up first: no other is sized before a balance read at or after its
         // block shows it.
         have = match self.balance_after_top_ups(i, key, one, now).await? {
@@ -2170,19 +2202,25 @@ impl UploaderPool {
             let text = e.to_string().to_ascii_lowercase();
             if !(text.contains("already known") || text.contains("known transaction")) {
                 client.abort_nonce(nonce);
-                if e.as_error_resp().is_some() {
-                    // The node's own refusal: it was never sent.
+                let refusal = e
+                    .as_error_resp()
+                    .filter(|p| rules::top_up_refused(&p.message));
+                if refusal.is_some() {
+                    // The node's own refusal of the transfer: it was never sent.
                     self.ledger().remove(hash);
                     bail!("funding the uploader {key}: the send was refused: {e:#}");
                 }
-                // No answer: the node may hold it. It stays on record, and nothing more goes to
-                // this key until its fate is read.
+                // No answer, or an answer that does not say the transfer was refused (a replica
+                // that took it and then timed out on the sequencer): the node may hold it. It
+                // stays on record, and nothing more goes to this key until its fate is read.
                 client.resync_nonce().await.ok();
                 tracing::warn!(
                     "Keccak STARK: the top-up {hash} of {value} wei to uploader {key} got no \
-                     answer from the node ({e}); it may still land"
+                     answer that says the node refused it ({e}); it may still land"
                 );
-                let hold = TopUpHold::Awaiting(format!("its top-up {hash} got no answer"));
+                let hold = TopUpHold::Awaiting(format!(
+                    "its top-up {hash} got no answer that says it was refused"
+                ));
                 return Ok(Funded::No {
                     have: before,
                     one,
@@ -3050,6 +3088,9 @@ mod stub_chain_tests {
         transfers: Vec<(Address, Address, U256)>,
         /// Nonces whose transaction of ours is mined without its receipt ever being served.
         unreceipted: BTreeSet<(Address, u64)>,
+        /// Nonces whose transaction is taken and mined, and answered with an error all the same
+        /// (a replica that forwarded it and then timed out on the sequencer).
+        taken_then_refused: BTreeSet<(Address, u64)>,
     }
 
     impl Chain {
@@ -3254,6 +3295,9 @@ mod stub_chain_tests {
                     c.transfers.push((from, to, tx.value()));
                 }
                 facts_effect(&mut c, tx.input(), head);
+                if c.taken_then_refused.remove(&(from, nonce)) {
+                    return error(id, "upstream request timeout");
+                }
                 reply(id, json!(format!("{hash:#x}")))
             }
             "eth_getTransactionReceipt" => {
@@ -3672,6 +3716,64 @@ mod stub_chain_tests {
         w.stub.chain().pinned_balance_fails = true;
         w.pool.refresh_funding(true).await.unwrap();
         assert_eq!(top_ups_to(&w.stub.chain(), w.key), vec![level]);
+    }
+
+    /// The node answers a top-up's send with an error after it took the transfer (a replica that
+    /// forwards to the sequencer and then times out on it), and later balance reads come from a
+    /// replica behind the transfer's block. The transfer stays on record, its fate is read at a
+    /// pinned block, and no second one is sent, also once the staked key's nonces are re-synced
+    /// (by its other transactions, or the nonce watchdog).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_top_up_taken_and_answered_with_an_error_is_not_sent_again() {
+        let w = world_with(None, funding_policy, |c, key| {
+            c.set_balance(key, 0, U256::ZERO);
+            c.balance_lag = 1_000_000;
+        })
+        .await;
+        let staked = w.client.address;
+        w.stub.chain().taken_then_refused.insert((staked, 0));
+        let level = U256::from(w.policy.top_up_wei);
+        for pass in 0..3 {
+            let _ = w.pool.refresh_funding(true).await;
+            w.client.resync_nonce().await.ok();
+            assert_eq!(
+                top_ups_to(&w.stub.chain(), w.key),
+                vec![level],
+                "pass {pass}"
+            );
+        }
+        let f = w.pool.refresh_funding(true).await.unwrap();
+        assert_eq!((f.ready, f.stopped), (1, 0), "{f:?}");
+    }
+
+    /// The record of top-ups is there and cannot be read (another program holds it; here its path
+    /// is a directory): nothing is written over it, no top-up is sent and the key's top-ups count
+    /// as stopped, until it reads again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_top_up_is_sent_while_the_record_cannot_be_read() {
+        let root = std::env::temp_dir().join(format!("pq-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = top_ups::ledger_path(&root, CHAIN_ID);
+        std::fs::create_dir_all(&path).unwrap();
+        let w = world_with(Some(root.clone()), funding_policy, |c, key| {
+            c.set_balance(key, 0, U256::ZERO)
+        })
+        .await;
+        for _ in 0..2 {
+            let f = w.pool.refresh_funding(true).await.unwrap();
+            assert_eq!((f.ready, f.stopped), (0, 1), "{f:?}");
+        }
+        assert!(top_ups_to(&w.stub.chain(), w.key).is_empty());
+        assert!(path.is_dir(), "written over");
+        // It reads again (no record at all now): the key is topped up.
+        std::fs::remove_dir(&path).unwrap();
+        let f = w.pool.refresh_funding(true).await.unwrap();
+        assert_eq!((f.ready, f.stopped), (1, 0), "{f:?}");
+        assert_eq!(
+            top_ups_to(&w.stub.chain(), w.key),
+            vec![U256::from(w.policy.top_up_wei)]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A key that spends what it is sent is refilled, up to its 24-hour total; then its top-ups
