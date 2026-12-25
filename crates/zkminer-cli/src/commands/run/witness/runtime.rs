@@ -1493,6 +1493,13 @@ impl WitnessRuntime {
             Err(e) => return self.disable(format!("the execute worker's build handshake: {e}")),
         }
         let sp1_execute_binary = self.sp1_execute_worker(&root).await;
+        // Windows: the broker's configuration (its endpoints, provider keys, egress and DNS
+        // settings) and the key files it names, held to the rule the miner's own configuration is
+        // (`run::broker_replace_refusal`): no witness serving with ones someone else could replace.
+        #[cfg(windows)]
+        if let Some(why) = run::broker_replace_refusal(config) {
+            return self.disable(why);
+        }
         // The broker writes below its `spool_dir`: never among the miner's own directories.
         if let Err(e) = zkminer_witness_host::broker_proc::check_spool_dir(
             &broker_section.config,

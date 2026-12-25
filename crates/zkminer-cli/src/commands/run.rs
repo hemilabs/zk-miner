@@ -5651,6 +5651,43 @@ mod config_replace_tests {
         ));
     }
 
+    /// The witness broker's configuration is held to the same rule: in a folder others can
+    /// write, witness serving does not start with it.
+    #[test]
+    fn a_broker_configuration_others_can_replace_is_not_used() {
+        let base = tempfile::tempdir().unwrap();
+        let open = base.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        let broker = open.join("broker.toml");
+        std::fs::write(&broker, b"").unwrap();
+        let mut config = ZkMinerConfig::default();
+        assert_eq!(broker_replace_refusal(&config), None, "no [broker]");
+        config.broker = Some(zkminer_config::witness::BrokerSection {
+            config: broker.clone(),
+            binary: None,
+            memory_bytes: 1 << 30,
+        });
+        let before = broker_replace_refusal(&config);
+        let out = std::process::Command::new("icacls")
+            .arg(&open)
+            .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let other = open.join("broker2.toml");
+        std::fs::write(&other, b"").unwrap();
+        config.broker.as_mut().unwrap().config = other.clone();
+        let why = broker_replace_refusal(&config).unwrap();
+        assert!(
+            before.is_some()
+                || (why.starts_with(&format!(
+                    "not starting the witness broker with {}",
+                    other.display()
+                )) && why.contains("Authenticated Users (S-1-5-11)")),
+            "{why}"
+        );
+    }
+
     /// A configuration that could have been replaced pays no more than the miner's own default
     /// ceiling; a lower setting is kept.
     #[test]
@@ -5919,6 +5956,40 @@ fn cap_untrusted_fees(chain: &mut zkminer_config::config::ChainConfig) {
     let cap = zkminer_chain::client::DEFAULT_FEE_CEILING_GWEI;
     chain.fee_ceiling_gwei = Some(chain.fee_ceiling_gwei.unwrap_or(cap).min(cap));
     chain.gas_price_gwei = chain.gas_price_gwei.map(|price| price.min(cap));
+}
+
+/// Windows: why the witness broker is not started with its configuration (`[broker] config`) and
+/// the key files it names ([`broker_files`]): someone else, or a Low-integrity process of this
+/// account, could replace one of them or a directory on the way to it (the rule the miner's own
+/// configuration is held to, [`config_replace_refusal`]). Whoever can replace them chooses the
+/// endpoints and provider keys the broker reads chain data through for witness jobs. `None` if
+/// none can be (one that is missing is said where it is read).
+#[cfg(windows)]
+pub(crate) fn broker_replace_refusal(config: &ZkMinerConfig) -> Option<String> {
+    broker_files(config)
+        .into_iter()
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .find_map(|path| {
+            let found = match zkminer_prover_protocol::trust::refusal(&path) {
+                Ok(found) => found?,
+                Err(why) => {
+                    return Some(format!(
+                        "who can change the broker's {} could not be told ({why})",
+                        path.display()
+                    ))
+                }
+            };
+            Some(format!(
+                "not starting the witness broker with {}: {}. Whoever can replace it chooses the \
+                 endpoints and keys witness data is read through. {}",
+                path.display(),
+                found.what(),
+                found.remedy_keeping(
+                    "keep it in a directory this account made",
+                    "keep it in `%USERPROFILE%\\.zkminer`, which only this account can write",
+                )
+            ))
+        })
 }
 
 /// Windows: the witness broker's config file (`[broker] config`) and every key file it names

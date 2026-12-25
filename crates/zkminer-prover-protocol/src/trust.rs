@@ -1073,11 +1073,9 @@ mod windows {
         {
             return answer.clone();
         }
-        let answer = match crate::logon::own_user_sid() {
-            Err(e) => Some(format!("this account could not be read ({e})")),
-            Ok(own) => refusal_with(program, |path, place| replacers_of(path, &own, place))
-                .or_else(|| library_refusal(program, &own))
-                .map(|refusal| refusal.to_string()),
+        let answer = match start_problem(program) {
+            Ok(found) => found.map(|refusal| refusal.to_string()),
+            Err(why) => Some(why),
         };
         CHECKED
             .lock()
@@ -1139,6 +1137,16 @@ mod windows {
                 found: Ok(found),
             })
         })
+    }
+
+    /// What [`start_refusal`] finds, unkept: [`refusal`] and then [`library_refusal`].
+    fn start_problem(program: &Path) -> Result<Option<Refusal>, String> {
+        let own = crate::logon::own_user_sid()
+            .map_err(|e| format!("this account could not be read ({e})"))?;
+        Ok(
+            refusal_with(program, |path, place| replacers_of(path, &own, place))
+                .or_else(|| library_refusal(program, &own)),
+        )
     }
 
     /// For `zkminer doctor`: each of `targets` (what the miner runs or reads its settings from),
@@ -1242,7 +1250,12 @@ mod windows {
             .map(move |dir| dir.join(file_name))
             .filter(|candidate| candidate.is_file())
             .map(|candidate| {
-                let why = replace_refusal(&candidate);
+                // The rule every program the miner starts is held to, the libraries beside it
+                // included ([`start_problem`]).
+                let why = match start_problem(&candidate) {
+                    Ok(found) => found.map(|refusal| refusal.what()),
+                    Err(why) => Some(why),
+                };
                 (candidate, why)
             })
     }
