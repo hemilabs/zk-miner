@@ -10971,23 +10971,26 @@ impl WorkerPool {
     /// Re-prove a risc0 proof's succinct receipt (`ProofOutput::succinct`) with the Keccak
     /// identity stage on the CPU unit (protocol 20), its query proof of work searched from
     /// `pow_start`, holding the unit's host-memory charge (`pq_unit::UNIT_RSS_BYTES`) for it.
-    /// `expected` is the host's `pq_params_digest`; the unit's answer is unverified.
+    /// `expected` is the host's `pq_params_digest`; the unit's answer is unverified. The unit gets
+    /// `limit` once it works on this job ([`crate::pq_unit::PqUnit::rewrap`]); waiting for it and
+    /// for the charge spends none of that, and ends only at the Keccak stage's deadline `stage`.
     pub fn rewrap_keccak(
         &self,
         expected: [u8; 32],
         succinct: &[u8],
         pow_start: u64,
-        timeout: Duration,
+        stage: crate::slept::Deadline,
+        limit: Duration,
     ) -> anyhow::Result<crate::pq_unit::Rewrapped> {
         const KEY: &str = "risc0:pq-unit";
-        let started = Instant::now();
-        // The charge: waits (bounded by the timeout) rather than over-commit the host's RAM.
-        let _charge = loop {
+        // The charge, once the unit is this job's: waited for (to the stage's deadline, as a
+        // proof's admission waits for the host) rather than over-commit the host's RAM.
+        let charge = |stage: &crate::slept::Deadline| loop {
             if let Some(r) = self.reserve_host_memory(crate::pq_unit::UNIT_RSS_BYTES, KEY) {
-                break r;
+                break Ok(r);
             }
-            if started.elapsed() + Duration::from_secs(2) >= timeout {
-                return Err(anyhow::Error::new(
+            if stage.remaining() <= crate::pq_unit::MIN_REWRAP_RUN + Duration::from_secs(2) {
+                break Err(anyhow::Error::new(
                     zkminer_prover_protocol::types::HostMemoryShortage {
                         kind: zkminer_prover_protocol::types::HostMemoryKind::Ram,
                         attempted: false,
@@ -11002,13 +11005,8 @@ impl WorkerPool {
         };
         let relay =
             |state: [u8; 32], bits: u32, start: u64| self.grind_on_idle_card(state, bits, start);
-        self.pq_unit.rewrap(
-            expected,
-            succinct,
-            pow_start,
-            timeout.saturating_sub(started.elapsed()),
-            &relay,
-        )
+        self.pq_unit
+            .rewrap(expected, succinct, pow_start, stage, limit, charge, &relay)
     }
 
     /// The Keccak STARK stage's query proof of work on a card (risc0-full §3.4, App. B.5,

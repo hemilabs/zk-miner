@@ -10,6 +10,9 @@
 //!   beside the CLI).
 //! - It confines itself at its first `Rewrap` (as a worker does at its first guest command) and
 //!   runs each one under its resident-set self-guard, set to [`UNIT_RSS_BYTES`].
+//! - A `Rewrap` waits for its turn (behind other jobs' `Rewrap`s) and for its host-memory charge
+//!   without spending its own time: its watchdog counts from when the unit works on it. Waits end
+//!   at the Keccak stage's deadline ([`UnitBusy`], or the caller's memory shortage): nothing ran.
 //! - A `Rewrap` past its watchdog kills the unit; any death mid-`Rewrap` drops it, and the next
 //!   `Rewrap` starts a fresh one. The caller decides whether to re-run.
 //!
@@ -22,7 +25,7 @@
 //! of its own (a card grinds only while idle), an affinity mask for its pool, and death accounting
 //! across jobs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -31,6 +34,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use zkminer_prover_protocol::{ErrorKind, WorkerCommand, WorkerResponse, BACKEND_RISC0};
 
+use crate::slept::Deadline;
 use crate::worker::WorkerHandle;
 
 /// The unit's resident-set ceiling (`ZKMINER_RISC0_EXECUTE_MAX_RSS_BYTES`), and the host charge a
@@ -39,6 +43,33 @@ pub const UNIT_RSS_BYTES: u64 = 4 << 30;
 
 /// How long a `PqParams` answer may take (no proving: a few hashes).
 const PARAMS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The least time a `Rewrap` is started with: with less left before the Keccak stage's deadline
+/// its waits end and it is not started (nothing could come of it in time).
+pub const MIN_REWRAP_RUN: Duration = Duration::from_secs(60);
+
+/// A `Rewrap` that never ran: the unit was busy with other jobs' `Rewrap`s (or a unit start took
+/// the time) until less than [`MIN_REWRAP_RUN`] was left before the Keccak stage's deadline. Not
+/// the unit's failure, nor the receipt's: the caller does not count it as a try.
+#[derive(Debug)]
+pub struct UnitBusy {
+    /// How long it waited.
+    pub waited: Duration,
+}
+
+impl std::fmt::Display for UnitBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the CPU unit was busy with other jobs' Keccak stages for {:.0}s, until less than {}s \
+             was left before this job's stage deadline",
+            self.waited.as_secs_f64(),
+            MIN_REWRAP_RUN.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for UnitBusy {}
 
 /// Request ids of the unit's commands, disjoint from proofs (low ids) and measurements (top bit).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0x4000_0000_0000_0001);
@@ -56,7 +87,8 @@ pub struct Rewrapped {
     /// The unit's own figures: the stage's seconds, the grind's share of them.
     pub stage_secs: f64,
     pub grind_secs: f64,
-    /// The host's wall-clock seconds for the `Rewrap`, a unit start included.
+    /// The host's wall-clock seconds for the `Rewrap`, a unit start included (its wait for the
+    /// unit and for its host charge not).
     pub wall_secs: f64,
     /// The card whose nonce the unit used, if one did.
     pub grind_card: Option<String>,
@@ -102,10 +134,35 @@ struct UnitState {
     starts: u32,
 }
 
+/// The `Rewrap`s waiting for the unit, in arrival order (a ticket each), and whether one holds it.
+#[derive(Default)]
+struct Turns {
+    waiting: VecDeque<u64>,
+    next: u64,
+    taken: bool,
+}
+
+/// One `Rewrap`'s hold on the unit; dropped, the next in line goes.
+struct Turn<'a> {
+    unit: &'a PqUnit,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut t = self.unit.turns.lock().unwrap_or_else(|e| e.into_inner());
+        t.taken = false;
+        self.unit.turn_freed.notify_all();
+    }
+}
+
 /// The CPU unit: its binary and its one live worker.
 pub struct PqUnit {
     path: Mutex<Option<PathBuf>>,
     state: Mutex<UnitState>,
+    turns: Mutex<Turns>,
+    turn_freed: Condvar,
+    /// Variables the unit is started with besides its own (tests: the mock unit's settings).
+    extra_env: Mutex<HashMap<String, String>>,
 }
 
 impl Default for PqUnit {
@@ -119,6 +176,51 @@ impl PqUnit {
         Self {
             path: Mutex::new(path),
             state: Mutex::new(UnitState::default()),
+            turns: Mutex::new(Turns::default()),
+            turn_freed: Condvar::new(),
+            extra_env: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Start the unit with these variables besides its own (a test's mock unit reads its settings
+    /// from them). Only in a build for the tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_test_env(&self, env: HashMap<String, String>) {
+        *self.extra_env.lock().unwrap_or_else(|e| e.into_inner()) = env;
+    }
+
+    /// Wait for this `Rewrap`'s turn on the unit, in arrival order, until less than
+    /// [`MIN_REWRAP_RUN`] is left before `stage`: then [`UnitBusy`]. The wait is none of this
+    /// `Rewrap`'s own time.
+    fn take_turn(&self, stage: &Deadline) -> Result<Turn<'_>> {
+        let asked = Instant::now();
+        let mut t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let me = t.next;
+        t.next += 1;
+        t.waiting.push_back(me);
+        loop {
+            if !t.taken && t.waiting.front() == Some(&me) {
+                t.waiting.pop_front();
+                t.taken = true;
+                return Ok(Turn { unit: self });
+            }
+            let left = stage.remaining().saturating_sub(MIN_REWRAP_RUN);
+            if left.is_zero() {
+                t.waiting.retain(|w| *w != me);
+                // The one behind it may be first in line now.
+                self.turn_freed.notify_all();
+                return Err(UnitBusy {
+                    waited: asked.elapsed(),
+                }
+                .into());
+            }
+            // Woken at least every second, so a sleep of the machine (which the deadline counts)
+            // is noticed.
+            t = self
+                .turn_freed
+                .wait_timeout(t, left.min(Duration::from_secs(1)))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 
@@ -162,7 +264,11 @@ impl PqUnit {
                     crate::discovery::PQ_UNIT_ENV
                 )
             })?;
-            let mut env = HashMap::new();
+            let mut env = self
+                .extra_env
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             env.insert(
                 "ZKMINER_RISC0_EXECUTE_MAX_RSS_BYTES".to_string(),
                 UNIT_RSS_BYTES.to_string(),
@@ -195,24 +301,42 @@ impl PqUnit {
     }
 
     /// Re-prove `succinct` with the Keccak identity stage on the unit, its query proof of work
-    /// searched from `pow_start`, within `timeout` (a watchdog kills the unit past it). One at a
-    /// time: a second caller waits for the first. The answer is unverified: the caller checks it.
-    pub fn rewrap(
+    /// searched from `pow_start`. One at a time, in arrival order: a caller waits for those before
+    /// it, then takes its host charge (`charge`, which may wait for it too, until `stage` leaves
+    /// [`MIN_REWRAP_RUN`]), and only then does its own time start: the unit gets `limit`, never past
+    /// `stage` (a watchdog kills it past that). A wait that reaches `stage` is [`UnitBusy`] (or
+    /// `charge`'s error): nothing ran. The answer is unverified: the caller checks it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rewrap<C>(
         &self,
         expected: [u8; 32],
         succinct: &[u8],
         pow_start: u64,
-        timeout: Duration,
+        stage: Deadline,
+        limit: Duration,
+        charge: impl FnOnce(&Deadline) -> Result<C>,
         relay: GrindRelay<'_>,
     ) -> Result<Rewrapped> {
+        let asked = Instant::now();
+        let _turn = self.take_turn(&stage)?;
+        // Taken once the unit is this job's: a Rewrap waiting in line holds no host memory.
+        let _charge = charge(&stage)?;
         let started = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let handle = self.live(&mut st, expected)?;
+        // A unit start may have taken what was left.
+        if stage.remaining() < MIN_REWRAP_RUN {
+            return Err(UnitBusy {
+                waited: asked.elapsed(),
+            }
+            .into());
+        }
+        // From here the unit works on this job, and only this counts against it.
+        let remaining = limit.min(stage.remaining());
         let request_id = next_id();
         // Armed before the command is written: a unit that does not read its pipe (the receipt is
         // more than a pipe holds) would otherwise hold that write, and every Rewrap queued behind
         // it, for good.
-        let remaining = timeout.saturating_sub(started.elapsed());
         let watchdog = Watchdog::arm(handle.pid(), handle.start_time(), remaining);
         let sent = handle.send(&WorkerCommand::Rewrap {
             request_id,
@@ -511,6 +635,83 @@ mod tests {
             watchdog.disarm(),
             "the watchdog should report that it fired"
         );
+    }
+
+    /// Rewraps have the unit in the order they asked for it; one whose wait reaches its stage's
+    /// deadline leaves the line (`UnitBusy`) without holding up those behind it.
+    #[test]
+    fn turns_go_in_arrival_order_and_one_that_gives_up_leaves_the_line() {
+        let unit = Arc::new(PqUnit::new(None));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let first = unit
+            .take_turn(&Deadline::after(Duration::from_secs(120)))
+            .unwrap();
+        let ask = |name: &'static str, stage: u64, hold: Duration| {
+            let (unit, order) = (unit.clone(), order.clone());
+            let t = std::thread::spawn(move || {
+                match unit.take_turn(&Deadline::after(Duration::from_secs(stage))) {
+                    Ok(_turn) => {
+                        order.lock().unwrap().push(name);
+                        std::thread::sleep(hold);
+                    }
+                    Err(e) => {
+                        assert!(e.downcast_ref::<UnitBusy>().is_some(), "{e:#}");
+                        order.lock().unwrap().push("gave up");
+                    }
+                }
+            });
+            // In line before the next one asks.
+            std::thread::sleep(Duration::from_millis(200));
+            t
+        };
+        // 61 s of stage left: it may wait one second.
+        let quitter = ask("quitter", 61, Duration::ZERO);
+        let second = ask("second", 120, Duration::from_millis(300));
+        let third = ask("third", 120, Duration::ZERO);
+        quitter.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["gave up"]);
+        drop(first);
+        second.join().unwrap();
+        third.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["gave up", "second", "third"]);
+    }
+
+    /// Without a binary the unit cannot start, and a Rewrap says so after its turn and its charge;
+    /// a refused charge ends it first, the unit never asked.
+    #[test]
+    fn a_rewrap_takes_its_turn_then_its_charge_then_the_unit() {
+        let unit = PqUnit::new(None);
+        let stage = Deadline::after(Duration::from_secs(120));
+        let relay = |_: [u8; 32], _: u32, _: u64| -> Option<(u64, String)> { None };
+        let e = unit
+            .rewrap(
+                [0; 32],
+                b"x",
+                0,
+                stage,
+                Duration::from_secs(600),
+                |_| -> Result<()> { bail!("short of host memory") },
+                &relay,
+            )
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("short of host memory"), "{e:#}");
+        let e = unit
+            .rewrap(
+                [0; 32],
+                b"x",
+                0,
+                stage,
+                Duration::from_secs(600),
+                |_| Ok(()),
+                &relay,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{e:#}").contains("zkminer-prove-risc0-cpu"),
+            "{e:#}"
+        );
+        // Neither kept the turn.
+        assert!(unit.take_turn(&stage).is_ok());
     }
 
     #[test]

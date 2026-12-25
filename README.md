@@ -388,7 +388,10 @@ or Intel worker) refuses it and runs no guest, and the same page names the varia
 (`risczero.keccak-stark.v1.r2`, `risczero.groth16+keccak-stark.v1.r2`): it re-proves each of their GPU
 proofs with the Keccak identity stage. The miner looks for it in `~/.zkminer/provers/` and then beside
 `zkminer` (`ZKMINER_RISC0_PQ_UNIT` names one outright), checks it was built with this `zkminer`, and
-claims no job of either proof system without it. Each
+claims no job of either proof system without it. It re-proves one job at a time: a job waits its
+turn, and for the 4 GiB of host memory the unit is charged, without spending its own time limit
+(at least 10 minutes, or twice what the claim gate reserves for the re-proof on this machine's
+cores where that is more); only the job's deadline ends the wait. Each
 prover carries the GPU runtime it loads, so a host needs only its GPU's driver: NVIDIA's driver for
 RTX cards, and for AMD (Radeon RX 6800/6900/6950, 7000 and 9000) and Intel (Arc A and B) cards just
 the kernel driver every distribution ships (amdgpu; i915 for Arc A, xe for Arc B): no CUDA toolkit, ROCm or

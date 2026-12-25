@@ -37,9 +37,27 @@ use zkminer_prover_protocol::OutputKind;
 /// Bytes of a Keccak identity stage seal.
 pub(super) const SEAL_BYTES: usize = 90_584;
 
-/// The most time a `Rewrap` gets: the stage (≈4–8 s) and a CPU grind of 2^32 hashes (mean ≈45 s on
-/// 16 cores, p99 ≈206 s; ≈83 s / 380 s on 8), with room.
+/// The least time a `Rewrap` gets once the CPU unit works on it: the stage (≈4–8 s) and a CPU grind
+/// of 2^32 hashes (mean ≈45 s on 16 cores, p99 ≈206 s; ≈83 s / 380 s on 8), with room.
 pub(super) const REWRAP_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long a `Rewrap` may run once the unit works on it, for `wrap_secs`, the time the claim gate
+/// reserves for one on this machine (`pq_gate::pq_wrap_secs`: the stage and the CPU grinder's p99
+/// on its cores, or its slowest `Rewrap` so far): twice that, and at least [`REWRAP_TIMEOUT`]. An
+/// honest grind on a machine with few cores (p99 835 s on 4) is then not killed at 600 s, which
+/// only a hung unit should be; the stage's deadline bounds it either way.
+pub(super) fn rewrap_limit(wrap_secs: u64) -> Duration {
+    REWRAP_TIMEOUT.max(Duration::from_secs(wrap_secs.saturating_mul(2)))
+}
+
+/// A `Rewrap` that never ran: the unit was busy with other jobs' stages, or the host's memory was
+/// short of its charge, until the stage could wait no longer. Neither is a try.
+fn rewrap_not_run(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<zkminer_prover::pq_unit::UnitBusy>()
+        .is_some()
+        || e.downcast_ref::<zkminer_prover_protocol::types::HostMemoryShortage>()
+            .is_some_and(|s| !s.attempted)
+}
 
 /// The session uploader's keys, shared by every job's stage ([`init_uploaders`]).
 static UPLOADERS: OnceLock<Arc<UploaderPool>> = OnceLock::new();
@@ -642,6 +660,14 @@ pub(super) async fn keccak_stark_stage(
     let mut resumed = root
         .as_deref()
         .and_then(|r| recorded_seal(r, job_id, journal, &table, claim, bound));
+    let limit = {
+        let seen = super::pq_gate::seen();
+        rewrap_limit(super::pq_gate::pq_wrap_secs(
+            super::pq_gate::cores(),
+            seen.stage,
+            seen.slowest_wall,
+        ))
+    };
     let (checked, encoded) = loop {
         if let Some(r) = resumed.take() {
             tracing::info!(
@@ -651,19 +677,25 @@ pub(super) async fn keccak_stark_stage(
             );
             break r;
         }
-        attempts += 1;
-        let remaining = deadline.remaining();
         ensure!(
-            remaining > Duration::from_secs(60),
+            deadline.remaining() > zkminer_prover::pq_unit::MIN_REWRAP_RUN,
             "too little time left for the Keccak stage"
         );
-        let timeout = REWRAP_TIMEOUT.min(remaining);
         let s = succinct.clone();
         let rewrap = tokio::task::spawn_blocking(move || {
-            pool.rewrap_keccak(expected, &s, pow_start, timeout)
+            pool.rewrap_keccak(expected, &s, pow_start, deadline, limit)
         })
         .await
         .map_err(|e| anyhow::anyhow!("the Rewrap task panicked: {e}"))?;
+        let rewrap = match rewrap {
+            // Waited for the unit or for the host's memory until the stage's deadline: nothing ran,
+            // so not a try, and nothing is left to try with.
+            Err(e) if rewrap_not_run(&e) => {
+                return Err(e.context("the Keccak stage could not start on the CPU unit in time"))
+            }
+            r => r,
+        };
+        attempts += 1;
         report.rewraps = attempts;
         let rewrapped = match rewrap {
             Ok(r) => r,
@@ -855,6 +887,52 @@ mod tests {
         let upload =
             anyhow::anyhow!("the session's transaction reverted").context("the Keccak STARK stage");
         assert!(!is_receipt_defect(&upload));
+    }
+
+    /// A Rewrap may run at least 600 s once the unit works on it, and twice what the claim gate
+    /// reserves for one on this machine: on 4 cores the gate's own p99 is 835 s, which a fixed
+    /// 600 s cut short; a slow Rewrap seen in this run raises it too.
+    #[test]
+    fn a_rewrap_may_run_twice_the_time_the_gate_reserves_for_it() {
+        use super::super::pq_gate::pq_wrap_secs;
+        assert_eq!(rewrap_limit(pq_wrap_secs(16, None, None)), REWRAP_TIMEOUT);
+        assert_eq!(pq_wrap_secs(4, None, None), 835);
+        assert_eq!(
+            rewrap_limit(pq_wrap_secs(4, None, None)),
+            Duration::from_secs(1670)
+        );
+        assert_eq!(
+            rewrap_limit(pq_wrap_secs(16, None, Some(900.0))),
+            Duration::from_secs(1800)
+        );
+    }
+
+    /// Nothing ran (the unit busy with other jobs' stages until the deadline, or the host short of
+    /// the charge before the start): not a try. A shortage during a Rewrap, or any other failure,
+    /// is one.
+    #[test]
+    fn a_rewrap_that_never_ran_is_told_apart_from_a_failed_one() {
+        use zkminer_prover_protocol::types::{HostMemoryKind, HostMemoryShortage};
+        let busy: anyhow::Error = zkminer_prover::pq_unit::UnitBusy {
+            waited: Duration::from_secs(9),
+        }
+        .into();
+        assert!(rewrap_not_run(&busy.context("the Keccak stage")));
+        let shortage = |attempted| {
+            anyhow::Error::new(HostMemoryShortage {
+                kind: HostMemoryKind::Ram,
+                attempted,
+                slot_key: "risc0:pq-unit".into(),
+                needed: zkminer_prover::pq_unit::UNIT_RSS_BYTES,
+                reserved: 0,
+                available: 0,
+            })
+        };
+        assert!(rewrap_not_run(&shortage(false)));
+        assert!(!rewrap_not_run(&shortage(true)));
+        assert!(!rewrap_not_run(&anyhow::anyhow!(
+            "the CPU unit died during a Rewrap"
+        )));
     }
 
     /// A stage read that fails once is read again and the stage goes on; one that keeps failing

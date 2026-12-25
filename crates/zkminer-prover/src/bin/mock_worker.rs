@@ -96,6 +96,14 @@
 //!   (the warm-up, the suite), so a test can make the whole run outlast a per-step deadline.
 //! - `MOCK_PROTOCOL_VERSION`: the protocol version the HelloAck reports, as a worker built for
 //!   another version would. Default: this build's.
+//! - `MOCK_PQ_UNIT`: act as the Keccak STARK CPU unit: `PqParams` is answered with
+//!   [`MOCK_PQ_PARAMS`], and each `Rewrap` (after `MOCK_REWRAP_MS`, default 0) with a made-up
+//!   receipt (`ok`), with the `InvalidInput` refusal a unit gives a receipt that does not verify
+//!   (`refuse`), with nothing (`hang`), or, first, with a `GrindNeeded` whose `GrindNonce` it waits
+//!   for (`grind`). Each `Rewrap` appends `rewrap pid=<pid>` to `MOCK_RECORD_TO`, and `grind`
+//!   appends the nonce it was sent. Unset: `PqParams` and `Rewrap` are refused, as a GPU worker
+//!   refuses them.
+//! - `MOCK_HANG_ON=grind`: a card's `Grind` is never answered, as a wedged kernel's.
 
 use std::io::{self, BufReader, BufWriter};
 use std::time::Duration;
@@ -104,6 +112,9 @@ use zkminer_prover_protocol::types::ErrorKind;
 use zkminer_prover_protocol::{
     read_message, write_message, FrameError, WorkerCommand, WorkerResponse, PROTOCOL_VERSION,
 };
+
+/// The Keccak stage parameters `MOCK_PQ_UNIT` reports (a test passes them as the host's own).
+const MOCK_PQ_PARAMS: [u8; 32] = [0x5a; 32];
 
 #[cfg(unix)]
 fn start_lurker() {
@@ -304,6 +315,13 @@ fn main() {
             std::thread::sleep(d);
         }
     };
+    let pq_unit = std::env::var("MOCK_PQ_UNIT").unwrap_or_default();
+    let rewrap_delay = Duration::from_millis(
+        std::env::var("MOCK_REWRAP_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+    );
 
     let mut stdin = BufReader::new(io::stdin().lock());
     let mut stdout = BufWriter::new(io::stdout().lock());
@@ -763,7 +781,62 @@ fn main() {
                 write_message(&mut stdout, &resp).unwrap();
             }
 
-            // The mock is not a Keccak STARK CPU unit.
+            // `MOCK_PQ_UNIT`: a Keccak STARK CPU unit (see the module docs).
+            WorkerCommand::PqParams { request_id } if !pq_unit.is_empty() => {
+                let resp = WorkerResponse::PqParamsResult {
+                    request_id,
+                    pq_params: MOCK_PQ_PARAMS,
+                };
+                write_message(&mut stdout, &resp).unwrap();
+            }
+            WorkerCommand::Rewrap { request_id, .. } if !pq_unit.is_empty() => {
+                record(format!("rewrap pid={}", std::process::id()));
+                std::thread::sleep(rewrap_delay);
+                let mut grind_on_gpu = false;
+                match pq_unit.as_str() {
+                    "hang" => loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    },
+                    "refuse" => {
+                        let resp = WorkerResponse::Error {
+                            request_id,
+                            kind: ErrorKind::InvalidInput,
+                            message: "mock: the receipt does not verify".to_string(),
+                        };
+                        write_message(&mut stdout, &resp).unwrap();
+                        continue;
+                    }
+                    "grind" => {
+                        let ask = WorkerResponse::GrindNeeded {
+                            request_id,
+                            state: [7; 32],
+                            bits: 8,
+                            start: 0,
+                        };
+                        write_message(&mut stdout, &ask).unwrap();
+                        match read_message::<_, WorkerCommand>(&mut stdin) {
+                            Ok(WorkerCommand::GrindNonce { nonce, .. }) => {
+                                record(format!("grind nonce={nonce:?}"));
+                                grind_on_gpu = nonce.is_some();
+                            }
+                            _ => break,
+                        }
+                    }
+                    _ => {}
+                }
+                let resp = WorkerResponse::RewrapResult {
+                    request_id,
+                    stark_receipt: b"mock keccak receipt".to_vec(),
+                    stage_secs: rewrap_delay.as_secs_f64(),
+                    grind_secs: 0.0,
+                    grind_on_gpu,
+                };
+                write_message(&mut stdout, &resp).unwrap();
+            }
+            WorkerCommand::Grind { .. } if hang_on == "grind" => loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            },
+            // Otherwise the mock is not a Keccak STARK CPU unit, nor a card that grinds.
             WorkerCommand::PqParams { request_id }
             | WorkerCommand::Rewrap { request_id, .. }
             | WorkerCommand::Grind { request_id, .. }
