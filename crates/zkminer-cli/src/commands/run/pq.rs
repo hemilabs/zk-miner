@@ -789,12 +789,13 @@ fn recorded_seal(
     Some(r)
 }
 
-/// A Keccak STARK lock's finished proof as its stage recorded it before its first send: the
-/// journal (`journal.bin`) and, for the hybrid, its on-chain Groth16 seal (`groth16.bin`; empty for
-/// the single leg). Only while the recorded seal still encodes for the claim (`recorded_seal`, the
-/// check the stage itself resumes on): a restart or a hand-back then goes straight to the stage,
-/// which resumes that session, instead of proving the job again on a card. `None`: nothing (or
-/// nothing usable) is recorded, and the job is proven as before.
+/// A Keccak STARK lock's finished proof to resume its stage with: `on_record`, the journal and the
+/// worker's seal the lock's journal entry holds (`record_proof`), taken only while the STARK seal
+/// its stage recorded before its first send is that journal's (its digest) and still encodes for
+/// the claim (`recorded_seal`, the check the stage itself resumes on). A restart or a hand-back
+/// then goes straight to the stage, which resumes that session, instead of proving the job again
+/// on a card. The seal is the hybrid's Groth16 proof (the worker's form), none for the single leg.
+/// `None`: nothing (or nothing usable) is recorded, and the job is proven as before.
 pub(super) async fn recorded_keccak_proof(
     client: &ChainClient,
     job_id: B256,
@@ -802,22 +803,19 @@ pub(super) async fn recorded_keccak_proof(
     route: KeccakStarkRoute,
     image_id: B256,
     bound: bool,
+    on_record: Option<(Vec<u8>, Vec<u8>)>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     let root = seals_root()?;
-    let dir = job_dir(job_id)?;
-    let journal = std::fs::read(dir.join("journal.bin")).ok()?;
-    let groth16 = match ps {
-        ProofSystem::Risc0Hybrid => {
-            let g = std::fs::read(dir.join("groth16.bin")).ok()?;
-            (!g.is_empty()).then_some(g)?
-        }
+    let (journal, seal) = on_record?;
+    let seal = match ps {
+        ProofSystem::Risc0Hybrid => (!seal.is_empty()).then_some(seal)?,
         ProofSystem::Risc0KeccakStark => Vec::new(),
         _ => return None,
     };
     let table = code_table(client, route.facts).await.ok()?;
     let claim = claim_digest(image_id, &journal);
     recorded_seal(&root, job_id, &journal, &table, claim, bound)?;
-    Some((journal, groth16))
+    Some((journal, seal))
 }
 
 /// Timings and evidence of one job's Keccak STARK stage, for the log.

@@ -18995,10 +18995,10 @@ async fn process_job_lifecycle(
     // A proof of this lock a previous run finished (recorded before its fulfil was sent) is sent as
     // it is, once it passes the same check as a worker's proof: proving the job again would spend
     // the card and the window on a proof already in hand, and a window sized for one proof rarely
-    // holds two. A Keccak STARK id's is what its stage recorded before its first send (`pq-seals`:
-    // the journal and, for the hybrid, the Groth16 seal), while the recorded STARK seal still
-    // encodes for the claim: the stage then resumes that session and never asks for the succinct
-    // receipt.
+    // holds two. A Keccak STARK id's is the same record (the journal and, for the hybrid, the
+    // Groth16 seal), taken while the STARK seal its stage recorded before its first send
+    // (`pq-seals`, which names the journal by its digest only) still encodes for the claim: the
+    // stage then resumes that session and never asks for the succinct receipt.
     let keccak_ps_id = zkminer_chain::auction::ProofSystem::from_id(descriptor.proofSystemId)
         .filter(|p| p.needs_keccak_stark());
     let recorded = match (is_recovery, keccak_ps_id) {
@@ -19011,14 +19011,21 @@ async fn process_job_lifecycle(
         (true, Some(ps)) => match keccak_stark_route(ps) {
             Some(route) => {
                 let bound = keccak_session_bound(&descriptor);
-                pq::recorded_keccak_proof(client, job_id, ps, route, descriptor.programId, bound)
-                    .await
-                    .map(|(journal_bytes, groth16)| {
-                        // The worker's form: the bare Groth16 proof (the selector goes on again
-                        // below), none for the single leg.
-                        let seal = groth16.get(4..).map(<[u8]>::to_vec).unwrap_or_default();
-                        (journal_bytes, seal, Some(Vec::new()))
-                    })
+                let on_record = journal
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .recorded_proof(job_id);
+                pq::recorded_keccak_proof(
+                    client,
+                    job_id,
+                    ps,
+                    route,
+                    descriptor.programId,
+                    bound,
+                    on_record,
+                )
+                .await
+                .map(|(journal_bytes, seal)| (journal_bytes, seal, Some(Vec::new())))
             }
             None => None,
         },
@@ -20604,8 +20611,9 @@ async fn process_job_lifecycle(
     }
 
     // The finished proof, recorded before anything of its fulfil is sent: a restart sends it rather
-    // than proving the job again (the Keccak stage keeps its own record).
-    if keccak_ps.is_none() && !resumed {
+    // than proving the job again. A Keccak STARK id's too, before its stage: its stage's own record
+    // names the journal by digest only, and a restart resumes the stage with this one.
+    if !resumed {
         journal_update(journal, |j| {
             j.record_proof(job_id, &proof.journal, &proof.seal)
         });
