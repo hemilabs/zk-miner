@@ -144,7 +144,10 @@ pub struct JournalEntry {
     /// the job again. Not for a Keccak STARK id, whose stage records its own seal (`pq-seals`). An
     /// older build ignores it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub proof: Option<RecordedProof>,
+    ///
+    /// Kept as written and read only when used ([`JobJournal::recorded_proof`]): a `proof` of
+    /// another shape (a later build's) neither drops the entry nor changes at a save.
+    pub proof: Option<serde_json::Value>,
 }
 
 /// A lock's finished proof (see [`JournalEntry::proof`]), hex.
@@ -1340,16 +1343,18 @@ impl JobJournal {
     /// entry is the lock's, and goes with it.
     pub fn record_proof(&mut self, job_id: B256, journal: &[u8], seal: &[u8]) {
         if let Some(e) = self.entries.get_mut(&job_id) {
-            e.proof = Some(RecordedProof {
+            e.proof = serde_json::to_value(RecordedProof {
                 journal: alloy::hex::encode(journal),
                 seal: alloy::hex::encode(seal),
-            });
+            })
+            .ok();
         }
     }
 
     /// `job_id`'s recorded proof, `(journal, seal)`, if one is recorded and reads.
     pub fn recorded_proof(&self, job_id: B256) -> Option<(Vec<u8>, Vec<u8>)> {
-        let p = self.entries.get(&job_id)?.proof.as_ref()?;
+        let p: RecordedProof =
+            serde_json::from_value(self.entries.get(&job_id)?.proof.clone()?).ok()?;
         Some((
             alloy::hex::decode(&p.journal).ok()?,
             alloy::hex::decode(&p.seal).ok()?,
@@ -1415,6 +1420,15 @@ mod tests {
         let e: JournalEntry = serde_json::from_str(old).unwrap();
         assert!(e.proof.is_none());
         assert!(!serde_json::to_string(&e).unwrap().contains("proof"));
+        // A proof of another shape (a later build's) reads as none, and stays as it was.
+        let mut later = j.entries[&job].clone();
+        later.proof = Some(serde_json::json!({ "seal": "ab" }));
+        j.entries.insert(job, later);
+        assert_eq!(j.recorded_proof(job), None);
+        assert_eq!(
+            j.entries[&job].proof,
+            Some(serde_json::json!({ "seal": "ab" }))
+        );
         // A new claim of the job starts with none; the lock's end takes it with it.
         j.record_claim_intent(job, 1, None);
         assert_eq!(j.recorded_proof(job), None);
