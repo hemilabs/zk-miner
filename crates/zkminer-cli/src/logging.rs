@@ -207,6 +207,9 @@ pub fn event_id(code: &str) -> u32 {
         "HOST-COMMIT-TOO-SMALL" => 201,
         "HOST-RAM-TOO-SMALL" => 202,
         "HOST-COMMIT-SHORT" => 210,
+        // The RPC endpoint's loopback listener could not be trusted, or not be seen.
+        "RPC-LISTENER-UNTRUSTED" => 218,
+        "RPC-LISTENER-UNSEEN" => 219,
         _ => 199,
     }
 }
@@ -1136,6 +1139,7 @@ mod tests {
     fn every_page_has_a_code() {
         // (file, the literal's start) whose code comes from a variable that holds one.
         const CODE_IN_A_VARIABLE: &[(&str, &str)] = &[
+            ("listener.rs", "PAGE: {code}"),
             ("monitor.rs", "PAGE: {gap}"),
             ("pool.rs", "PAGE: {what}"),
             ("run.rs", "PAGE: {code}"),
@@ -1193,7 +1197,12 @@ mod tests {
                 while let Some(at) = rest.find("\"PAGE") {
                     let literal = &rest[at + 1..];
                     rest = &rest[at + 5..];
-                    if literal.starts_with("PAGE\"") || broker_process {
+                    // `"PAGE"` and `"PAGE: "` alone are the marker being matched or cut off, not a
+                    // page.
+                    if literal.starts_with("PAGE\"")
+                        || literal.starts_with("PAGE: \"")
+                        || broker_process
+                    {
                         continue;
                     }
                     checked += 1;

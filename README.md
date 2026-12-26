@@ -2405,11 +2405,16 @@ switch that card off again in Settings.
 ### Page event ids (Windows)
 
 The event id each page code is reported under in the Application event log (source `zkminer`);
-a code not listed is 199. 100-109 locks and funds, 110-121 the account, its secrets and the
-workers, 130-136 the journal, 140-143 the stake and the slash latch, 150-156 the chain watch,
-workers and host, 160-162 copies of the key, 170-177 and 180 claims stopped, 181-184 a held lock that
-needs you before its deadline. (A test keeps this table equal to `event_id` in
-`crates/zkminer-cli/src/logging.rs`.)
+a code not listed is 199. 100-109 locks and funds, 110-123 the account, its secrets, the workers
+and their directories, 130-136 the journal, 140-143 the stake and the slash latch, 144-146 the
+daily penalty budget and a second miner on the key, 150-159 the chain watch, workers, host and the
+miner's own log files, 160-168 copies of the key and of other secrets, 170-177 and 180 claims
+stopped, 181-184 a held lock that needs you before its deadline, 185-186 which card a worker is
+on, 187-189 a worker not started for something on the host it does not trust, 190 a hung card,
+191-197 the workers' start and end and the outage recycle's port probe, 198 and 203-205 the
+service account, battery and configuration, 200-202 and 210 host memory (RAM and commit),
+206-209 the Keccak STARK route, 218-219 the RPC endpoint's listener. (A test keeps this table
+equal to `event_id` in `crates/zkminer-cli/src/logging.rs`.)
 
 <!-- event-ids: start -->
 | Code | Event id |
@@ -2436,6 +2441,8 @@ needs you before its deadline. (A test keeps this table equal to `event_id` in
 | `LOW-IL-WARMUP-FAILED` | 119 |
 | `RUNNING-AS-ROOT` | 120 |
 | `WORKERS-UNCAPPED` | 121 |
+| `LOW-DIR-REPAIRED` | 122 |
+| `LOW-DIR-REPLACED` | 123 |
 | `JOURNAL-CORRUPT` | 130 |
 | `JOURNAL-UNUSABLE` | 131 |
 | `JOURNAL-DIVERGED` | 132 |
@@ -2447,6 +2454,9 @@ needs you before its deadline. (A test keeps this table equal to `event_id` in
 | `SLEPT-WHILE-HOLDING` | 141 |
 | `STAKE-REQUEST` | 142 |
 | `LATCH-MARK-MOVED` | 143 |
+| `PENALTY-BUDGET` | 144 |
+| `RELEASE-PENALTY` | 145 |
+| `SECOND-SENDER` | 146 |
 | `LOCK-AT-RISK` | 150 |
 | `WORKERS-RECYCLED` | 151 |
 | `DISK-LOW` | 152 |
@@ -2454,9 +2464,18 @@ needs you before its deadline. (A test keeps this table equal to `event_id` in
 | `HOST-RELEASE` | 154 |
 | `BACKEND-UNAVAILABLE` | 155 |
 | `SETUP-FAILING` | 156 |
+| `SEGMENT-DISK-UNREADABLE` | 157 |
+| `PAGES-UNWRITABLE` | 158 |
+| `LOG-FILE-UNWRITABLE` | 159 |
 | `KEY-FILE-READABLE` | 160 |
 | `SECRETS-IN-SNAPSHOT` | 161 |
 | `SNAPSHOT-UNCHECKED` | 162 |
+| `SECRET-WAS-OPEN` | 163 |
+| `CONFIG-READABLE` | 164 |
+| `PROVIDER-KEYS-IN-SNAPSHOT` | 165 |
+| `KEY-IN-CLOUD-FOLDER` | 166 |
+| `CONFIG-UNLABELLED` | 167 |
+| `KEY-IN-POWERSHELL-LOG` | 168 |
 | `DEPLOYMENT-UNVERIFIED` | 170 |
 | `RISC0-UNVERIFIED` | 171 |
 | `SP1-UNVERIFIED` | 172 |
@@ -2470,6 +2489,33 @@ needs you before its deadline. (A test keeps this table equal to `event_id` in
 | `LOCKS-KEPT` | 182 |
 | `SYS-RAND-RULE` | 183 |
 | `FULFIL-DESCRIPTOR` | 184 |
+| `GPU-GONE` | 185 |
+| `INTEL-GPU-UNPINNED` | 186 |
+| `WORKER-REPLACEABLE` | 187 |
+| `AMD-DEVDRIVER-PIPE` | 188 |
+| `KFD-TREE-PLANTED` | 189 |
+| `CARD-HUNG` | 190 |
+| `PORTS-EXHAUSTED` | 191 |
+| `APP-CONTROL-BLOCKED` | 192 |
+| `WORKER-JOB-REFUSED` | 193 |
+| `WORKER-UNKILLABLE` | 194 |
+| `THREAD-REFUSED` | 195 |
+| `CPU-CAP-UNAVAILABLE` | 196 |
+| `WORKER-UI-LIMITS-OFF` | 197 |
+| `SERVICE-LOGON-RIGHT` | 198 |
+| `MEASURE-MEMORY-LIMIT` | 200 |
+| `HOST-COMMIT-TOO-SMALL` | 201 |
+| `HOST-RAM-TOO-SMALL` | 202 |
+| `ON-BATTERY` | 203 |
+| `CONFIG-KEYS-IGNORED` | 204 |
+| `CONFIG-READ` | 205 |
+| `PQ-RECORD-UNWRITABLE` | 206 |
+| `PQ-UNIT-FAILED` | 207 |
+| `PQ-TIP-ABOVE-CEILING` | 208 |
+| `RATE-INVALID` | 209 |
+| `HOST-COMMIT-SHORT` | 210 |
+| `RPC-LISTENER-UNTRUSTED` | 218 |
+| `RPC-LISTENER-UNSEEN` | 219 |
 <!-- event-ids: end -->
 
 ### Dangerous overrides
