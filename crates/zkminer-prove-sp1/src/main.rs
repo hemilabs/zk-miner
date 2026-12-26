@@ -600,8 +600,6 @@ mod server_search_path_tests {
 const PROGRAM_ID_CHECK_ENV: &str = "ZKMINER_SP1_SKIP_PROGRAM_ID_CHECK";
 
 fn main() {
-    // The handshake's probes count their time from here (`handshake_probe_timeout`).
-    let _ = WORKER_STARTED.set(Instant::now());
     // Windows, first, before any GPU runtime or library is touched: libraries loaded by name come
     // from beside this binary or System32 only, never from its current directory or `PATH`
     // (`zkminer_prover_protocol::trust::restrict_library_search`), as in the miner.
@@ -609,6 +607,8 @@ fn main() {
     if let Err(e) = zkminer_prover_protocol::trust::restrict_library_search() {
         eprintln!("zkminer: the library search could not be limited to System32 ({e})");
     }
+    // The handshake's probes count their time from here (`handshake_probe_timeout`).
+    let _ = WORKER_STARTED.set(Instant::now());
     // First, while the process has one thread: no capability on any thread it will ever have, nor
     // on anything it starts (a no-op unless the miner runs as root). The confinement checks this
     // before the first guest and refuses otherwise.
