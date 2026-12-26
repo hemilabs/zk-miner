@@ -3937,9 +3937,7 @@ pub(crate) fn spawn_worker(
     }
     #[cfg(test)]
     TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
-    spawn(program, &[], &env, low).map_err(|e| {
-        spawn_refused(backend, program, low, e)
-    })
+    spawn(program, &[], &env, low).map_err(|e| spawn_refused(backend, program, low, e))
 }
 
 /// Pages why a worker of `backend` (`program`, at Low integrity if `low`) was not started, from
