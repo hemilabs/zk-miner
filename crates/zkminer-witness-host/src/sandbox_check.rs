@@ -45,7 +45,8 @@ pub fn secrets_of(config: &ZkMinerConfig, config_path: Option<&Path>) -> Secrets
     let mut broker = Vec::new();
     if let Some(b) = &config.broker {
         broker.push(b.config.clone());
-        // One that cannot be read or parsed names no key file: the broker does not start then.
+        // Every `key_file` it names, valid or not (`key_file_paths`); one that cannot be read or is
+        // not TOML names none, and the broker does not start then.
         broker.extend(crate::broker_proc::broker_key_files(&b.config).unwrap_or_default());
     }
     let keep = |files: &mut Vec<PathBuf>| {

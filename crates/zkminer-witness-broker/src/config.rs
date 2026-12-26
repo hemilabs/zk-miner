@@ -858,20 +858,42 @@ fn parse_error(text: &str, error: &toml::de::Error) -> ConfigError {
     ))
 }
 
-/// The key files the config file at `path` names (`key_file` of `[[evm_rpc]]` and `[artifacts]`; a
+/// The key files the config file at `path` names: every string `key_file` value in it, in any
+/// table or array of tables (`[[evm_rpc]]` and `[artifacts]` are where the broker reads them; a
 /// relative one from the file's directory, as [`BrokerConfig::load`] takes it), without reading any
-/// of them or validating the rest: for the miner, which keeps them apart from its own secrets and,
-/// on Windows, grants them to the broker.
+/// of them or validating the rest: for the miner, which keeps them apart from its own secrets,
+/// counts them among what no other witness sandbox may read and, on Windows, grants them to the
+/// broker. Lenient on purpose: a file the broker would refuse for another field (one missing, a
+/// value out of range) still names its key files, so a config that does not validate never reads
+/// as one with no secrets. `Err` only for a file that cannot be read or is not TOML at all (the
+/// broker does not start then).
 pub fn key_file_paths(path: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+    fn walk(value: &toml::Value, out: &mut Vec<String>) {
+        match value {
+            toml::Value::Table(table) => {
+                for (name, value) in table {
+                    match value {
+                        toml::Value::String(file) if name == "key_file" => out.push(file.clone()),
+                        other => walk(other, out),
+                    }
+                }
+            }
+            toml::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
     let (text, base) = read_file(path)?;
-    let file: FileConfig = toml::from_str(&text).map_err(|e| parse_error(&text, &e))?;
-    Ok(file
-        .evm_rpc
-        .iter()
-        .filter_map(|e| e.key_file.as_ref())
-        .chain(file.artifacts.iter().filter_map(|a| a.key_file.as_ref()))
-        .map(|f| base.join(f))
-        .collect())
+    let value: toml::Value = toml::from_str(&text).map_err(|e| parse_error(&text, &e))?;
+    let mut files = Vec::new();
+    walk(&value, &mut files);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for file in files {
+        let path = base.join(file);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 fn read_file(path: &Path) -> Result<(String, &Path), ConfigError> {
@@ -1599,6 +1621,28 @@ pub(crate) mod tests {
 
     /// A config that does not parse is reported by line and column, never by its text: a key
     /// pasted where a number or a string goes is in no error, whatever the parser quotes.
+    #[test]
+    fn a_config_that_does_not_validate_still_names_its_key_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broker.toml");
+        // Bare entries the broker itself refuses (no name, no URL): their key files still count.
+        std::fs::write(
+            &path,
+            "[[evm_rpc]]\nkey_file = \"rpc.key\"\n[artifacts]\nkey_file = \"a.key\"\n\
+             [[evm_rpc]]\nkey_file = \"rpc.key\"\n",
+        )
+        .unwrap();
+        let mut found = key_file_paths(&path).unwrap();
+        found.sort();
+        assert_eq!(
+            found,
+            [dir.path().join("a.key"), dir.path().join("rpc.key")]
+        );
+        std::fs::write(&path, "key_file = [").unwrap();
+        assert!(key_file_paths(&path).is_err(), "not TOML at all");
+        assert!(key_file_paths(&dir.path().join("none.toml")).is_err());
+    }
+
     #[test]
     fn a_config_that_does_not_parse_is_reported_without_its_text() {
         const KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
