@@ -9280,11 +9280,11 @@ impl WorkerPool {
         if if_cold && self.slot_warmed(key) {
             return Ok("already warmed up".to_string());
         }
-        let mut slot = Self::lock_slot_bounded(entry, key, give_up_at, "warm-up")?;
-        let timeout = left(timeout)?;
         // A risc0 warm-up proof is admitted as a proof of the default job size is: room made for it
         // on the card (idle siblings recycled, as an SP1 server left from a proof holds most of a
-        // 12 GB card), refused while the card is short rather than run into a spill.
+        // 12 GB card), refused while the card is short rather than run into a spill. Before this
+        // slot is taken, as in `prove_on_slot`: `check_vram_budget` takes it itself (`own_slot`),
+        // and the slot's mutex is not reentrant.
         let _vram_budget = if risc0_proof {
             self.check_vram_budget(
                 key,
@@ -9294,6 +9294,8 @@ impl WorkerPool {
         } else {
             None
         };
+        let mut slot = Self::lock_slot_bounded(entry, key, give_up_at, "warm-up")?;
+        let timeout = left(timeout)?;
 
         // Building SP1's stripped circuit reads the full one, as much host memory as a proof's
         // wrap, so it is charged like one. No GPU work: no per-card guard or VRAM budget.

@@ -279,6 +279,19 @@ fn the_startup_warm_up_warms_each_intel_card_once() {
     let _ = std::fs::remove_dir_all(log.parent().unwrap());
 }
 
+/// A card for `key` with room to spare, read instead of the machine's own: these tests run the
+/// warm-up's and the benchmark's VRAM admission (which once locked the slot twice and hung), and must
+/// neither depend on what else is on this machine's card nor skip that path where no card is readable.
+fn roomy_card(pool: &WorkerPool, key: &str) {
+    pool.test_set_cards(
+        key,
+        vec![Some(zkminer_prover::dispatcher::TestCard {
+            total_mib: 32 * 1024,
+            ..Default::default()
+        })],
+    );
+}
+
 /// An Intel card whose startup warm-up failed warms up before its first proof, inside the job's
 /// deadline, not inside `WARMUP_TIMEOUT` (an hour): a warm-up that hangs is cut where the proof could
 /// no longer start (15 s before the deadline), and the job fails with a deadline error.
@@ -300,6 +313,8 @@ fn an_intel_warm_up_inside_a_claimed_proof_stops_at_its_deadline() {
         risc0_env(&log, "warmup"),
     )
     .expect("failed to spawn mock worker");
+    roomy_card(&pool, "risc0:cuda:0");
+    roomy_card(&pool, "risc0:intel:0");
     // The backend warms on the CUDA slot; the Intel card's warm-up hangs and is cut at 3 s.
     pool.warm_up("risc0", Duration::from_secs(3))
         .expect("the backend warms up");
@@ -1951,6 +1966,7 @@ fn a_down_gpu_slot_is_not_covered_by_a_cpu_worker() {
             mock_worker_path(),
             None,
         );
+        roomy_card(&pool, gpu);
         for (name, run) in both_runs(&pool) {
             assert!(
                 run.failures.iter().any(|f| f.slot_key == gpu),
