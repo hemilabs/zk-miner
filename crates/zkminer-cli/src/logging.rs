@@ -161,10 +161,10 @@ pub fn event_id(code: &str) -> u32 {
         "CONFIG-KEYS-IGNORED" => 204,
         "CONFIG-READ" => 205,
         // The Keccak STARK route: its rate, its tips, its records and its CPU unit.
-        "PQ-RECORD-UNWRITABLE" => 170,
-        "PQ-UNIT-FAILED" => 171,
-        "PQ-TIP-ABOVE-CEILING" => 172,
-        "RATE-INVALID" => 173,
+        "PQ-RECORD-UNWRITABLE" => 206,
+        "PQ-UNIT-FAILED" => 207,
+        "PQ-TIP-ABOVE-CEILING" => 208,
+        "RATE-INVALID" => 209,
         _ => 199,
     }
 }
@@ -967,8 +967,8 @@ mod tests {
         assert_eq!(event_id("KEY-IN-POWERSHELL-LOG"), 168);
         assert_eq!(event_id("PAGES-UNWRITABLE"), 158);
         assert_eq!(event_id("LOG-FILE-UNWRITABLE"), 159);
-        assert_eq!(event_id("PQ-RECORD-UNWRITABLE"), 170);
-        assert_eq!(event_id("RATE-INVALID"), 173);
+        assert_eq!(event_id("PQ-RECORD-UNWRITABLE"), 206);
+        assert_eq!(event_id("RATE-INVALID"), 209);
         assert_eq!(event_id("PAGE"), 199);
         assert_eq!(event_id("SOMETHING-NEW"), 199);
     }
