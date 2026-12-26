@@ -26032,11 +26032,12 @@ mod tests {
             !derive[..room].contains("#[cfg(target_os = \"macos\")]"),
             "the derivation makes room on every platform"
         );
-        // The same order as a measurement's.
-        let execute = body("pub fn execute_cycles(");
+        // The same order as a measurement's (`reserve_measure_charge`, which `execute_cycles`
+        // charges through).
+        let execute = body("fn reserve_measure_charge(");
         let room = execute.find("self.make_measure_room(").expect("makes room");
         let waiter = execute
-            .find("self.measure_held_for_waiter(key, want)")
+            .find("self.charge_held_for_waiter(key, want, commit_want)")
             .expect("gives way");
         let reserve = execute[waiter..]
             .find(".reserve_host_memory(want, key)")

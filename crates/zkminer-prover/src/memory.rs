@@ -5980,6 +5980,8 @@ mod windows_commit_tests {
             offset_high: u32,
             event: *mut c_void,
         }
+        // With the types the miner's own declarations of them use.
+        use crate::windows_sandbox::SecurityAttributes;
         #[link(name = "kernel32")]
         extern "system" {
             fn CreateNamedPipeW(
@@ -5990,23 +5992,23 @@ mod windows_commit_tests {
                 out_size: u32,
                 in_size: u32,
                 timeout: u32,
-                security: *mut c_void,
+                security: *const SecurityAttributes,
             ) -> *mut c_void;
             fn CreateFileW(
                 name: *const u16,
                 access: u32,
                 share: u32,
-                security: *mut c_void,
+                security: *const SecurityAttributes,
                 disposition: u32,
                 flags: u32,
                 template: *mut c_void,
             ) -> *mut c_void;
             fn WriteFile(
-                file: *mut c_void,
-                buffer: *const c_void,
+                file: isize,
+                buffer: *const u8,
                 length: u32,
                 written: *mut u32,
-                overlapped: *mut Overlapped,
+                overlapped: *mut c_void,
             ) -> i32;
         }
         const PIPE_ACCESS_OUTBOUND: u32 = 0x2;
@@ -6032,7 +6034,7 @@ mod windows_commit_tests {
                 4096,
                 4096,
                 0,
-                null_mut(),
+                std::ptr::null(),
             )
         };
         assert!(server as isize != -1);
@@ -6042,7 +6044,7 @@ mod windows_commit_tests {
                 name.as_ptr(),
                 GENERIC_READ,
                 0,
-                null_mut(),
+                std::ptr::null(),
                 OPEN_EXISTING,
                 0,
                 null_mut(),
@@ -6067,8 +6069,15 @@ mod windows_commit_tests {
         let mut queued = 0usize;
         for op in ops.iter_mut() {
             // SAFETY: a valid pipe handle; buffer and OVERLAPPED live until the process ends.
-            let done =
-                unsafe { WriteFile(server, chunk.as_ptr().cast(), CHUNK as u32, null_mut(), op) };
+            let done = unsafe {
+                WriteFile(
+                    server as isize,
+                    chunk.as_ptr(),
+                    CHUNK as u32,
+                    null_mut(),
+                    (op as *mut Overlapped).cast(),
+                )
+            };
             if done != 0 || std::io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING)
             {
                 queued += CHUNK;
