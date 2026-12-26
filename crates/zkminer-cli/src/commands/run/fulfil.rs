@@ -524,6 +524,17 @@ mod tests {
                 .await
                 .is_ok()
         );
+        // A recorded Keccak STARK proof (taken back after a restart) comes with an empty receipt:
+        // its stage resumes the STARK seal it recorded and never asks for one. Held to a receipt it
+        // would fail every time and the lock would be proven again, so the lifecycle checks it with
+        // `wants_succinct` off (`a_recorded_proof_is_sent_not_proven_again`).
+        let why = refused(keccak(with(Some(Vec::new()))).await);
+        assert!(why.contains("does not decode"), "{why}");
+        assert!(
+            check_worker_proof(WorkerSeal::Unchecked, image, false, with(Some(Vec::new())))
+                .await
+                .is_ok()
+        );
     }
 
     /// The attempt's proof comes back untouched when it verifies, and a refusal carries nothing of

@@ -19042,10 +19042,14 @@ async fn process_job_lifecycle(
                 cycles: 0,
                 succinct,
             };
+            // No succinct receipt is asked of it (`false`): a recorded Keccak STARK proof carries
+            // none (its stage resumes the STARK seal it recorded, which was checked against this
+            // journal's claim when it was made), and an empty one would fail every time, so each
+            // restart would prove the lock again. Its seal is still checked as a worker's.
             match fulfil::check_worker_proof(
                 seal_kind,
                 descriptor.programId,
-                pq::output_kind(descriptor.proofSystemId).wants_succinct(),
+                false,
                 output,
             )
             .await
@@ -21632,7 +21636,7 @@ mod last_chance_tests {
             .find("pq::recorded_keccak_proof(")
             .expect("the stage's record");
         let checked = job
-            .find("fulfil::check_worker_proof(\n                seal_kind,\n                descriptor.programId,\n                pq::output_kind(descriptor.proofSystemId).wants_succinct(),\n                output,")
+            .find("fulfil::check_worker_proof(\n                seal_kind,\n                descriptor.programId,\n                false,\n                output,")
             .expect("checked as a worker's proof");
         let skip = job
             .find("break 'prove p;")
