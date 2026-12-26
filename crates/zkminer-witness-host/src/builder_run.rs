@@ -676,12 +676,19 @@ pub fn check_runner_build(
                 timeout.as_secs()
             ))
         }
+        // Its answer did not all arrive before the deadline: no answer, never a short one.
+        Outcome::Incomplete { .. } => {
+            return Err(format!(
+                "the builder runner {shown}'s build handshake answer was cut short at {} s",
+                timeout.as_secs()
+            ))
+        }
         Outcome::SpawnFailed { err, .. } => {
             return Err(format!(
                 "the builder runner {shown} could not be started: {err}"
             ))
         }
-        Outcome::Unsettled(e) => {
+        Outcome::Unsettled { err: e, .. } => {
             return Err(format!("the builder runner {shown}'s build handshake: {e}"))
         }
     }
