@@ -740,11 +740,20 @@ mod tests {
     /// instead of waiting for the chain for ever.
     #[test]
     fn each_held_locks_only_cause_says_its_own_reason() {
-        let codes: Vec<&str> = [HELD_JOURNAL, HELD_CONFIG, HELD_DIRECTORY, HELD_ACCOUNT]
-            .into_iter()
-            .map(|c| held_locks_only_reason(c).0)
-            .collect();
-        assert_eq!(codes, ["JOURNAL", "CONFIG", "DIRECTORY", "ACCOUNT"]);
+        let codes: Vec<&str> = [
+            HELD_JOURNAL,
+            HELD_CONFIG,
+            HELD_DIRECTORY,
+            HELD_ACCOUNT,
+            HELD_SELECTOR,
+        ]
+        .into_iter()
+        .map(|c| held_locks_only_reason(c).0)
+        .collect();
+        assert_eq!(
+            codes,
+            ["JOURNAL", "CONFIG", "DIRECTORY", "ACCOUNT", "SELECTOR"]
+        );
         assert_eq!(
             held_locks_only_reason(HELD_CONFIG | HELD_JOURNAL).0,
             "JOURNAL"

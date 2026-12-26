@@ -1832,8 +1832,9 @@ pub(crate) fn watch_only() -> bool {
 }
 
 /// Why this run drives only the locks it holds and takes no new claim (held-locks-only), as
-/// [`HELD_JOURNAL`], [`HELD_CONFIG`], [`HELD_DIRECTORY`] and [`HELD_ACCOUNT`] bits; 0 when it claims.
-/// Set before the brain starts; only [`HELD_CONFIG`] is ever cleared (`start_config::reread`).
+/// [`HELD_JOURNAL`], [`HELD_CONFIG`], [`HELD_DIRECTORY`], [`HELD_ACCOUNT`] and [`HELD_SELECTOR`]
+/// bits; 0 when it claims. Set before the brain starts; only [`HELD_CONFIG`] is ever cleared
+/// (`start_config::reread`).
 static HELD_LOCKS_ONLY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The lock journal could not be loaded (unreadable, or written by a newer build): the locks are
@@ -1848,6 +1849,10 @@ pub(crate) const HELD_CONFIG: u8 = 2;
 pub(crate) const HELD_DIRECTORY: u8 = 4;
 /// Windows: the account was refused, and the run only releases what it holds (`refused`).
 pub(crate) const HELD_ACCOUNT: u8 = 8;
+/// `prover.risc0_groth16_selector` does not parse, with locks on record: they are driven on the
+/// linked risc0's selector. Never cleared: a config that reads again (`HELD_CONFIG`'s re-read)
+/// still names the same selector, so only a new start can claim again.
+pub(crate) const HELD_SELECTOR: u8 = 16;
 
 /// Hold this run to the locks it holds for `cause` (one of the `HELD_*` bits).
 pub(crate) fn hold_locks_only(cause: u8) {
@@ -1872,6 +1877,12 @@ fn held_locks_only_reason(causes: u8) -> (&'static str, &'static str) {
             "DIRECTORY",
             "a folder the workers write was refused (see the page): only the locks held are \
              driven; fix it, then start the miner again",
+        )
+    } else if causes & HELD_SELECTOR != 0 {
+        (
+            "SELECTOR",
+            "prover.risc0_groth16_selector is not a 4-byte hex selector (CONFIG-REFUSED): only \
+             the locks held are driven; fix or remove the setting, then start the miner again",
         )
     } else {
         (
@@ -7294,7 +7305,7 @@ pub async fn run(
                     tracing::error!("PAGE: CONFIG-REFUSED — the miner did not start: {why}");
                     anyhow::bail!("{why}");
                 }
-                HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                hold_locks_only(HELD_SELECTOR);
                 let default = risc0_groth16_default_selector();
                 let page = format!(
                     "PAGE: CONFIG-REFUSED — {why}. The locks on record are driven (RISC Zero seals \
@@ -29923,7 +29934,10 @@ async fn release_and_clean_with_nonce(",
             .expect("the selector parse");
         let arm = &run[at..at + 1500];
         assert!(arm.contains("if !locks.any() {"));
-        assert!(arm.contains("HELD_LOCKS_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);"));
+        assert!(arm.contains("hold_locks_only(HELD_SELECTOR);"));
+        // A bit of its own: the config re-read clears only HELD_CONFIG, never this hold.
+        assert!(!run.contains("fetch_and(!HELD_SELECTOR"));
+        assert_eq!(held_locks_only_reason(HELD_SELECTOR).0, "SELECTOR");
         assert!(arm.contains("note_page(page);"));
         assert!(!run.contains("is not a 4-byte hex selector\")\n        })?,"));
     }
