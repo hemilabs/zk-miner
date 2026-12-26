@@ -497,6 +497,7 @@ mod tests {
             duration: std::time::Duration::from_secs(1),
             cycles: 1,
             succinct,
+            host_peaks: None,
         };
         let refused = |r: Result<ProofOutput, SealDefect>| match r {
             Err(SealDefect::Receipt(why)) => why,

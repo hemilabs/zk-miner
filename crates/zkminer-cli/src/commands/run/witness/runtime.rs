@@ -3323,7 +3323,7 @@ impl WitnessRuntime {
             use super::super::sp1_bind::{failed_derivation, Derived};
             let ended_by_host = stretch.slept()
                 || e.downcast_ref::<t::HostMemoryShortage>().is_some()
-                || e.downcast_ref::<t::ShortageFromOutside>().is_some()
+                || e.downcast_ref::<t::ShortageOutsideTheJob>().is_some()
                 || e.downcast_ref::<zkminer_prover::dispatcher::WorkerRecycled>()
                     .is_some();
             match failed_derivation(&e, reached, shutting_down()) {
@@ -8620,13 +8620,15 @@ fn prove_failure(
 }
 
 /// Whether the dispatcher typed a failed attempt as this host's, whatever ran: memory another
-/// program took (a proof that stayed within what it was given, `ShortageFromOutside`), a proof
+/// program took (a proof that stayed within what it was given, `ShortageOutsideTheJob`), a proof
 /// another program's VRAM pushed off its card or that waited for it in vain (`GpuMemoryShortage`,
 /// reported only with evidence of that other program), or a worker that declined. The inline
 /// lifecycle marks no program or submitter for any of these.
 fn hosts_doing(e: &anyhow::Error) -> bool {
-    use zkminer_prover_protocol::types::{GpuMemoryShortage, ShortageFromOutside, WorkerDeclined};
-    e.downcast_ref::<ShortageFromOutside>().is_some()
+    use zkminer_prover_protocol::types::{
+        GpuMemoryShortage, ShortageOutsideTheJob, WorkerDeclined,
+    };
+    e.downcast_ref::<ShortageOutsideTheJob>().is_some()
         || e.downcast_ref::<GpuMemoryShortage>().is_some()
         || e.downcast_ref::<WorkerDeclined>().is_some()
 }
@@ -9494,9 +9496,9 @@ mod tests {
             earlier
         );
         // Killed while it stayed within what it was given, because the host ran short for
-        // another reason (`ShortageFromOutside`): this host's, not the caller's; an earlier
+        // another reason (`ShortageOutsideTheJob`): this host's, not the caller's; an earlier
         // attempt of the guest that failed otherwise stands.
-        let outside = host(true).context(zkminer_prover_protocol::types::ShortageFromOutside);
+        let outside = host(true).context(zkminer_prover_protocol::types::ShortageOutsideTheJob);
         assert!(hosts_doing(&outside));
         let f = prove_failure(&outside, slot(), &q, None, true);
         assert!(!f.caller && f.outside && f.slot == slot());
@@ -10185,6 +10187,7 @@ mod tests {
             duration: Duration::from_secs(1),
             cycles: 1,
             succinct,
+            host_peaks: None,
         };
         let groth16 = OutputKind::Groth16;
         assert_eq!(

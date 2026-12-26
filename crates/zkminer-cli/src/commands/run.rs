@@ -20148,6 +20148,8 @@ async fn process_job_lifecycle(
                 duration: Duration::ZERO,
                 cycles: 0,
                 succinct,
+                // A recorded proof teaches its card nothing (`learn_from_settled_proof`).
+                host_peaks: None,
             };
             // No succinct receipt is asked of it (`false`): a recorded Keccak STARK proof carries
             // none (its stage resumes the STARK seal it recorded, which was checked against this
