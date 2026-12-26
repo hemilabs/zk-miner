@@ -3421,8 +3421,11 @@ mod secret_env_tests {
         for name in ["https_proxy", "HTTP_PROXY", "NO_PROXY"] {
             assert!(kept(name), "{name} was dropped: {env:?}");
         }
+        // The proxy values only: the test's own home may be named anything (a run labelled
+        // `w-secrets` put "secret" in HOME and failed here).
         assert!(
             env.iter()
+                .filter(|(k, _)| k.to_string_lossy().to_ascii_lowercase().contains("proxy"))
                 .all(|(_, v)| !v.to_string_lossy().contains("secret")),
             "{env:?}"
         );
