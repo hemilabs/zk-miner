@@ -84,11 +84,11 @@ pub(crate) mod privilege;
 /// Linux: the key's files readable by others, and who can replace the miner (review r6 LS1, LS3).
 #[cfg(target_os = "linux")]
 pub(crate) mod file_access;
-/// A laptop on battery: no new claims (Windows).
-pub(crate) mod power_source;
 /// Which machine this is, stamped into the job journal: a copy of the home on another machine takes
 /// up no lock its journal does not record.
 pub(crate) mod machine;
+/// A laptop on battery: no new claims (Windows).
+pub(crate) mod power_source;
 /// Windows: a refused account's held locks, each released at its keep horizon (review 6 CR6-1).
 #[cfg(windows)]
 mod refused;
