@@ -18960,7 +18960,14 @@ async fn process_job_lifecycle(
                 cycles: 0,
                 succinct,
             };
-            match fulfil::check_worker_proof(seal_kind, descriptor.programId, output).await {
+            match fulfil::check_worker_proof(
+                seal_kind,
+                descriptor.programId,
+                pq::output_kind(descriptor.proofSystemId).wants_succinct(),
+                output,
+            )
+            .await
+            {
                 Ok(p) => {
                     tracing::info!(
                         "{}: sending the proof a previous run finished for this lock (recorded), \
@@ -21414,7 +21421,7 @@ mod last_chance_tests {
             .find("pq::recorded_keccak_proof(")
             .expect("the stage's record");
         let checked = job
-            .find("fulfil::check_worker_proof(seal_kind, descriptor.programId, output).await")
+            .find("fulfil::check_worker_proof(\n                seal_kind,\n                descriptor.programId,\n                pq::output_kind(descriptor.proofSystemId).wants_succinct(),\n                output,")
             .expect("checked as a worker's proof");
         let skip = job
             .find("break 'prove p;")
