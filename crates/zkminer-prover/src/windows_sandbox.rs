@@ -1170,10 +1170,11 @@ fn low_il_worker_failed_page(backend: &str, program: &Path, why: &str) -> String
          this {backend} slot proves nothing until a Low worker starts, which is tried again with \
          back-off. Most such failures pass by themselves: a start slower than the handshake's \
          10 s (a cold or busy disk, an antivirus scanning the worker), a display driver being \
-         updated, an antivirus or Smart App Control block (look at its history). If it fails \
-         at every start, run `zkminer doctor` and report the worker's last words above. Do not \
-         run the workers at Medium for this ({LOW_IL_WORKERS_ENV}=0): there a guest that breaks \
-         out reads the signing key"
+         updated, another antivirus's block (look at its history; Windows' application control \
+         and Defender are paged APP-CONTROL-BLOCKED instead). If it fails at every start, run \
+         `zkminer doctor` and report the worker's last words above. Do not run the workers at \
+         Medium for this ({LOW_IL_WORKERS_ENV}=0): there a guest that breaks out reads the \
+         signing key"
     )
 }
 
