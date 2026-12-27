@@ -2901,6 +2901,22 @@ fn own_secret_files(wallet: &zkminer_config::config::WalletConfig, journal: &Pat
 
 static SANDBOX_GUARD: Mutex<Option<SandboxGuard>> = Mutex::new(None);
 
+/// For a test that starts a witness sandbox in a process that is not the miner: what
+/// [`protect_secrets`] records for a miner with no secret files at all (a default wallet, no config,
+/// no broker files), so [`secrets_closed_to_sandboxes`] lets the sandbox start without looking at,
+/// labelling or taking grants back from any file of this account's real `~/.zkminer`. The registry
+/// is still looked at for copies of the default key variable.
+#[cfg(feature = "testing")]
+pub fn test_no_secrets_to_protect() {
+    *SANDBOX_GUARD.lock().unwrap_or_else(|p| p.into_inner()) = Some(SandboxGuard {
+        wallet: zkminer_config::config::WalletConfig::default(),
+        config: None,
+        broker_files: Vec::new(),
+        own: Vec::new(),
+    });
+    *SECRETS.lock().unwrap_or_else(|p| p.into_inner()) = Some(Ok(()));
+}
+
 /// What a config file other accounts or AppContainers can open means, said with its page
 /// (`CONFIG-READABLE`).
 const CONFIG_READABLE_MEANS: &str = "Its RPC URLs may carry a provider's key. The miner goes on \

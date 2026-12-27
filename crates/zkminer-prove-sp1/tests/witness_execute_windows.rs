@@ -86,7 +86,10 @@ fn job(dir: &Path, w: &[u8], prefix: &[u8]) -> (File, Sp1WitnessExecuteRequest) 
     (File::open(&path).unwrap(), req)
 }
 
+/// Every start goes through here: this process is not the miner, so it says it has no secrets for
+/// the sandbox's guard to look at (the real `~/.zkminer` is left alone).
 fn spec(name: &str) -> ExecSpec {
+    zkminer_prover::windows_sandbox::test_no_secrets_to_protect();
     ExecSpec {
         name: format!("wexec-sp1-{name}-{}", std::process::id()),
         memory_max: MEMORY_MAX,
