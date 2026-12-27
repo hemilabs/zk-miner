@@ -1184,8 +1184,17 @@ fn unix_now() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
 }
 
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+/// What tells the miner the file changed: its modification time and a hash of its content. The time
+/// alone misses a write in the same tick of the clock that stamps it (Windows steps it by up to some
+/// 16 ms): a `resume-claims` just after the miner's own save went unseen, and the miner's next save
+/// wrote the trip back over the clear.
+fn modified(path: &Path) -> Option<(SystemTime, u64)> {
+    use std::hash::{Hash, Hasher};
+    let time = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let content = std::fs::read(path).ok()?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hash);
+    Some((time, hash.finish()))
 }
 
 /// The running miner's latch.
@@ -1200,8 +1209,8 @@ struct Live {
     file: Option<LatchFile>,
     /// The file had no entry for this prover when read: its first `jobsSlashed` above zero trips.
     no_record: bool,
-    /// The file's modification time when last read or written here.
-    stamp: Option<SystemTime>,
+    /// The file's modification time and content hash when last read or written here ([`modified`]).
+    stamp: Option<(SystemTime, u64)>,
     checked: Instant,
     /// False for a watch-only run: it never writes the file.
     persist: bool,
