@@ -2430,12 +2430,21 @@ impl WorkerHandle {
                         );
                         Some(unit)
                     }
-                    // Windows has neither layer; the dispatcher's memory admission still applies.
+                    // Windows has neither layer; the dispatcher's memory admission still applies,
+                    // and a worker that only measures has its job's commit limit.
                     Err(why) if cfg!(windows) => {
-                        tracing::info!(
-                            "worker {backend} (PID {pid_for_cap}) runs without a memory ceiling \
-                             ({why})"
-                        );
+                        match commit_limit {
+                            Some(limit) => tracing::info!(
+                                "worker {backend} (PID {pid_for_cap}): its job limits what it \
+                                 commits to {:.1} GiB (a worker that only measures); no RAM \
+                                 ceiling besides ({why})",
+                                limit as f64 / (1024.0 * 1024.0 * 1024.0)
+                            ),
+                            None => tracing::info!(
+                                "worker {backend} (PID {pid_for_cap}) runs without a memory \
+                                 ceiling ({why})"
+                            ),
+                        }
                         None
                     }
                     // No cap is survivable: `oom_score_adj` still points the kernel at the prover.
