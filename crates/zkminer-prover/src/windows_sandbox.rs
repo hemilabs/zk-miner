@@ -3963,7 +3963,8 @@ pub(crate) fn spawn_worker_limited(
     }
     #[cfg(test)]
     TEST_SPAWNS.with(|spawns| spawns.borrow_mut().push(low));
-    spawn_limited(program, &[], &env, low, memory_limit).map_err(|e| spawn_refused(backend, program, low, e))
+    spawn_limited(program, &[], &env, low, memory_limit)
+        .map_err(|e| spawn_refused(backend, program, low, e))
 }
 
 /// Pages why a worker of `backend` (`program`, at Low integrity if `low`) was not started, from
@@ -4849,11 +4850,11 @@ fn spawn_in(
     // without its limit, since what it bounds is a requester's guest, before any claim.
     let (job, memory_limit) = crate::windows_job::new_worker_job_limited(ui_limits, memory_limit)
         .map_err(|e| match memory_limit {
-            Some(_) => io::Error::other(format!(
-                "its job could not be given its commit limit ({e}), so it was not started"
-            )),
-            None => e,
-        })?;
+        Some(_) => io::Error::other(format!(
+            "its job could not be given its commit limit ({e}), so it was not started"
+        )),
+        None => e,
+    })?;
     let job = std::sync::Arc::new(job);
     let jobs: [Handle; 2] = [crate::windows_job::workers_job()?, job.as_raw_handle()];
     // No legacy extension point loads into it: no global hook, AppInit DLL, Winsock layered
