@@ -3296,7 +3296,7 @@ async fn holds_off_while_the_router_is_paused() {
     let mut failures = Vec::new();
     if !wait_for_line(
         &mut miner,
-        "PAUSED: the router or Registry is paused",
+        "PROTOCOL-PAUSED — the router or Registry is paused",
         Duration::from_secs(120),
     )
     .await
