@@ -7858,6 +7858,38 @@ mod tests {
         );
     }
 
+    /// What a process a Low worker starts (SP1's `sp1-gpu-server`) holds can be read by the miner
+    /// with the rights its narrowed DACL leaves this user ([`LOW_CHILD_USER_RIGHTS`]). Read with
+    /// `PROCESS_VM_READ` asked for too, it was refused, and an idle SYCL server's 37 GB read as
+    /// nobody's: its slot's next SP1 proof was charged for the memory it reuses, and refused.
+    #[test]
+    fn a_low_workers_child_is_read_with_the_rights_it_grants() {
+        if skipped_when_elevated("the miner's access to a Low worker's child") {
+            return;
+        }
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "set /p X="])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let user = zkminer_config::wallet::current_user_sid().unwrap();
+        let dacl = Descriptor::from_sddl(&locked_dacl(
+            &user,
+            LOW_CHILD_USER_RIGHTS,
+            PROCESS_ALL_ACCESS,
+        ))
+        .unwrap();
+        set_dacl(child.as_raw_handle(), dacl.0).unwrap();
+        // As narrowed: this user may not read its memory.
+        assert!(open_process(child.id(), PROCESS_VM_READ).is_err());
+        let held = crate::memory::tree_memory(child.id(), None);
+        let _ = child.kill();
+        let _ = child.wait();
+        let held = held.expect("the child's memory figures could not be read");
+        assert!(held.ram > 0 && held.commit > 0, "{held:?}");
+    }
+
     /// One Low worker cannot read, write, start a thread in, suspend, re-DACL, end or even wait for
     /// another (the label withholds a process's generic execute rights from Low processes too). The
     /// miner (here, at Medium) still opens it as it does by pid, for its times and memory figures

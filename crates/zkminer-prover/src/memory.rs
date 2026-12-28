@@ -882,10 +882,9 @@ pub fn tree_memory(root: u32, root_started: Option<u64>) -> Option<TreeMemory> {
     let mut sum = TreeMemory::default();
     let mut root_read = false;
     for (pid, started) in tree {
-        let Some(process) = win32::open(
-            pid,
-            win32::PROCESS_QUERY_LIMITED_INFORMATION | win32::PROCESS_VM_READ,
-        ) else {
+        // Query rights only (`win32::Process::memory`): a process a Low worker starts grants this
+        // user no more, and asking for `PROCESS_VM_READ` too skipped it.
+        let Some(process) = win32::open(pid, win32::PROCESS_QUERY_LIMITED_INFORMATION) else {
             continue;
         };
         // The number may have been reused since the tree was walked.
@@ -1735,7 +1734,6 @@ mod win32 {
     use std::ffi::c_void;
 
     pub const PROCESS_TERMINATE: u32 = 0x0001;
-    pub const PROCESS_VM_READ: u32 = 0x0010;
     pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     #[repr(C)]
@@ -2162,7 +2160,13 @@ mod win32 {
 
         /// What the process holds now (`super::TreeMemory`): its private commit charge with the
         /// kernel pool charged to it, and its private working set, in bytes. Needs
-        /// `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`.
+        /// `PROCESS_QUERY_LIMITED_INFORMATION` only, though the documentation also names
+        /// `PROCESS_VM_READ` (`K32GetProcessMemoryInfo` reads counters the kernel keeps for the
+        /// process, for which the query right is enough: measured on Windows 11). The rest is never asked for: a process
+        /// a Low worker starts (SP1's `sp1-gpu-server`) grants this user no more
+        /// (`windows_sandbox::LOW_CHILD_USER_RIGHTS`), and an open asking for `PROCESS_VM_READ` too
+        /// was refused, so an idle server's 37 GB read as nobody's: its slot's next SP1 proof was
+        /// charged for the memory it would reuse, and refused for as long as the server stayed warm.
         pub fn memory(&self) -> Option<super::TreeMemory> {
             let mut counters = ProcessMemoryCountersEx2 {
                 cb: std::mem::size_of::<ProcessMemoryCountersEx2>() as u32,
@@ -2252,8 +2256,7 @@ mod win32 {
         };
         let mut pagefile = 0u64;
         for pid in pids {
-            let Some(process) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)
-            else {
+            let Some(process) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
                 // Gone: it holds nothing. Refused: what it holds is not known.
                 if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER) {
                     held.complete = false;
