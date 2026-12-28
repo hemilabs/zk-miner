@@ -3597,7 +3597,9 @@ fn apps_we_can_attribute(
 /// as somebody else's and its slot would refuse its own next proof, indefinitely, telling the operator
 /// to close a process that is ours. No opinion is the honest answer, as for any other unreadable card.
 /// Windows' WDDM reports "[N/A]" for every process, so there the figures come from Windows' own
-/// per-process accounting instead (`windows_gpu_memory`).
+/// per-process accounting instead (`windows_gpu_memory`), and so do the processes `nvidia-smi` does
+/// not list at all (a worker at Low integrity in a job): read as unlisted, our own warm workers'
+/// memory was another program's, and SP1 claims were held for it for as long as they stayed warm.
 fn read_card_occupancy(
     device_index: u32,
     pci_bus_id: Option<&str>,
@@ -25295,6 +25297,53 @@ mod tests {
         });
         assert_eq!(card.foreign(), 0);
         assert_eq!(card.available_to("risc0:cuda:0"), 16_303 * MIB);
+    }
+
+    /// Windows: `nvidia-smi` does not list a worker at Low integrity in a job at all, so on an RTX
+    /// 5090 with both workers warm and idle it listed nothing, and the card's 19,200 MiB in use read
+    /// as another program's: every SP1 claim was then held for VRAM "another program" held. The
+    /// processes Windows' counters see on the card are attributed as the ones `nvidia-smi` lists
+    /// are (`windows_gpu_memory::fill_from_counters`): ours are ours, and another program's memory,
+    /// which the counters see too, still counts against a proof.
+    #[cfg(windows)]
+    #[test]
+    fn our_workers_nvidia_smi_does_not_list_are_ours_not_another_programs() {
+        const MIB: u64 = 1024 * 1024;
+        let owner = |pid: u32| match pid {
+            18_592 => PidOwner::Slot("risc0:cuda:0".into()),
+            // The idle `sp1-gpu-server`, a child of the SP1 worker.
+            41_460 => PidOwner::Slot("sp1:cuda:0".into()),
+            _ => PidOwner::Outside,
+        };
+        // The counters for this card: our two, the desktop's compositor, a process holding nothing.
+        let counters: HashMap<u32, u64> =
+            [(18_592, 9_380), (41_460, 7_017), (1_234, 1_900), (77, 0)].into();
+        let read = |used_mib: u64, counters: &HashMap<u32, u64>| {
+            let apps = crate::windows_gpu_memory::fill_from_counters(Vec::new(), counters);
+            let known = apps_we_can_attribute(apps, &owner).unwrap();
+            CardOccupancy::from_readings(used_mib, 32_607, 0, &known, owner)
+        };
+        let card = read(19_200, &counters);
+        assert_eq!(card.held_by("risc0:cuda:0"), 9_380 * MIB);
+        assert_eq!(card.held_by("sp1:cuda:0"), 7_017 * MIB);
+        assert_eq!(card.foreign(), (19_200 - 9_380 - 7_017) * MIB);
+        // The SP1 slot's own server is its own; the idle risc0 worker beside it is held, as
+        // `check_vram_budget` makes room for it, not another program's.
+        assert_eq!(card.held_elsewhere("sp1:cuda:0"), (19_200 - 7_017) * MIB);
+
+        // Another program holding 12 GiB of the card is still another program's, listed or not.
+        let mut with_other = counters.clone();
+        with_other.insert(5_555, 12_288);
+        let card = read(19_200 + 12_288, &with_other);
+        assert_eq!(card.foreign(), (19_200 + 12_288 - 9_380 - 7_017) * MIB);
+        assert_eq!(
+            card.available_if_ours_made_room(),
+            (32_607 - (19_200 + 12_288 - 9_380 - 7_017)) * MIB
+        );
+        assert_eq!(
+            card.available_to("sp1:cuda:0"),
+            (32_607 - (19_200 + 12_288 - 7_017)) * MIB
+        );
     }
 
     /// What SP1 must have free is the measured requirement of the configuration it will actually run
