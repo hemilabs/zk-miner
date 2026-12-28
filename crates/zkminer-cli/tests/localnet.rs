@@ -4498,8 +4498,9 @@ async fn resumes_a_keccak_stark_session_after_a_crash() {
 /// for one miner holding every worker, until each is fulfilled on the fork; then every slot named in
 /// `ZKMINER_LOCALNET_EXPECT_SLOTS` must have proved at least one of them.
 ///
-/// Needs `ZKMINER_LOCALNET_MINE_ALL=1`, `ZKMINER_LOCALNET_WORKERS` (the risc0 workers, `:`-separated,
-/// the first exporting the risc0 guest) and `ZKMINER_LOCALNET_SP1_WORKER` (with its servers beside it).
+/// Needs `ZKMINER_LOCALNET_MINE_ALL=1`, `ZKMINER_LOCALNET_WORKERS` (the risc0 workers, separated as
+/// in `PATH`: `;` on Windows, whose paths hold a drive letter's `:`, and `:` elsewhere; the first
+/// exporting the risc0 guest) and `ZKMINER_LOCALNET_SP1_WORKER` (with its servers beside it).
 /// Optional: `ZKMINER_LOCALNET_COPIES` (default 3) and `ZKMINER_LOCALNET_SP1_COPIES` (default the
 /// same): how many jobs of each case the risc0 and the SP1 program get. `ZKMINER_LOCALNET_RISC0_PO2`
 /// (`gpu1=19,...`). `SP1_GROTH16_CIRCUIT_PATH`, `XDG_CACHE_HOME`, `ZKMINER_MIN_AVAILABLE_VRAM_MB` and
@@ -4794,13 +4795,19 @@ struct EveryGpu {
     copies: [usize; 2],
 }
 
+/// The workers `ZKMINER_LOCALNET_WORKERS` lists: separated as in `PATH` (`;` on Windows, `:`
+/// elsewhere), so that a Windows path keeps its drive letter (`C:\...`); empty entries skipped.
+fn worker_list(list: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(list)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
 async fn every_gpu(name: &str) -> EveryGpu {
-    let workers: Vec<PathBuf> = std::env::var("ZKMINER_LOCALNET_WORKERS")
-        .expect("ZKMINER_LOCALNET_WORKERS: the risc0 workers, `:`-separated")
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect();
+    let workers = worker_list(&std::env::var_os("ZKMINER_LOCALNET_WORKERS").expect(
+        "ZKMINER_LOCALNET_WORKERS: the risc0 workers, separated as in PATH (`;` on Windows, `:` \
+         elsewhere)",
+    ));
     let sp1_worker = PathBuf::from(
         std::env::var("ZKMINER_LOCALNET_SP1_WORKER").expect("ZKMINER_LOCALNET_SP1_WORKER"),
     );
@@ -5289,6 +5296,35 @@ async fn finish_or_report(world: World, dir: RunDir, miner: Miner, failures: Vec
 }
 
 /// The occupancy arithmetic on a hand-made log: two cards, the queue empty once the last proof starts.
+#[test]
+fn the_worker_list_keeps_a_windows_drive_letter() {
+    #[cfg(windows)]
+    {
+        let list =
+            r"C:\zk\provers\zkminer-prove-risc0-cuda.exe;;D:\w\zkminer-prove-risc0-intel.exe";
+        assert_eq!(
+            worker_list(list.as_ref()),
+            [
+                PathBuf::from(r"C:\zk\provers\zkminer-prove-risc0-cuda.exe"),
+                PathBuf::from(r"D:\w\zkminer-prove-risc0-intel.exe"),
+            ]
+        );
+        // One path, as the GPU runs give it.
+        assert_eq!(
+            worker_list(r"C:\zk\zkminer-prove-risc0-cuda.exe".as_ref()),
+            [PathBuf::from(r"C:\zk\zkminer-prove-risc0-cuda.exe")]
+        );
+    }
+    #[cfg(unix)]
+    assert_eq!(
+        worker_list("/p/zkminer-prove-risc0-cuda::/p/zkminer-prove-risc0-rocm".as_ref()),
+        [
+            PathBuf::from("/p/zkminer-prove-risc0-cuda"),
+            PathBuf::from("/p/zkminer-prove-risc0-rocm"),
+        ]
+    );
+}
+
 #[test]
 fn occupancy_is_measured_while_work_waits() {
     let line = |at: &str, slot: &str, secs: &str| {
