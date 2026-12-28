@@ -524,8 +524,9 @@ executor:
   `SSL_CERT_FILE`, `SSL_CERT_DIR`), the Go runtime's (`GOGC`, `GOMAXPROCS`, `GOMEMLIMIT`,
   `GODEBUG`, `GOTRACEBACK`), `NVCC`, and the families `CUDA_*`, `NVIDIA_*`, `__NV_*`, `HIP_*`,
   `HSA_*`, `ROCR_*`, `ROCM_*`, `AMD_*`, `GPU_*`, `HCC_*`, `ZE_*`, `SYCL_*`, `ONEAPI_*`, `UR_*`,
-  `IGC_*`, `NEO*`, `OCL_*`, `MTL_*`, `DOCKER_*`, `RISC0_*`, `SP1_*`, `ZKMINER_*`, `RUST_*` and
-  `RAYON_*`. Any other variable, a secret under a name of a launcher's or a secrets manager's
+  `IGC_*`, `NEO*`, `OCL_*`, `MTL_*`, `DOCKER_*`, `RISC0_*`, `SP1_*`, `ZKMINER_*`, `RUST_*`,
+  `RAYON_*`, and `MOCK_*` (the settings of the tests' stand-in worker, which no shipped worker
+  reads). Any other variable, a secret under a name of a launcher's or a secrets manager's
   own included, never reaches a worker (nor does a runtime's setting of another name: report one
   a worker needs, to have it listed). Of those, a name like a secret's (keys, tokens, passwords, credentials, RPC URLs) is
   dropped too, as is a proxy setting that carries a user name or password (a proxy named without

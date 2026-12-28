@@ -343,6 +343,16 @@ const WORKER_ENV_PREFIXES: &[&str] = &[
     "RAYON_",
 ];
 
+/// The family of the tests' stand-in worker's settings (`mock-worker`, `src/bin/mock_worker.rs`:
+/// the backend it reports, the journal and seal it replays, a failure, delay or crash to act out). A
+/// test sets them in the environment of the miner it starts (the localnet and `zkminer benchmark`
+/// tests), and they reach the workers ([`is_worker_env_name`]), as every inherited name did before
+/// the allow-list. No worker the miner ships reads a `MOCK_*` name
+/// (`no_shipped_code_reads_a_mock_setting`), and the mock worker is built only with the `testing`
+/// feature: in a released miner they reach workers that ignore them. Unlike [`TEST_HOOK_ENV`], none
+/// changes what a real worker does. A secret-like name in the family is still dropped.
+const MOCK_WORKER_ENV_PREFIX: &str = "MOCK_";
+
 /// Whether `a` and `b` name the same variable: without case on Windows, exactly elsewhere.
 fn same_env_name(a: &str, b: &str) -> bool {
     if cfg!(windows) {
@@ -353,20 +363,23 @@ fn same_env_name(a: &str, b: &str) -> bool {
 }
 
 /// Whether an inherited variable named `name` is one a worker is given ([`WORKER_ENV_NAMES`],
-/// [`WORKER_ENV_PREFIXES`]). Proxy settings are matched without case everywhere: both spellings
-/// are in use.
+/// [`WORKER_ENV_PREFIXES`], [`MOCK_WORKER_ENV_PREFIX`]). Proxy settings are matched without case
+/// everywhere: both spellings are in use.
 fn is_worker_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     WORKER_ENV_NAMES
         .iter()
         .any(|n| same_env_name(n, name) || (n.ends_with("_PROXY") && n.eq_ignore_ascii_case(name)))
-        || WORKER_ENV_PREFIXES.iter().any(|p| {
-            if cfg!(windows) {
-                upper.starts_with(p)
-            } else {
-                name.starts_with(p)
-            }
-        })
+        || WORKER_ENV_PREFIXES
+            .iter()
+            .chain(std::iter::once(&MOCK_WORKER_ENV_PREFIX))
+            .any(|p| {
+                if cfg!(windows) {
+                    upper.starts_with(p)
+                } else {
+                    name.starts_with(p)
+                }
+            })
 }
 
 /// Whether `name` must never reach a worker, from the miner's environment or the dispatcher's
@@ -4316,6 +4329,82 @@ mod secret_env_tests {
         assert!(env.iter().any(|(k, _)| k == "PATH"), "{env:?}");
         assert!(super::is_test_hook("Risc0_Test_Inject_Invalid"));
         assert!(!super::is_test_hook("RISC0_PROVER"));
+    }
+
+    /// The mock worker's settings a test puts in the miner's environment reach the workers (the
+    /// localnet replay tests' backend, journal and seal: without them the mock reported backend
+    /// `mock` and a 0-byte seal), in any build; a secret-like name in the family does not, and the
+    /// test hooks still do not.
+    #[test]
+    fn the_mock_workers_settings_reach_the_workers() {
+        let mock = |rest: &str| format!("{}{rest}", super::MOCK_WORKER_ENV_PREFIX);
+        let kept = [mock("BACKEND"), mock("JOURNAL_HEX"), mock("SEAL_HEX")];
+        let dropped = [mock("API_KEY"), mock("RPC_URL")];
+        let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = kept
+            .iter()
+            .chain(&dropped)
+            .map(|k| (k.into(), "v".into()))
+            .chain([("RISC0_TEST_INJECT_INVALID".into(), "1".into())])
+            .collect();
+        for backend in ["risc0", "sp1"] {
+            let env = super::worker_env(
+                backend,
+                inherited.clone(),
+                &std::collections::HashMap::new(),
+            );
+            let names: Vec<_> = env.iter().map(|(k, _)| k.to_str().unwrap()).collect();
+            for k in &kept {
+                assert!(names.contains(&k.as_str()), "{backend}: {k} was dropped");
+            }
+            for k in &dropped {
+                assert!(!names.contains(&k.as_str()), "{backend}: {k} reached it");
+            }
+            assert_eq!(
+                names.contains(&"RISC0_TEST_INJECT_INVALID"),
+                super::PASS_TEST_HOOKS,
+                "{backend}: {names:?}"
+            );
+        }
+    }
+
+    /// Passing `MOCK_*` to every worker is safe only while nothing a worker the miner ships runs
+    /// reads one: only the `testing`-only mock worker may.
+    #[test]
+    fn no_shipped_code_reads_a_mock_setting() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && !path.ends_with("bin/mock_worker.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let needle = format!("\"{}", super::MOCK_WORKER_ENV_PREFIX);
+                    let reads = text.match_indices(&needle).any(|(at, _)| {
+                        text[at + needle.len()..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_uppercase())
+                    });
+                    if reads {
+                        found.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = Vec::new();
+        for krate in std::fs::read_dir(&crates).unwrap().flatten() {
+            let src = krate.path().join("src");
+            if src.is_dir() {
+                walk(&src, &mut found);
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "MOCK_* named outside the mock worker: {found:?}"
+        );
     }
 
     /// A proxy setting with a user name or password in it is not a worker's to see; one without is
