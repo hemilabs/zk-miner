@@ -156,11 +156,13 @@ fn recorded_cap(dir: &TempDir) -> Option<u64> {
         .map(|c| c.max_element_threshold)
 }
 
-/// A program that fits only at the smaller size: its out-of-memory lowers the card without counting
-/// as a failure, the retry belongs on this card and runs there at once at the smaller size, and once
-/// it proves the cap is recorded for later runs.
+/// A job's program that fits only at the smaller size: its out-of-memory lowers the card without
+/// counting as a failure, and the retry belongs on this card and runs there at once at the smaller
+/// size. The smaller size then holds for this run, but is never recorded for later runs: the program
+/// is the job's requester's, who could run the card out of memory on purpose (a benchmark that runs
+/// out records it, below).
 #[test]
-fn an_sp1_out_of_memory_is_retried_on_its_card_one_size_smaller_and_recorded_once_it_proves() {
+fn an_sp1_out_of_memory_is_retried_on_its_card_one_size_smaller_and_kept_for_this_run_only() {
     let dir = TempDir::new("sp1-oom-cap");
     let pool = sp1_pool(
         &dir,
@@ -191,7 +193,17 @@ fn an_sp1_out_of_memory_is_retried_on_its_card_one_size_smaller_and_recorded_onc
     // The retry: no respawn backoff, a worker at the smaller size, and it proves.
     prove(&pool, b"heavy").expect("proves at 134M");
     assert_eq!(dir.record(), ["prove cap=none", "prove cap=134217728"]);
-    assert_eq!(recorded_cap(&dir), Some(SMALLER));
+    assert_eq!(
+        recorded_cap(&dir),
+        None,
+        "a job's program never records a cap"
+    );
+    assert_eq!(
+        pool.spawn_env_value(SP1_KEY, t::SP1_ELEMENT_THRESHOLD_CAP_ENV)
+            .as_deref(),
+        Some("134217728"),
+        "the smaller size holds for this run"
+    );
     assert_eq!(pool.test_consecutive_failures(SP1_KEY), Some(0));
 }
 

@@ -4117,6 +4117,10 @@ struct PendingSp1Cap {
     /// Record it for later runs once the program proves at `cap`: false when another program's
     /// memory grew while it ran out.
     record: bool,
+    /// The program is this miner's own (the benchmark suite), not a job's. Only then is a cap
+    /// written for later runs: a job's guest is the requester's, and could run the card out of
+    /// memory on purpose to lower it for good. A job's lowering holds for this run only.
+    own_program: bool,
     /// The slot's cap before, to undo it if the smaller size does not help.
     previous: Option<String>,
     previous_cap: Option<SlotSp1Cap>,
@@ -7012,6 +7016,8 @@ impl WorkerPool {
     ///
     /// `record` is false when another program's memory on the card grew while the proof ran: the
     /// size was then not what ran out, so the card is lowered for this run but nothing is recorded.
+    /// `own_program` is true only for this miner's own benchmark suite: a job's program, which its
+    /// requester wrote, lowers the card for this run but is never recorded (`PendingSp1Cap`).
     fn lower_sp1_shard_cap(
         &self,
         key: &str,
@@ -7019,6 +7025,7 @@ impl WorkerPool {
         total: Option<u64>,
         program: u64,
         record: bool,
+        own_program: bool,
     ) -> bool {
         use zkminer_prover_protocol::types as t;
         if !matches!(slot.gpu_tag.as_str(), "cuda" | "rocm" | "intel") {
@@ -7118,6 +7125,7 @@ impl WorkerPool {
                     // elsewhere.
                     retry_here: record,
                     record,
+                    own_program,
                     previous,
                     previous_cap,
                 },
@@ -7132,10 +7140,15 @@ impl WorkerPool {
         let card = slot.gpu_name.as_deref().unwrap_or(key);
         let ran_at = ran_at.map_or_else(|| "the server's own".to_string(), |r| r.to_string());
         match run_only_for {
-            None => tracing::warn!(
+            None if own_program => tracing::warn!(
                 "{key}: SP1 ran out of GPU memory on {card} at a shard size of {ran_at}; retrying at \
                  {lower}, the card's shard size for the rest of this run (recorded for later runs if \
-                 the job proves there)"
+                 the benchmark completes there)"
+            ),
+            None => tracing::warn!(
+                "{key}: SP1 ran out of GPU memory on {card} at a shard size of {ran_at}; retrying at \
+                 {lower}, the card's shard size for the rest of this run (a job's program, so not \
+                 recorded for later runs)"
             ),
             Some(wait) => tracing::warn!(
                 "{key}: SP1 ran out of GPU memory on {card} at a shard size of {ran_at}; retrying at \
@@ -7202,7 +7215,8 @@ impl WorkerPool {
 
     /// An SP1 proof of `program` succeeded on `key`: if the slot was lowered a tier when that
     /// program ran out of GPU memory there, the smaller size is what it needed, so record it for
-    /// later runs (unless another program's memory was what ran out, see `lower_sp1_shard_cap`).
+    /// later runs (unless another program's memory was what ran out, or the program was a job's
+    /// rather than this miner's own benchmark, see `lower_sp1_shard_cap`).
     fn confirm_sp1_shard_cap(
         &self,
         key: &str,
@@ -7229,6 +7243,15 @@ impl WorkerPool {
                 "{key}: the job that ran out of GPU memory on {card} proved at a shard size of {}; \
                  not recorded for later runs, since what other programs hold on the card grew while \
                  it ran out, or could not be read",
+                pending.cap
+            );
+            return;
+        }
+        if !pending.own_program {
+            tracing::warn!(
+                "{key}: the job that ran out of GPU memory on {card} proved at a shard size of {}; \
+                 kept for this run only: a job's program is its requester's, so it never lowers the \
+                 card for later runs (a benchmark that runs out there records it)",
                 pending.cap
             );
             return;
@@ -17072,6 +17095,7 @@ impl WorkerPool {
             entry.vram_bytes,
             program,
             oom_may_be_recorded(admitted, now),
+            true,
         );
         // A fresh worker at the new size, with clean VRAM.
         entry.clear_pid();
@@ -20079,6 +20103,7 @@ impl WorkerPool {
                             entry.vram_bytes,
                             program_hash(elf),
                             oom_may_be_recorded(admitted, now),
+                            false,
                         )
                     };
                     // PID first: `kill()` reaps, after which the number may be reused.
@@ -22766,7 +22791,7 @@ mod tests {
         };
 
         let (heavy, other) = (program_hash(b"heavy"), program_hash(b"other"));
-        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
         // The respawn runs one tier down, as the dispatcher predicts it, and is planned so...
         assert_eq!(
             slot.spawn_env
@@ -22799,7 +22824,7 @@ mod tests {
         assert_eq!(pool.sp1_rate_factor(bus, Some(u64::MAX)), 1.0);
         // At the smallest measured tier there is nothing lower.
         let mut slot = entry.slot.lock().unwrap();
-        assert!(!pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+        assert!(!pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
         assert_eq!(tier(&slot), Some(134_217_728));
         assert_eq!(pool.take_sp1_retry_card(key), None);
         // An operator's own threshold is theirs: no cap over it.
@@ -22823,10 +22848,67 @@ mod tests {
             last_spawn_error: None,
             last_use: None,
         };
-        assert!(!pool.lower_sp1_shard_cap(key, &mut operator, Some(total), heavy, true));
+        assert!(!pool.lower_sp1_shard_cap(key, &mut operator, Some(total), heavy, true, true));
         assert!(!operator
             .spawn_env
             .contains_key(t::SP1_ELEMENT_THRESHOLD_CAP_ENV));
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A job's program is its requester's, who could run the card out of memory on purpose: the
+    /// card is lowered for this run and the retry goes back to it, but nothing is recorded for
+    /// later runs, even once the job proves at the smaller size.
+    #[test]
+    fn a_jobs_sp1_out_of_memory_lowers_the_card_for_this_run_only() {
+        let _env = crate::env::Hermetic::new(&[]);
+        use zkminer_prover_protocol::types as t;
+        const MIB: u64 = 1 << 20;
+        let dir = std::env::temp_dir().join(format!("zkminer-sp1-job-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(crate::sp1_shard_caps::FILE_NAME);
+        let key = "sp1:cuda:1";
+        let (bus, name, total) = ("0000:03:00.0", "NVIDIA GeForce RTX 4070", 12_282 * MIB);
+        let mut pool = pool_with_keys(&[key]);
+        pool.use_sp1_shard_caps(path.clone());
+        let e = pool.workers.get_mut(key).unwrap();
+        e.vram_bytes = Some(total);
+        e.pci_bus_id = Some(bus.into());
+        let entry = pool.workers.get(key).unwrap();
+        let mut slot = entry.slot.lock().unwrap();
+        slot.gpu_tag = "cuda".into();
+        slot.pci_bus_id = Some(bus.into());
+        slot.gpu_name = Some(name.into());
+        slot.spawn_env.insert(
+            t::CUDA_VRAM_AVAILABLE_BYTES_ENV.into(),
+            (12_010 * MIB).to_string(),
+        );
+        let job = program_hash(b"a job's guest");
+        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), job, true, false));
+        assert_eq!(
+            slot.spawn_env
+                .get(t::SP1_ELEMENT_THRESHOLD_CAP_ENV)
+                .map(String::as_str),
+            Some("134217728")
+        );
+        assert_eq!(pool.take_sp1_retry_card(key).as_deref(), Some("gpu1"));
+        pool.confirm_sp1_shard_cap(key, &slot, Some(total), job);
+        // Still lowered for this run...
+        assert_eq!(
+            slot.spawn_env
+                .get(t::SP1_ELEMENT_THRESHOLD_CAP_ENV)
+                .map(String::as_str),
+            Some("134217728")
+        );
+        // ...but never recorded, so a later run starts at the card's own size.
+        assert!(pool.sp1_caps_pending.lock().unwrap().is_empty());
+        assert!(crate::sp1_shard_caps::Store::load(path.clone())
+            .cap_for(bus, name, total)
+            .is_none());
+        assert_eq!(
+            pool.sp1_shard_cap_for(Some(bus), Some(name), Some(total)),
+            None
+        );
         drop(slot);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -22863,11 +22945,11 @@ mod tests {
                 .map(|c| c.threshold)
         };
         let heavy = program_hash(b"too heavy at any size");
-        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
         assert_eq!(tier(&slot), Some(134_217_728));
         // It runs out at the smaller size too: undone, back at 268M, and the planner's copy with
         // it.
-        assert!(!pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+        assert!(!pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
         assert_eq!(tier(&slot), Some(268_435_456));
         assert!(!slot
             .spawn_env
@@ -22878,7 +22960,7 @@ mod tests {
         // Another program's memory grew while it ran out: lowered for the run, never recorded.
         let mut slot = entry.slot.lock().unwrap();
         let squeezed = program_hash(b"squeezed by a display");
-        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), squeezed, false));
+        assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), squeezed, false, true));
         pool.confirm_sp1_shard_cap(key, &slot, Some(total), squeezed);
         assert_eq!(tier(&slot), Some(134_217_728));
         assert!(crate::sp1_shard_caps::Store::load(path.clone())
@@ -22961,7 +23043,7 @@ mod tests {
         {
             let entry = pool.workers.get(key).unwrap();
             let mut slot = entry.slot.lock().unwrap();
-            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), squeezed, false));
+            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), squeezed, false, true));
             pool.confirm_sp1_shard_cap(key, &slot, Some(total), squeezed);
         }
         assert_eq!(regrow_tier(&pool, key, total), Some(134_217_728));
@@ -23019,7 +23101,8 @@ mod tests {
                 &mut slot,
                 Some(total),
                 program_hash(what),
-                false
+                false,
+                true
             ));
         };
         let retry_in = || {
@@ -23070,7 +23153,7 @@ mod tests {
         {
             let entry = pool.workers.get(key).unwrap();
             let mut slot = entry.slot.lock().unwrap();
-            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
             pool.confirm_sp1_shard_cap(key, &slot, Some(total), heavy);
         }
         assert!(pool.sp1_run_caps.lock().unwrap().is_empty());
@@ -30102,6 +30185,10 @@ mod spill_and_cap_tests {
         let lower = at(oom, "self.lower_sp1_shard_cap(");
         let record = at(oom, "oom_may_be_recorded(admitted, now)");
         assert!(admitted < lower && now < lower && lower < record);
+        // A job's program is its requester's: it never records a cap for later runs.
+        assert!(oom[record..].starts_with(
+            "oom_may_be_recorded(admitted, now),\n                            false,\n"
+        ));
         let dead = at(
             oom,
             "if lowered {\n                        Self::mark_slot_dead(&mut slot, entry);",
@@ -30138,7 +30225,7 @@ mod spill_and_cap_tests {
         {
             let mut slot = pool.workers[key].slot.lock().unwrap();
             ready(&mut slot, Some(bus));
-            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), program, false));
+            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), program, false, true));
             assert_eq!(pool.take_sp1_retry_card(key), None, "not pinned");
             pool.confirm_sp1_shard_cap(key, &slot, Some(total), program);
             assert!(pool.sp1_caps_pending.lock().unwrap().is_empty());
@@ -30151,7 +30238,7 @@ mod spill_and_cap_tests {
                 ready(&mut slot, Some(bus));
             }
             let before = slot.spawn_env.clone();
-            assert!(!pool.lower_sp1_shard_cap(other, &mut slot, Some(total), program, true));
+            assert!(!pool.lower_sp1_shard_cap(other, &mut slot, Some(total), program, true, true));
             assert_eq!(slot.spawn_env, before);
         }
         // An unknown bus id: lowered and pinned for the run, never recorded.
@@ -30159,7 +30246,7 @@ mod spill_and_cap_tests {
         {
             let mut slot = pool.workers[key].slot.lock().unwrap();
             ready(&mut slot, None);
-            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+            assert!(pool.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
             assert!(pool.take_sp1_retry_card(key).is_some());
             pool.confirm_sp1_shard_cap(key, &slot, Some(total), heavy);
             assert!(pool.sp1_caps_pending.lock().unwrap().is_empty());
@@ -30169,7 +30256,7 @@ mod spill_and_cap_tests {
         let unkept = super::spill_and_cap_tests::pool(&[key]);
         let mut slot = unkept.workers[key].slot.lock().unwrap();
         ready(&mut slot, Some(bus));
-        assert!(unkept.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true));
+        assert!(unkept.lower_sp1_shard_cap(key, &mut slot, Some(total), heavy, true, true));
         unkept.confirm_sp1_shard_cap(key, &slot, Some(total), heavy);
         assert!(unkept.sp1_caps_pending.lock().unwrap().is_empty());
         assert!(!path.exists(), "nothing recorded");

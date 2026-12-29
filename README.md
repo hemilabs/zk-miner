@@ -2213,9 +2213,11 @@ Worth knowing:
   part-way and lose its lock. A 12–16 GB NVIDIA card
   gets none either while `SP1_GPU_DROP_LDES` or `SP1_GPU_RECOMPUTE_FIRST_LAYER` is set to `0`:
   that switches off the server memory savers the figures above were measured with. An SP1 proof
-  that runs out of GPU memory is retried on the same card one shard size smaller, and when it
-  proves there the card keeps that size in later runs too (`~/.zkminer/sp1_shard_caps.json`;
-  `zkminer doctor` lists it; stop the miner and remove the card's entry to lift it). Until it is
+  that runs out of GPU memory is retried on the same card one shard size smaller, which the card
+  keeps for the rest of the run. Only a benchmark that runs out keeps it in later runs too (a
+  job's program is its requester's, who could run the card out on purpose;
+  `~/.zkminer/sp1_shard_caps.json`; `zkminer doctor` lists it; stop the miner and remove the
+  card's entry to lift it). Until it is
   re-benchmarked, such a card's SP1 jobs are planned about 20% slower per size step. Under
   Windows too, whatever the driver's settings (below). RISC Zero
   proves at po2 19 on a 12 GB card, 20 from 14 GiB, and benchmarks at that size. A 12 GB card
