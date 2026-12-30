@@ -27,7 +27,7 @@
 
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 const JOB_OBJECT_BASIC_UI_RESTRICTIONS: i32 = 4;
@@ -126,7 +126,8 @@ extern "system" {
 /// allocate: never put on a worker that proves on a GPU. Not what pagefile-backed sections take,
 /// which the job does not see.
 pub(crate) struct JobMemoryLimit {
-    bytes: u64,
+    /// The limit now: as the job was made, or as [`JobMemoryLimit::raise`] last set it.
+    bytes: AtomicU64,
     /// `None` when the port could not be made or tied to the job: the limit holds all the same,
     /// and only the miner's knowing of a hit is lost.
     port: Option<OwnedHandle>,
@@ -136,7 +137,52 @@ pub(crate) struct JobMemoryLimit {
 impl JobMemoryLimit {
     /// The limit, in bytes.
     pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
+        self.bytes.load(Ordering::Acquire)
+    }
+
+    /// Raises the limit on `job`, the job this limit was set on, by `by` bytes: for one request
+    /// that was reserved that much more (SP1's deep check), sent to a worker that answers it and
+    /// is ended. Every other limit of the job is kept, as read back from it. An error when Windows
+    /// refuses: the limit is then as it was.
+    pub(crate) fn raise(&self, job: &OwnedHandle, by: u64) -> std::io::Result<u64> {
+        let new = self.bytes().saturating_add(by);
+        let bytes = usize::try_from(new).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a job memory limit too large for this system",
+            )
+        })?;
+        let mut info = ExtendedLimitInformation::default();
+        // SAFETY: a valid job handle; `info` is this call's own and outlives both calls.
+        unsafe {
+            if QueryInformationJobObject(
+                job.as_raw_handle(),
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&mut info as *mut ExtendedLimitInformation).cast(),
+                std::mem::size_of::<ExtendedLimitInformation>() as u32,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if info.basic.limit_flags & JOB_OBJECT_LIMIT_JOB_MEMORY == 0 {
+                return Err(std::io::Error::other(
+                    "the job has no commit limit to raise",
+                ));
+            }
+            info.job_memory_limit = bytes;
+            if SetInformationJobObject(
+                job.as_raw_handle(),
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&info as *const ExtendedLimitInformation).cast(),
+                std::mem::size_of::<ExtendedLimitInformation>() as u32,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        self.bytes.store(new, Ordering::Release);
+        Ok(new)
     }
 
     /// Whether a process of the job has asked for memory past the limit, by the messages Windows
@@ -410,7 +456,7 @@ pub(crate) fn new_worker_job_limited(
             return Err(std::io::Error::last_os_error());
         }
         let watch = memory_limit.map(|bytes| JobMemoryLimit {
-            bytes,
+            bytes: AtomicU64::new(bytes),
             port: limit_port(&job),
             hit: AtomicBool::new(false),
         });
@@ -721,5 +767,47 @@ mod tests {
                 .output();
         }
         assert!(gone, "the worker outlived the process that started it");
+    }
+
+    /// A deep check's worker: its job's commit limit is raised by what the request was reserved,
+    /// and every other limit of the job stays; a job without a limit has none to raise.
+    #[test]
+    fn a_jobs_commit_limit_is_raised_and_its_other_limits_kept() {
+        use std::os::windows::io::AsRawHandle;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let (job, limit) = super::new_worker_job_limited(true, Some(4 * GIB)).unwrap();
+        let limit = limit.unwrap();
+        assert_eq!(limit.raise(&job, 2 * GIB).unwrap(), 6 * GIB);
+        assert_eq!(limit.bytes(), 6 * GIB);
+        let mut info = super::ExtendedLimitInformation::default();
+        // SAFETY: a valid job handle; `info` outlives the call.
+        let ok = unsafe {
+            super::QueryInformationJobObject(
+                job.as_raw_handle(),
+                super::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&mut info as *mut super::ExtendedLimitInformation).cast(),
+                std::mem::size_of::<super::ExtendedLimitInformation>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0);
+        assert_eq!(info.job_memory_limit as u64, 6 * GIB);
+        for flag in [
+            super::JOB_OBJECT_LIMIT_JOB_MEMORY,
+            super::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            super::JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+        ] {
+            assert_ne!(info.basic.limit_flags & flag, 0, "{flag:#x}");
+        }
+        // A job made without a limit: nothing to raise.
+        let (bare, none) = super::new_worker_job_limited(true, None).unwrap();
+        assert!(none.is_none());
+        let fake = super::JobMemoryLimit {
+            bytes: std::sync::atomic::AtomicU64::new(GIB),
+            port: None,
+            hit: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert!(fake.raise(&bare, GIB).is_err());
+        assert_eq!(fake.bytes(), GIB);
     }
 }

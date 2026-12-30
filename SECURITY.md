@@ -1692,11 +1692,15 @@ no second one):
   check as cheap as its proof that decides provability by construction, so before a claim the
   measurement runs SP1's provability check in the same execution: the executor's notes, the
   completeness of the run's commits, the shard plan at every shard size a card of the host may
-  step down to after running out of memory, the final memory state, the precompile calls against
-  their circuits, and, within a CPU band, the full check (every shard the prover would prove traced
-  on the CPU and checked against the whole circuit, its lookups and the chain across shards, with
-  randomness the requester cannot see). A refusal of any layer, or a layer asked for that did not
-  run, refuses the job before the claim. What the CPU check cannot see: trace generation that only
+  step down to after running out of memory, and the final memory state. A deep check follows for
+  the jobs that need more, executing the job again: within a CPU band the full check (every shard
+  the prover would prove traced on the CPU and checked against the whole circuit, its lookups and
+  the chain across shards, with randomness the requester cannot see), else the precompile calls
+  against their circuits. A refusal of any layer, or a layer asked for that did not run, refuses
+  the job before the claim. The deep check's memory is reserved for that request alone, sized from
+  the measurement's shard plan, and its Windows worker's commit limit is raised by as much for it
+  only: a guest that makes the deep check grow past its prediction is stopped at that limit (or
+  its precompile layer at the events the measurement saw), not at the host's. What the CPU check cannot see: trace generation that only
   a GPU runs (some vendors' device kernels), recursion, and the parts of a proof outside the
   shards; a guest that reaches a fault only there passes the check. That is bounded, not closed:
   the prover's own checks then fail the proof within a shard with a typed cause, a failure of the
@@ -1704,8 +1708,8 @@ no second one):
   device's failure that repeats exactly on the same card is the backend's and strikes no card, and
   one SP1 job of a stranger that gets past the checks (`PAGE: PRECLAIM-MISS`) stops strangers' SP1
   claims for 7 days, two of anyone's stop every SP1 claim until `zkminer resume-claims`. Jobs
-  above the full check's band, or past its precompile cap, are claimed only for listed or paying
-  submitters, at 1% of the stake. The check's CPU is bounded per submitter and for strangers
+  above the full check's band, past the precompile layer's CPU, or whose deep check does not fit
+  the host, are claimed only for listed or paying submitters, at 1% of the stake. The check's CPU is bounded per submitter and for strangers
   together (`[prover.sp1_preclaim]`), runs below the proofs' priority, and is priced into the claim,
   but a requester can still make every miner that sees a job spend that check on it for the price
   of posting and cancelling it (no stake is at risk). Proving before the claim, which would close

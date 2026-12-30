@@ -24309,11 +24309,14 @@ async fn measure_cycles(
             }
         }
     }
-    // SP1's pre-claim provability check rides this execute (`sp1_preclaim`): its depth, the full
-    // check's CPU cap (the submitter's band, within the wall bound and what is left of its hourly
-    // allowance; none for work a full check of this build passed already), and the hourly CPU
-    // budget of its submitter and of every submitter with no paid history together. A submitter
-    // over it is measured later, with no strike.
+    // SP1's pre-claim provability check comes in two phases (`sp1_preclaim`). Its measurement's
+    // layers ride this execute, with a small fixed charge; when the gating policy routes the job to
+    // the deeper ones (the precompile check, the full check within the submitter's band, the wall
+    // bound and what is left of their hourly allowance; none for work a deep check of this build
+    // passed already), a deep check follows a clean measurement, with a reservation sized from the
+    // measurement's prediction (`sp1_preclaim::run_deep`). A submitter over their hourly CPU budget,
+    // or whose submitters with no paid history are over theirs together, is measured later, with no
+    // strike.
     let sp1_check = if backend == zkminer_prover_protocol::BACKEND_SP1 {
         let cfg = sp1_preclaim::config();
         let standing = standing::standing(submitter);
@@ -24324,27 +24327,11 @@ async fn measure_cycles(
             cfg.check_threads
         };
         let now = std::time::Instant::now();
-        let full_checked = registry_elf_hash
-            .and_then(|elf| sp1_preclaim::record_for(program_id, elf, input_hash))
-            .is_some_and(|r| r.fully_checked);
-        let left = sp1_preclaim::budget().left(&cfg, submitter, standing, now);
-        let plan = sp1_preclaim::plan_request(
-            &cfg,
-            sp1_preclaim::band(&cfg, standing, threads),
-            threads,
-            sp1_preclaim::proving_now(),
-            left,
-            full_checked,
-        );
+        let plan = sp1_preclaim::plan_request(&cfg);
         let pool_cpu_per_hour = f64::from(threads) * 3600.0;
-        if let Err(over) = sp1_preclaim::budget().admit(
-            &cfg,
-            submitter,
-            standing,
-            f64::from(plan.band_cpu_secs),
-            pool_cpu_per_hour,
-            now,
-        ) {
+        if let Err(over) =
+            sp1_preclaim::budget().admit(&cfg, submitter, standing, 0.0, pool_cpu_per_hour, now)
+        {
             let (wait, why) = match over {
                 sp1_preclaim::BudgetRefusal::Submitter(w) => {
                     (w, sp1_preclaim::OVER_SUBMITTER_BUDGET)
@@ -24365,6 +24352,17 @@ async fn measure_cycles(
     } else {
         None
     };
+    // Who a deep check after the measurement is for.
+    let deep_for = sp1_check
+        .as_ref()
+        .map(|(_, standing, threads)| sp1_preclaim::DeepFor {
+            submitter,
+            standing: *standing,
+            threads: *threads,
+            program: program_id,
+            elf: registry_elf_hash,
+            input_hash,
+        });
     let input = std::sync::Arc::new(input);
     // One execute per missing size, side by side (the brain admitted as many as had free workers; the
     // rest race for one): blocking, since the worker protocol is synchronous, and each bounded by the
@@ -24399,7 +24397,52 @@ async fn measure_cycles(
                 let ran = started.elapsed().saturating_sub(cost.set_up_inside);
                 let elf_keccak = (capture_risc0_keccak && out.is_ok())
                     .then(|| alloy::primitives::keccak256(&elf[..]));
-                (out, elf_keccak, cost, ran)
+                // What the measurement's check took, charged to its submitter's budget: its wall
+                // time on the threads it was given (an upper bound of its CPU time).
+                if let Some(w) = &deep_for {
+                    sp1_preclaim::budget().settle(
+                        w.submitter,
+                        w.standing,
+                        ran.as_secs_f64() * f64::from(w.threads),
+                    );
+                }
+                // The deep check, after a clean measurement whose check priced it: what it found,
+                // or its failure or deferral in the measurement's place.
+                let mut deep = (None, None, false);
+                let out = match (out, &deep_for) {
+                    (Ok(m), Some(w)) if m.sp1_check.is_some() => {
+                        let outcome = sp1_preclaim::run_deep(
+                            pool,
+                            &elf,
+                            &input,
+                            m.sp1_check.as_ref().expect("checked above"),
+                            ran.as_secs_f64(),
+                            w,
+                            MEASURE_TIMEOUT,
+                        );
+                        deep.1 = Some(zkminer_prover::dispatcher::take_measure_cost());
+                        match outcome {
+                            sp1_preclaim::DeepOutcome::Done(s) => {
+                                deep.0 = Some(s);
+                                Ok(m)
+                            }
+                            sp1_preclaim::DeepOutcome::NotRun(why) => {
+                                tracing::debug!(
+                                    "measure {} (sp1): no deep check: {why}",
+                                    short_id(program_id)
+                                );
+                                Ok(m)
+                            }
+                            sp1_preclaim::DeepOutcome::Failed(e) => Err(e),
+                            sp1_preclaim::DeepOutcome::Deferred(e) => {
+                                deep.2 = true;
+                                Err(e)
+                            }
+                        }
+                    }
+                    (out, _) => out,
+                };
+                (out, elf_keccak, cost, ran, deep)
             });
             (po2, run)
         })
@@ -24409,20 +24452,28 @@ async fn measure_cycles(
     let mut not_run = false;
     for (po2, run) in runs {
         let mut ran = Duration::ZERO;
-        let res = run.await.map(|(out, elf_keccak, cost, took)| {
-            spent.add(cost);
-            ran = took;
-            (out, elf_keccak)
-        });
-        // What the check took, charged to its submitter's budget: its wall time on the threads it
-        // was given (an upper bound of its CPU time).
-        if let Some((_, standing, threads)) = &sp1_check {
-            sp1_preclaim::budget().settle(
-                submitter,
-                *standing,
-                ran.as_secs_f64() * f64::from(*threads),
-            );
-        }
+        // What a deep check after the measurement found (`sp1_preclaim::run_deep`).
+        let mut deep_summary = None;
+        let res = run
+            .await
+            .map(|(out, elf_keccak, cost, took, (deep, deep_cost, waits))| {
+                spent.add(cost);
+                if let Some(c) = deep_cost {
+                    spent.add(c);
+                }
+                ran = took;
+                deep_summary = deep;
+                // Its deep check could not run now: the job waits for it, rather than being measured
+                // again on every pass meanwhile.
+                if waits && paces_claims {
+                    note_job_retry_after(
+                        job_id,
+                        sp1_preclaim::DEEP_CHECK_RETRY,
+                        sp1_preclaim::DEEP_CHECK_WAITS,
+                    );
+                }
+                (out, elf_keccak)
+            });
         // risc0 bytes reach the on-disk cache only once the worker has image-id-verified them: an
         // unverified download (a squatted id, a mirror's error page) cached here would be served to
         // every later measurement of the program, across restarts.
@@ -24465,21 +24516,33 @@ async fn measure_cycles(
                 }
                 // What its pre-claim check found, for the claim decision (`sp1_preclaim`).
                 if let (Some(summary), Some(elf)) = (check_summary.as_ref(), registry_elf_hash) {
-                    sp1_preclaim::note_summary(program_id, elf, input_hash, summary);
+                    sp1_preclaim::note_summary(
+                        program_id,
+                        elf,
+                        input_hash,
+                        summary,
+                        deep_summary.as_ref(),
+                    );
                     tracing::info!(
-                        "measure {} (sp1): pre-claim check {:?}{}, {:.1}s on {} threads",
+                        "measure {} (sp1): pre-claim check passed in {:.1}s on {} threads{}",
                         short_id(program_id),
-                        summary.full_check,
-                        if summary.precompile_capped {
-                            format!(
-                                ", {} precompile events past the check's cap",
-                                summary.precompile_events
-                            )
-                        } else {
-                            String::new()
-                        },
                         summary.check_secs,
-                        summary.threads
+                        summary.threads,
+                        match deep_summary.as_ref() {
+                            Some(d) => format!(
+                                "; deep check: full check {:?}, precompile layer {}, {:.1}s",
+                                d.full_check,
+                                if d.precompile_checked {
+                                    "passed".to_string()
+                                } else if d.precompile_capped {
+                                    format!("stopped at {} events", d.precompile_events)
+                                } else {
+                                    "not run".to_string()
+                                },
+                                d.check_secs
+                            ),
+                            None => String::new(),
+                        }
                     );
                 }
                 note_measure_run((input_key.0, po2, program_id, input_hash));

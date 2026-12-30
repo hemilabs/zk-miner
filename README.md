@@ -820,11 +820,12 @@ max_locked_stake_fraction = 0.5     # every held lock together: at most this sha
 #                                   # at most 4x it per transfer and 24x it per key in 24 h
 
 # [prover.sp1_preclaim]             # optional: SP1's pre-claim provability check (see "Worth knowing")
-# full_check = "auto"               # "off": the integrated layers only
+# full_check = "auto"               # "off": the measurement's layers and the precompile check only
 # full_check_free_cpu_secs = 150    # the full check's band for listed and paying submitters
 # full_check_trust_cpu_secs = 1200  # and for submitters with no paid history (12+ logical CPUs)
-# check_wall_secs_max = 90          # a band is lowered to what fits in this on this host
-# precompile_check_cpu_secs = 300   # prices the precompile layer's event cap
+# check_wall_secs_max = 90          # a deep check runs only when it fits in this on this host
+# full_check_records = 2            # most records in flight (each up to 4.8 GB at 402M); fewer when short
+# precompile_check_cpu_secs = 300   # the precompile layer runs on jobs whose events fit this
 # check_threads = 0                 # 0: every logical CPU, below the proofs' priority
 # unchecked_collateral_fraction = 0.01   # a listed/paying job above its band locks at most this
 # above_cap = "prove_first"         # until proving first ships: as above, strangers' not claimed
@@ -2085,28 +2086,37 @@ Worth knowing:
   after the claim, a program that failed for two submitters, the hour's hold after three programs
   failed, the SP1 jobs that got past the pre-claim checks) are kept in the same file, so a restart
   no longer clears them; `zkminer resume-claims` does (after your own cards failed, for instance).
-- **SP1 jobs are checked before the claim.** Every SP1 measurement also runs SP1's provability
-  check in the same execution: the executor's notes, the completeness of the run's commits, the
-  shape of the shards at every shard size a card of this host may prove the job at (a card that
-  runs out of GPU memory steps down a size, and the check covers the smallest it can reach), the
-  final memory state, and the precompile calls against their circuits. When its predicted cost fits
-  the submitter's band, the full check runs too: every shard the prover would prove is traced on
-  the CPU and checked against the whole circuit. A job any layer refuses is not claimed, and the
-  log names the layer and the reason; a layer that was asked for and did not run refuses too. A cap
-  is not a refusal: a job whose full check costs more than its band (`[prover.sp1_preclaim]
-  full_check_free_cpu_secs`, 150 CPU-seconds for listed and paying submitters;
-  `full_check_trust_cpu_secs`, 1,200 for submitters with no paid history on a host of at least 12
-  logical CPUs; both lowered to what fits in `check_wall_secs_max`, 90 s, on this host's threads,
-  half that while a proof runs), or whose precompile calls pass the check's cap (priced by CPU and
-  memory, never by gas: `precompile_check_cpu_secs`, 300), is claimed with at most
-  `unchecked_collateral_fraction` (1%) of the stake locked when its submitter is listed or pays,
-  and not at all when it is a stranger's (`above_cap = "refuse"` refuses both). The check runs
-  below the proofs' priority (Below Normal on Windows, nice 10 elsewhere) on every logical CPU
-  (`check_threads`, 0), so a running proof keeps the CPU it asks for; its memory is charged with
-  the measurement's. Submitters with no paid history share a quarter of the check CPU an hour
+- **SP1 jobs are checked before the claim, in two phases.** Every SP1 measurement also runs the
+  cheap layers of SP1's provability check in the same execution: the executor's notes, the
+  completeness of the run's commits, the shape of the shards at every shard size a card of this
+  host may prove the job at (a card that runs out of GPU memory steps down a size, and the check
+  covers the smallest it can reach), and the final memory state. They add about 0.2 GiB at most to
+  the measurement (measured), which is charged 1 GiB for them. The measurement also prices the deeper layers from
+  its shard plan, and a job that needs them gets a deep check right after: the job runs again on a
+  measure worker with the full check, when its predicted cost fits the submitter's band (every
+  shard the prover would prove is traced on the CPU and checked against the whole circuit, which
+  covers the precompile calls too), or else with the precompile calls checked against their
+  circuits. Its memory is reserved for it alone, from the prediction: about 1.5 GB and up to
+  4.8 GB a shard record at the largest shard size, two records in flight when that fits now, one
+  (slower) when it does not, and none reserved before a job needs one. A job any layer refuses is
+  not claimed, and the log names the layer and the reason; a layer that was asked for and did not
+  run refuses too. A cap is not a refusal: a job whose full check costs more than its band
+  (`[prover.sp1_preclaim] full_check_free_cpu_secs`, 150 CPU-seconds for listed and paying
+  submitters; `full_check_trust_cpu_secs`, 1,200 for submitters with no paid history on a host of
+  at least 12 logical CPUs; run only when the worker's set-up, the execution again and the check
+  fit in `check_wall_secs_max`, 90 s, on this host's threads, half of them while a proof runs), or
+  whose precompile calls cost more than `precompile_check_cpu_secs` (300; priced by CPU and memory,
+  never by gas), or whose deep check no reservation on this host could hold, is claimed with at
+  most `unchecked_collateral_fraction` (1%) of the stake locked when its submitter is listed or
+  pays, and not at all when it is a stranger's (`above_cap = "refuse"` refuses both); on macOS no
+  deep check runs, so such jobs take that route there. A deep check whose memory is not free now
+  waits, and the job is measured again. A deep check that passed is
+  kept for the same work and build, and not run again. The checks run below the proofs' priority
+  (Below Normal on Windows, nice 10 elsewhere) on every logical CPU (`check_threads`, 0), so a
+  running proof keeps the CPU it asks for. Submitters with no paid history share a quarter of the check CPU an hour
   (`unpaid_check_cpu_share`), 600 CPU-seconds each (`unpaid_submitter_check_cpu_secs`); paying
-  ones get 3,600, more with what they paid. A check's CPU is charged against the job's price at
-  `check_cpu_hemi_per_hour` (3.6), as its gas is. A claimed job's proof time is sized at the
+  ones get 3,600, more with what they paid; a deep check's execution again counts too. A check's
+  CPU is charged against the job's price at `check_cpu_hemi_per_hour` (3.6), as its gas is. A claimed job's proof time is sized at the
   smallest shard size its cards may step down to. An SP1 job that passed every check and still
   failed its proof for a reason of its own is paged (`PAGE: PRECLAIM-MISS`): one such job of a
   submitter with no paid history stops claiming such submitters' SP1 jobs for 7 days, two within 7

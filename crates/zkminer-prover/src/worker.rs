@@ -2863,6 +2863,7 @@ impl WorkerHandle {
             cmd,
             WorkerCommand::Prove { .. }
                 | WorkerCommand::Execute { .. }
+                | WorkerCommand::Sp1DeepCheck { .. }
                 | WorkerCommand::ProgramId { .. }
                 | WorkerCommand::Rewrap { .. }
         ) {
@@ -3148,6 +3149,17 @@ impl WorkerHandle {
         {
             None
         }
+    }
+
+    /// Windows: raises the commit limit on this worker's job ([`JOB_COMMIT_LIMIT`]) by `by` bytes,
+    /// for one request reserved that much more than a measurement (SP1's deep check); the worker
+    /// answers it and is ended, so the limit is never lowered again. The new limit, or `None` for a
+    /// worker without one; an error when Windows refuses, and then the limit is as it was.
+    #[cfg(windows)]
+    pub fn raise_job_commit_limit(&self, by: u64) -> Result<Option<u64>> {
+        self.child
+            .raise_memory_limit(by)
+            .map_err(|e| anyhow::anyhow!("its job's commit limit could not be raised: {e}"))
     }
 
     /// Windows: the worker's exit code, waiting up to `budget` for it to exit; `None` if it has

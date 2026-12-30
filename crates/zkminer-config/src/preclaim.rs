@@ -49,10 +49,13 @@ pub enum AboveCap {
 pub struct Sp1PreclaimConfig {
     /// The precompile codes the precompile layer checks (`field` or `all`).
     pub precompile_codes: PrecompileCodes,
-    /// CPU-seconds the precompile layer may spend on one job, which sets its event cap (about
-    /// 1.7 CPU-ms an event); a job with more events is not refused for it (`above_cap`).
+    /// CPU-seconds the precompile layer may spend on one job (about 1.7 CPU-ms an event of the
+    /// checked codes, as the measurement counts them). It runs in a deep check after the
+    /// measurement, when the full check does not; a job with more events is not refused for it
+    /// (`above_cap`).
     pub precompile_check_cpu_secs: u32,
-    /// The precompile layer's event cap whatever its CPU allows (0: none).
+    /// The most precompile events a job may make for the precompile layer to run, whatever its CPU
+    /// allows (0: none).
     pub precompile_event_cap: u64,
     /// The shape pass's cap on core shards per tier.
     pub shape_shard_cap: u32,
@@ -65,12 +68,17 @@ pub struct Sp1PreclaimConfig {
     pub full_check_trust_cpu_secs: u32,
     /// The logical CPUs a host needs for the stranger band.
     pub full_check_trust_min_threads: u32,
-    /// Shard records the full check holds at once (memory against wall time, 1-4).
+    /// The most shard records the full check holds at once (memory against wall time, 1-4). A deep
+    /// check is reserved what its records take (about 1.5 GB and up to 4.8 GB a record at 402M,
+    /// from the job's shape plan): it tries this many, then fewer down to one when the memory is
+    /// not free, each only when its wall time (fewer records are slower) fits
+    /// `check_wall_secs_max`.
     pub full_check_records: u8,
     /// The ceiling on any job's check, CPU-seconds.
     pub check_cpu_secs_max: u32,
-    /// The longest a check may hold a job before its claim, seconds: a band is lowered to what
-    /// fits in it on this host's threads (half that while a proof runs here).
+    /// The longest a deep check may hold a job before its claim, seconds, its worker's set-up and
+    /// the job's execution again included: a full check runs only when it fits in it on this
+    /// host's threads (half of them while a proof runs here).
     pub check_wall_secs_max: u32,
     /// Threads a check runs on (0: every logical CPU). The check runs below the proofs' priority,
     /// so a running proof keeps the CPU it asks for.

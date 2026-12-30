@@ -2778,7 +2778,7 @@ fn on_a_host_short_of_an_sp1_measurement<R>(
             let guest = memory::sp1_measure_charge_bytes(TOTAL, false);
             if check {
                 guest
-                    .saturating_add(memory::sp1_check_charge_bytes(None))
+                    .saturating_add(memory::SP1_MEASURE_CHECK_BYTES)
                     .min(memory::max_admissible_budget(TOTAL).max(guest))
             } else {
                 guest
@@ -2863,6 +2863,78 @@ fn an_sp1_set_up_recycles_an_idle_prover_under_the_measurements_cooldown() {
         "typed, so the job waits and is not struck: {err:#}"
     );
     assert_eq!(running_provers(&pool), left, "left alone");
+    pool.shutdown_all();
+}
+
+// ---- SP1's deep check runs on a measure worker with its own reservation ----
+
+/// SP1's deep check (protocol 26) runs on a measure worker as a measurement does, charged a
+/// measurement's and its deep bytes on top: it answers with what its deeper layers found and gives
+/// the charge back; one whose deep bytes the host cannot hold now runs nothing (typed, nothing
+/// struck), and one this host could never hold is said so before it is tried. On Windows its
+/// worker's job limit is raised for it.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn an_sp1_deep_check_runs_on_a_measure_worker_with_its_own_reservation() {
+    use zkminer_prover::memory;
+    use zkminer_prover_protocol::sp1_check::Sp1DeepCheckRequest;
+    use zkminer_prover_protocol::types::HostMemoryShortage;
+    const GIB: u64 = 1 << 30;
+    const TOTAL: u64 = 64 * GIB;
+    let mut env = mock_env("", "");
+    env.insert("MOCK_BACKEND".to_string(), "sp1".to_string());
+    // As a Windows measure worker is spawned: with a commit limit on its job, which the deep check
+    // raises (ignored elsewhere).
+    env.insert(
+        zkminer_prover::worker::JOB_COMMIT_LIMIT.to_string(),
+        (4 * GIB).to_string(),
+    );
+    let mut pool = WorkerPool::new(HashMap::new(), Vec::new(), None);
+    pool.insert_test_measure_worker("sp1", 0, mock_worker_path(), env)
+        .expect("failed to spawn mock measure worker");
+    let bound = Some(Duration::from_secs(30));
+    let request = Sp1DeepCheckRequest {
+        full_check_cpu_secs: 150,
+        full_check_records: 2,
+        ..Default::default()
+    };
+    let deep = memory::with_test_host_memory(
+        TOTAL,
+        || TOTAL,
+        || pool.sp1_deep_check(b"elf", b"input", bound, request.clone(), GIB),
+    )
+    .expect("a deep check with room runs");
+    let summary = deep.sp1_check.expect("it says what it found");
+    assert!(summary.fully_checked() && summary.deep.is_none());
+    assert_eq!(pool.reserved_host_memory(), 0, "the charge is given back");
+    // Room for a measurement, not for the deep bytes on top: nothing runs.
+    let measurement = memory::with_test_host_memory(
+        TOTAL,
+        || TOTAL,
+        || memory::sp1_measure_charge_bytes(TOTAL, false) + memory::SP1_MEASURE_CHECK_BYTES,
+    );
+    let short = measurement + memory::DEFAULT_HOST_RESERVE_BYTES + GIB;
+    let err = memory::with_test_host_memory(
+        TOTAL,
+        move || short,
+        || pool.sp1_deep_check(b"elf", b"input", bound, request.clone(), 4 * GIB),
+    )
+    .expect_err("its deep bytes do not fit now");
+    assert!(
+        err.downcast_ref::<HostMemoryShortage>()
+            .is_some_and(|h| !h.attempted && h.needed >= measurement + 4 * GIB),
+        "typed, nothing ran: {err:#}"
+    );
+    assert_eq!(pool.reserved_host_memory(), 0);
+    // What could ever fit this host, with nothing else running.
+    let ever = |bytes| {
+        memory::with_test_host_memory(TOTAL, || TOTAL, || pool.sp1_deep_check_ever_fits(bytes))
+    };
+    assert!(ever(4 * GIB));
+    assert!(
+        !ever(TOTAL),
+        "a deep check of the host's whole memory never fits"
+    );
     pool.shutdown_all();
 }
 

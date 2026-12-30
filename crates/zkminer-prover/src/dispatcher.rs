@@ -336,6 +336,33 @@ pub enum BenchmarkProgressKind {
     Finished { succeeded: bool },
 }
 
+/// The RAM an SP1 request on a measure slot is charged on a host with `total` bytes (`set_up`: its
+/// worker has built its CPU prover): the guest's charge and the measurement's check
+/// (`check_bytes` less `deep_bytes`), within what the host may admit at all, and a deep check's
+/// `deep_bytes` on top, never lowered to fit.
+fn sp1_measure_ram_want(total: u64, set_up: bool, check_bytes: u64, deep_bytes: u64) -> u64 {
+    let guest = crate::memory::sp1_measure_charge_bytes(total, set_up);
+    guest
+        .saturating_add(check_bytes.saturating_sub(deep_bytes))
+        .min(crate::memory::max_admissible_budget(total).max(guest))
+        .saturating_add(deep_bytes)
+}
+
+/// What a request on a measure slot runs (`WorkerPool::measure_on_slot`).
+enum MeasureCommand {
+    /// A measurement (`WorkerCommand::Execute`).
+    Execute {
+        program_id: Option<[u8; 32]>,
+        po2: Option<u8>,
+        sp1_check: Option<zkminer_prover_protocol::sp1_check::Sp1CheckRequest>,
+    },
+    /// SP1's deep check (`WorkerCommand::Sp1DeepCheck`), charged `deep_bytes` beyond a measurement.
+    Sp1Deep {
+        request: zkminer_prover_protocol::sp1_check::Sp1DeepCheckRequest,
+        deep_bytes: u64,
+    },
+}
+
 /// What a pre-claim `Execute` measured (see [`WorkerPool::execute_cycles`]).
 #[derive(Debug, Clone)]
 pub struct ExecuteMeasurement {
@@ -11731,10 +11758,113 @@ impl WorkerPool {
         // The segment size to execute at (risc0): the size of a card that may prove the job, since a
         // guest can tell the size it runs at. `None` = the worker's default.
         po2: Option<u8>,
-        // SP1: the depth of the pre-claim provability check the host's gating policy chose for this
-        // job (`sp1_check::Sp1CheckRequest`); `None` = the standard depth. Other backends ignore it.
+        // SP1: the measurement's layers of the pre-claim provability check
+        // (`sp1_check::Sp1CheckRequest`); `None` = the standard ones. Other backends ignore it.
         sp1_check: Option<zkminer_prover_protocol::sp1_check::Sp1CheckRequest>,
     ) -> anyhow::Result<ExecuteMeasurement> {
+        self.measure_on_slot(
+            backend,
+            elf,
+            input_data,
+            timeout,
+            MeasureCommand::Execute {
+                program_id,
+                po2,
+                sp1_check,
+            },
+        )
+    }
+
+    /// SP1's deep check (`WorkerCommand::Sp1DeepCheck`, protocol 26): `elf` executed again on
+    /// `input_data` on a measure worker, with the deeper layers of the pre-claim provability check
+    /// that `request` asks for, for a job the gating policy routed to them after a clean
+    /// measurement. Run exactly as a measurement is ([`Self::execute_cycles`]: a free measure slot,
+    /// the same charge, watchdog, preemption and typed outcomes), and charged `deep_bytes` more,
+    /// RAM and (Windows) commit, which the caller sized from the measurement's prediction
+    /// (`memory::sp1_deep_check_bytes`): reserved for this request only, never up front. On
+    /// Windows its worker's job limit is raised by as much just before the request is sent (the
+    /// worker answers it and is ended); a limit that cannot be raised runs nothing. A shortage is
+    /// the typed `HostMemoryShortage` with nothing run, which the caller may retry with fewer
+    /// records in flight. The answer is the measurement's (`ExecuteMeasurement`), its `sp1_check`
+    /// what the deeper layers found; a refusal is an error, as for a measurement.
+    pub fn sp1_deep_check(
+        &self,
+        elf: &[u8],
+        input_data: &[u8],
+        timeout: Option<Duration>,
+        request: zkminer_prover_protocol::sp1_check::Sp1DeepCheckRequest,
+        deep_bytes: u64,
+    ) -> anyhow::Result<ExecuteMeasurement> {
+        self.measure_on_slot(
+            zkminer_prover_protocol::BACKEND_SP1,
+            elf,
+            input_data,
+            timeout,
+            MeasureCommand::Sp1Deep {
+                request,
+                deep_bytes,
+            },
+        )
+    }
+
+    /// Whether a deep check charged `deep_bytes` beyond a measurement could ever be admitted on
+    /// this host, with nothing else running: its RAM within the host's less the reserve, and on
+    /// Windows its commit within the host's; never on macOS. One that never could is not tried
+    /// (`sp1_preclaim::run_deep`), and the job is routed as not deep-checked.
+    pub fn sp1_deep_check_ever_fits(&self, deep_bytes: u64) -> bool {
+        // macOS: never. A measure worker's footprint guard is set when it is spawned
+        // (`memory::sp1_metal_measure_ceiling_bytes`, room for a measurement) and is not raised
+        // for one request, so a deep check would end itself at it, counted against the job.
+        if cfg!(target_os = "macos") {
+            return false;
+        }
+        let total = crate::memory::mem_total_bytes().unwrap_or(u64::MAX);
+        let ram = sp1_measure_ram_want(
+            total,
+            true,
+            crate::memory::SP1_MEASURE_CHECK_BYTES.saturating_add(deep_bytes),
+            deep_bytes,
+        );
+        if ram.saturating_add(crate::memory::DEFAULT_HOST_RESERVE_BYTES) > total {
+            return false;
+        }
+        match crate::memory::commit_figures() {
+            Some(c) => !crate::memory::commit_never_admitted(
+                crate::memory::measure_commit_charge(
+                    zkminer_prover_protocol::BACKEND_SP1,
+                    total,
+                    true,
+                )
+                .saturating_add(deep_bytes),
+                c.total,
+            ),
+            None => true,
+        }
+    }
+
+    /// One request that runs a requester's guest on a measure slot: a measurement
+    /// ([`Self::execute_cycles`]) or SP1's deep check ([`Self::sp1_deep_check`]).
+    fn measure_on_slot(
+        &self,
+        backend: &str,
+        elf: &[u8],
+        input_data: &[u8],
+        timeout: Option<Duration>,
+        command: MeasureCommand,
+    ) -> anyhow::Result<ExecuteMeasurement> {
+        // A deep check is SP1's, on its dedicated measure workers only: never on a prove worker,
+        // whose warm server a watchdog kill would take with it.
+        if matches!(command, MeasureCommand::Sp1Deep { .. })
+            && !(backend == zkminer_prover_protocol::BACKEND_SP1
+                && self.measure_workers.contains_key(backend))
+        {
+            anyhow::bail!("the SP1 deep check runs on a dedicated SP1 measure worker only");
+        }
+        // What the request holds beyond a measurement (SP1's deep check), charged with it.
+        let deep_bytes = match &command {
+            MeasureCommand::Sp1Deep { deep_bytes, .. } => *deep_bytes,
+            MeasureCommand::Execute { .. } => 0,
+        };
         // A free measure slot (see `measure_slot`): typed `MeasureSlotsBusy` when none is.
         let (key, entry, mut slot) = self.measure_slot(backend)?;
         let key = key.as_str();
@@ -11786,15 +11916,16 @@ impl WorkerPool {
                     .handle
                     .as_ref()
                     .is_some_and(|h| self.measure_slot_set_up(key, h));
-            // What the measurement's pre-claim provability check may hold beside the guest
-            // (`Sp1CheckRequest::peak_bytes`), charged with it.
+            // What the measurement's layers of the pre-claim provability check hold beside the
+            // guest (`memory::SP1_MEASURE_CHECK_BYTES`), and a deep check's deeper layers, charged
+            // with it.
             let check_bytes = if backend == zkminer_prover_protocol::BACKEND_SP1 {
-                crate::memory::sp1_check_charge_bytes(sp1_check.as_ref())
+                crate::memory::SP1_MEASURE_CHECK_BYTES.saturating_add(deep_bytes)
             } else {
                 0
             };
             let (charge, commit) =
-                self.reserve_measure_charge(key, backend, total, set_up, check_bytes)?;
+                self.reserve_measure_charge(key, backend, total, set_up, check_bytes, deep_bytes)?;
             (Some(charge), commit)
         } else if matches!(backend, "risc0" | "openvm") {
             // FALLBACK: risc0/openvm with NO dedicated measure pool provisioned (its binary was not
@@ -11926,13 +12057,46 @@ impl WorkerPool {
                 ))),
             )
         });
-        let sent = handle.send(&WorkerCommand::Execute {
-            request_id,
-            elf: elf.to_vec(),
-            input_data: input_data.to_vec(),
-            program_id,
-            po2,
-            sp1_check,
+        // Windows: a deep check's worker may commit what it was reserved beyond a measurement. Its
+        // job's limit is raised by as much now, before it has the guest; the worker answers this
+        // one request and is ended (`end_used_measure_worker`), so the limit is never lowered.
+        #[cfg(windows)]
+        if deep_bytes > 0 {
+            if let Err(e) = handle.raise_job_commit_limit(deep_bytes) {
+                return Err(anyhow::Error::new(
+                    zkminer_prover_protocol::types::HostMemoryShortage {
+                        kind: zkminer_prover_protocol::types::HostMemoryKind::Commit,
+                        attempted: false,
+                        slot_key: key.to_string(),
+                        needed: deep_bytes,
+                        reserved: self.reserved_host_memory(),
+                        available: crate::memory::mem_available_bytes().unwrap_or(0),
+                    },
+                )
+                .context(format!(
+                    "the measure worker's job limit could not be raised for the deep check: {e}"
+                )));
+            }
+        }
+        let sent = handle.send(&match command {
+            MeasureCommand::Execute {
+                program_id,
+                po2,
+                sp1_check,
+            } => WorkerCommand::Execute {
+                request_id,
+                elf: elf.to_vec(),
+                input_data: input_data.to_vec(),
+                program_id,
+                po2,
+                sp1_check,
+            },
+            MeasureCommand::Sp1Deep { request, .. } => WorkerCommand::Sp1DeepCheck {
+                request_id,
+                elf: elf.to_vec(),
+                input_data: input_data.to_vec(),
+                request,
+            },
         });
         if sent.is_ok() && self.measure_workers.contains_key(backend) {
             // Sent: this worker answers for this guest and no other, and is replaced.
@@ -16169,19 +16333,21 @@ impl WorkerPool {
         // What the measurement's pre-claim check may hold beside the guest (SP1), charged with it,
         // within what the host may admit at all.
         check_bytes: u64,
+        // What the request holds beyond a measurement (SP1's deep check: part of `check_bytes`),
+        // RAM and on Windows commit (its worker's job limit is raised by as much). Never lowered
+        // to fit: what it was sized from is what it may take.
+        deep_bytes: u64,
     ) -> anyhow::Result<(crate::memory::MemoryReservation<'_>, u64)> {
         let want = if backend == zkminer_prover_protocol::BACKEND_SP1 {
-            let guest = crate::memory::sp1_measure_charge_bytes(total, set_up);
-            guest
-                .saturating_add(check_bytes)
-                .min(crate::memory::max_admissible_budget(total).max(guest))
+            sp1_measure_ram_want(total, set_up, check_bytes, deep_bytes)
         } else {
             crate::memory::RISC0_EXECUTE_PEAK_BYTES.min(crate::memory::max_admissible_budget(total))
         };
         let commit_want = if crate::memory::commit_figures().is_some() {
-            // Its job's limit leaves room for the largest check (`SP1_CHECK_PEAK_BYTES`), so the
-            // commit it may take is charged whole already.
-            crate::memory::measure_commit_charge(backend, total, set_up)
+            // Its job's limit leaves room for the measurement's layers of the check
+            // (`SP1_MEASURE_CHECK_BYTES`), so the commit it may take is charged whole already; a
+            // deep check's limit is raised by `deep_bytes`, charged too.
+            crate::memory::measure_commit_charge(backend, total, set_up).saturating_add(deep_bytes)
         } else {
             0
         };
@@ -26240,10 +26406,13 @@ mod tests {
                 .unwrap_or(after.len());
             &after[..end]
         };
-        // `execute_cycles` charges through `reserve_measure_charge`.
-        assert!(body("pub fn execute_cycles(").contains("self.reserve_measure_charge("));
+        // `execute_cycles` (and the deep check) charge through `reserve_measure_charge`.
+        assert!(body("pub fn execute_cycles(").contains("self.measure_on_slot("));
+        assert!(body("pub fn sp1_deep_check(").contains("self.measure_on_slot("));
+        assert!(body("fn measure_on_slot(").contains("self.reserve_measure_charge("));
+        assert!(body("fn reserve_measure_charge(").contains("sp1_measure_ram_want("));
         for f in [
-            "fn reserve_measure_charge(",
+            "fn sp1_measure_ram_want(",
             "pub fn derive_program_id(",
             "pub fn warm_measure_worker(",
         ] {
@@ -29105,7 +29274,7 @@ mod preemption_tests {
         let pool = empty_pool();
         let total = crate::memory::mem_total_bytes().unwrap();
         let key = "risc0:measure:0";
-        let Ok((charge, commit)) = pool.reserve_measure_charge(key, "risc0", total, false, 0)
+        let Ok((charge, commit)) = pool.reserve_measure_charge(key, "risc0", total, false, 0, 0)
         else {
             eprintln!("skipped: no room on this host for a measurement now");
             return;
@@ -29143,7 +29312,7 @@ mod preemption_tests {
             commit_peak: peak,
         }];
         let err = pool
-            .reserve_measure_charge(key, "risc0", total, false, 0)
+            .reserve_measure_charge(key, "risc0", total, false, 0, 0)
             .err()
             .expect("held for the claimed proof's commit");
         assert!(err
@@ -31048,7 +31217,7 @@ mod learned_host_peak_tests {
     #[test]
     fn a_measurement_that_took_commit_itself_is_never_the_hosts() {
         let src = include_str!("dispatcher.rs");
-        let exec = &src[src.find("    pub fn execute_cycles(").unwrap()..];
+        let exec = &src[src.find("    fn measure_on_slot(").unwrap()..];
         let exec = &exec[..exec.find("\n    pub fn ").unwrap_or(exec.len())];
         let death = exec
             .find("&& crate::memory::measure_death_is_the_hosts(")

@@ -2,25 +2,33 @@
 //! runs, what it may cost and who pays for it, and what a job gets when its full check does not
 //! fit.
 //!
-//! - **Depth** ([`plan_request`]): every SP1 measurement runs the fork's integrated check (the
-//!   executor's notes, completeness, the shape pass at every tier the host's cards may step down
-//!   to, the final-state memory check, the precompile check up to an event cap priced by CPU and
-//!   memory, never by gas). The full check (every shard traced on the CPU and checked against the
-//!   whole circuit) runs too when its predicted cost fits the submitter's band: the free band for
-//!   listed and paying submitters, the trust band for strangers on a host with the threads for it,
-//!   both lowered to what fits in `check_wall_secs_max` on this host's threads.
+//! - **Depth, in two phases.** Every SP1 measurement runs the fork's cheap layers in its own
+//!   execution ([`plan_request`]): the executor's notes, completeness, the shape pass at every tier
+//!   the host's cards may step down to and the final-state memory check, at a small fixed memory
+//!   charge (`memory::SP1_MEASURE_CHECK_BYTES`), and it prices the deeper layers from its shape plan.
+//!   A job its gating policy routes to them then gets a deep check ([`plan_deep`], [`run_deep`]):
+//!   the job executed again on a measure worker with the full check (every shard traced on the CPU
+//!   and checked against the whole circuit) when its predicted cost fits the submitter's band (the
+//!   free band for listed and paying submitters, the trust band for strangers on a host with the
+//!   threads for it), within `check_wall_secs_max` on this host's threads, the execution again
+//!   included; else the precompile check alone, up to its CPU (never priced by gas). Its memory is
+//!   reserved for it alone, sized from the prediction: the most records in flight that fit now,
+//!   then fewer, never up front. One that cannot get its memory now waits; one no reservation on
+//!   this host could hold is not run, and the job is routed as not checked.
 //! - **Cost** ([`CpuBudget`]): checks run on the measure pool below the proofs' priority, on every
 //!   logical CPU; submitters with no paid history share a quarter of the pool's CPU and each has an
 //!   hourly allowance, which also lowers their band; a check's CPU is charged against the job's
 //!   price in the claim decision ([`check_cost_wei`]).
-//! - **Routing** ([`claim_route`]): a job whose full check did not run (above its band) or whose
-//!   precompile events passed the layer's cap is proven before its claim once the miner can
+//! - **Routing** ([`claim_route`]): a job whose full check did not run (above its band, or no
+//!   reservation for it fits this host) or whose precompile events no layer checked is proven
+//!   before its claim once the miner can
 //!   ([`PROVE_FIRST_SUPPORTED`]); until then a listed or paying submitter's such job is claimed
 //!   with less collateral, and a stranger's is not claimed. A job that got past every check and
 //!   still failed for a reason of its own pauses claims (`slash_latch::preclaim_breaker`).
 //! - **Cache** ([`VerdictCache`]): what a check found is kept by the worker build and check
-//!   options that found it (`Sp1CheckSummary::identity`), the program, its ELF and the input: the
-//!   claim decision reads it, and a full check that passed is not run again for the same work.
+//!   options that found it (`Sp1CheckSummary::identity`, the same for a measurement and its deep
+//!   check), the program, its ELF and the input: the claim decision reads it, and a deep check that
+//!   passed is not run again for the same work.
 //!
 //! The prove-first route table ([`route`]) is kept and tested here for the lifecycle that proves
 //! before a claim; this miner claims, then proves.
@@ -31,7 +39,7 @@ use std::time::{Duration, Instant};
 use alloy::primitives::{Address, B256};
 use zkminer_config::preclaim::{AboveCap, FullCheck, PrecompileCodes, Sp1PreclaimConfig};
 use zkminer_prover_protocol::sp1_check::{
-    full_check_peak_bytes, precompile_event_cap, Sp1CheckRequest, Sp1CheckSummary, SP1_ALL_TIERS,
+    DeepPrediction, Sp1CheckRequest, Sp1CheckSummary, Sp1DeepCheckRequest,
 };
 
 use super::standing::Standing;
@@ -136,13 +144,15 @@ pub(crate) fn route(f: &JobFacts, prove_first: bool) -> Route {
 /// A measurement's check request and what it may take.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CheckPlan {
-    /// What the measure worker runs.
+    /// What the measure worker runs: the measurement's layers.
     pub request: Sp1CheckRequest,
-    /// The full check's CPU cap (0: not run), as in the request.
-    pub band_cpu_secs: u32,
-    /// What the measurement's timeout grows by for the check's own work.
+    /// What the measurement's timeout grows by for the check's own work (the shape pass's
+    /// replays).
     pub extra_timeout: Duration,
 }
+
+/// What the shape pass's replays may add to a measurement's wall time at the standard shard cap.
+const SHAPE_PASS_SECS: u64 = 15;
 
 /// The band of a job of a submitter of `standing` on a host with `threads` threads, before the
 /// wall bound: the free band for a listed or paying submitter, the trust band for a stranger on a
@@ -174,76 +184,349 @@ pub(crate) fn wall_cpu_secs(cfg: &Sp1PreclaimConfig, threads: u32, proving: bool
     }
 }
 
-/// The check for one SP1 measurement: the integrated layers with the precompile event cap its CPU
-/// and memory allow, and the full check within `band` (from [`band`]), the wall bound and the
-/// submitter's remaining hourly allowance (`allowance_left`); none when `full_checked` (a full check
-/// of the same work by this build passed already).
-pub(crate) fn plan_request(
-    cfg: &Sp1PreclaimConfig,
-    band_cpu_secs: u32,
-    threads: u32,
-    proving: bool,
-    allowance_left: f64,
-    full_checked: bool,
-) -> CheckPlan {
-    let largest = SP1_ALL_TIERS[SP1_ALL_TIERS.len() - 1];
-    let peak = zkminer_prover::memory::SP1_CHECK_PEAK_BYTES;
-    let mut records = cfg.full_check_records.max(1);
-    while records > 1 && full_check_peak_bytes(records, largest) > peak {
-        records -= 1;
-    }
-    let mut full = band_cpu_secs.min(wall_cpu_secs(cfg, threads, proving));
-    full = full.min(allowance_left.clamp(0.0, f64::from(u32::MAX)) as u32);
-    if full_checked {
-        full = 0;
-    }
-    let scaling = f64::from(threads.clamp(1, CHECK_SCALING_THREADS));
-    let precompile_wall = f64::from(cfg.precompile_check_cpu_secs) / scaling;
-    let full_wall = if full > 0 {
-        f64::from(cfg.check_wall_secs_max)
-    } else {
-        0.0
-    };
+/// The measurement's check for one SP1 job: the measurement's layers (notes, completeness, the
+/// shape pass at every tier, the final-state memory check), and the prediction of the deeper ones
+/// for the codes `[prover.sp1_preclaim]` checks. Its memory is the fixed
+/// `memory::SP1_MEASURE_CHECK_BYTES`, whatever the job.
+pub(crate) fn plan_request(cfg: &Sp1PreclaimConfig) -> CheckPlan {
     CheckPlan {
         request: Sp1CheckRequest {
             all_precompile_codes: cfg.precompile_codes == PrecompileCodes::All,
-            interactions: false,
-            precompile_event_cap: precompile_event_cap(
-                cfg.precompile_check_cpu_secs,
-                peak,
-                cfg.precompile_event_cap,
-            ),
             max_core_shards: cfg.shape_shard_cap,
             threads: cfg.check_threads,
-            full_check_cpu_secs: full,
-            full_check_records: records,
         },
-        band_cpu_secs: full,
-        extra_timeout: Duration::from_secs_f64(precompile_wall + full_wall),
+        extra_timeout: Duration::from_secs(SHAPE_PASS_SECS),
     }
 }
 
-/// What a measurement's check found, as the claim decision reads it.
+/// How fast the full check runs with one record in flight against two (measured at 402M on 32
+/// threads: 0.74-0.76 of the speed, on 10^8 fibonacci cycles and two Ethereum blocks): its CPU is
+/// about the same, spread over fewer threads.
+const ONE_RECORD_SPEEDUP: f64 = 0.7;
+
+/// What a deep check spends before its layers run: a fresh measure worker building its CPU prover
+/// (7.0-8.5 s measured on the release build), which delays the claim as the check does.
+pub(crate) const DEEP_CHECK_SETUP_SECS: f64 = 10.0;
+
+/// What a deep check's caller knows when it plans one, after a clean measurement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DeepInputs {
+    /// The submitter's band for the full check ([`band`]); 0 with the full check off.
+    pub band_cpu_secs: u32,
+    /// Threads the check runs on.
+    pub threads: u32,
+    /// A proof runs on this host now: the check gets half the CPU.
+    pub proving: bool,
+    /// What is left of the submitter's hourly CPU allowance.
+    pub allowance_left: f64,
+    /// The measurement's own wall time, seconds: what the deep check's execution takes again.
+    pub exec_secs: f64,
+}
+
+/// One way to run a deep check, in the order they are tried.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DeepAttempt {
+    /// What the worker runs.
+    pub request: Sp1DeepCheckRequest,
+    /// What it is charged beyond a measurement (`memory::sp1_deep_check_bytes` of the predicted
+    /// bytes).
+    pub deep_bytes: u64,
+    /// Its CPU-seconds, predicted: the deeper layers and the execution again.
+    pub predicted_cpu_secs: f64,
+    /// Its wall time, predicted: the worker's set-up, the execution again and the deeper layers.
+    pub predicted_wall: Duration,
+    /// What its timeout grows by over a measurement's.
+    pub extra_timeout: Duration,
+}
+
+/// The deep checks to try, in order, for a job its measurement priced as `prediction` (`None`:
+/// nothing known, so nothing to run and the job counts as not checked). The full check first, at
+/// the most records in flight its memory allows down to one, each only when its predicted CPU fits
+/// the submitter's band and what is left of their allowance, and its wall time (set-up, the
+/// execution again and the check, fewer records being slower) fits `check_wall_secs_max`. Then,
+/// when the job makes precompile events of the checked codes, the precompile layer alone, within
+/// `precompile_check_cpu_secs` and `precompile_event_cap`: what runs when no full check fits
+/// (the full check checks the precompile shards too, so it runs without it). Empty: no deep check
+/// is wanted or none fits; `claim_route` decides from the measurement's verdict.
+pub(crate) fn plan_deep(
+    cfg: &Sp1PreclaimConfig,
+    inputs: &DeepInputs,
+    prediction: Option<&DeepPrediction>,
+) -> Vec<DeepAttempt> {
+    let Some(p) = prediction else {
+        return Vec::new();
+    };
+    let scaling = f64::from(inputs.threads.clamp(1, CHECK_SCALING_THREADS))
+        * if inputs.proving { 0.5 } else { 1.0 };
+    let before = DEEP_CHECK_SETUP_SECS + inputs.exec_secs.max(0.0);
+    let exec_cpu = inputs.exec_secs.max(0.0) * f64::from(inputs.threads.max(1));
+    let wall_max = f64::from(cfg.check_wall_secs_max);
+    let allowed = f64::from(inputs.band_cpu_secs).min(inputs.allowance_left.max(0.0));
+    let mut attempts = Vec::new();
+    let full_cpu = p.full_check_cpu_secs.max(0.0);
+    if cfg.full_check != FullCheck::Off && inputs.band_cpu_secs > 0 && full_cpu <= allowed {
+        for records in (1..=cfg.full_check_records.max(1)).rev() {
+            let speed = if records == 1 {
+                ONE_RECORD_SPEEDUP
+            } else {
+                1.0
+            };
+            let wall = before + full_cpu / (scaling * speed);
+            if wall > wall_max {
+                continue;
+            }
+            let request = Sp1DeepCheckRequest {
+                precompile_check: false,
+                all_precompile_codes: cfg.precompile_codes == PrecompileCodes::All,
+                interactions: false,
+                precompile_event_cap: 0,
+                max_core_shards: cfg.shape_shard_cap,
+                threads: cfg.check_threads,
+                full_check_cpu_secs: inputs.band_cpu_secs.min(allowed.ceil() as u32).max(1),
+                full_check_records: records,
+            };
+            attempts.push(DeepAttempt {
+                deep_bytes: zkminer_prover::memory::sp1_deep_check_bytes(request.peak_bytes(p)),
+                request,
+                predicted_cpu_secs: full_cpu + exec_cpu,
+                predicted_wall: Duration::from_secs_f64(wall),
+                extra_timeout: Duration::from_secs_f64(2.0 * (wall - DEEP_CHECK_SETUP_SECS)),
+            });
+        }
+    }
+    let precompile_cpu = p.precompile_cpu_secs();
+    let hard_cap = cfg.precompile_event_cap;
+    if p.checked_precompile_events > 0
+        && precompile_cpu <= f64::from(cfg.precompile_check_cpu_secs)
+        && precompile_cpu <= inputs.allowance_left.max(0.0)
+        && (hard_cap == 0 || p.precompile_events <= hard_cap)
+    {
+        let request = Sp1DeepCheckRequest {
+            precompile_check: true,
+            all_precompile_codes: cfg.precompile_codes == PrecompileCodes::All,
+            interactions: false,
+            // The checked events the measurement saw (the layer counts those): a run that makes
+            // more stops at them and counts as not checked, rather than growing past what it was
+            // reserved.
+            precompile_event_cap: p.checked_precompile_events.max(1),
+            max_core_shards: cfg.shape_shard_cap,
+            threads: cfg.check_threads,
+            full_check_cpu_secs: 0,
+            full_check_records: 1,
+        };
+        let wall = before + precompile_cpu / scaling;
+        attempts.push(DeepAttempt {
+            deep_bytes: zkminer_prover::memory::sp1_deep_check_bytes(request.peak_bytes(p)),
+            request,
+            predicted_cpu_secs: precompile_cpu + exec_cpu,
+            predicted_wall: Duration::from_secs_f64(wall),
+            extra_timeout: Duration::from_secs_f64(2.0 * (wall - DEEP_CHECK_SETUP_SECS)),
+        });
+    }
+    attempts
+}
+
+/// What a job's checks found, as the claim decision reads it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CheckRecord {
     /// The full check ran and passed.
     pub fully_checked: bool,
-    /// The precompile layer stopped at its event cap.
-    pub precompile_capped: bool,
-    /// An upper bound of the CPU-seconds the check took.
+    /// The job makes precompile events of the checked codes that no layer checked: the precompile
+    /// layer did not run over all of them (it was not run, or stopped at its cap), nor did the
+    /// full check. Unknown (no prediction) counts as unchecked.
+    pub precompiles_unchecked: bool,
+    /// An upper bound of the CPU-seconds the checks took, the deep check's included.
     pub cpu_secs: f64,
     /// How much more work the job is at the smallest tier a card may step down to.
     pub worst_tier_ratio: f64,
+    /// A deep check of this work ran and passed: its verdict, kept, skips the next one.
+    pub deep_done: bool,
 }
 
 impl CheckRecord {
+    /// What a measurement alone found (`s`, its summary): the cheap layers passed, and the deeper
+    /// ones did not run.
     pub(crate) fn of(s: &Sp1CheckSummary) -> Self {
         Self {
             fully_checked: s.fully_checked(),
-            precompile_capped: s.precompile_capped,
+            precompiles_unchecked: s
+                .deep
+                .as_ref()
+                .is_none_or(|d| d.checked_precompile_events > 0),
             cpu_secs: s.cpu_secs(),
             worst_tier_ratio: s.worst_tier_ratio(),
+            deep_done: false,
         }
+    }
+
+    /// What the measurement (`measured`) and the deep check that followed it (`deep`) found
+    /// together.
+    pub(crate) fn with_deep(measured: &Sp1CheckSummary, deep: &Sp1CheckSummary) -> Self {
+        let first = Self::of(measured);
+        let fully_checked = deep.fully_checked();
+        Self {
+            fully_checked,
+            precompiles_unchecked: deep.precompile_capped
+                || (first.precompiles_unchecked && !fully_checked && !deep.precompile_checked),
+            cpu_secs: first.cpu_secs + deep.cpu_secs(),
+            worst_tier_ratio: first.worst_tier_ratio,
+            deep_done: true,
+        }
+    }
+}
+
+/// What became of the deep check after a clean measurement ([`run_deep`]).
+#[derive(Debug)]
+pub(crate) enum DeepOutcome {
+    /// None ran: none is wanted, none fits the submitter's band, budget or this host's memory, or
+    /// one of the same work by this build passed already. The reason, for the log; the
+    /// measurement's verdict stands, and [`claim_route`] routes the job by what it left unchecked.
+    NotRun(&'static str),
+    /// One ran and passed every layer it ran: what it found.
+    Done(Sp1CheckSummary),
+    /// One ran and failed: a refusal of the job, its worker's death or its timeout. Handled as the
+    /// measurement's own failure would be.
+    Failed(anyhow::Error),
+    /// None could run now for a reason that passes (its memory is not free now, no measure slot
+    /// came free, a claimed proof took its worker back): the measurement is deferred with it, and
+    /// both run again later.
+    Deferred(anyhow::Error),
+}
+
+/// Who a deep check is for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeepFor {
+    pub submitter: Address,
+    pub standing: Standing,
+    /// Threads the check runs on.
+    pub threads: u32,
+    pub program: B256,
+    /// The keccak of the ELF, when its registry entry names it: what verdicts are kept under.
+    pub elf: Option<B256>,
+    pub input_hash: B256,
+}
+
+/// How long a job whose deep check could not run now waits before it is measured again.
+pub(crate) const DEEP_CHECK_RETRY: Duration = Duration::from_secs(60);
+
+/// Why a measured SP1 job waits.
+pub(crate) const DEEP_CHECK_WAITS: &str =
+    "its deep pre-claim check needs memory or a measure slot that is not free now";
+
+/// How long a deep check waits for a measure slot to come free (the measurement's own worker is
+/// replaced as it ends) before the measurement is deferred.
+const DEEP_SLOT_WAIT: Duration = Duration::from_secs(30);
+
+/// The deep check for a job whose measurement (`measured`, taking `exec_secs`) passed: planned
+/// from its prediction ([`plan_deep`]) within the submitter's band and hourly allowance, admitted
+/// against their CPU budget (its execution again counted), and run on a measure worker with each
+/// attempt's own reservation, sized from the prediction: the most records in flight that fit this
+/// host's memory now, then fewer, then the precompile layer alone. Never reserved up front: an
+/// attempt that cannot get its memory now runs nothing. `base_timeout`: a measurement's.
+pub(crate) fn run_deep(
+    pool: &zkminer_prover::dispatcher::WorkerPool,
+    elf: &[u8],
+    input: &[u8],
+    measured: &Sp1CheckSummary,
+    exec_secs: f64,
+    who: &DeepFor,
+    base_timeout: Duration,
+) -> DeepOutcome {
+    use zkminer_prover_protocol::types as t;
+    let cfg = config();
+    if who
+        .elf
+        .and_then(|elf| record_for(who.program, elf, who.input_hash))
+        .is_some_and(|r| r.deep_done)
+    {
+        return DeepOutcome::NotRun("a deep check of the same work by this build passed already");
+    }
+    let now = Instant::now();
+    let inputs = DeepInputs {
+        band_cpu_secs: band(&cfg, who.standing, who.threads),
+        threads: who.threads,
+        proving: proving_now(),
+        allowance_left: budget().left(&cfg, who.submitter, who.standing, now),
+        exec_secs,
+    };
+    let attempts = plan_deep(&cfg, &inputs, measured.deep.as_ref());
+    let Some(first) = attempts.first() else {
+        return DeepOutcome::NotRun("no deeper layer is wanted, or none fits the job's band");
+    };
+    if budget()
+        .admit(
+            &cfg,
+            who.submitter,
+            who.standing,
+            first.predicted_cpu_secs,
+            f64::from(who.threads) * 3600.0,
+            now,
+        )
+        .is_err()
+    {
+        return DeepOutcome::NotRun("its submitter's check budget for the hour is spent");
+    }
+    let started = Instant::now();
+    let settle = |started: Instant| {
+        budget().settle(
+            who.submitter,
+            who.standing,
+            started.elapsed().as_secs_f64() * f64::from(who.threads),
+        );
+    };
+    let mut shortage = None;
+    for a in &attempts {
+        if !pool.sp1_deep_check_ever_fits(a.deep_bytes) {
+            continue;
+        }
+        let timeout = base_timeout + a.extra_timeout;
+        let ran = loop {
+            match pool.sp1_deep_check(elf, input, Some(timeout), a.request.clone(), a.deep_bytes) {
+                Err(e)
+                    if e.downcast_ref::<t::MeasureSlotsBusy>().is_some()
+                        && started.elapsed() < DEEP_SLOT_WAIT =>
+                {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                r => break r,
+            }
+        };
+        match ran {
+            Ok(m) => {
+                settle(started);
+                return match m.sp1_check {
+                    Some(s) => DeepOutcome::Done(s),
+                    // Fail closed: what says nothing checked nothing.
+                    None => DeepOutcome::NotRun("the deep check answered without a summary"),
+                };
+            }
+            // Its memory is not free now: fewer records, or the next layer, may fit.
+            Err(e)
+                if e.downcast_ref::<t::HostMemoryShortage>()
+                    .is_some_and(|s| !s.attempted) =>
+            {
+                shortage = Some(e);
+            }
+            Err(e)
+                if e.downcast_ref::<t::MeasureSlotsBusy>().is_some()
+                    || e.downcast_ref::<t::WorkerDeclined>().is_some()
+                    || super::is_measure_preempted(&e)
+                    || super::is_measure_setup_failed(&e) =>
+            {
+                settle(started);
+                return DeepOutcome::Deferred(e);
+            }
+            Err(e) => {
+                settle(started);
+                return DeepOutcome::Failed(e);
+            }
+        }
+    }
+    settle(started);
+    match shortage {
+        // One fits this host, but not now: the job waits for it.
+        Some(e) => DeepOutcome::Deferred(e),
+        None => DeepOutcome::NotRun("no deep check of this job fits this host's memory"),
     }
 }
 
@@ -294,7 +577,7 @@ pub(crate) fn claim_route(
     let full_wanted = cfg.full_check != FullCheck::Off;
     let unchecked = match record {
         None => true,
-        Some(r) => r.precompile_capped || (full_wanted && !r.fully_checked),
+        Some(r) => r.precompiles_unchecked || (full_wanted && !r.fully_checked),
     };
     if !unchecked {
         return ClaimRoute::Claim;
@@ -475,10 +758,11 @@ impl VerdictCache {
         self.map.get(k)
     }
 
-    /// Keeps `v` for `k`; a record that was fully checked is not replaced by one that was not.
+    /// Keeps `v` for `k`; a record of a deep check is not replaced by a measurement's alone, nor
+    /// one that was fully checked by one that was not.
     pub(crate) fn insert(&mut self, k: VerdictKey, v: CheckRecord) {
         if let Some(old) = self.map.get_mut(&k) {
-            if !(old.fully_checked && !v.fully_checked) {
+            if !(old.deep_done && !v.deep_done) && !(old.fully_checked && !v.fully_checked) {
                 *old = v;
             }
             return;
@@ -543,12 +827,24 @@ pub(crate) fn key_for(program: B256, elf: B256, input_hash: B256) -> Option<Verd
     })
 }
 
-/// Records what a check of `(program, elf, input_hash)` found.
-pub(crate) fn note_summary(program: B256, elf: B256, input_hash: B256, s: &Sp1CheckSummary) {
+/// Records what the checks of `(program, elf, input_hash)` found: its measurement's (`s`) and the
+/// deep check's that followed it (`deep`), if one ran and passed. A deep check whose identity is not
+/// the measurement's is not counted (its verdict holds for other options).
+pub(crate) fn note_summary(
+    program: B256,
+    elf: B256,
+    input_hash: B256,
+    s: &Sp1CheckSummary,
+    deep: Option<&Sp1CheckSummary>,
+) {
     if s.identity.is_empty() {
         return;
     }
     *IDENTITY.lock().unwrap_or_else(|p| p.into_inner()) = s.identity.clone();
+    let record = match deep.filter(|d| d.identity == s.identity) {
+        Some(d) => CheckRecord::with_deep(s, d),
+        None => CheckRecord::of(s),
+    };
     VERDICTS.lock().unwrap_or_else(|p| p.into_inner()).insert(
         VerdictKey {
             identity: s.identity.clone(),
@@ -556,7 +852,7 @@ pub(crate) fn note_summary(program: B256, elf: B256, input_hash: B256, s: &Sp1Ch
             elf,
             input_hash,
         },
-        CheckRecord::of(s),
+        record,
     );
 }
 
@@ -704,50 +1000,177 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_bounded_by_its_band_the_wall_and_the_allowance() {
+    fn a_measurement_runs_the_cheap_layers_only() {
         let cfg = Sp1PreclaimConfig::default();
-        // Idle 32-thread host: 90 s x 8 = 720 CPU-s fit; a stranger's 1,200 band is lowered to it.
-        let p = plan_request(&cfg, 1_200, 32, false, f64::INFINITY, false);
-        assert_eq!(p.request.full_check_cpu_secs, 720);
+        let p = plan_request(&cfg);
         assert_eq!(p.request.threads, 0, "every logical CPU");
-        assert!(p.extra_timeout >= Duration::from_secs(90));
-        // A proof running: half.
-        let p = plan_request(&cfg, 1_200, 32, true, f64::INFINITY, false);
-        assert_eq!(p.request.full_check_cpu_secs, 360);
-        // The allowance left lowers it; a passed full check is not run again.
-        assert_eq!(
-            plan_request(&cfg, 150, 32, false, 100.0, false)
-                .request
-                .full_check_cpu_secs,
-            100
-        );
-        let p = plan_request(&cfg, 150, 32, false, f64::INFINITY, true);
-        assert_eq!(p.request.full_check_cpu_secs, 0);
-        assert!(p.extra_timeout < Duration::from_secs(90));
-        // The precompile cap is priced by CPU and memory: 300 CPU-s is about 176k events.
-        let cap = p.request.precompile_event_cap;
-        assert!((150_000..=200_000).contains(&cap), "{cap}");
-        // Its memory fits the measurement's charge.
-        assert!(
-            p.request.peak_bytes(SP1_ALL_TIERS[4]) <= zkminer_prover::memory::SP1_CHECK_PEAK_BYTES
-        );
-        let four = Sp1PreclaimConfig {
-            full_check_records: 4,
+        assert_eq!(p.request.max_core_shards, cfg.shape_shard_cap);
+        assert!(!p.request.all_precompile_codes);
+        assert!(p.extra_timeout < Duration::from_secs(30));
+        let all = Sp1PreclaimConfig {
+            precompile_codes: PrecompileCodes::All,
             ..cfg
         };
-        let p = plan_request(&four, 150, 32, false, f64::INFINITY, false);
-        assert!(
-            p.request.peak_bytes(SP1_ALL_TIERS[4]) <= zkminer_prover::memory::SP1_CHECK_PEAK_BYTES,
-            "records are lowered to fit"
-        );
+        assert!(plan_request(&all).request.all_precompile_codes);
     }
 
-    fn record(full: bool, capped: bool) -> CheckRecord {
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// A job of `full_cpu` CPU-seconds of full check at 402M, one record holding `record_gib`,
+    /// with `checked` precompile events of the checked codes.
+    fn predicted(full_cpu: f64, record_gib: u64, checked: u64) -> DeepPrediction {
+        DeepPrediction {
+            precompile_events: checked,
+            checked_precompile_events: checked,
+            full_check_tier: 402_653_184,
+            full_check_cpu_secs: full_cpu,
+            full_check_record_bytes: record_gib * GIB,
+        }
+    }
+
+    fn inputs(band: u32, threads: u32, proving: bool, left: f64) -> DeepInputs {
+        DeepInputs {
+            band_cpu_secs: band,
+            threads,
+            proving,
+            allowance_left: left,
+            exec_secs: 5.0,
+        }
+    }
+
+    #[test]
+    fn a_deep_check_tries_the_most_records_then_fewer_then_the_precompile_layer() {
+        let cfg = Sp1PreclaimConfig::default();
+        let p = predicted(140.0, 4, 1_000);
+        let a = plan_deep(&cfg, &inputs(150, 32, false, f64::INFINITY), Some(&p));
+        // The full check with two records, then one, then the precompile layer alone.
+        assert_eq!(a.len(), 3, "{a:?}");
+        assert_eq!(a[0].request.full_check_records, 2);
+        assert_eq!(a[1].request.full_check_records, 1);
+        for full in &a[..2] {
+            assert!(
+                !full.request.precompile_check,
+                "the full check covers the precompiles"
+            );
+            assert_eq!(full.request.full_check_cpu_secs, 150);
+        }
+        assert!(a[2].request.precompile_check && a[2].request.full_check_cpu_secs == 0);
+        // Each reserved from the prediction: the base and its records, a margin on top.
+        let two = zkminer_prover_protocol::sp1_check::full_check_peak_bytes(2, 4 * GIB);
+        assert_eq!(
+            a[0].deep_bytes,
+            zkminer_prover::memory::sp1_deep_check_bytes(two)
+        );
+        assert!(a[1].deep_bytes < a[0].deep_bytes);
+        // Under 12 GiB with two records, under 8 GiB with one.
+        assert!(a[0].deep_bytes < 12 * GIB && a[1].deep_bytes < 8 * GIB);
+        // One record is slower; its timeout and wall time say so.
+        assert!(a[1].predicted_wall > a[0].predicted_wall);
+        assert!(a[1].extra_timeout > a[0].extra_timeout);
+        // Its execution again is counted in its CPU and its wall time.
+        assert!(a[0].predicted_cpu_secs >= 140.0 + 5.0 * 32.0);
+        assert!(a[0].predicted_wall.as_secs_f64() >= DEEP_CHECK_SETUP_SECS + 5.0);
+        // Its precompile layer is capped at the events the measurement saw.
+        assert_eq!(a[2].request.precompile_event_cap, 1_000);
+    }
+
+    #[test]
+    fn a_deep_check_is_bounded_by_its_band_the_allowance_and_the_wall() {
+        let cfg = Sp1PreclaimConfig::default();
+        // Over its band: no full check; no precompile events either: nothing.
+        let over = predicted(900.0, 4, 0);
+        assert!(plan_deep(&cfg, &inputs(150, 32, false, f64::INFINITY), Some(&over)).is_empty());
+        // The trust band holds its CPU, but not the wall bound: 900 / 8 + 15 s is past 90 s.
+        assert!(plan_deep(&cfg, &inputs(1_200, 32, false, f64::INFINITY), Some(&over)).is_empty());
+        let mid = predicted(500.0, 4, 0);
+        let a = plan_deep(&cfg, &inputs(1_200, 32, false, f64::INFINITY), Some(&mid));
+        // 500 / 8 + 15 = 77.5 s fits with two records; with one, 500 / 5.6 + 15 = 104 s does not.
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].request.full_check_records, 2);
+        // While a proof runs it gets half the CPU: neither fits.
+        assert!(plan_deep(&cfg, &inputs(1_200, 32, true, f64::INFINITY), Some(&mid)).is_empty());
+        // What is left of the allowance bounds it.
+        assert!(plan_deep(&cfg, &inputs(1_200, 32, false, 400.0), Some(&mid)).is_empty());
+        // The full check off: the precompile layer alone, within its own CPU.
+        let off = Sp1PreclaimConfig {
+            full_check: FullCheck::Off,
+            ..cfg.clone()
+        };
+        let pre = predicted(10.0, 4, 100_000);
+        let a = plan_deep(&off, &inputs(0, 32, false, f64::INFINITY), Some(&pre));
+        assert_eq!(a.len(), 1);
+        assert!(a[0].request.precompile_check);
+        assert_eq!(
+            a[0].deep_bytes,
+            zkminer_prover::memory::sp1_deep_check_bytes(
+                100_000 * zkminer_prover_protocol::sp1_check::PRECOMPILE_CHECK_BYTES_PER_EVENT
+            )
+        );
+        // Past `precompile_check_cpu_secs` (300 CPU-s: about 176k events): not run.
+        let many = predicted(10.0, 4, 200_000);
+        assert!(plan_deep(&off, &inputs(0, 32, false, f64::INFINITY), Some(&many)).is_empty());
+        // Nothing known: nothing to run.
+        assert!(plan_deep(&cfg, &inputs(150, 32, false, f64::INFINITY), None).is_empty());
+    }
+
+    fn summary(deep: Option<DeepPrediction>) -> Sp1CheckSummary {
+        Sp1CheckSummary {
+            identity: "0.1.0+sp1-a/x".into(),
+            precompile_capped: false,
+            precompile_events: 0,
+            full_check: zkminer_prover_protocol::sp1_check::FullCheckOutcome::NotAsked,
+            tiers: Vec::new(),
+            check_secs: 2.0,
+            full_check_secs: 0.0,
+            threads: 4,
+            precompile_checked: false,
+            deep,
+        }
+    }
+
+    #[test]
+    fn a_record_says_what_the_measurement_and_the_deep_check_left_unchecked() {
+        use zkminer_prover_protocol::sp1_check::FullCheckOutcome;
+        // The measurement alone: precompile events of the checked codes are unchecked; none, not.
+        let m = summary(Some(predicted(10.0, 1, 5)));
+        let r = CheckRecord::of(&m);
+        assert!(r.precompiles_unchecked && !r.fully_checked && !r.deep_done);
+        assert!(!CheckRecord::of(&summary(Some(predicted(10.0, 1, 0)))).precompiles_unchecked);
+        // No prediction: as unchecked (fail closed).
+        assert!(CheckRecord::of(&summary(None)).precompiles_unchecked);
+        // The full check passed: everything checked.
+        let full = Sp1CheckSummary {
+            full_check: FullCheckOutcome::Passed,
+            deep: None,
+            ..m.clone()
+        };
+        let r = CheckRecord::with_deep(&m, &full);
+        assert!(r.fully_checked && !r.precompiles_unchecked && r.deep_done);
+        assert_eq!(r.cpu_secs, 16.0);
+        // The precompile layer alone passed.
+        let pre = Sp1CheckSummary {
+            precompile_checked: true,
+            deep: None,
+            ..m.clone()
+        };
+        let r = CheckRecord::with_deep(&m, &pre);
+        assert!(!r.fully_checked && !r.precompiles_unchecked);
+        // It stopped at its cap: unchecked.
+        let capped = Sp1CheckSummary {
+            precompile_capped: true,
+            deep: None,
+            ..m.clone()
+        };
+        assert!(CheckRecord::with_deep(&m, &capped).precompiles_unchecked);
+    }
+
+    fn record(full: bool, unchecked: bool) -> CheckRecord {
         CheckRecord {
             fully_checked: full,
-            precompile_capped: capped,
+            precompiles_unchecked: unchecked,
             cpu_secs: 10.0,
             worst_tier_ratio: 1.0,
+            deep_done: full,
         }
     }
 
