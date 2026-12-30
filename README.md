@@ -795,7 +795,11 @@ key_env_var = "ZKMINER_PRIVATE_KEY"
 [prover]
 max_concurrent_proofs = 0           # 0 = one proof per detected GPU
 max_locked_stake_fraction = 0.5     # every held lock together: at most this share of the stake
-# daily_penalty_budget_fraction = 0.1  # release penalties of any 24 h: at most this share of the stake, then no new claims
+# daily_penalty_budget_fraction = 0.05 # release penalties of any 24 h: at most this share of the stake, then no new claims
+# daily_penalty_budget_revenue_share = 0.25  # the daily budget may also be this share of the 7-day average daily payout,
+# daily_penalty_budget_cap_fraction = 0.15   #   up to this share of the stake
+# weekly_penalty_budget_fraction = 0.1       # release penalties of any 7 days: at most this share, then no claims until resume-claims
+# weekly_penalty_budget_cap_fraction = 0.3   #   (the payout term may raise it up to this share)
 # penalty_budget_days_before_stop = 3   # budget reached this many days in a row: no claims until resume-claims (0: never)
 # refuse_nonactive_programs = true  # decline jobs of programs the registry marks Deprecated/Revoked
 # status_line_secs = 60             # headless: one INFO status line this often (0 = off)
@@ -814,6 +818,22 @@ max_locked_stake_fraction = 0.5     # every held lock together: at most this sha
 #                                   # a ceiling below it holds hash claims (PAGE: PQ-TIP-ABOVE-CEILING)
 # pq_uploader_top_up_wei = 10000000000000000   # the staked key tops a key up to this (0.01 ETH);
 #                                   # at most 4x it per transfer and 24x it per key in 24 h
+
+# [prover.sp1_preclaim]             # optional: SP1's pre-claim provability check (see "Worth knowing")
+# full_check = "auto"               # "off": the integrated layers only
+# full_check_free_cpu_secs = 150    # the full check's band for listed and paying submitters
+# full_check_trust_cpu_secs = 1200  # and for submitters with no paid history (12+ logical CPUs)
+# check_wall_secs_max = 90          # a band is lowered to what fits in this on this host
+# precompile_check_cpu_secs = 300   # prices the precompile layer's event cap
+# check_threads = 0                 # 0: every logical CPU, below the proofs' priority
+# unchecked_collateral_fraction = 0.01   # a listed/paying job above its band locks at most this
+# above_cap = "prove_first"         # until proving first ships: as above, strangers' not claimed
+# check_cpu_hemi_per_hour = 3.6     # a check's CPU, charged against the job's price
+# [prover.strangers]                # optional: submitters with no paid history in 90 days
+# job_collateral_fraction = 0.02    # one job: max(floor, this x stake)
+# locks_fraction = 0.05             # all their locks: max(2 x floor, this x stake)
+# pool_fraction = 0.01              # their release penalties over pool_days (7)
+# payer_collateral_multiple = 4     # a payer's job: at most this x what they paid in 90 days
 
 [egress]                            # optional
 deny_cidrs = ["203.0.113.0/24"]     # the rest of your fleet, your VPC's ranges
@@ -2041,18 +2061,79 @@ Worth knowing:
   each costing 5% of a lock of up to half the stake. The same record counts every penalised release
   of this miner (whatever its cause: a proof that failed, too little GPU or host memory, a stage
   after the proof, a crash loop, a stop that releases) over the last 24 hours. The first one of a
-  day is paged (`PAGE: RELEASE-PENALTY`). When they come to `[prover] daily_penalty_budget_fraction`
-  of the stake (default `0.1`, a tenth; `0` stops at the first, `1` sets no bound), `PAGE:
+  day is paged (`PAGE: RELEASE-PENALTY`). When they come to the daily budget, `PAGE:
   PENALTY-BUDGET` says so and new claims wait, across restarts, until the penalties of the last 24
-  hours fall under it again or `zkminer resume-claims` (which then counts from that moment). Locks
-  already held are still proven, fulfilled or released. A release whose penalty could not be read
+  hours fall under it again or `zkminer resume-claims` (which then counts from that moment). The
+  budget is `[prover] daily_penalty_budget_fraction` of the stake (default `0.05`; `0` stops at the
+  first release, `1` sets no bound), never under three releases at the deployment's floor
+  collateral, and a busy miner's grows with what it earns: a quarter of its average daily payout
+  over the last 7 days (`daily_penalty_budget_revenue_share`), at most 15% of the stake
+  (`daily_penalty_budget_cap_fraction`), so its volume's honest releases do not stop it while a
+  host-wide fault still does. Once one release is counted, what the locks still held would cost if
+  each were released counts too, so the budget is not overshot by the locks already out. Do not
+  raise these for volume: the payout term scales them. Locks already held are still proven,
+  fulfilled or released. A release whose penalty could not be read
   is read again from the router's events; still unread after an hour, it counts as 2.5% of the
   stake. When the budget is reached on `[prover] penalty_budget_days_before_stop` days in a row
   (default 3; `0`: never), claiming stops until `zkminer resume-claims` (`PAGE: PENALTY-BUDGET`).
-  `zkminer status` and `zkminer doctor` show the day's count. The post-claim failure holds (a
-  submitter whose job failed after the claim, a program that failed for two submitters, the hour's
-  hold after three programs failed) are kept in the same file, so a restart no longer clears them;
-  `zkminer resume-claims` does (after your own cards failed, for instance).
+  `zkminer status` and `zkminer doctor` show the day's count. **The weekly penalty budget:** when
+  the penalties of the last 7 days come to `[prover] weekly_penalty_budget_fraction` of the stake
+  (default `0.1`; never under six floor releases; the payout term may raise it to
+  `weekly_penalty_budget_cap_fraction`, default `0.3`), claiming stops until `zkminer resume-claims`
+  (`PAGE: PENALTY-BUDGET`). Releases of jobs of submitters with no paid history are left out of it:
+  their own pool bounds them (below). The post-claim failure holds (a submitter whose job failed
+  after the claim, a program that failed for two submitters, the hour's hold after three programs
+  failed, the SP1 jobs that got past the pre-claim checks) are kept in the same file, so a restart
+  no longer clears them; `zkminer resume-claims` does (after your own cards failed, for instance).
+- **SP1 jobs are checked before the claim.** Every SP1 measurement also runs SP1's provability
+  check in the same execution: the executor's notes, the completeness of the run's commits, the
+  shape of the shards at every shard size a card of this host may prove the job at (a card that
+  runs out of GPU memory steps down a size, and the check covers the smallest it can reach), the
+  final memory state, and the precompile calls against their circuits. When its predicted cost fits
+  the submitter's band, the full check runs too: every shard the prover would prove is traced on
+  the CPU and checked against the whole circuit. A job any layer refuses is not claimed, and the
+  log names the layer and the reason; a layer that was asked for and did not run refuses too. A cap
+  is not a refusal: a job whose full check costs more than its band (`[prover.sp1_preclaim]
+  full_check_free_cpu_secs`, 150 CPU-seconds for listed and paying submitters;
+  `full_check_trust_cpu_secs`, 1,200 for submitters with no paid history on a host of at least 12
+  logical CPUs; both lowered to what fits in `check_wall_secs_max`, 90 s, on this host's threads,
+  half that while a proof runs), or whose precompile calls pass the check's cap (priced by CPU and
+  memory, never by gas: `precompile_check_cpu_secs`, 300), is claimed with at most
+  `unchecked_collateral_fraction` (1%) of the stake locked when its submitter is listed or pays,
+  and not at all when it is a stranger's (`above_cap = "refuse"` refuses both). The check runs
+  below the proofs' priority (Below Normal on Windows, nice 10 elsewhere) on every logical CPU
+  (`check_threads`, 0), so a running proof keeps the CPU it asks for; its memory is charged with
+  the measurement's. Submitters with no paid history share a quarter of the check CPU an hour
+  (`unpaid_check_cpu_share`), 600 CPU-seconds each (`unpaid_submitter_check_cpu_secs`); paying
+  ones get 3,600, more with what they paid. A check's CPU is charged against the job's price at
+  `check_cpu_hemi_per_hour` (3.6), as its gas is. A claimed job's proof time is sized at the
+  smallest shard size its cards may step down to. An SP1 job that passed every check and still
+  failed its proof for a reason of its own is paged (`PAGE: PRECLAIM-MISS`): one such job of a
+  submitter with no paid history stops claiming such submitters' SP1 jobs for 7 days, two within 7
+  days stop every SP1 claim until `zkminer resume-claims` or an update (`miss_breaker`). Report the
+  job and update when a fix is out.
+- **An SP1 proof's failure is attributed by its cause.** A server that names the cause of a failed
+  proof (every server this release ships) puts it in a closed table: a failure of the job's own
+  (`job/*`: the run cannot be proven on any card) is released after that one attempt, its submitter
+  is marked, and its (program, ELF, input) is not claimed again on this build
+  (`~/.zkminer/sp1-unprovable.json`, 7 days); nothing is held against the card. An ambiguous one
+  gets one more card, then the job is released. A failure the server puts on the device is proven
+  again on the same card first: a failure that does not repeat, or repeats otherwise, counts
+  against the card; one that repeats exactly is followed by a known-good proof there, and if the
+  card passes it the job is released and blocked as the backend's (`PAGE: BACKEND-DIVERGENCE`),
+  nothing held against the card. An out-of-memory failure takes the out-of-memory path.
+- **Submitters with no paid history are held to small caps.** A submitter is listed (`[chain]
+  assigned_job_callers`), paying (this miner was paid for a job of theirs in the last 90 days,
+  `~/.zkminer/paid-history.json`; a file that cannot be read counts everyone a stranger), or a
+  stranger. One stranger's job may lock at most the larger of the floor collateral and 2% of the
+  stake (`[prover.strangers] job_collateral_fraction`), all strangers' locks together the larger
+  of twice the floor and 5% (`locks_fraction`), and their release penalties over 7 days the larger
+  of two floor releases and 1% of the stake (`pool_fraction`, `pool_days`); past that no stranger's
+  job is claimed until the window rolls (other submitters' still are). A paying submitter's job may
+  lock at most four times what they paid in 90 days, or a stranger job's cap if that is more
+  (`payer_collateral_multiple`), and once their release penalties over 90 days pass a quarter of
+  what they paid (`payer_penalty_ledger_fraction`) they are held to the strangers' caps. A fresh
+  home starts with no payers: list your own submitting addresses.
 - **Drain before an upgrade that changes the `sys_rand` rule.** risc0 guests' randomness is a
   public function of the program and input (`crates/zkminer-prover-protocol/src/sys_rand.rs`), so
   a measurement and the proof after it agree on any host, and no key needs keeping (an old
@@ -2093,7 +2174,8 @@ Worth knowing:
   the cap in HEMI.
 - **Anyone can assign a job to this miner.** A requester may name one prover for a job with no
   journal binding, and only that prover can ever lock it, again after every release. With the
-  default settings such a job is claimed on its merits like any other. With `[chain]
+  default settings such a job is claimed on its merits when its submitter is listed or has paid
+  this miner in the last 90 days, and not when it is a stranger's. With `[chain]
   claim_predicate_jobs = false` (journal-bound jobs, which is every open-market job, turned off)
   the miner claims a job assigned to it only when the job's submitter is listed in `[chain]
   assigned_job_callers = ["0x…"]`. The list is empty by default, so a miner that turned the open
@@ -2459,6 +2541,8 @@ equal to `event_id` in `crates/zkminer-cli/src/logging.rs`.)
 | `PENALTY-BUDGET` | 144 |
 | `RELEASE-PENALTY` | 145 |
 | `SECOND-SENDER` | 146 |
+| `PRECLAIM-MISS` | 147 |
+| `BACKEND-DIVERGENCE` | 148 |
 | `LOCK-AT-RISK` | 150 |
 | `WORKERS-RECYCLED` | 151 |
 | `DISK-LOW` | 152 |

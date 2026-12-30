@@ -1673,9 +1673,14 @@ no second one):
   (`~/.zkminer/slash_latch.json`): at `[prover] daily_penalty_budget_fraction` of the stake over
   any 24 hours, new claims stop (`PAGE: PENALTY-BUDGET`) until the penalties age out or the operator
   runs `zkminer resume-claims`; held locks are still driven, and the first penalised release of a
-  day is paged. The default, a tenth of the stake per day, is a USER DECISION: it lets about four
-  releases at the largest lock through per day and stops a day of forced releases (which, without
-  it, could take most of the stake) at that; an honest bad day (a failing card) stops claiming too.
+  day is paged. The default, 5% of the stake per day (never under three releases at the floor
+  collateral, and up to 15% with a quarter of the average daily payout of the last 7 days), is a
+  USER DECISION: it lets about two releases at the largest lock through per day and stops a day of
+  forced releases (which, without it, could take most of the stake) at that; once a release is
+  counted, what the locks still held would cost counts too, so they cannot overshoot it; an honest
+  bad day (a failing card) stops claiming too. Over any 7 days the penalties (strangers' jobs left
+  out: their pool bounds them) may come to 10% of the stake (up to 30% with the payout term,
+  `[prover] weekly_penalty_budget_fraction`), then claiming stops until `zkminer resume-claims`.
   A lower share stops sooner, a share of 1 turns the bound off. The budget lifts as penalties age
   out, so on its own it would let a requester take that share of the stake every day; after the
   budget was reached on `[prover] penalty_budget_days_before_stop` days in a row (default 3) claiming
@@ -1683,6 +1688,37 @@ no second one):
   about three tenths of the stake before a human must look; 0 removes the stop. The record lives in
   the slash latch's file: a file that cannot be used holds every claim, but one deleted forgets the
   day's penalties and the kept failure holds.
+- **SP1: a measurement that passed is evidence, not proof, that the job proves.** SP1 has no
+  check as cheap as its proof that decides provability by construction, so before a claim the
+  measurement runs SP1's provability check in the same execution: the executor's notes, the
+  completeness of the run's commits, the shard plan at every shard size a card of the host may
+  step down to after running out of memory, the final memory state, the precompile calls against
+  their circuits, and, within a CPU band, the full check (every shard the prover would prove traced
+  on the CPU and checked against the whole circuit, its lookups and the chain across shards, with
+  randomness the requester cannot see). A refusal of any layer, or a layer asked for that did not
+  run, refuses the job before the claim. What the CPU check cannot see: trace generation that only
+  a GPU runs (some vendors' device kernels), recursion, and the parts of a proof outside the
+  shards; a guest that reaches a fault only there passes the check. That is bounded, not closed:
+  the prover's own checks then fail the proof within a shard with a typed cause, a failure of the
+  job's own releases after one attempt and blocks the (program, ELF, input) on that build, a
+  device's failure that repeats exactly on the same card is the backend's and strikes no card, and
+  one SP1 job of a stranger that gets past the checks (`PAGE: PRECLAIM-MISS`) stops strangers' SP1
+  claims for 7 days, two of anyone's stop every SP1 claim until `zkminer resume-claims`. Jobs
+  above the full check's band, or past its precompile cap, are claimed only for listed or paying
+  submitters, at 1% of the stake. The check's CPU is bounded per submitter and for strangers
+  together (`[prover.sp1_preclaim]`), runs below the proofs' priority, and is priced into the claim,
+  but a requester can still make every miner that sees a job spend that check on it for the price
+  of posting and cancelling it (no stake is at risk). Proving before the claim, which would close
+  the rest, is not shipped: until it is, every SP1 job is claimed first.
+- **Submitters with no paid history can cost at most their caps.** A job whose proof fails for a
+  reason of its own is released after one attempt, in seconds, so proving time no longer slows how
+  fast a requester's forced releases come. A submitter this miner has not been paid by in 90 days
+  (`~/.zkminer/paid-history.json`, built from its own fulfils; a fresh or unreadable file trusts
+  nobody) may lock at most 2% of the stake per job, 5% across all such submitters, and their
+  release penalties are capped at 1% of the stake over 7 days, after which their jobs wait
+  (`[prover.strangers]`). They are not served unbound jobs. A paying submitter's job may lock at
+  most four times what they paid in 90 days, and their penalties over that time at most a quarter
+  of it. Sybil addresses share the strangers' caps: these bound the total, not each address.
 - **Two miners on one key are noticed late.** `miner.lock` stops a second miner of the same home
   only. One elsewhere (another PC, a cloned VM) is seen when this miner's recovery finds a lock of
   the key that it did not claim (within one recovery pass, about 5 minutes): `PAGE: SECOND-SENDER`,
