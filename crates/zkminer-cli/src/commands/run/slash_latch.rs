@@ -40,13 +40,17 @@
 //! A running miner sees a `resume-claims` from another terminal within seconds (it re-reads the file
 //! when it changes).
 //!
-//! The same record keeps the daily penalty budget: every penalised release of ours over the last 24
-//! hours ([`ProverLatch::released`]). The latch does not count those (they are explained falls), and
-//! a requester whose jobs measure clean and fail after the claim can force one release after
+//! The same record keeps the penalty budgets: every penalised release of ours over the last 7 days
+//! ([`ProverLatch::released`]). The latch does not count those (they are explained falls), and a
+//! requester whose jobs measure clean and fail after the claim can force one release after
 //! another, each up to 2.5% of the stake at the default collateral caps. Once the penalties of the
-//! last 24 hours reach `[prover] daily_penalty_budget_fraction` of the stake (default a tenth), new
-//! claims wait until they fall under it again or `zkminer resume-claims` lifts the hold; the first
-//! penalised release of a day is paged, and so is the budget. Held locks are driven all the same. The
+//! last 24 hours, with what the locks still held would cost, reach the daily budget
+//! ([`BudgetPolicy`]: `[prover] daily_penalty_budget_fraction` of the stake, default 5%, at least
+//! three floor releases, more with this miner's payouts within a cap), new claims wait until they
+//! fall under it again or `zkminer resume-claims` lifts the hold; the first penalised release of a
+//! day is paged, and so is the budget. Once the penalties of the last 7 days (strangers' jobs left
+//! out: their own pool bounds them) reach the weekly budget, claiming stops until `zkminer
+//! resume-claims`. Held locks are driven all the same. The
 //! post-claim failure breaker's marks (`run.rs`, `DivergenceState`) are kept here too
 //! ([`ProverLatch::breaker`]), so a restart does not clear them.
 //!
@@ -105,6 +109,9 @@ pub(crate) const PAGE_REPEAT: Duration = Duration::from_secs(30 * 60);
 /// The window of the daily penalty budget ([`ProverLatch::released`]).
 pub(crate) const BUDGET_WINDOW_SECS: u64 = 24 * 3_600;
 
+/// The window of the weekly penalty budget, which is also how long a release is kept.
+pub(crate) const WEEKLY_WINDOW_SECS: u64 = 7 * BUDGET_WINDOW_SECS;
+
 /// What a penalised release whose penalty could not be read counts for, in basis points of the
 /// stake: the most one release costs at the default collateral caps (5% of a lock of half the
 /// stake). Counting it as nothing would let unread penalties slip past the budget.
@@ -141,10 +148,81 @@ pub(crate) fn set_budget_days_before_stop(days: u32) {
 }
 
 /// The budget's default share of the stake (`[prover] daily_penalty_budget_fraction`).
-pub(crate) const DEFAULT_BUDGET_FRACTION: f64 = 0.1;
+pub(crate) const DEFAULT_BUDGET_FRACTION: f64 = 0.05;
+
+/// The penalty budgets' rules, beside the share of the stake (`[prover]`): the payout term and its
+/// caps, the weekly budget, and what the floor collateral and the locks held come to now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BudgetPolicy {
+    /// `daily_penalty_budget_fraction`.
+    pub daily_fraction: f64,
+    /// `daily_penalty_budget_revenue_share`: of the average daily payout over 7 days.
+    pub revenue_share: f64,
+    /// `daily_penalty_budget_cap_fraction`: the most of the stake the payout term brings the daily
+    /// budget to.
+    pub daily_cap_fraction: f64,
+    /// `weekly_penalty_budget_fraction`.
+    pub weekly_fraction: f64,
+    /// `weekly_penalty_budget_cap_fraction`.
+    pub weekly_cap_fraction: f64,
+    /// The penalty of one release at the deployment's floor collateral: the daily budget is never
+    /// under three of them, the weekly never under six.
+    pub floor_penalty: u128,
+    /// This miner's payouts of the last 7 days, over 7.
+    pub avg_daily_payout: u128,
+    /// What the locks held now would cost if each were released, counted against the daily budget
+    /// once a release has been counted.
+    pub in_flight_penalty: u128,
+}
+
+impl BudgetPolicy {
+    /// The daily share `fraction` alone (no payout term, floor, locks held or weekly bound).
+    pub(crate) fn fraction_only(fraction: f64) -> Self {
+        Self {
+            daily_fraction: fraction,
+            revenue_share: 0.0,
+            daily_cap_fraction: 0.0,
+            weekly_fraction: 1.0,
+            weekly_cap_fraction: 0.0,
+            floor_penalty: 0,
+            avg_daily_payout: 0,
+            in_flight_penalty: 0,
+        }
+    }
+
+    /// The daily budget at a stake of `stake`: `max(daily × stake, 3 × floor penalty,
+    /// min(revenue share × average daily payout, cap × stake))`.
+    pub(crate) fn daily_budget(&self, stake: u128) -> u128 {
+        let revenue = ((self.avg_daily_payout as f64) * clamp01(self.revenue_share)) as u128;
+        budget_of(stake, self.daily_fraction)
+            .max(self.floor_penalty.saturating_mul(3))
+            .max(revenue.min(budget_of(stake, self.daily_cap_fraction)))
+    }
+
+    /// The weekly budget at a stake of `stake`: `max(weekly × stake, 6 × floor penalty,
+    /// min(revenue share × 7 days' payouts, cap × stake))`.
+    pub(crate) fn weekly_budget(&self, stake: u128) -> u128 {
+        let revenue = ((self.avg_daily_payout.saturating_mul(7) as f64)
+            * clamp01(self.revenue_share)) as u128;
+        budget_of(stake, self.weekly_fraction)
+            .max(self.floor_penalty.saturating_mul(6))
+            .max(revenue.min(budget_of(stake, self.weekly_cap_fraction)))
+    }
+}
+
+fn clamp01(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 
 /// The config key of the budget, for every line that names it.
 pub(crate) const BUDGET_KEY: &str = "[prover] daily_penalty_budget_fraction";
+
+/// The config key of the weekly budget.
+pub(crate) const WEEKLY_BUDGET_KEY: &str = "[prover] weekly_penalty_budget_fraction";
 
 /// The most penalised releases kept; beyond it the two oldest are counted as one (at the later
 /// time, so nothing leaves the window early).
@@ -283,6 +361,36 @@ pub(crate) struct Trip {
 /// The most later events a trip keeps.
 const LATER_KEPT: usize = 8;
 
+/// An SP1 job that passed every pre-claim check and then failed its proof for a reason of its own
+/// (a typed `job/*` cause after the claim): a check missed something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PreclaimMiss {
+    /// Unix seconds.
+    pub at: u64,
+    /// Its submitter had no paid history here.
+    pub stranger: bool,
+    /// The worker build whose check passed it (a new build is another check).
+    pub build: String,
+    /// The job.
+    #[serde(default)]
+    pub job: Option<B256>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
+}
+
+/// How long a pre-claim miss counts ([`ProverLatch::preclaim_breaker`]).
+pub(crate) const PRECLAIM_MISS_WINDOW_SECS: u64 = 7 * 24 * 3_600;
+
+/// What the pre-claim-miss breaker holds now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PreclaimBreaker {
+    /// No SP1 job of a stranger is claimed: a stranger's job got past the checks in the last 7
+    /// days.
+    pub strangers: bool,
+    /// No SP1 job is claimed: two jobs got past the checks within 7 days, until `resume-claims`.
+    pub all: bool,
+}
+
 /// A penalised release of ours, for the daily penalty budget ([`ProverLatch::released`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Penalised {
@@ -403,6 +511,10 @@ pub(crate) struct ProverLatch {
     /// The post-claim failure breaker's marks, so a restart does not clear them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaker: Option<BreakerRecord>,
+    /// SP1 jobs that passed every pre-claim check and then failed their proof for a reason of
+    /// their own ([`ProverLatch::preclaim_breaker`]), until `resume-claims`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preclaim_misses: Vec<PreclaimMiss>,
     /// The UTC days (unix seconds / 86,400) on which the daily penalty budget held claims.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub budget_days: Vec<u64>,
@@ -889,7 +1001,7 @@ impl ProverLatch {
             p.at = p.at.min(now);
         }
         self.released
-            .retain(|p| now.saturating_sub(p.at) < BUDGET_WINDOW_SECS);
+            .retain(|p| now.saturating_sub(p.at) < WEEKLY_WINDOW_SECS);
         while self.released.len() > RELEASED_KEPT {
             let oldest = self.released.remove(0);
             let sum = self
@@ -922,7 +1034,10 @@ impl ProverLatch {
         if wei == Some(0) {
             return false;
         }
-        let first = self.released.is_empty();
+        let first = !self
+            .released
+            .iter()
+            .any(|p| now.saturating_sub(p.at.min(now)) < BUDGET_WINDOW_SECS);
         self.released.push(Penalised {
             at: now,
             wei,
@@ -933,6 +1048,33 @@ impl ProverLatch {
         first
     }
 
+    /// Notes a pre-claim miss at `now`. Kept bounded: the newest 64.
+    pub(crate) fn note_preclaim_miss(&mut self, miss: PreclaimMiss) {
+        self.preclaim_misses.push(miss);
+        if self.preclaim_misses.len() > 64 {
+            self.preclaim_misses.remove(0);
+        }
+    }
+
+    /// The pre-claim-miss breaker at `now`, for checks of `build` (misses of another build count
+    /// for nothing: it is another check). One stranger's miss in the last 7 days pauses strangers'
+    /// jobs; two misses within 7 days of each other, from anyone, pause every job until
+    /// `resume-claims` clears them.
+    pub(crate) fn preclaim_breaker(&self, build: &str, now: u64) -> PreclaimBreaker {
+        let mine: Vec<&PreclaimMiss> = self
+            .preclaim_misses
+            .iter()
+            .filter(|m| m.build == build)
+            .collect();
+        let strangers = mine
+            .iter()
+            .any(|m| m.stranger && now.saturating_sub(m.at.min(now)) < PRECLAIM_MISS_WINDOW_SECS);
+        let all = mine
+            .windows(2)
+            .any(|w| w[1].at.max(w[0].at) - w[1].at.min(w[0].at) < PRECLAIM_MISS_WINDOW_SECS);
+        PreclaimBreaker { strangers, all }
+    }
+
     /// The release of `job` took nothing after all (its fulfil landed first): it does not count.
     fn withdraw_penalised(&mut self, job: B256) {
         self.released.retain(|p| p.job != Some(job));
@@ -941,6 +1083,42 @@ impl ProverLatch {
     /// Where the budget stands at `now` for `fraction` of the stake last read. With the stake not
     /// read yet, any counted release holds (fail closed).
     pub(crate) fn budget(&self, fraction: f64, now: u64) -> Budget {
+        self.budget_with(&BudgetPolicy::fraction_only(fraction), now)
+    }
+
+    /// Where the weekly budget stands at `now` under `policy`: the penalties of the last 7 days
+    /// since the last `resume-claims`, those of jobs `excluded` names (strangers' jobs, which
+    /// their own pool bounds) left out. `held`: claiming stops.
+    pub(crate) fn weekly(
+        &self,
+        policy: &BudgetPolicy,
+        excluded: &dyn Fn(B256) -> bool,
+        now: u64,
+    ) -> Budget {
+        let counted: Vec<u128> = self
+            .released
+            .iter()
+            .filter(|p| {
+                now.saturating_sub(p.at.min(now)) < WEEKLY_WINDOW_SECS
+                    && self.budget_cleared_at.is_none_or(|c| p.at > c)
+                    && !p.job.is_some_and(excluded)
+            })
+            .map(|p| self.penalty_value(p, now))
+            .collect();
+        let spent = counted.iter().fold(0u128, |a, v| a.saturating_add(*v));
+        let budget = self.total_staked_seen.map(|s| policy.weekly_budget(s));
+        Budget {
+            spent,
+            releases: counted.len(),
+            budget,
+            held: spent > 0 && budget.is_some_and(|b| spent >= b),
+            lifts_at: None,
+        }
+    }
+
+    /// [`ProverLatch::budget`] under `policy`: its daily budget, and, once a release is counted,
+    /// what the locks held would cost on top of the penalties.
+    pub(crate) fn budget_with(&self, policy: &BudgetPolicy, now: u64) -> Budget {
         let counted: Vec<u128> = self
             .released
             .iter()
@@ -960,9 +1138,11 @@ impl ProverLatch {
             .map(|p| p.at.min(now))
             .collect();
         let spent = counted.iter().fold(0u128, |a, v| a.saturating_add(*v));
-        let budget = self.total_staked_seen.map(|s| budget_of(s, fraction));
-        let held = !counted.is_empty() && budget.is_none_or(|b| spent >= b);
-        let lifts_at = match (held, budget) {
+        let budget = self.total_staked_seen.map(|s| policy.daily_budget(s));
+        let in_flight = policy.in_flight_penalty;
+        let held =
+            !counted.is_empty() && budget.is_none_or(|b| spent.saturating_add(in_flight) >= b);
+        let lifts_at = match (held, budget.map(|b| b.saturating_sub(in_flight))) {
             (true, Some(b)) => {
                 let mut left = spent;
                 let mut lifts = None;
@@ -1222,7 +1402,7 @@ struct Live {
 /// The share of the stake the daily penalty budget allows (`[prover] daily_penalty_budget_fraction`),
 /// as `f64` bits; [`set_budget_fraction`] sets it at the start of a run.
 static BUDGET_FRACTION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0x3FB9_9999_9999_999A); // 0.1
+    std::sync::atomic::AtomicU64::new(0x3FA9_9999_9999_999A); // 0.05
 
 /// Set the daily penalty budget's share of the stake for this run.
 pub(crate) fn set_budget_fraction(fraction: f64) {
@@ -1231,6 +1411,80 @@ pub(crate) fn set_budget_fraction(fraction: f64) {
 
 fn budget_fraction() -> f64 {
     f64::from_bits(BUDGET_FRACTION.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// The budgets' other rules for this run (`[prover]`): the payout term, its caps, the weekly
+/// budget; and where the figures they need now come from.
+struct BudgetRules {
+    revenue_share: f64,
+    daily_cap_fraction: f64,
+    weekly_fraction: f64,
+    weekly_cap_fraction: f64,
+    /// This miner's payouts of the last 7 days.
+    payouts_7d: fn() -> u128,
+    /// What the locks held now would cost if each were released.
+    in_flight_penalty: fn() -> u128,
+    /// The penalty of one release at the floor collateral.
+    floor_penalty: fn() -> u128,
+    /// Whether a job's lock was a stranger's (left out of the weekly budget).
+    stranger_job: fn(B256) -> bool,
+}
+
+static BUDGET_RULES: Mutex<Option<BudgetRules>> = Mutex::new(None);
+
+/// Set the budgets' other rules for this run (`[prover] daily_penalty_budget_revenue_share`,
+/// `daily_penalty_budget_cap_fraction`, `weekly_penalty_budget_fraction`,
+/// `weekly_penalty_budget_cap_fraction`), and the readers of the figures they need.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_budget_rules(
+    revenue_share: f64,
+    daily_cap_fraction: f64,
+    weekly_fraction: f64,
+    weekly_cap_fraction: f64,
+    payouts_7d: fn() -> u128,
+    in_flight_penalty: fn() -> u128,
+    floor_penalty: fn() -> u128,
+    stranger_job: fn(B256) -> bool,
+) {
+    *BUDGET_RULES.lock().unwrap_or_else(|p| p.into_inner()) = Some(BudgetRules {
+        revenue_share,
+        daily_cap_fraction,
+        weekly_fraction,
+        weekly_cap_fraction,
+        payouts_7d,
+        in_flight_penalty,
+        floor_penalty,
+        stranger_job,
+    });
+}
+
+/// This run's budget policy, now. Before [`set_budget_rules`]: the daily share alone, no weekly
+/// bound.
+fn budget_policy() -> BudgetPolicy {
+    let mut p = BudgetPolicy::fraction_only(budget_fraction());
+    if let Some(r) = BUDGET_RULES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+    {
+        p.revenue_share = r.revenue_share;
+        p.daily_cap_fraction = r.daily_cap_fraction;
+        p.weekly_fraction = r.weekly_fraction;
+        p.weekly_cap_fraction = r.weekly_cap_fraction;
+        p.avg_daily_payout = (r.payouts_7d)() / 7;
+        p.in_flight_penalty = (r.in_flight_penalty)();
+        p.floor_penalty = (r.floor_penalty)();
+    }
+    p
+}
+
+/// Whether a released lock was a stranger's job, by this run's reader.
+fn stranger_job(job: B256) -> bool {
+    BUDGET_RULES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .is_some_and(|r| (r.stranger_job)(job))
 }
 
 /// `fraction` as a percentage for the operator (`10%`, `2.5%`).
@@ -1243,8 +1497,9 @@ fn percent(fraction: f64) -> String {
 fn budget_page(b: &Budget, fraction: f64) -> String {
     format!(
         "PAGE: PENALTY-BUDGET — this miner's release penalties of the last 24 h come to {} HEMI over \
-         {} release(s), at or over its daily budget of {} ({} of the stake, `{BUDGET_KEY}`): not \
-         claiming new work until they fall under it{} or `{RESUME_COMMAND}`; held locks are still \
+         {} release(s), with what the locks still held would cost at or over its daily budget of {} \
+         (at least {} of the stake, `{BUDGET_KEY}`): not claiming new work until they fall under \
+         it{} or `{RESUME_COMMAND}`; held locks are still \
          driven. The log says why each lock was released (POST-CLAIM FAILURE, HOST-RELEASE): a \
          requester whose jobs fail after the claim, or this host's cards or memory failing",
         hemi(b.spent),
@@ -1413,7 +1668,13 @@ impl Live {
 
     /// The budget now, for this run's share.
     fn budget_now(&self) -> Budget {
-        self.latch.budget(budget_fraction(), unix_now())
+        self.latch.budget_with(&budget_policy(), unix_now())
+    }
+
+    /// The weekly budget now (strangers' jobs left out).
+    fn weekly_now(&self) -> Budget {
+        self.latch
+            .weekly(&budget_policy(), &stranger_job, unix_now())
     }
 
     /// A penalised release of ours on `job` at `wei`: noted, persisted, and paged when it is the first
@@ -1452,6 +1713,39 @@ impl Live {
         }
         if b.held {
             self.note_budget_day();
+        }
+        self.note_weekly();
+    }
+
+    /// The weekly budget reached: the latch trips (claims stop until `resume-claims`).
+    fn note_weekly(&mut self) {
+        let w = self.weekly_now();
+        let already = self
+            .latch
+            .tripped
+            .as_ref()
+            .is_some_and(|t| t.kind == BUDGET_STOP);
+        if !w.held || already {
+            return;
+        }
+        let before = self.latch.clone();
+        let e = Event {
+            kind: BUDGET_STOP,
+            detail: format!(
+                "this miner's release penalties of the last 7 days come to {} HEMI over {} \
+                 release(s), at or over its weekly budget of {} (`{WEEKLY_BUDGET_KEY}`; jobs of \
+                 submitters with no paid history left out): penalties at that rate are a requester \
+                 forcing releases, or this host failing",
+                hemi(w.spent),
+                w.releases,
+                w.budget
+                    .map_or_else(|| "?".to_string(), |v| format!("{} HEMI", hemi(v))),
+            ),
+        };
+        self.latch.trip(&e, unix_now());
+        self.page(&e);
+        if self.latch != before {
+            self.persist();
         }
     }
 
@@ -1587,6 +1881,47 @@ pub(crate) fn budget_holds() -> Option<Budget> {
         live.budget_now()
     })
     .filter(|b| b.held)
+}
+
+/// Notes an SP1 job (`job`, a stranger's or not) that passed every pre-claim check of `build` and
+/// then failed its proof for a reason of its own: paged, and kept for the breaker.
+pub(crate) fn note_preclaim_miss(job: B256, stranger: bool, build: &str) {
+    let now = unix_now();
+    let b = with_live(|live| {
+        live.update(|l, _| {
+            l.note_preclaim_miss(PreclaimMiss {
+                at: now,
+                stranger,
+                build: build.to_string(),
+                job: Some(job),
+                unknown: Unknown::new(),
+            })
+        });
+        live.latch.preclaim_breaker(build, now)
+    })
+    .unwrap_or_default();
+    tracing::error!(
+        "PAGE: PRECLAIM-MISS — SP1 job {} passed every pre-claim check and its proof failed for a \
+         reason of its own; {}. Update the miner when a fix is out; `{RESUME_COMMAND}` clears the \
+         pause",
+        super::short_id(job),
+        if b.all {
+            "two such jobs within 7 days: no SP1 job is claimed until then"
+        } else if b.strangers {
+            "no SP1 job of a submitter with no paid history is claimed for 7 days"
+        } else {
+            "claims continue"
+        }
+    );
+}
+
+/// What the pre-claim-miss breaker holds now for checks of `build`.
+pub(crate) fn preclaim_breaker(build: &str) -> PreclaimBreaker {
+    with_live(|live| {
+        live.reload_if_changed(false);
+        live.latch.preclaim_breaker(build, unix_now())
+    })
+    .unwrap_or_default()
 }
 
 /// The post-claim failure breaker's record kept in this run's latch, if any.
@@ -2030,8 +2365,8 @@ pub(crate) fn hold_reason() -> Option<String> {
     }
     if let Some(t) = tripped().filter(|t| t.kind == BUDGET_STOP) {
         return Some(format!(
-            "the daily penalty budget was reached too many days in a row ({}): claims stop until \
-             `{RESUME_COMMAND}`; held locks continue",
+            "a penalty budget stopped claiming ({}): claims stop until `{RESUME_COMMAND}`; held \
+             locks continue",
             t.summary()
         ));
     }
@@ -2292,14 +2627,18 @@ fn resume_at(path: &Path, yes: bool) -> Result<()> {
         .provers
         .iter()
         .filter(|(_, p)| {
-            p.breaker.as_ref().is_some_and(|b| {
-                !b.programs.is_empty() || !b.submitters.is_empty() || !b.recent.is_empty()
-            })
+            !p.preclaim_misses.is_empty()
+                || p.breaker.as_ref().is_some_and(|b| {
+                    !b.programs.is_empty() || !b.submitters.is_empty() || !b.recent.is_empty()
+                })
         })
         .map(|(k, _)| k.clone())
         .collect();
     for k in &breakers {
-        println!("{k}: post-claim failure holds (submitters, programs, the hour's hold) are kept");
+        println!(
+            "{k}: post-claim failure holds (submitters, programs, the hour's hold, jobs that got \
+             past the SP1 pre-claim checks) are kept"
+        );
     }
     if !counted.is_empty() || !breakers.is_empty() {
         for (k, b) in &counted {
@@ -2327,6 +2666,7 @@ fn resume_at(path: &Path, yes: bool) -> Result<()> {
         for k in &breakers {
             if let Some(p) = file.provers.get_mut(k) {
                 p.breaker = None;
+                p.preclaim_misses.clear();
             }
         }
     };
@@ -2834,7 +3174,7 @@ mod tests {
     }
 
     /// A requester's day (two fresh programs x two addresses an hour, each forced release 5% of a
-    /// lock of half a 1,000 HEMI stake): nothing bounded it; at the default budget claims wait from
+    /// lock of half a 1,000 HEMI stake): nothing bounded it; at a budget of a tenth claims wait from
     /// the fourth release, before a tenth of the stake is gone, and resume when the first ages out.
     #[test]
     fn forced_releases_stop_claims_at_the_daily_budget_and_lift_when_they_age_out() {
@@ -2848,7 +3188,7 @@ mod tests {
             let at = t0 + i * 900;
             let first = l.note_penalised(Some(B256::with_last_byte(i as u8)), Some(25 * H), at);
             assert_eq!(first, i == 0, "only the first of a day is the first");
-            if held_at.is_none() && l.budget(DEFAULT_BUDGET_FRACTION, at).held {
+            if held_at.is_none() && l.budget(0.1, at).held {
                 held_at = Some(i);
             }
         }
@@ -2868,18 +3208,12 @@ mod tests {
                 t0 + i * 900,
             );
         }
-        let b = l.budget(DEFAULT_BUDGET_FRACTION, t0 + 3_600);
+        let b = l.budget(0.1, t0 + 3_600);
         assert!(b.held);
         assert_eq!((b.spent, b.releases, b.budget), (100 * H, 4, Some(100 * H)));
         assert_eq!(b.lifts_at, Some(t0 + BUDGET_WINDOW_SECS));
-        assert!(
-            l.budget(DEFAULT_BUDGET_FRACTION, t0 + BUDGET_WINDOW_SECS - 1)
-                .held
-        );
-        assert!(
-            !l.budget(DEFAULT_BUDGET_FRACTION, t0 + BUDGET_WINDOW_SECS)
-                .held
-        );
+        assert!(l.budget(0.1, t0 + BUDGET_WINDOW_SECS - 1).held);
+        assert!(!l.budget(0.1, t0 + BUDGET_WINDOW_SECS).held);
         // A day later the next release is a day's first again.
         assert!(l.note_penalised(
             Some(B256::repeat_byte(0xee)),
@@ -2930,6 +3264,127 @@ mod tests {
             1,
             "releases after the resume count"
         );
+    }
+
+    /// The default daily budget is 5% of the stake, never under three floor releases, and grows
+    /// with the payouts of the last 7 days up to its cap; once a release is counted, what the locks
+    /// still held would cost counts too.
+    #[test]
+    fn the_daily_budget_has_a_floor_a_capped_payout_term_and_counts_locks_held() {
+        assert_eq!(DEFAULT_BUDGET_FRACTION, 0.05);
+        let policy = |avg: u128, in_flight: u128| BudgetPolicy {
+            daily_fraction: 0.05,
+            revenue_share: 0.25,
+            daily_cap_fraction: 0.15,
+            weekly_fraction: 0.1,
+            weekly_cap_fraction: 0.3,
+            floor_penalty: 5 * H,
+            avg_daily_payout: avg,
+            in_flight_penalty: in_flight,
+        };
+        // 200 HEMI stake: 5% is 10 HEMI, under three floor releases (15 HEMI).
+        assert_eq!(policy(0, 0).daily_budget(200 * H), 15 * H);
+        // 3,000 HEMI a day of payouts: a quarter is 750, capped at 15% of the stake.
+        assert_eq!(policy(3_000 * H, 0).daily_budget(200 * H), 30 * H);
+        assert_eq!(policy(100 * H, 0).daily_budget(1_000 * H), 50 * H);
+        // The weekly: 10%, at least six floor releases, payouts capped at 30%.
+        assert_eq!(policy(0, 0).weekly_budget(200 * H), 30 * H);
+        assert_eq!(policy(3_000 * H, 0).weekly_budget(200 * H), 60 * H);
+        let t = 1_700_000_000;
+        let mut l = ProverLatch {
+            total_staked_seen: Some(1_000 * H),
+            ..ProverLatch::default()
+        };
+        // Nothing counted: locks held alone never hold claims.
+        assert!(!l.budget_with(&policy(0, 500 * H), t).held);
+        l.note_penalised(Some(B256::repeat_byte(1)), Some(10 * H), t);
+        assert!(!l.budget_with(&policy(0, 0), t).held);
+        // 10 HEMI spent and 40 HEMI the locks held would cost: at the 50 HEMI budget.
+        assert!(l.budget_with(&policy(0, 40 * H), t).held);
+        assert!(!l.budget_with(&policy(0, 39 * H), t).held);
+    }
+
+    /// The weekly budget counts 7 days of releases, strangers' jobs left out, and is cleared by
+    /// `resume-claims`; a release older than a day still counts there, not in the daily one.
+    #[test]
+    fn the_weekly_budget_counts_a_week_and_leaves_strangers_jobs_out() {
+        let policy = BudgetPolicy {
+            weekly_fraction: 0.1,
+            ..BudgetPolicy::fraction_only(0.05)
+        };
+        let day = 86_400u64;
+        let t = 1_700_000_000;
+        let mut l = ProverLatch {
+            total_staked_seen: Some(1_000 * H),
+            ..ProverLatch::default()
+        };
+        let stranger = B256::repeat_byte(0x5a);
+        for d in 0..4u64 {
+            l.note_penalised(
+                Some(B256::with_last_byte(d as u8)),
+                Some(25 * H),
+                t + d * day,
+            );
+        }
+        l.note_penalised(Some(stranger), Some(500 * H), t + 4 * day);
+        let none = |_: B256| false;
+        let strangers = |j: B256| j == stranger;
+        // Four payers' releases of 25: 100 HEMI, the weekly 10%; the stranger's is left out.
+        let w = l.weekly(&policy, &strangers, t + 4 * day + 1);
+        assert_eq!((w.spent, w.releases), (100 * H, 4));
+        assert!(w.held);
+        assert!(l.weekly(&policy, &none, t + 4 * day + 1).spent > 100 * H);
+        // Kept for the week: the daily budget counts only the last day.
+        assert_eq!(l.budget(0.05, t + 4 * day + 1).releases, 1);
+        // A week on, the first has aged out.
+        assert!(!l.weekly(&policy, &strangers, t + 7 * day + 1).held);
+        l.clear_budget(t + 4 * day + 2);
+        assert!(!l.weekly(&policy, &strangers, t + 4 * day + 3).held);
+        // A first release of a day is a first though earlier ones are kept.
+        assert!(l.note_penalised(Some(B256::repeat_byte(0x77)), Some(H), t + 9 * day));
+    }
+
+    /// One stranger's job past the checks pauses strangers' jobs for 7 days; two jobs within 7 days
+    /// pause every job until `resume-claims`; a miss of another build (a fixed check) counts for
+    /// nothing.
+    #[test]
+    fn the_preclaim_miss_breaker_pauses_strangers_then_everyone() {
+        let day = 86_400u64;
+        let t = 1_700_000_000;
+        let miss = |at, stranger: bool, build: &str| PreclaimMiss {
+            at,
+            stranger,
+            build: build.into(),
+            job: None,
+            unknown: Unknown::new(),
+        };
+        let mut l = ProverLatch::default();
+        assert_eq!(l.preclaim_breaker("b1", t), PreclaimBreaker::default());
+        l.note_preclaim_miss(miss(t, true, "b1"));
+        let b = l.preclaim_breaker("b1", t + 1);
+        assert!(b.strangers && !b.all);
+        assert!(
+            !l.preclaim_breaker("b1", t + 7 * day).strangers,
+            "7 days on"
+        );
+        assert_eq!(l.preclaim_breaker("b2", t + 1), PreclaimBreaker::default());
+        l.note_preclaim_miss(miss(t + 3 * day, false, "b1"));
+        assert!(
+            l.preclaim_breaker("b1", t + 30 * day).all,
+            "until resume-claims"
+        );
+        // A payer's miss alone pauses nothing; two far apart pause nothing for good.
+        let mut far = ProverLatch::default();
+        far.note_preclaim_miss(miss(t, false, "b1"));
+        assert_eq!(
+            far.preclaim_breaker("b1", t + 1),
+            PreclaimBreaker::default()
+        );
+        far.note_preclaim_miss(miss(t + 8 * day, false, "b1"));
+        assert!(!far.preclaim_breaker("b1", t + 8 * day).all);
+        // Kept in the file.
+        let round: ProverLatch = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(round.preclaim_misses, l.preclaim_misses);
     }
 
     /// The budget reached on `penalty_budget_days_before_stop` days in a row stops claiming for good
@@ -3001,13 +3456,24 @@ mod tests {
                 ..BreakerRecord::default()
             })
         });
+        live.update(|l, now| {
+            l.note_preclaim_miss(PreclaimMiss {
+                at: now,
+                stranger: false,
+                build: "b".into(),
+                job: None,
+                unknown: Unknown::new(),
+            })
+        });
         let again = Live::open(p.clone(), k.clone(), true);
         assert!(again.budget_now().held);
         assert_eq!(again.latch.breaker.as_ref().unwrap().submitters.len(), 1);
-        // `resume-claims` lifts it.
+        assert_eq!(again.latch.preclaim_misses.len(), 1);
+        // `resume-claims` lifts it, and clears the pre-claim misses.
         resume_at(&p, true).unwrap();
         let again = Live::open(p.clone(), k.clone(), true);
         assert!(!again.budget_now().held);
+        assert!(again.latch.preclaim_misses.is_empty());
         assert_eq!(
             again.latch.released.len(),
             4,
